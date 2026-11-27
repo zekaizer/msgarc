@@ -12,3 +12,5 @@ publish = false
 [workspace.dependencies]
 msgarc-core = { path = "crates/msgarc-core" }
 msgarc-protocol = { path = "crates/msgarc-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
