@@ -1,0 +1,1085 @@
+//! The SQLite archive: schema, migrations and queries (`docs/design/storage.md`).
+//!
+//! `items` is the canonical data. `items_fts` is derived from it and can be rebuilt.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{Error, Result};
+
+/// Applied in order; the index of the last applied entry plus one is `PRAGMA user_version`.
+const MIGRATIONS: &[&str] = &[include_str!("store/schema_v1.sql")];
+
+/// `labels.id` is a bit position, and SQLite integers are signed.
+const MAX_LABELS: i64 = 63;
+
+pub struct Store {
+    conn: Connection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRow {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub plugin: String,
+    /// Opaque JSON owned by the plugin.
+    pub cursor: Option<String>,
+    pub label_mask: i64,
+}
+
+/// An item as it arrives from a plugin, already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewItem {
+    pub src_item_id: String,
+    pub container_id: String,
+    pub container_name: Option<String>,
+    pub sender_id: Option<String>,
+    pub sender_name: String,
+    pub ts_ms: i64,
+    pub seq: Option<i64>,
+    pub title: Option<String>,
+    pub text: String,
+    pub reply_to: Option<String>,
+    /// JSON `[{name, mime, size}]`.
+    pub attachments: Option<String>,
+    /// JSON, plugin-specific.
+    pub extra: Option<String>,
+    pub label_mask: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upsert {
+    Inserted,
+    /// The content changed, or a deleted item came back. The item is due for re-indexing.
+    Updated,
+    /// Only the labels changed.
+    Relabeled,
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Ingest,
+    Index,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Ingest => "ingest",
+            Stage::Index => "index",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStatus {
+    Ok,
+    Failed,
+}
+
+impl JobStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            JobStatus::Ok => "ok",
+            JobStatus::Failed => "failed",
+        }
+    }
+}
+
+/// An item that waits for the index stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingItem {
+    pub id: i64,
+    pub title: Option<String>,
+    pub text: String,
+    pub deleted: bool,
+}
+
+/// One keyword search hit, with the fields R3 requires.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub id: i64,
+    pub source: String,
+    pub kind: String,
+    pub container: Option<String>,
+    pub sender: String,
+    pub ts_ms: i64,
+    pub title: Option<String>,
+    pub text: String,
+    /// BM25; lower is better.
+    pub score: f64,
+}
+
+/// blake3 over the title and the text. The separator keeps `("ab", "c")` and `("a", "bc")` apart.
+pub fn content_hash(title: Option<&str>, text: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(title.unwrap_or("").as_bytes());
+    hasher.update(&[0]);
+    hasher.update(text.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+impl Store {
+    /// Opens the archive, creating it and applying migrations as needed.
+    ///
+    /// A DB on a network filesystem is opened with an exclusive lock, which makes WAL work without
+    /// shared memory; no other process can open it while this one runs.
+    pub fn open(path: &Path) -> Result<Store> {
+        let exclusive = crate::platform::is_network_path(path);
+        Store::open_with(path, exclusive)
+    }
+
+    fn open_with(path: &Path, exclusive: bool) -> Result<Store> {
+        let conn = Connection::open(path)?;
+        if exclusive {
+            // Must precede the first access to the file.
+            conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        }
+        Store::configure(conn)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_in_memory() -> Result<Store> {
+        Store::configure(Connection::open_in_memory()?)
+    }
+
+    fn configure(mut conn: Connection) -> Result<Store> {
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version = usize::try_from(version).unwrap_or(usize::MAX);
+        if version > MIGRATIONS.len() {
+            return Err(Error::Config(format!(
+                "the archive has schema version {version}, newer than this build supports ({})",
+                MIGRATIONS.len()
+            )));
+        }
+        for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", index as i64 + 1)?;
+            tx.commit()?;
+        }
+        Ok(Store { conn })
+    }
+
+    /// Starts a write transaction. Only one can be open at a time; a second `begin` fails.
+    pub fn begin(&self) -> Result<Tx<'_>> {
+        let behavior = rusqlite::TransactionBehavior::Immediate;
+        Ok(Tx {
+            tx: rusqlite::Transaction::new_unchecked(&self.conn, behavior)?,
+        })
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn source(&self, name: &str) -> Result<Option<SourceRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, name, kind, plugin, cursor, label_mask FROM sources WHERE name = ?1",
+                [name],
+                |row| {
+                    Ok(SourceRow {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        kind: row.get(2)?,
+                        plugin: row.get(3)?,
+                        cursor: row.get(4)?,
+                        label_mask: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn create_source(
+        &self,
+        name: &str,
+        kind: &str,
+        plugin: &str,
+        now_ms: i64,
+    ) -> Result<SourceRow> {
+        self.conn.execute(
+            "INSERT INTO sources (name, kind, plugin, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![name, kind, plugin, now_ms],
+        )?;
+        Ok(SourceRow {
+            id: self.conn.last_insert_rowid(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            plugin: plugin.to_string(),
+            cursor: None,
+            label_mask: 0,
+        })
+    }
+
+    /// Sets the source of a run that started before the source row existed.
+    pub fn set_job_source(&self, id: i64, source_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE job_runs SET source_id = ?2 WHERE id = ?1",
+            params![id, source_id],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Records the start of a run and returns its id.
+    pub fn start_job(
+        &self,
+        stage: Stage,
+        source_id: Option<i64>,
+        trigger: &str,
+        now_ms: i64,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO job_runs (stage, source_id, trigger, started_at, status) VALUES (?1, ?2, ?3, ?4, 'running')",
+            params![stage.as_str(), source_id, trigger, now_ms],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn finish_job(
+        &self,
+        id: i64,
+        status: JobStatus,
+        items_in: i64,
+        error: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE job_runs SET status = ?2, items_in = ?3, error = ?4, finished_at = ?5 WHERE id = ?1",
+            params![id, status.as_str(), items_in, error, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Marks runs that a killed process left in `running` as failed. Returns how many there were.
+    pub fn fail_interrupted_jobs(&self, now_ms: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE job_runs SET status = 'failed', error = 'interrupted', finished_at = ?1 WHERE status = 'running'",
+            [now_ms],
+        )?)
+    }
+
+    /// Up to `limit` items whose FTS row is missing or stale, oldest id first.
+    pub fn pending_fts(&self, limit: usize) -> Result<Vec<PendingItem>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT id, title, text, deleted_at IS NOT NULL FROM items WHERE fts_version IS NULL ORDER BY id LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit as i64], |row| {
+            Ok(PendingItem {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                text: row.get(2)?,
+                deleted: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Runs an FTS5 MATCH expression and returns the best hits that `keep` accepts, best first.
+    pub fn search_fts(
+        &self,
+        match_expr: &str,
+        limit: usize,
+        keep: impl Fn(&Hit) -> bool,
+    ) -> Result<Vec<Hit>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT i.id, s.name, s.kind, c.name, i.sender_name, i.ts_ms, i.title, i.text,
+                    bm25(items_fts, 2.0, 1.0) AS score
+             FROM items_fts
+             JOIN items i ON i.id = items_fts.rowid
+             JOIN sources s ON s.id = i.source_id
+             JOIN containers c ON c.id = i.container_id
+             WHERE items_fts MATCH ?1 AND i.deleted_at IS NULL
+             ORDER BY score, i.id",
+        )?;
+        let mut rows = statement.query([match_expr])?;
+        let mut hits = Vec::new();
+        while hits.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let hit = Hit {
+                id: row.get(0)?,
+                source: row.get(1)?,
+                kind: row.get(2)?,
+                container: row.get(3)?,
+                sender: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                ts_ms: row.get(5)?,
+                title: row.get(6)?,
+                text: row.get(7)?,
+                score: row.get(8)?,
+            };
+            if keep(&hit) {
+                hits.push(hit);
+            }
+        }
+        Ok(hits)
+    }
+}
+
+/// A write transaction. Dropping it without `commit` rolls everything back.
+pub struct Tx<'a> {
+    tx: rusqlite::Transaction<'a>,
+}
+
+impl Tx<'_> {
+    pub fn commit(self) -> Result<()> {
+        Ok(self.tx.commit()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The bit mask of the given label names. A name seen for the first time gets the next free bit.
+    pub fn label_mask(&self, names: &[String]) -> Result<i64> {
+        let mut mask = 0;
+        for name in names {
+            let known: Option<i64> = self
+                .tx
+                .query_row("SELECT id FROM labels WHERE name = ?1", [name], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let bit = match known {
+                Some(bit) => bit,
+                None => {
+                    // Labels are never removed, so the ids are dense and the count is the next free bit.
+                    let next: i64 =
+                        self.tx
+                            .query_row("SELECT count(*) FROM labels", [], |row| row.get(0))?;
+                    if next >= MAX_LABELS {
+                        return Err(Error::TooManyLabels);
+                    }
+                    self.tx.execute(
+                        "INSERT INTO labels (id, name) VALUES (?1, ?2)",
+                        params![next, name],
+                    )?;
+                    next
+                }
+            };
+            mask |= 1 << bit;
+        }
+        Ok(mask)
+    }
+
+    /// Adds the labels a plugin declared for the whole source, or replaces them when `reset` is set.
+    pub fn set_source_labels(&self, source_id: i64, mask: i64, reset: bool) -> Result<()> {
+        self.tx.execute(
+            "UPDATE sources SET label_mask = CASE WHEN ?3 THEN ?2 ELSE label_mask | ?2 END WHERE id = ?1",
+            params![source_id, mask, reset],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_cursor(&self, source_id: i64, cursor: &str) -> Result<()> {
+        self.tx.execute(
+            "UPDATE sources SET cursor = ?2 WHERE id = ?1",
+            params![source_id, cursor],
+        )?;
+        Ok(())
+    }
+
+    /// Stores an item under `(source_id, src_item_id)`.
+    ///
+    /// An item whose content hash is unchanged keeps every stored field; labels are only added unless
+    /// `reset_labels` is set. A changed or revived item is overwritten and becomes due for re-indexing.
+    pub fn upsert_item(
+        &self,
+        source_id: i64,
+        item: &NewItem,
+        now_ms: i64,
+        reset_labels: bool,
+    ) -> Result<Upsert> {
+        let container: i64 = self.tx.query_row(
+            "INSERT INTO containers (source_id, src_container_id, name) VALUES (?1, ?2, ?3)
+             ON CONFLICT (source_id, src_container_id) DO UPDATE SET name = coalesce(excluded.name, containers.name)
+             RETURNING id",
+            params![source_id, item.container_id, item.container_name],
+            |row| row.get(0),
+        )?;
+        let hash = content_hash(item.title.as_deref(), &item.text);
+        let stored = self
+            .tx
+            .query_row(
+                "SELECT id, content_hash, label_mask, deleted_at IS NOT NULL, container_id, ts_ms
+                 FROM items WHERE source_id = ?1 AND src_item_id = ?2",
+                params![source_id, item.src_item_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((id, old_hash, old_mask, deleted, old_container, old_ts)) = stored else {
+            self.tx.execute(
+                "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
+                                    text, reply_to, attachments, extra, content_hash, ingested_at, label_mask)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    source_id,
+                    container,
+                    item.src_item_id,
+                    item.sender_id,
+                    item.sender_name,
+                    item.ts_ms,
+                    item.seq,
+                    item.title,
+                    item.text,
+                    item.reply_to,
+                    item.attachments,
+                    item.extra,
+                    hash.as_slice(),
+                    now_ms,
+                    item.label_mask
+                ],
+            )?;
+            self.touch_container(container, item.ts_ms)?;
+            return Ok(Upsert::Inserted);
+        };
+
+        let mask = if reset_labels {
+            item.label_mask
+        } else {
+            old_mask | item.label_mask
+        };
+        if deleted || old_hash != hash {
+            self.tx.execute(
+                "UPDATE items SET container_id = ?2, sender_id = ?3, sender_name = ?4, ts_ms = ?5, seq = ?6, title = ?7,
+                                  text = ?8, reply_to = ?9, attachments = ?10, extra = ?11, content_hash = ?12,
+                                  label_mask = ?13, deleted_at = NULL, fts_version = NULL
+                 WHERE id = ?1",
+                params![
+                    id,
+                    container,
+                    item.sender_id,
+                    item.sender_name,
+                    item.ts_ms,
+                    item.seq,
+                    item.title,
+                    item.text,
+                    item.reply_to,
+                    item.attachments,
+                    item.extra,
+                    hash.as_slice(),
+                    mask
+                ],
+            )?;
+            // Chunks around the old position are stale as well as those around the new one.
+            self.touch_container(old_container, old_ts)?;
+            self.touch_container(container, item.ts_ms)?;
+            Ok(Upsert::Updated)
+        } else if mask != old_mask {
+            self.tx.execute(
+                "UPDATE items SET label_mask = ?2 WHERE id = ?1",
+                params![id, mask],
+            )?;
+            Ok(Upsert::Relabeled)
+        } else {
+            Ok(Upsert::Unchanged)
+        }
+    }
+
+    /// Raises `last_ts_ms` and lowers `dirty_from_ms` of a container to include `ts_ms`.
+    fn touch_container(&self, container: i64, ts_ms: i64) -> Result<()> {
+        self.tx.execute(
+            "UPDATE containers SET last_ts_ms = max(coalesce(last_ts_ms, ?2), ?2),
+                                   dirty_from_ms = min(coalesce(dirty_from_ms, ?2), ?2)
+             WHERE id = ?1",
+            params![container, ts_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Marks an item as deleted at the origin. Returns false when there is no such live item.
+    pub fn delete_item(&self, source_id: i64, src_item_id: &str, now_ms: i64) -> Result<bool> {
+        let live = self
+            .tx
+            .query_row(
+                "SELECT id, container_id, ts_ms FROM items
+                 WHERE source_id = ?1 AND src_item_id = ?2 AND deleted_at IS NULL",
+                params![source_id, src_item_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, container, ts_ms)) = live else {
+            return Ok(false);
+        };
+        self.tx.execute(
+            "UPDATE items SET deleted_at = ?2, fts_version = NULL WHERE id = ?1",
+            params![id, now_ms],
+        )?;
+        self.touch_container(container, ts_ms)?;
+        Ok(true)
+    }
+
+    /// Replaces the FTS row of an item and marks the item as indexed with `version`.
+    /// `tokens` is the title and body tokens; None for a deleted item, which only loses its FTS row.
+    pub fn write_fts(
+        &self,
+        item_id: i64,
+        tokens: Option<(&str, &str)>,
+        version: i64,
+    ) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM items_fts WHERE rowid = ?1", [item_id])?;
+        if let Some((title, body)) = tokens {
+            self.tx.execute(
+                "INSERT INTO items_fts (rowid, title, body) VALUES (?1, ?2, ?3)",
+                params![item_id, title, body],
+            )?;
+        }
+        self.tx.execute(
+            "UPDATE items SET fts_version = ?2 WHERE id = ?1",
+            params![item_id, version],
+        )?;
+        Ok(())
+    }
+
+    /// Empties the FTS index and marks every item as not indexed.
+    pub fn reset_fts(&self) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO items_fts (items_fts) VALUES ('delete-all')",
+            [],
+        )?;
+        self.tx.execute("UPDATE items SET fts_version = NULL", [])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, ts_ms: i64, text: &str) -> NewItem {
+        NewItem {
+            src_item_id: id.to_string(),
+            container_id: "room-1".to_string(),
+            container_name: Some("가족방".to_string()),
+            sender_id: Some("u1".to_string()),
+            sender_name: "홍길동".to_string(),
+            ts_ms,
+            seq: None,
+            title: None,
+            text: text.to_string(),
+            reply_to: None,
+            attachments: None,
+            extra: None,
+            label_mask: 0,
+        }
+    }
+
+    fn store_with_source() -> (Store, i64) {
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "jsonl", 1)
+            .unwrap();
+        (store, source.id)
+    }
+
+    fn one<T: rusqlite::types::FromSql>(store: &Store, sql: &str) -> T {
+        store.conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_new_archive_has_the_schema_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 1);
+            assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
+            assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
+            let tables: i64 = one(
+                &store,
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('meta','labels','sources','containers','items',
+                 'items_fts','chunks','chunk_items','vecs','job_runs','schedule_state','v_items')",
+            );
+            assert_eq!(tables, 12);
+            store.create_source("s", "chat", "p", 1).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.source("s").unwrap().unwrap().kind, "chat");
+        assert_eq!(store.source("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn an_archive_from_a_newer_build_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        Store::open(&path)
+            .unwrap()
+            .conn
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::Config(_))));
+    }
+
+    #[test]
+    fn exclusive_mode_uses_no_shared_memory_file_and_locks_others_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let store = Store::open_with(&path, true).unwrap();
+        store.create_source("s", "chat", "p", 1).unwrap();
+        assert!(dir.path().join("archive.db-wal").exists());
+        assert!(!dir.path().join("archive.db-shm").exists());
+        let second = Connection::open(&path).unwrap();
+        second.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(
+            second
+                .query_row("SELECT count(*) FROM sources", [], |row| row
+                    .get::<_, i64>(0))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_item_is_stored_once_with_its_fields() {
+        let (store, source) = store_with_source();
+        let mut new = item("m1", 1_000, "주간회의 자료 공유합니다");
+        new.seq = Some(3);
+        new.reply_to = Some("m0".to_string());
+        new.attachments = Some(r#"[{"name":"a.pdf"}]"#.to_string());
+        new.extra = Some(r#"{"k":1}"#.to_string());
+
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &new, 50, false).unwrap(),
+            Upsert::Inserted
+        );
+        assert_eq!(
+            tx.upsert_item(source, &new, 60, false).unwrap(),
+            Upsert::Unchanged
+        );
+        tx.commit().unwrap();
+
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 1);
+        let row = store
+            .conn
+            .query_row(
+                "SELECT s.kind, c.src_container_id, c.name, i.sender_id, i.sender_name, i.ts_ms, i.seq, i.text,
+                        i.reply_to, i.attachments, i.extra, i.ingested_at, i.fts_version, c.last_ts_ms, c.dirty_from_ms,
+                        i.content_hash
+                 FROM items i JOIN containers c ON c.id = i.container_id JOIN sources s ON s.id = i.source_id",
+                [],
+                |r| {
+                    Ok((
+                        (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?),
+                        (r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, String>(7)?),
+                        (r.get::<_, String>(8)?, r.get::<_, String>(9)?, r.get::<_, String>(10)?, r.get::<_, i64>(11)?),
+                        (r.get::<_, Option<i64>>(12)?, r.get::<_, i64>(13)?, r.get::<_, i64>(14)?, r.get::<_, Vec<u8>>(15)?),
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            row.0,
+            ("chat".into(), "room-1".into(), "가족방".into(), "u1".into())
+        );
+        assert_eq!(
+            row.1,
+            ("홍길동".into(), 1_000, 3, "주간회의 자료 공유합니다".into())
+        );
+        assert_eq!(
+            row.2,
+            (
+                "m0".into(),
+                r#"[{"name":"a.pdf"}]"#.into(),
+                r#"{"k":1}"#.into(),
+                50
+            )
+        );
+        assert_eq!(
+            row.3,
+            (
+                None,
+                1_000,
+                1_000,
+                content_hash(None, "주간회의 자료 공유합니다").to_vec()
+            )
+        );
+        assert_eq!(
+            one::<String>(&store, "SELECT text FROM v_items"),
+            "주간회의 자료 공유합니다"
+        );
+    }
+
+    #[test]
+    fn the_same_id_in_two_sources_is_two_items() {
+        let (store, first) = store_with_source();
+        let second = store
+            .create_source("chat-other", "chat", "jsonl", 1)
+            .unwrap()
+            .id;
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(first, &item("m1", 1, "a"), 1, false)
+                .unwrap(),
+            Upsert::Inserted
+        );
+        assert_eq!(
+            tx.upsert_item(second, &item("m1", 1, "a"), 1, false)
+                .unwrap(),
+            Upsert::Inserted
+        );
+        tx.commit().unwrap();
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 2);
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM containers"), 2);
+    }
+
+    #[test]
+    fn an_edit_overwrites_and_requests_reindexing() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 5_000, "old"), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &item("m2", 9_000, "later"), 1, false)
+            .unwrap();
+        tx.write_fts(1, Some(("", "old")), 1).unwrap();
+        tx.tx
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &item("m1", 5_000, "new"), 2, false)
+                .unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+
+        assert_eq!(
+            one::<String>(&store, "SELECT text FROM items WHERE src_item_id = 'm1'"),
+            "new"
+        );
+        assert_eq!(
+            one::<Option<i64>>(
+                &store,
+                "SELECT fts_version FROM items WHERE src_item_id = 'm1'"
+            ),
+            None
+        );
+        assert_eq!(
+            one::<i64>(&store, "SELECT dirty_from_ms FROM containers"),
+            5_000
+        );
+        assert_eq!(
+            one::<i64>(&store, "SELECT last_ts_ms FROM containers"),
+            9_000,
+            "last_ts_ms is only raised"
+        );
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 2);
+    }
+
+    #[test]
+    fn a_title_change_is_an_edit() {
+        let (store, source) = store_with_source();
+        let mut mail = item("m1", 1, "body");
+        mail.title = Some("first".to_string());
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &mail, 1, false).unwrap();
+        mail.title = Some("second".to_string());
+        assert_eq!(
+            tx.upsert_item(source, &mail, 2, false).unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+        assert_eq!(one::<String>(&store, "SELECT title FROM items"), "second");
+    }
+
+    #[test]
+    fn delete_leaves_a_tombstone_and_the_item_can_come_back() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 7_000, "text"), 1, false)
+            .unwrap();
+        tx.write_fts(1, Some(("", "text")), 1).unwrap();
+        tx.tx
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+
+        assert!(!tx.delete_item(source, "unknown", 10).unwrap());
+        assert!(tx.delete_item(source, "m1", 10).unwrap());
+        assert!(
+            !tx.delete_item(source, "m1", 11).unwrap(),
+            "already deleted"
+        );
+        tx.commit().unwrap();
+        assert_eq!(one::<i64>(&store, "SELECT deleted_at FROM items"), 10);
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT fts_version FROM items"),
+            None
+        );
+        assert_eq!(
+            one::<i64>(&store, "SELECT dirty_from_ms FROM containers"),
+            7_000
+        );
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM v_items"), 0);
+
+        let tx = store.begin().unwrap();
+        tx.write_fts(1, None, 1).unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &item("m1", 7_000, "text"), 20, false)
+                .unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT deleted_at FROM items"),
+            None
+        );
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT fts_version FROM items"),
+            None
+        );
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 1);
+    }
+
+    #[test]
+    fn labels_get_bits_and_are_only_added_unless_reset() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        let corp = tx.label_mask(&["corp".to_string()]).unwrap();
+        let both = tx
+            .label_mask(&["hr".to_string(), "corp".to_string()])
+            .unwrap();
+        assert_eq!(corp, 1);
+        assert_eq!(both, 3);
+        assert_eq!(tx.label_mask(&[]).unwrap(), 0);
+
+        let mut labeled = item("m1", 1, "text");
+        labeled.label_mask = corp;
+        tx.upsert_item(source, &labeled, 1, false).unwrap();
+        labeled.label_mask = both;
+        assert_eq!(
+            tx.upsert_item(source, &labeled, 2, false).unwrap(),
+            Upsert::Relabeled
+        );
+        labeled.label_mask = 0;
+        assert_eq!(
+            tx.upsert_item(source, &labeled, 3, false).unwrap(),
+            Upsert::Unchanged,
+            "labels are not removed"
+        );
+        tx.commit().unwrap();
+        assert_eq!(one::<i64>(&store, "SELECT label_mask FROM items"), 3);
+
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &labeled, 4, true).unwrap(),
+            Upsert::Relabeled
+        );
+        tx.set_source_labels(source, corp, false).unwrap();
+        tx.set_source_labels(source, 2, false).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(one::<i64>(&store, "SELECT label_mask FROM items"), 0);
+        assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, 3);
+
+        let tx = store.begin().unwrap();
+        tx.set_source_labels(source, 2, true).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, 2);
+    }
+
+    #[test]
+    fn the_sixty_fourth_label_is_refused() {
+        let store = Store::open_in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let names: Vec<String> = (0..63).map(|i| format!("l{i}")).collect();
+        assert_eq!(tx.label_mask(&names).unwrap(), i64::MAX);
+        assert!(matches!(
+            tx.label_mask(&["one-more".to_string()]),
+            Err(Error::TooManyLabels)
+        ));
+    }
+
+    #[test]
+    fn cursor_meta_and_job_runs() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.set_cursor(source, r#"{"line":3}"#).unwrap();
+        tx.set_meta("tokenizer_version", "1").unwrap();
+        tx.set_meta("tokenizer_version", "2").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            store
+                .source("chat-main")
+                .unwrap()
+                .unwrap()
+                .cursor
+                .as_deref(),
+            Some(r#"{"line":3}"#)
+        );
+        assert_eq!(
+            store.meta("tokenizer_version").unwrap().as_deref(),
+            Some("2")
+        );
+        assert_eq!(store.meta("missing").unwrap(), None);
+
+        let done = store
+            .start_job(Stage::Ingest, Some(source), "cli", 100)
+            .unwrap();
+        let killed = store.start_job(Stage::Index, None, "cli", 110).unwrap();
+        store
+            .finish_job(done, JobStatus::Failed, 7, Some("broken line"), 120)
+            .unwrap();
+        assert_eq!(store.fail_interrupted_jobs(130).unwrap(), 1);
+        let status = |id: i64| -> (String, Option<i64>, Option<String>) {
+            store
+                .conn
+                .query_row(
+                    "SELECT status, items_in, error FROM job_runs WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            status(done),
+            ("failed".into(), Some(7), Some("broken line".into()))
+        );
+        assert_eq!(
+            status(killed),
+            ("failed".into(), None, Some("interrupted".into()))
+        );
+    }
+
+    #[test]
+    fn a_dropped_transaction_changes_nothing() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 1, "kept"), 1, false)
+            .unwrap();
+        tx.commit().unwrap();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m2", 2, "lost"), 2, false)
+            .unwrap();
+        tx.set_cursor(source, "9").unwrap();
+        drop(tx);
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 1);
+        assert_eq!(store.source("chat-main").unwrap().unwrap().cursor, None);
+    }
+
+    #[test]
+    fn fts_rows_follow_write_and_reset() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 1, "주간회의"), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &item("m2", 2, "회의록"), 1, false)
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(store.pending_fts(10).unwrap().len(), 2);
+        assert_eq!(store.pending_fts(1).unwrap()[0].id, 1);
+
+        let tx = store.begin().unwrap();
+        tx.write_fts(1, Some(("", "주간 간회 회의")), 1).unwrap();
+        tx.write_fts(2, Some(("", "회의 의록")), 1).unwrap();
+        tx.commit().unwrap();
+        assert!(store.pending_fts(10).unwrap().is_empty());
+        fn ids(store: &Store, expr: &str) -> Vec<i64> {
+            store
+                .search_fts(expr, 10, |_| true)
+                .unwrap()
+                .iter()
+                .map(|h| h.id)
+                .collect()
+        }
+        assert_eq!(ids(&store, r#""회의""#).len(), 2);
+        assert_eq!(ids(&store, r#""주간 간회 회의""#), [1]);
+        assert_eq!(
+            store.search_fts(r#""회의""#, 1, |_| true).unwrap().len(),
+            1,
+            "limit"
+        );
+        assert_eq!(
+            store
+                .search_fts(r#""회의""#, 10, |hit| hit.id == 2)
+                .unwrap()[0]
+                .id,
+            2,
+            "filter"
+        );
+        let hit = &store.search_fts(r#""의록""#, 10, |_| true).unwrap()[0];
+        assert_eq!(
+            (
+                hit.source.as_str(),
+                hit.kind.as_str(),
+                hit.container.as_deref()
+            ),
+            ("chat-main", "chat", Some("가족방"))
+        );
+        assert_eq!(
+            (hit.sender.as_str(), hit.ts_ms, hit.text.as_str()),
+            ("홍길동", 2, "회의록")
+        );
+
+        let tx = store.begin().unwrap();
+        tx.write_fts(1, Some(("", "바뀐 내용")), 1).unwrap();
+        tx.write_fts(2, None, 1).unwrap();
+        tx.commit().unwrap();
+        assert!(
+            ids(&store, r#""회의""#).is_empty(),
+            "rewriting replaces the row, None removes it"
+        );
+        assert_eq!(ids(&store, r#""바뀐""#), [1]);
+
+        let tx = store.begin().unwrap();
+        tx.reset_fts().unwrap();
+        tx.commit().unwrap();
+        assert!(ids(&store, r#""바뀐""#).is_empty());
+        assert_eq!(store.pending_fts(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_deleted_item_is_not_a_hit_even_before_reindexing() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 1, "회의"), 1, false)
+            .unwrap();
+        tx.write_fts(1, Some(("", "회의")), 1).unwrap();
+        tx.delete_item(source, "m1", 5).unwrap();
+        tx.commit().unwrap();
+        assert!(
+            store
+                .search_fts(r#""회의""#, 10, |_| true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

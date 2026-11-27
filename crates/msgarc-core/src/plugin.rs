@@ -1,0 +1,436 @@
+//! Running a source plugin and checking what it writes (`docs/design/plugins.md`).
+
+use std::fmt;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use msgarc_protocol::{MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Request};
+
+use crate::config::{Config, SourceConfig};
+use crate::{Error, Result, platform};
+
+pub use msgarc_protocol::Describe;
+
+pub type Value = serde_json::Value;
+pub type Record = msgarc_protocol::Record<Value>;
+pub type Item = msgarc_protocol::Item<Value>;
+
+/// Why a plugin run counts as failed (R22).
+#[derive(Debug)]
+pub enum PluginError {
+    Start(std::io::Error),
+    Io(std::io::Error),
+    /// A line that breaks the format rules. Lines are counted from 1.
+    Line {
+        number: u64,
+        reason: String,
+    },
+    /// A record that is well-formed but that the host cannot accept.
+    Invalid(String),
+    /// The process ended with a failure status. None when a signal ended it.
+    Exit(Option<i32>),
+    NoDone,
+    AfterDone,
+    Idle(Duration),
+    Describe(String),
+}
+
+impl fmt::Display for PluginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PluginError::Start(source) => write!(f, "the plugin could not be started: {source}"),
+            PluginError::Io(source) => write!(f, "reading from the plugin failed: {source}"),
+            PluginError::Line { number, reason } => write!(f, "line {number}: {reason}"),
+            PluginError::Invalid(reason) => write!(f, "{reason}"),
+            PluginError::Exit(Some(code)) => write!(f, "the plugin exited with code {code}"),
+            PluginError::Exit(None) => write!(f, "the plugin was ended by a signal"),
+            PluginError::NoDone => write!(f, "the plugin ended without a done record"),
+            PluginError::AfterDone => write!(f, "the plugin wrote a line after the done record"),
+            PluginError::Idle(limit) => write!(f, "no output for {} seconds", limit.as_secs_f64()),
+            PluginError::Describe(reason) => write!(f, "describe: {reason}"),
+        }
+    }
+}
+
+/// What the host asks of the plugin of one source. Implemented by [`ProcessPlugin`] and by test fakes.
+pub trait Plugin {
+    fn describe(&self) -> Result<Describe>;
+
+    /// Passes every `item`, `delete` and `cursor` record to `sink`, in the order the plugin wrote them.
+    ///
+    /// Returns Ok only when the plugin finished normally: a `done` record as its last line and a
+    /// successful exit. An error from `sink` ends the plugin and is returned unchanged.
+    fn fetch(
+        &self,
+        cursor: Option<&Value>,
+        sink: &mut dyn FnMut(Record) -> Result<()>,
+    ) -> Result<()>;
+}
+
+/// A plugin that is an executable, started once per call.
+pub struct ProcessPlugin {
+    source: String,
+    program: PathBuf,
+    args: Vec<String>,
+    config: Value,
+    /// The folder named in the request. The plugin keeps its own state there.
+    state_dir: String,
+    working_dir: PathBuf,
+    idle_timeout: Duration,
+    extra_env: Vec<String>,
+    /// Receives the plugin's stderr and its `log` records.
+    log_file: PathBuf,
+}
+
+impl ProcessPlugin {
+    /// Prepares the folders the plugin of `source` needs. Starts nothing.
+    pub fn for_source(config: &Config, source: &SourceConfig) -> Result<ProcessPlugin> {
+        let create = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| Error::Io(format!("creating {}", dir.display()), e))
+        };
+        let logs = config.data_dir.join("logs");
+        create(&logs)?;
+        let (state_dir, working_dir) = match &source.state_dir {
+            // A folder the configuration names is on the machine where the plugin runs, which may be another one.
+            Some(explicit) => (explicit.clone(), config.data_dir.clone()),
+            None => {
+                let dir = config.data_dir.join("plugin-state").join(&source.name);
+                create(&dir)?;
+                let text = dir.to_str().ok_or_else(|| {
+                    Error::Config(format!(
+                        "the state folder {} is not valid Unicode",
+                        dir.display()
+                    ))
+                })?;
+                (text.to_string(), dir)
+            }
+        };
+        if platform::working_dir_too_long(&working_dir) {
+            return Err(Error::Config(format!(
+                "source {:?}: the working folder {} is too long to start a process in",
+                source.name,
+                working_dir.display()
+            )));
+        }
+        Ok(ProcessPlugin {
+            source: source.name.clone(),
+            program: source.plugin.clone(),
+            args: source.args.clone(),
+            config: source.config.clone(),
+            state_dir,
+            working_dir,
+            idle_timeout: source.idle_timeout,
+            extra_env: source.env.clone(),
+            log_file: logs.join(format!("plugin-{}.log", source.name)),
+        })
+    }
+
+    fn open_log(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_file)
+    }
+
+    /// Starts the plugin, sends one request and passes each output line to `on_line`.
+    /// Returns Ok after the output ended and the process exited successfully.
+    fn exchange(
+        &self,
+        op: Op,
+        cursor: Option<&Value>,
+        on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
+    ) -> Result<()> {
+        let request = Request {
+            protocol: PROTOCOL_VERSION,
+            op,
+            source: self.source.clone(),
+            cursor: cursor.cloned(),
+            state_dir: self.state_dir.clone(),
+            config: self.config.clone(),
+        };
+        let mut request_line =
+            serde_json::to_vec(&request).expect("a request has only string keys");
+        request_line.push(b'\n');
+
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.args)
+            .current_dir(&self.working_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(
+                self.open_log()
+                    .map_err(|e| Error::Io(format!("opening {}", self.log_file.display()), e))?,
+            )
+            .env_clear()
+            .env("PYTHONUTF8", "1");
+        for name in platform::PLUGIN_ENV
+            .iter()
+            .copied()
+            .chain(self.extra_env.iter().map(String::as_str))
+        {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let (mut child, group) = platform::spawn_grouped(&mut command)
+            .map_err(|e| Error::Plugin(PluginError::Start(e)))?;
+
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        // A plugin that does not read its request must not block the host on a full pipe.
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&request_line);
+        });
+        // The bound gives back-pressure: a plugin cannot outrun the database by more than this many lines.
+        let (sender, receiver) = mpsc::sync_channel(64);
+        let reader = std::thread::spawn(move || {
+            let mut stdout = BufReader::new(stdout);
+            loop {
+                let line = read_line(&mut stdout, MAX_LINE_BYTES);
+                let last = !matches!(line, Ok(Some(_)));
+                if sender.send(line).is_err() || last {
+                    break;
+                }
+            }
+        });
+
+        let mut number = 0;
+        let read = loop {
+            match receiver.recv_timeout(self.idle_timeout) {
+                Ok(Ok(Some(line))) => {
+                    number += 1;
+                    if let Err(error) = on_line(number, &line) {
+                        break Err(error);
+                    }
+                }
+                Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
+                Ok(Err(reason)) => {
+                    break Err(Error::Plugin(PluginError::Line {
+                        number: number + 1,
+                        reason,
+                    }));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    break Err(Error::Plugin(PluginError::Idle(self.idle_timeout)));
+                }
+            }
+        };
+        let status = match read {
+            Ok(()) => wait_until(&mut child, Instant::now() + self.idle_timeout)
+                .ok_or(Error::Plugin(PluginError::Idle(self.idle_timeout))),
+            Err(error) => Err(error),
+        };
+        if status.is_err() {
+            group.terminate(&mut child);
+        }
+        drop(receiver);
+        let _ = writer.join();
+        let _ = reader.join();
+        match status? {
+            status if status.success() => Ok(()),
+            status => Err(Error::Plugin(PluginError::Exit(status.code()))),
+        }
+    }
+}
+
+/// Waits for the child to exit. None when it is still running at the deadline.
+fn wait_until(child: &mut std::process::Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => return None,
+        }
+    }
+}
+
+/// Reads one line without its line ending (LF or CRLF). None at the end of the input.
+/// The error text names the rule that the line breaks.
+fn read_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::result::Result<Option<String>, String> {
+    let mut line = Vec::new();
+    let mut ended = false;
+    while !ended {
+        let available = reader.fill_buf().map_err(|e| format!("read failed: {e}"))?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let taken = match available.iter().position(|&byte| byte == b'\n') {
+            Some(newline) => {
+                ended = true;
+                line.extend_from_slice(&available[..newline]);
+                newline + 1
+            }
+            None => {
+                line.extend_from_slice(available);
+                available.len()
+            }
+        };
+        reader.consume(taken);
+        // One byte of slack for the CR of a CRLF ending that is still to be removed.
+        if line.len() > max_bytes + 1 {
+            return Err(format!("the line is longer than {max_bytes} bytes"));
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.len() > max_bytes {
+        return Err(format!("the line is longer than {max_bytes} bytes"));
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|_| "the line is not valid UTF-8".to_string())
+}
+
+impl Plugin for ProcessPlugin {
+    fn describe(&self) -> Result<Describe> {
+        let mut answer = None;
+        self.exchange(Op::Describe, None, &mut |number, line| {
+            if answer.is_some() {
+                let reason = "describe is answered with one line".to_string();
+                return Err(Error::Plugin(PluginError::Line { number, reason }));
+            }
+            let parsed: Describe = serde_json::from_str(line).map_err(|e| {
+                Error::Plugin(PluginError::Line {
+                    number,
+                    reason: e.to_string(),
+                })
+            })?;
+            answer = Some(parsed);
+            Ok(())
+        })?;
+        let answer =
+            answer.ok_or_else(|| Error::Plugin(PluginError::Describe("no answer".to_string())))?;
+        if answer.protocol != PROTOCOL_VERSION {
+            let reason = format!("protocol {} is not supported", answer.protocol);
+            return Err(Error::Plugin(PluginError::Describe(reason)));
+        }
+        Ok(answer)
+    }
+
+    fn fetch(
+        &self,
+        cursor: Option<&Value>,
+        sink: &mut dyn FnMut(Record) -> Result<()>,
+    ) -> Result<()> {
+        let mut done = false;
+        self.exchange(Op::Fetch, cursor, &mut |number, line| {
+            if done {
+                return Err(Error::Plugin(PluginError::AfterDone));
+            }
+            let record: Record = serde_json::from_str(line).map_err(|e| {
+                Error::Plugin(PluginError::Line {
+                    number,
+                    reason: e.to_string(),
+                })
+            })?;
+            match record {
+                Record::Done => done = true,
+                Record::Log { level, msg } => {
+                    // The log is diagnostics; failing to write it does not fail the ingest.
+                    if let Ok(mut log) = self.open_log() {
+                        let _ = writeln!(log, "[{level}] {msg}");
+                    }
+                }
+                record => sink(record)?,
+            }
+            Ok(())
+        })?;
+        if done {
+            Ok(())
+        } else {
+            Err(Error::Plugin(PluginError::NoDone))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(input: &[u8], max: usize) -> Vec<std::result::Result<Option<String>, String>> {
+        let mut reader = std::io::Cursor::new(input);
+        let mut out = Vec::new();
+        loop {
+            let line = read_line(&mut reader, max);
+            let last = !matches!(line, Ok(Some(_)));
+            out.push(line);
+            if last {
+                return out;
+            }
+        }
+    }
+
+    fn ok(text: &str) -> std::result::Result<Option<String>, String> {
+        Ok(Some(text.to_string()))
+    }
+
+    #[test]
+    fn lines_end_with_lf_or_crlf() {
+        assert_eq!(
+            lines(b"one\ntwo\r\nthree\n", 100),
+            [ok("one"), ok("two"), ok("three"), Ok(None)]
+        );
+        assert_eq!(lines(b"", 100), [Ok(None)]);
+        assert_eq!(lines(b"\n", 100), [ok(""), Ok(None)]);
+        assert_eq!(
+            lines("한글 줄\n".as_bytes(), 100),
+            [ok("한글 줄"), Ok(None)]
+        );
+    }
+
+    #[test]
+    fn a_last_line_without_a_line_ending_is_a_line() {
+        assert_eq!(lines(b"one\ntail", 100), [ok("one"), ok("tail"), Ok(None)]);
+    }
+
+    #[test]
+    fn the_size_limit_counts_the_line_without_its_ending() {
+        assert_eq!(lines(b"12345\n", 5), [ok("12345"), Ok(None)]);
+        assert_eq!(lines(b"12345\r\n", 5), [ok("12345"), Ok(None)]);
+        let too_long = lines(b"123456\nnext\n", 5);
+        assert_eq!(too_long.len(), 1);
+        assert!(
+            too_long[0]
+                .as_ref()
+                .is_err_and(|reason| reason.contains("longer than")),
+            "{too_long:?}"
+        );
+        assert!(
+            lines(&[b'x'; 10_000], 5)[0].is_err(),
+            "a line that never ends is cut off at the limit"
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_an_error() {
+        let cp949 = lines(b"ok\n\xC1\xD6\xB0\xA3\n", 100);
+        assert_eq!(cp949[0], ok("ok"));
+        assert!(
+            cp949[1]
+                .as_ref()
+                .is_err_and(|reason| reason.contains("UTF-8")),
+            "{cp949:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_line_spans_reader_buffers() {
+        let line = "가".repeat(40_000);
+        let input = format!("{line}\nshort\n");
+        let mut reader = BufReader::with_capacity(16, input.as_bytes());
+        assert_eq!(read_line(&mut reader, MAX_LINE_BYTES), ok(&line));
+        assert_eq!(read_line(&mut reader, MAX_LINE_BYTES), ok("short"));
+    }
+}

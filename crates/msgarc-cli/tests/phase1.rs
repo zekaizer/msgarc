@@ -1,0 +1,971 @@
+//! Phase 1 end to end: the `msgarc` binary runs the real `msgarc-plugin-jsonl` process.
+//!
+//! Test names start with the requirement or the row of `docs/design/testing.md` they cover.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, OpenFlags};
+
+/// A configuration folder, a data folder and an input folder of their own for one test.
+struct World {
+    dir: tempfile::TempDir,
+}
+
+fn literal(path: &Path) -> String {
+    let text = path.to_str().expect("temporary paths are Unicode");
+    assert!(
+        !text.contains('\''),
+        "a TOML literal string cannot hold a quote"
+    );
+    format!("'{text}'")
+}
+
+impl World {
+    fn new() -> World {
+        let world = World {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir_all(world.dir.path().join("config/msgarc")).unwrap();
+        std::fs::create_dir_all(world.input()).unwrap();
+        world.configure("", "");
+        world
+    }
+
+    fn input(&self) -> PathBuf {
+        self.dir.path().join("in")
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn source(&self, name: &str, source_keys: &str, plugin_keys: &str) -> String {
+        format!(
+            "[[source]]\nname = '{name}'\nplugin = {}\n{source_keys}\n[source.config]\npath = {}\n{plugin_keys}\n",
+            literal(Path::new(env!("CARGO_BIN_EXE_msgarc-plugin-jsonl"))),
+            literal(&self.input()),
+        )
+    }
+
+    /// One source named `chat-main` that reads the input folder. The arguments are extra TOML lines
+    /// for the source table and for the plugin's own configuration.
+    fn configure(&self, source_keys: &str, plugin_keys: &str) {
+        self.configure_raw(&self.source("chat-main", source_keys, plugin_keys));
+    }
+
+    fn configure_raw(&self, sources: &str) {
+        let text = format!(
+            "[storage]\ndata_dir = {}\n\n{sources}",
+            literal(&self.data())
+        );
+        std::fs::write(self.dir.path().join("config/msgarc/config.toml"), text).unwrap();
+    }
+
+    fn write(&self, file: &str, lines: &[String]) {
+        std::fs::write(
+            self.input().join(file),
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+    }
+
+    fn append(&self, file: &str, lines: &[String]) {
+        use std::io::Write;
+        let mut handle = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.input().join(file))
+            .unwrap();
+        for line in lines {
+            writeln!(handle, "{line}").unwrap();
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_msgarc"));
+        let config_home = self.dir.path().join("config");
+        // The configuration folder comes from one of these, depending on the platform.
+        command
+            .args(args)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("APPDATA", &config_home);
+        command
+    }
+
+    fn msgarc(&self, args: &[&str]) -> Run {
+        let output = self.command(args).output().unwrap();
+        Run::from(output)
+    }
+
+    fn spawn(&self, args: &[&str]) -> Child {
+        self.command(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn db(&self) -> Connection {
+        let connection = Connection::open_with_flags(
+            self.data().join("archive.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        connection.busy_timeout(Duration::from_secs(5)).unwrap();
+        connection
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.db().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn items(&self) -> i64 {
+        self.count("SELECT count(*) FROM items")
+    }
+
+    /// Every stored item as `id|text`, for comparing two archives.
+    fn dump(&self) -> Vec<String> {
+        let db = self.db();
+        let mut statement = db
+            .prepare(
+                "SELECT i.src_item_id || '|' || i.text || '|' || i.ts_ms || '|' || i.sender_name || '|' || c.src_container_id
+                 FROM items i JOIN containers c ON c.id = i.container_id WHERE i.deleted_at IS NULL ORDER BY i.src_item_id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn cursor(&self) -> Option<String> {
+        self.db()
+            .query_row(
+                "SELECT cursor FROM sources WHERE name = 'chat-main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The status and error text of the most recent ingest run.
+    fn last_ingest(&self) -> (String, String) {
+        self.db()
+            .query_row(
+                "SELECT status, coalesce(error, '') FROM job_runs WHERE stage = 'ingest' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// Waits until `sql` returns a value that `ready` accepts, while another process writes the archive.
+    fn wait_for(&self, sql: &str, ready: impl Fn(i64) -> bool) -> i64 {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let path = self.data().join("archive.db");
+            let value = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|db| db.query_row(sql, [], |row| row.get::<_, i64>(0)));
+            match value {
+                Ok(value) if ready(value) => return value,
+                _ if Instant::now() > deadline => panic!("timed out waiting for {sql}"),
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl From<Output> for Run {
+    fn from(output: Output) -> Run {
+        Run {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).expect("msgarc prints UTF-8"),
+            stderr: String::from_utf8(output.stderr).expect("msgarc prints UTF-8"),
+        }
+    }
+}
+
+impl Run {
+    #[track_caller]
+    fn ok(self) -> Run {
+        assert_eq!(
+            self.code,
+            Some(0),
+            "stdout: {}\nstderr: {}",
+            self.stdout,
+            self.stderr
+        );
+        self
+    }
+
+    #[track_caller]
+    fn failed(self) -> Run {
+        assert_eq!(
+            self.code,
+            Some(1),
+            "stdout: {}\nstderr: {}",
+            self.stdout,
+            self.stderr
+        );
+        self
+    }
+}
+
+fn item(id: &str, text: &str) -> String {
+    serde_json::json!({
+        "type": "item", "id": id, "container": {"id": "r1", "name": "가족방"},
+        "sender": {"id": "u1", "name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00", "text": text
+    })
+    .to_string()
+}
+
+fn numbered(range: std::ops::Range<usize>) -> Vec<String> {
+    range
+        .map(|i| item(&format!("m{i:05}"), &format!("메시지 번호{i}")))
+        .collect()
+}
+
+#[test]
+fn r1_r2_new_items_are_added_and_known_items_are_not_stored_twice() {
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..5));
+    let run = world.msgarc(&["run"]).ok();
+    assert!(
+        run.stdout.contains("chat-main") && run.stdout.contains('5'),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(world.items(), 5);
+
+    world.append("a.jsonl", &numbered(5..8));
+    world.write("b.jsonl", &numbered(8..12));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 12, "exactly the seven new items are added");
+
+    let before = world.dump();
+    world.msgarc(&["run"]).ok();
+    world.msgarc(&["run", "ingest", "--full"]).ok();
+    assert_eq!(
+        world.items(),
+        12,
+        "running again, with or without the cursor, stores nothing twice"
+    );
+    assert_eq!(world.dump(), before);
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs WHERE status != 'ok'"),
+        0
+    );
+}
+
+#[test]
+fn r3_the_five_fields_are_preserved() {
+    let world = World::new();
+    world.write("a.jsonl", &[item("r1:8812", "주간회의 자료 공유합니다")]);
+    world.msgarc(&["run"]).ok();
+    let row: (String, String, String, String, i64, String) = world
+        .db()
+        .query_row(
+            "SELECT s.kind, c.src_container_id, c.name, i.sender_name, i.ts_ms, i.text
+             FROM items i JOIN sources s ON s.id = i.source_id JOIN containers c ON c.id = i.container_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            "chat".into(),
+            "r1".into(),
+            "가족방".into(),
+            "홍길동".into(),
+            1_795_775_700_000,
+            "주간회의 자료 공유합니다".into()
+        )
+    );
+}
+
+#[test]
+fn r4_a_korean_term_finds_particles_and_compounds() {
+    let world = World::new();
+    world.write(
+        "a.jsonl",
+        &[
+            item("1", "내일 회의를 3시에 합시다"),
+            item("2", "주간회의 자료 공유합니다"),
+            item("3", "점심 뭐 먹지"),
+        ],
+    );
+    world.msgarc(&["run"]).ok();
+    let found = world.msgarc(&["search", "회의"]).ok().stdout;
+    assert!(
+        found.contains("내일 회의를 3시에 합시다") && found.contains("주간회의 자료 공유합니다"),
+        "{found}"
+    );
+    assert!(!found.contains("점심"), "{found}");
+    assert!(
+        found.contains("가족방") && found.contains("홍길동"),
+        "a hit shows its container and sender: {found}"
+    );
+    assert_eq!(found.lines().count(), 2);
+
+    assert_eq!(
+        world
+            .msgarc(&["search", "주간회의", "--limit", "5"])
+            .ok()
+            .stdout
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(world.msgarc(&["search", "저녁"]).ok().stdout, "");
+    assert_eq!(
+        world.msgarc(&["search", "회의\" OR \"점심"]).ok().stdout,
+        "",
+        "FTS syntax is not interpreted"
+    );
+}
+
+#[test]
+fn index_runs_separately_from_ingest() {
+    let world = World::new();
+    world.write("a.jsonl", &[item("1", "주간회의")]);
+    world.msgarc(&["run", "ingest"]).ok();
+    assert_eq!(
+        world.msgarc(&["search", "회의"]).ok().stdout,
+        "",
+        "not indexed yet"
+    );
+    let run = world.msgarc(&["run", "index"]).ok();
+    assert!(run.stdout.contains("index"), "{}", run.stdout);
+    assert_eq!(
+        world
+            .msgarc(&["search", "회의"])
+            .ok()
+            .stdout
+            .lines()
+            .count(),
+        1
+    );
+}
+
+/// Runs a broken source twice: once where the breakage follows a cursor, once where no cursor precedes it.
+#[track_caller]
+fn assert_run_fails(world: &World, expected_error: &str, committed: i64) {
+    let run = world.msgarc(&["run"]).failed();
+    assert!(run.stdout.contains("failed"), "{}", run.stdout);
+    let (status, error) = world.last_ingest();
+    assert_eq!(status, "failed");
+    assert!(
+        error.contains(expected_error),
+        "{error:?} does not mention {expected_error:?}"
+    );
+    assert_eq!(world.items(), committed);
+}
+
+#[test]
+fn r22_a_broken_line_fails_the_run_and_keeps_what_was_committed() {
+    let world = World::new();
+    world.configure("", "cursor_every = 2");
+    let mut lines = numbered(0..5);
+    lines.insert(3, "this is not a record".to_string());
+    world.write("a.jsonl", &lines);
+    assert_run_fails(&world, "line 5", 2);
+    assert_eq!(
+        world.dump().len(),
+        2,
+        "the item between the last cursor and the broken line is discarded"
+    );
+
+    let stored = World::new();
+    stored.write("a.jsonl", &numbered(0..3));
+    stored.msgarc(&["run"]).ok();
+    let before = stored.dump();
+    stored.configure("", "cursor_every = 100");
+    stored.write(
+        "b.jsonl",
+        &[item("new", "새 항목"), "{\"type\": \"item\"}".to_string()],
+    );
+    assert_run_fails(&stored, "line 2", 3);
+    assert_eq!(
+        stored.dump(),
+        before,
+        "without a cursor, count and content are unchanged"
+    );
+}
+
+#[test]
+fn r22_a_failure_exit_fails_the_run() {
+    let world = World::new();
+    world.configure("", "cursor_every = 2\nfail_after_records = 4");
+    world.write("a.jsonl", &numbered(0..5));
+    assert_run_fails(&world, "exited with code 3", 2);
+}
+
+#[test]
+fn r22_a_missing_done_fails_the_run() {
+    let world = World::new();
+    // The plugin ends with a cursor, so everything is committed before the missing record is noticed
+    // (the R22 interpretation: a span confirmed by a cursor is a valid partial success). The discarding
+    // of an unconfirmed tail is covered with a fake plugin in msgarc-core.
+    world.configure("", "cursor_every = 2\nomit_done = true");
+    world.write("a.jsonl", &numbered(0..5));
+    assert_run_fails(&world, "without a done record", 5);
+    world.configure("", "cursor_every = 2\nline_after_done = true");
+    assert_run_fails(&world, "after the done record", 5);
+}
+
+#[test]
+fn r22_no_output_for_the_idle_timeout_fails_the_run_and_ends_the_plugin() {
+    let world = World::new();
+    world.configure(
+        "idle_timeout_minutes = 0.01",
+        "cursor_every = 2\nstall_after_records = 4\nstall_seconds = 120",
+    );
+    world.write("a.jsonl", &numbered(0..5));
+    let started = Instant::now();
+    assert_run_fails(&world, "no output for", 2);
+    // The host waits for the plugin's output to close; a plugin left stalling would hold it for two minutes.
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "the stalled plugin was not ended"
+    );
+}
+
+#[test]
+fn plugin_format_violations_fail_the_run_and_unknown_fields_do_not() {
+    let world = World::new();
+    world.write("a.jsonl", &[item("1", "하나")]);
+    world.msgarc(&["run"]).ok();
+
+    let violations: [(&str, Vec<u8>, &str); 3] = [
+        (
+            "not UTF-8",
+            [item("2", "둘").as_bytes(), b"\n\xC1\xD6\xB0\xA3\n"].concat(),
+            "UTF-8",
+        ),
+        (
+            "over 8 MB",
+            format!("{}\n", item("2", &"가".repeat(3 * 1024 * 1024))).into_bytes(),
+            "longer than",
+        ),
+        (
+            "unknown type",
+            b"{\"type\": \"watch\"}\n".to_vec(),
+            "line 1",
+        ),
+    ];
+    for (what, content, expected) in violations {
+        std::fs::write(world.input().join("b.jsonl"), content).unwrap();
+        assert_run_fails(&world, expected, 1);
+        assert_eq!(world.dump().len(), 1, "{what}");
+    }
+
+    world.configure("", "describe_protocol = 2");
+    std::fs::remove_file(world.input().join("b.jsonl")).unwrap();
+    assert_run_fails(&world, "protocol 2", 1);
+
+    world.configure("", "");
+    let mut extended: serde_json::Value = serde_json::from_str(&item("2", "둘")).unwrap();
+    extended["introduced_later"] = serde_json::json!({"any": ["thing"]});
+    world.write("b.jsonl", &[extended.to_string()]);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 2, "unknown fields are ignored");
+}
+
+#[test]
+fn cursor_a_plugin_that_dies_at_any_record_boundary_loses_and_duplicates_nothing() {
+    // With a cursor every two items, seven items are written as twelve records, done included.
+    let expected = {
+        let world = World::new();
+        world.configure("", "cursor_every = 2");
+        world.write("a.jsonl", &numbered(0..7));
+        world.msgarc(&["run"]).ok();
+        (world.dump(), world.cursor())
+    };
+    assert_eq!(expected.0.len(), 7);
+    for records in 0..12 {
+        let world = World::new();
+        world.configure(
+            "",
+            &format!("cursor_every = 2\nfail_after_records = {records}"),
+        );
+        world.write("a.jsonl", &numbered(0..7));
+        world.msgarc(&["run"]).failed();
+        assert!(world.items() <= 7);
+        world.configure("", "cursor_every = 2");
+        world.msgarc(&["run"]).ok();
+        assert_eq!(world.dump(), expected.0, "died after {records} records");
+        assert_eq!(world.cursor(), expected.1, "died after {records} records");
+    }
+}
+
+#[test]
+fn r10_ingest_killed_in_the_middle_of_a_batch_completes_on_rerun() {
+    let uninterrupted = World::new();
+    uninterrupted.configure("", "cursor_every = 10");
+    uninterrupted.write("a.jsonl", &numbered(0..40));
+    uninterrupted.msgarc(&["run", "ingest"]).ok();
+
+    let world = World::new();
+    // The plugin stops after two cursors and five more items; those five sit in an open transaction.
+    world.configure(
+        "",
+        "cursor_every = 10\nstall_after_records = 27\nstall_seconds = 5",
+    );
+    world.write("a.jsonl", &numbered(0..40));
+    let mut host = world.spawn(&["run", "ingest"]);
+    world.wait_for("SELECT count(*) FROM items", |items| items == 20);
+    host.kill().unwrap();
+    host.wait().unwrap();
+    assert_eq!(
+        world.items(),
+        20,
+        "the open batch is gone, the committed ones are kept"
+    );
+
+    world.configure("", "cursor_every = 10");
+    world.msgarc(&["run", "ingest"]).ok();
+    assert_eq!(world.dump(), uninterrupted.dump());
+    assert_eq!(world.cursor(), uninterrupted.cursor());
+    assert_eq!(
+        world.count(
+            "SELECT count(*) FROM job_runs WHERE status = 'failed' AND error = 'interrupted'"
+        ),
+        1,
+        "the killed run is recorded as failed"
+    );
+}
+
+#[test]
+fn r10_index_killed_in_the_middle_completes_on_rerun() {
+    const ITEMS: usize = 30_000;
+    let queries = ["메시지", "번호12345", "번호2999*", "없는말"];
+    let hits = |world: &World| -> Vec<usize> {
+        queries
+            .iter()
+            .map(|q| {
+                world
+                    .msgarc(&["search", q, "--limit", "100000"])
+                    .ok()
+                    .stdout
+                    .lines()
+                    .count()
+            })
+            .collect()
+    };
+
+    let uninterrupted = World::new();
+    uninterrupted.write("a.jsonl", &numbered(0..ITEMS));
+    uninterrupted.msgarc(&["run"]).ok();
+
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..ITEMS));
+    world.msgarc(&["run", "ingest"]).ok();
+    let mut host = world.spawn(&["run", "index"]);
+    let seen = world.wait_for(
+        "SELECT count(*) FROM items WHERE fts_version IS NOT NULL",
+        |indexed| indexed > 0,
+    );
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let indexed = world.count("SELECT count(*) FROM items WHERE fts_version IS NOT NULL");
+    assert!(
+        seen < ITEMS as i64 && indexed < ITEMS as i64,
+        "the stage finished before it could be killed"
+    );
+    assert_eq!(indexed % 1000, 0, "only whole batches are committed");
+
+    world.msgarc(&["run", "index"]).ok();
+    assert_eq!(
+        world.count("SELECT count(*) FROM items WHERE fts_version IS NULL"),
+        0
+    );
+    assert_eq!(
+        world.count("SELECT count(*) FROM items_fts_docsize"),
+        ITEMS as i64,
+        "one FTS row per item"
+    );
+    assert_eq!(hits(&world), hits(&uninterrupted));
+    assert_eq!(hits(&world), [ITEMS, 1, 11, 0]);
+}
+
+#[test]
+fn a_failing_source_does_not_stop_the_other_source_or_the_index_stage() {
+    let world = World::new();
+    world.write("a.jsonl", &[item("1", "주간회의")]);
+    let broken = world.source("broken", "", "fail_after_records = 0");
+    let fine = world.source("fine", "", "");
+    world.configure_raw(&format!("{broken}\n{fine}"));
+    let run = world.msgarc(&["run"]).failed();
+    assert!(
+        run.stdout.contains("broken") && run.stdout.contains("fine"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(world.count("SELECT count(*) FROM items i JOIN sources s ON s.id = i.source_id WHERE s.name = 'fine'"), 1);
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'"),
+        1
+    );
+    assert_eq!(
+        world
+            .msgarc(&["search", "회의"])
+            .ok()
+            .stdout
+            .lines()
+            .count(),
+        1
+    );
+
+    assert_eq!(
+        world
+            .msgarc(&["run", "ingest", "--source", "fine"])
+            .ok()
+            .stdout
+            .matches("fine")
+            .count(),
+        1
+    );
+    assert!(
+        world
+            .msgarc(&["run", "--source", "nobody"])
+            .failed()
+            .stderr
+            .contains("nobody")
+    );
+}
+
+#[test]
+fn full_reingest_keeps_items_that_are_no_longer_in_the_source() {
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..6));
+    world.msgarc(&["run"]).ok();
+    world.write("a.jsonl", &numbered(3..6));
+    world.msgarc(&["run", "ingest", "--full"]).ok();
+    assert_eq!(world.items(), 6);
+    assert_eq!(
+        world.dump().len(),
+        6,
+        "items that are no longer emitted are not deleted"
+    );
+}
+
+#[test]
+fn deletion_removes_an_item_from_search_and_a_later_item_record_brings_it_back() {
+    let world = World::new();
+    world.write(
+        "a.jsonl",
+        &[item("1", "주간회의 자료"), item("2", "점심 메뉴")],
+    );
+    world.msgarc(&["run"]).ok();
+    world.write(
+        "b.jsonl",
+        &["{\"type\": \"delete\", \"id\": \"1\"}".to_string()],
+    );
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.msgarc(&["search", "회의"]).ok().stdout, "");
+    assert_eq!(world.items(), 2, "the row stays as a tombstone");
+    world.write("c.jsonl", &[item("1", "주간회의 자료")]);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world
+            .msgarc(&["search", "회의"])
+            .ok()
+            .stdout
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn source_identity_a_source_name_cannot_change_its_kind() {
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..2));
+    world.msgarc(&["run"]).ok();
+    world.configure("", "kind = 'email'");
+    world.append("a.jsonl", &numbered(2..4));
+    assert_run_fails(&world, "kind", 2);
+}
+
+#[test]
+fn r17_a_source_of_another_kind_is_stored_and_found_the_same_way() {
+    let world = World::new();
+    world.write("a.jsonl", &[item("1", "주간회의 자료")]);
+    world.msgarc(&["run"]).ok();
+    let before = world.dump();
+
+    let mail_input = world.dir.path().join("mail");
+    std::fs::create_dir_all(&mail_input).unwrap();
+    let mail = serde_json::json!({"type": "item", "id": "t1:1", "container": {"id": "t1", "name": "주간 보고"},
+        "sender": {"name": "kim"}, "ts": "2026-11-27T10:00:00Z", "title": "주간 보고", "text": "회의 안건 첨부합니다"});
+    std::fs::write(mail_input.join("a.jsonl"), format!("{mail}\n")).unwrap();
+    let mail_source = format!(
+        "[[source]]\nname = 'mail'\nplugin = {}\n[source.config]\npath = {}\nkind = 'email'\n",
+        literal(Path::new(env!("CARGO_BIN_EXE_msgarc-plugin-jsonl"))),
+        literal(&mail_input)
+    );
+    world.configure_raw(&format!(
+        "{}\n{mail_source}",
+        world.source("chat-main", "", "")
+    ));
+    world.msgarc(&["run"]).ok();
+
+    assert_eq!(world.count("SELECT count(*) FROM items i JOIN sources s ON s.id = i.source_id WHERE s.kind = 'email'"), 1);
+    assert_eq!(world.dump()[..1], before[..], "the chat item is unchanged");
+    assert_eq!(
+        world
+            .msgarc(&["search", "회의"])
+            .ok()
+            .stdout
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(
+        world
+            .msgarc(&["search", "보고"])
+            .ok()
+            .stdout
+            .lines()
+            .count(),
+        1,
+        "the title is searched"
+    );
+}
+
+#[test]
+fn synthetic_ids_identical_messages_at_the_same_time_are_all_stored() {
+    let without_id = |container: &str, ts: &str, text: &str| {
+        serde_json::json!({"type": "item", "container": {"id": container}, "sender": {"name": "홍길동"}, "ts": ts, "text": text})
+            .to_string()
+    };
+    let lines = vec![
+        without_id("r1", "2026-11-27T19:35:00+09:00", "ㅋㅋ"),
+        without_id("r1", "2026-11-27T19:35:00+09:00", "ㅋㅋ"),
+        without_id("r1", "2026-11-27T19:35:00+09:00", "ㅋㅋ"),
+        without_id("r1", "2026-11-27T19:36:00+09:00", "ㅋㅋ"),
+        without_id("r2", "2026-11-27T19:36:00+09:00", "ㅋㅋ"),
+    ];
+    let expected = {
+        let world = World::new();
+        world.configure("", "synthetic_ids = true\ncursor_every = 1");
+        world.write("a.jsonl", &lines);
+        world.msgarc(&["run"]).ok();
+        world.msgarc(&["run", "--full"]).ok();
+        world.dump()
+    };
+    assert_eq!(
+        expected.len(),
+        5,
+        "three identical messages in one minute are three items"
+    );
+
+    // The batch of three is never split by a cursor, so dying anywhere and resuming gives the same ids.
+    for records in 0..9 {
+        let world = World::new();
+        world.configure(
+            "",
+            &format!("synthetic_ids = true\ncursor_every = 1\nfail_after_records = {records}"),
+        );
+        world.write("a.jsonl", &lines);
+        world.msgarc(&["run"]).failed();
+        world.configure("", "synthetic_ids = true\ncursor_every = 1");
+        world.msgarc(&["run"]).ok();
+        assert_eq!(world.dump(), expected, "died after {records} records");
+    }
+}
+
+#[test]
+fn plugin_list_and_check() {
+    let world = World::new();
+    let listed = world.msgarc(&["plugin", "list"]).ok().stdout;
+    assert!(
+        listed.contains("chat-main") && listed.contains("msgarc-plugin-jsonl"),
+        "{listed}"
+    );
+    let checked = world.msgarc(&["plugin", "check", "chat-main"]).ok().stdout;
+    assert!(
+        checked.contains("jsonl") && checked.contains("chat"),
+        "{checked}"
+    );
+    assert!(
+        world
+            .msgarc(&["plugin", "check", "nobody"])
+            .failed()
+            .stderr
+            .contains("nobody")
+    );
+    world.configure("", "describe_protocol = 2");
+    assert!(
+        world
+            .msgarc(&["plugin", "check", "chat-main"])
+            .failed()
+            .stderr
+            .contains("protocol 2")
+    );
+}
+
+#[test]
+fn usage_and_configuration_errors_have_their_exit_codes() {
+    let world = World::new();
+    assert_eq!(world.msgarc(&["run", "--no-such-flag"]).code, Some(2));
+    assert_eq!(
+        world.msgarc(&["run", "embed"]).code,
+        Some(2),
+        "a stage that does not exist yet is a usage error"
+    );
+    assert_eq!(world.msgarc(&[]).code, Some(2));
+    world.configure_raw("[[source]]\nname = 'x'\n");
+    let run = world.msgarc(&["run"]).failed();
+    assert!(run.stderr.contains("plugin"), "{}", run.stderr);
+    std::fs::remove_file(world.dir.path().join("config/msgarc/config.toml")).unwrap();
+    assert!(
+        world
+            .msgarc(&["run"])
+            .failed()
+            .stderr
+            .contains("config.toml")
+    );
+}
+
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|name| {
+        Command::new(name)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+#[test]
+fn plugin_isolation_a_plugin_sees_only_the_allowed_environment() {
+    let Some(python) = python() else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    let world = World::new();
+    let script = world.dir.path().join("env.py");
+    std::fs::write(
+        &script,
+        r#"import json, os, sys
+request = json.loads(sys.stdin.readline())
+if request["op"] == "describe":
+    print(json.dumps({"protocol": 1, "name": "env-script", "kind": "chat"}))
+else:
+    print(json.dumps({"type": "item", "id": "env", "container": {"id": "c"}, "sender": {"name": "n"},
+                      "ts": "2026-11-27T19:35:00+09:00", "text": " ".join(sorted(os.environ))}))
+    print(json.dumps({"type": "done"}))
+"#,
+    )
+    .unwrap();
+    let source = |env: &str| {
+        format!(
+            "[[source]]\nname = 'scripted'\nplugin = '{python}'\nargs = [{}]\n{env}\n",
+            literal(&script)
+        )
+    };
+    let seen = |world: &World| -> Vec<String> {
+        let mut command = world.command(&["run", "ingest", "--full"]);
+        let run = Run::from(
+            command
+                .env("MSGARC_TEST_SECRET", "1")
+                .env("MSGARC_TEST_EXTRA", "1")
+                .output()
+                .unwrap(),
+        );
+        run.ok();
+        let text: String = world
+            .db()
+            .query_row("SELECT text FROM items", [], |row| row.get(0))
+            .unwrap();
+        text.split(' ').map(str::to_string).collect()
+    };
+
+    world.configure_raw(&source(""));
+    let names = seen(&world);
+    assert!(names.contains(&"PYTHONUTF8".to_string()), "{names:?}");
+    assert!(
+        names.iter().any(|name| name.eq_ignore_ascii_case("PATH")),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with("MSGARC_TEST")),
+        "{names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "XDG_CONFIG_HOME" || name == "CARGO_MANIFEST_DIR"),
+        "{names:?}"
+    );
+
+    world.configure_raw(&source("env = ['MSGARC_TEST_EXTRA']"));
+    let names = seen(&world);
+    assert!(
+        names.contains(&"MSGARC_TEST_EXTRA".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains(&"MSGARC_TEST_SECRET".to_string()),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn r21_a_script_becomes_a_source_through_configuration_alone() {
+    let Some(python) = python() else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    let world = World::new();
+    let script = world.dir.path().join("export.py");
+    // Written with no care for encodings: the host's PYTHONUTF8=1 is what makes the output UTF-8.
+    std::fs::write(
+        &script,
+        r#"import json, sys
+request = json.loads(sys.stdin.readline())
+if request["op"] == "describe":
+    print(json.dumps({"protocol": 1, "name": "export-script", "kind": "chat"}))
+else:
+    for i in range(3):
+        print(json.dumps({"type": "item", "id": str(i), "container": {"id": request["config"]["room"]},
+                          "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00", "text": f"주간회의 {i}"},
+                         ensure_ascii=False))
+    print(json.dumps({"type": "done"}))
+"#,
+    )
+    .unwrap();
+    world.configure_raw(&format!(
+        "[[source]]\nname = 'scripted'\nplugin = '{python}'\nargs = [{}]\n[source.config]\nroom = '회의방'\n",
+        literal(&script)
+    ));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 3);
+    assert_eq!(
+        world.count("SELECT count(*) FROM containers WHERE src_container_id = '회의방'"),
+        1
+    );
+    assert_eq!(
+        world
+            .msgarc(&["search", "주간회의"])
+            .ok()
+            .stdout
+            .lines()
+            .count(),
+        3
+    );
+}

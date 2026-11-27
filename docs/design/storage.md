@@ -149,7 +149,7 @@ WHERE i.deleted_at IS NULL;
 - `labels` and `label_mask`: each label name gets one bit position. `sources.label_mask` holds the labels the plugin declared for the whole source in `describe`. `items.label_mask` holds the labels attached to that item only. The `[[source]] labels` of the configuration are not stored in the DB; the daemon reads them from the configuration. The effective labels of an item are the union of these three. Chunks store no labels. Up to 63 labels can exist.
 - `containers.dirty_from_ms`: marks that the chunks from this timestamp onward must be rebuilt.
 - `containers.last_ts_ms`: the latest item timestamp seen in that container. When storing an item, the host only ever raises this value. The `containers` tool uses it to build a list ordered by recent activity.
-- `items.content_hash`: blake3 of `title` and `text`. It detects content changes on re-ingest.
+- `items.content_hash`: blake3 over the title (empty when there is none), one zero byte, and the text. It detects content changes on re-ingest. An item whose hash is unchanged keeps every stored field, including sender and time.
 - `items.seq`: the order within one timestamp. The order within a container is always determined by `(ts_ms, seq, id)`. This avoids relying on insertion order for sources that give only minute-resolution timestamps.
 - `items.reply_to`: the `src_item_id` of the parent item. If the parent is not in the archive, the link is left broken. Child lookups use the `items_reply` index.
 - `items.fts_version`: NULL means not indexed. A value different from the current tokenizer version means the item is due for re-indexing.
@@ -182,6 +182,7 @@ WHERE container = '가족방' ORDER BY ts_local DESC LIMIT 20;
 
 -- keyword search by hand: 2-syllable words work as is,
 -- longer words must be written as overlapping bigrams
+-- (and can also match two adjacent words that share the middle syllable)
 SELECT i.ts_local, i.sender, i.text
 FROM items_fts f JOIN v_items i ON i.id = f.rowid
 WHERE items_fts MATCH '"주간 간회 회의"';

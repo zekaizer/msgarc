@@ -1,0 +1,13 @@
+//! msgarc core: storage, text processing, plugin execution and the pipeline stages.
+
+pub mod clock;
+pub mod config;
+mod error;
+pub mod pipeline;
+pub mod platform;
+pub mod plugin;
+pub mod search;
+pub mod store;
+pub mod text;
+
+pub use error::{Error, Result};

@@ -7,7 +7,7 @@
 <p align="center"><strong>A personal message archive your LLM can search and cite.</strong></p>
 
 <p align="center">
-  <img alt="Status: design stage" src="https://img.shields.io/badge/status-design%20stage-orange">
+  <img alt="Status: early development" src="https://img.shields.io/badge/status-early%20development-orange">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="Platforms: Windows 11 and Linux" src="https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux-lightgrey">
 </p>
@@ -15,7 +15,7 @@
 msgarc keeps a continuous backup of your messenger conversations (email later) on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
 
 > [!NOTE]
-> msgarc is at the design stage. The requirements and the design are written; the code is a workspace skeleton. Nothing described below runs yet.
+> msgarc is in early development. Ingest through plugins, the full-text index and keyword search work from the command line (`msgarc run`, `msgarc search`). The daemon, the schedule, MCP and semantic search described below are not built yet.
 
 ## Why
 
@@ -71,7 +71,7 @@ flowchart LR
 | 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
 | 5 | The first real messenger plugin |
 
-Phase 0 is done: [results](docs/design/phase0-results.md). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
+Phases 0 and 1 are done ([Phase 0 results](docs/design/phase0-results.md)). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
 
 ## Documentation
 
