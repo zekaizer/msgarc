@@ -7,5 +7,18 @@ description.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3 = "1.8.8"
 msgarc-protocol.workspace = true
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
 unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
