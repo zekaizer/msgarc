@@ -1,0 +1,10 @@
+# Phase 0 spikes. A workspace of its own: not part of the msgarc build and not covered by its tests.
+[workspace]
+resolver = "3"
+members = ["mcp", "platform"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false

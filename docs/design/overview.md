@@ -106,7 +106,7 @@ The daemon and the CLI provide the same features on Win11 and Linux. The configu
 
 | Item | Win11 | Linux |
 |---|---|---|
-| Control channel | Named pipe `\\.\pipe\msgarc-<user>`. An ACL restricts access to the current user | Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`. Permissions are 0600 |
+| Control channel | Named pipe `\\.\pipe\msgarc-<user>`. Its security descriptor names the current user as owner and as the only entry of the access list | Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`. Permissions are 0600 |
 | Single instance | The pipe is created as first-instance only | The lock file is taken first, then the socket is created |
 | Staying resident | `msgarc start` launches a detached process without a console | A systemd user service runs `msgarc daemon`. Starting with `msgarc start` without the service also works |
 | Autostart | Current-user Run registry key | systemd user service |
@@ -119,8 +119,9 @@ The daemon and the CLI provide the same features on Win11 and Linux. The configu
 - The build targets are `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`. SQLite is built into the executable on both platforms, so that nothing depends on the distribution's SQLite version.
 - On Linux, a stop request received as a signal takes the same path as `stop`. A running job stops at its last commit and the next run continues from there (R10, R15).
 - On Linux, a socket file left behind by an abnormal exit is removed and recreated by the daemon that holds the lock file.
-- If `XDG_RUNTIME_DIR` is not set, `/run/user/<uid>` is used. Whether this variable is set in a non-interactive SSH session is not verified; it is checked in Phase 0.
-- R9 on Linux: if the distribution's `sqlite3` is older than 3.43, it cannot query `items_fts` directly, because it does not know the `contentless_delete` option. Queries on `items` and `v_items` are assumed to work. Not verified.
+- If `XDG_RUNTIME_DIR` is not set, `/run/user/<uid>` is used. A client started without the variable finds the socket this way ([Phase 0](phase0-results.md#linux-unix-domain-socket)). Whether `sshd` sets the variable in a non-interactive session is not measured.
+- The socket path cannot exceed 107 bytes. If the resolved path is longer, the daemon refuses to start and names the path.
+- R9 on Linux: if the distribution's `sqlite3` is older than 3.43, it cannot query `items_fts` directly, because it does not know the `contentless_delete` option. Queries on `items` and `v_items` work. Measured with `sqlite3` 3.40.1 ([Phase 0](phase0-results.md#linux-checks)).
 
 ### File layout
 
@@ -149,9 +150,10 @@ Every path setting in the configuration accepts a UNC path (`\\server\share\...`
 
 The rules for handling paths are as follows.
 
-- The host preserves paths as the user wrote them. It does not emit paths with the `\\?\` prefix to plugins, logs, or CLI output. Rust's `std::fs::canonicalize` adds this prefix on Windows, so it is not used.
+- The host preserves paths as the user wrote them. It does not emit paths with the `\\?\` prefix to plugins, logs, or CLI output. Rust's `std::fs::canonicalize` adds this prefix on Windows and replaces a mapped drive letter with the UNC path behind it, so it is not used. Where an absolute path is needed, the host uses `std::path::absolute`, which adds no prefix and also works for a path that does not exist yet ([Phase 0](phase0-results.md#5-unc-path-handling)).
 - Both backslash notation (`\\server\share`) and slash notation (`//server/share`) are accepted.
-- Paths longer than 260 characters are accepted.
+- Paths longer than 260 characters are accepted for files and folders. The exception is a plugin's working directory (`state_dir`): Windows refuses to start a process in a directory whose path is that long, so the host rejects such a `state_dir` when it reads the configuration.
+- A plugin that is a `cmd.exe` script cannot have a UNC working directory; `cmd.exe` falls back to the Windows directory. For such a plugin `state_dir` must be on a drive path.
 - On a Linux daemon, `storage.db` and `storage.data_dir` are POSIX paths. UNC paths are meaningful in the path settings of a Windows daemon and in values passed to plugins that run on Windows.
 - Environment variables are written as `${VAR}` on both platforms. On Windows, `%VAR%` is also accepted.
 - In TOML, paths are written as single-quoted literal strings. In double-quoted strings every backslash has to be escaped.
@@ -163,7 +165,7 @@ The rules for handling paths are as follows.
 
 - If `storage.db` is a UNC path or is on a network drive, the host keeps a single connection and opens the DB with an exclusive lock. On Linux, it opens the DB the same way when the DB is on an NFS or CIFS mount.
 - There are three costs. While the daemon runs, the `sqlite3` CLI cannot open the DB; in this configuration R9 is satisfied only after the daemon is stopped. Search and writes use the same connection, so search responds only between write batches. If the network drops, the running job fails.
-- What has been verified is the behavior on a local filesystem. A WAL DB opened with an exclusive lock created no `-shm` file, and a second connection was refused with "database is locked". The behavior on an SMB share is not verified; it is checked in Phase 0.
+- Verified on a local filesystem on both platforms and, on Windows, on a share reached by UNC path and by mapped drive: a WAL DB opened with an exclusive lock created no `-shm` file, and a second process was refused with "database is locked" ([Phase 0](phase0-results.md#5-unc-path-handling)). The share was on the same machine; a share on another machine is not measured.
 - The recommended configuration keeps the DB local and puts only source data and plugins on UNC.
 
 ### Configuration file
@@ -273,6 +275,8 @@ There are three candidates for ADRs in the repository: the plugin protocol (an e
 | Phase 4 | First build `embed check` and measure the endpoint's dimension, input length, batch limit, and throughput. Then chunking, the HTTP embedder, model change detection, the int8 index and re-scoring, hybrid search, the evaluation harness | R5 measurements; the R10 test of the embed stage passes; the R29, R30, and R32 tests pass; re-scoring accuracy confirmed with real-model vectors |
 | Phase 5 | The first real messenger plugin (D1) | Ingest and search of real data |
 
+Phase 0 is complete. The results, and what they changed in this design, are in [Phase 0 results](phase0-results.md).
+
 Phases 1-3 alone give a tool that is usable without embedding (R23). Phase 4 is an optional feature on top of that.
 
 Phase 1 can be verified with the jsonl plugin alone, but real data arrives only with Phase 5. Once the messenger is chosen, Phase 5 may be moved ahead of Phase 2.
@@ -292,20 +296,18 @@ Phase 1 can be verified with the jsonl plugin alone, but real data arrives only 
 | D3 | Embedding model | With shared serving, the serving side decides. If local serving allows a choice, choose by the Phase 4 evaluation |
 | D11 | Attachment scope | The current design stores metadata only. If storing originals becomes necessary, add file storage named by content hash |
 | R22 interpretation | Partial success in units of `cursor` records | Approve the R22 interpretation note in the [requirements](../requirements.md) |
-| rmcp integration | How to mount Streamable HTTP on axum, and the API of each version | Phase 0 |
-| MCP protocol version | Fixed on 2026-07-28 (C7). What remains is rmcp's support status, accepting legacy clients without sessions, the `server/discover` response over stdio, and confirming that Claude Code actually connects | Phase 0 |
 | U8 | The clients to attach to scopes other than `cloud`, and their protocol versions | Confirm when the clients are chosen. If they speak the new protocol version, remove legacy client acceptance |
 | U5 | Whether the PC is on at the scheduled time | Check the power settings. If it sleeps, add a wake timer |
-| Autostart | Whether registering the Run registry key works on Win11 without elevation | Phase 0 |
 | R11, R23, R24 | Proposed requirement changes and additions | Approve the Proposed items (R11, R23, R24) in the [requirements](../requirements.md) |
 | R26, P2, G3, RISK7 | The priority and wording of R26, the problem and goal items, acceptance of the limits of scopes | Confirm the items marked To confirm (R26, P2, G3, RISK7) in the [requirements](../requirements.md) |
 | Container levels | Whether to promote threads inside a room, or mail folders, to containers | The current design has one level. If needed, add a parent column to `containers` |
 | Same-person linking | Linking one person's messenger account and mail address | Not in the current design. If needed, add it as a requirement |
 | Resident plugins | Sources that have no export and must be watched continuously | Add `watch` to the protocol. Decide when the messenger is chosen (D1) |
 | Conflict between R25 and R9 | With the DB on UNC, the `sqlite3` CLI cannot open it while the daemon runs | Decide whether to keep the DB local or accept this restriction |
-| UNC behavior check | The `\\?\` prefix added by Rust's path canonicalization, long paths, running a plugin from a share, exclusive-lock WAL on SMB | Phase 0 |
-| Remote execution check | Whether Windows OpenSSH passes stdout through byte for byte, whether the remote process is cleaned up when the connection drops, whether a key can be restricted to plugin execution only | Phase 0 |
-| Linux behavior check | systemd user service registration, finding the socket in an SSH session without `XDG_RUNTIME_DIR`, querying `items` with a `sqlite3` older than 3.43 | Phase 0 |
+| Share on another machine | Exclusive-lock WAL and plugin execution were measured on a share of the same machine only | Repeat `spike-platform sqlite lock` against a share on another machine |
+| Remote execution, network drop | What happens to a remote plugin when the network drops was not produced; only the end of the local `ssh` process was | Measure with a firewall rule, or rely on `ServerAliveInterval` and the no-output timeout |
+| Daemon start over SSH on Win11 | A detached daemon started inside an OpenSSH session is killed with the session, or keeps `ssh` from returning | Decide in Phase 2 whether remote start on Win11 is needed. Autostart covers the normal case |
+| `XDG_RUNTIME_DIR` over SSH | Whether `sshd` on Linux sets the variable in a non-interactive session | Run `ssh <linux host> 'echo $XDG_RUNTIME_DIR'`. The fallback works either way |
 | Limits of scopes | Within one account, processes with the same user privileges and the `sqlite3` CLI cannot be blocked | When a boundary is needed, use [Isolated deployment](security.md#isolated-deployment). Decide which deployment to use |
 | R19, R27, R28 | Proposed requirements for security hardening | Approve the Proposed items (R19, R27, R28) in the [requirements](../requirements.md) |
 

@@ -72,7 +72,8 @@ The format rules are as follows.
 - Requests and records are UTF-8. One line is one record. Both LF and CRLF line endings are accepted.
 - A line cannot exceed 8MB.
 - The host ignores unknown fields in a record. An unknown `type` is treated as a failure.
-- The host sets the environment variable `PYTHONUTF8=1` when it runs a plugin. Depending on the version, Python on Windows uses the system code page for pipe output, so without this value Korean text can be corrupted. This behavior has not been measured; it is to be verified in Phase 0.
+- The host sets the environment variable `PYTHONUTF8=1` when it runs a plugin. Python 3.13 on Windows uses the system code page for pipe input and output. Without this value a plugin that prints Korean text fails with an encoding error on code page 1252, and on code page 949 it exits with code 0 and emits bytes that are not UTF-8. With the value set, both streams are UTF-8 ([Phase 0](phase0-results.md#4-utf-8-output-from-a-python-plugin)).
+- A line that is not valid UTF-8 is a validation failure, like a line that is not JSON. The exit code does not reveal this case.
 
 ## Incremental ingest and state (R1, R2, R10)
 
@@ -192,11 +193,12 @@ path = '\\nas\exports\chat'                     # resolved on the remote host
 - Environment variables set by the host do not cross SSH. A remote plugin must set the stdout encoding to UTF-8 in code.
 - Authentication uses SSH keys. `BatchMode=yes` makes `ssh` fail instead of asking for a password. Without this option it hangs at the password prompt until the no-output timeout.
 - If the remote machine is off or the connection drops, `ssh` exits with a non-zero code. The host records only the ingest of that source as failed. The items received up to the last commit remain, and the next run continues from that cursor.
-- On timeout or daemon shutdown, the host terminates the local `ssh` process. The remote plugin must exit by itself when a write to stdout fails.
+- On timeout or daemon shutdown, the host terminates the local `ssh` process. The remote plugin must exit by itself when a write to stdout fails or stdin ends. The Windows OpenSSH server does not end a remote process that does neither: such a process was still alive 34 seconds after the connection ended.
+- Only zero versus non-zero is reliable in the exit code of a remote plugin. With PowerShell as the remote default shell, every non-zero code arrives as 1.
 - The remote command is interpreted by the shell of the remote machine. Quote paths that contain spaces by the rules of that shell.
 - Message bodies cross between the machines over the SSH connection. Both machines are ones the user wrote in the configuration, so this conforms to NFR2.
 - To use the key for this purpose only, pin the command that the key may run in `authorized_keys` on the remote machine.
 
-Three things are not verified. Whether the Windows OpenSSH server passes stdout bytes through without conversion. Whether the remote process is cleaned up when the connection drops. Whether command pinning in `authorized_keys` works on Windows. They are to be verified in Phase 0.
+Three things were measured in [Phase 0](phase0-results.md#6-plugin-execution-over-ssh) against OpenSSH for Windows 9.5. With `-T`, stdin and stdout pass byte for byte, with PowerShell and with `cmd.exe` as the default shell. The remote process is not cleaned up by the server; it ends only through the rule above. Command pinning with `command="...",restrict` in `authorized_keys` works: the pinned command runs whatever the client asks for, and pty and port forwarding requests are refused.
 
 The opposite direction is covered in [Transports](mcp.md#transports-c5-ic2). For an MCP client on Win11 to use a daemon on Linux, it runs `ssh <host> msgarc mcp`, or the HTTP bind address is opened.

@@ -31,3 +31,4 @@ A personal message archive your LLM can search and cite. Rust workspace under `c
 | `mcp` | `docs/design/mcp.md` |
 | Authentication, file permissions, plugin execution, limits, audit log | `docs/design/security.md` |
 | Which test proves which requirement | `docs/design/testing.md` |
+| Measured behavior of the MCP SDK, pipes, sockets, UNC paths, SSH and Python on Windows | `docs/design/phase0-results.md` |
