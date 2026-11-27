@@ -1,0 +1,229 @@
+# msgarc requirements
+
+`msgarc` is a personal tool that keeps backing up messenger conversations (and later email) so that an LLM can search them and cite them as sources.
+
+One-line description: `A personal message archive your LLM can search and cite.` It is used as the repository description and as the first line of `--help`.
+
+The design that implements these requirements is in [design/overview.md](design/overview.md).
+
+## Conventions
+
+- EARS keywords (`WHEN`, `IF`, `WHILE`, `WHERE`, `SHALL`) are written in capitals.
+- Priority is one of Must, Should, Could, Won't.
+- Status is one of:
+  - **Approved**: confirmed by the owner.
+  - **Proposed**: already reflected in the design, approval pending.
+  - **To confirm**: applied at the owner's direction; its priority or wording is still to be confirmed.
+- "The owner" is the project owner, who approves requirements and makes the open decisions. "The user" is whoever runs msgarc.
+- A requirement whose approved text has a pending revision shows the revised text; its Status says so and the approved text is listed in the notes. A priority that is not set yet is written as Undecided.
+- IDs are stable and are not reused. Retired IDs: R31, IC8, D4, D10, U4, U9, A1, A2, A4, F3, RISK2, RISK12.
+
+## Terms
+
+- Item: one message or one email.
+- Container: a chat room in a messenger, a thread in email.
+- Source: where items come from, such as a messenger account or a mail account.
+- Source kind: the type of a source, such as `chat` or `email`.
+- Host: msgarc itself, as opposed to a source plugin.
+- Label: a sensitivity mark on a source or an item.
+- Scope: the set of labels one MCP connection is allowed to see.
+- Shared serving: an embedding endpoint that someone else operates and that other users share, as opposed to local serving on the user's own machine.
+
+## 1. Problems and goals
+
+| ID | Statement | Status |
+|---|---|---|
+| P1 | Needed information cannot be found in past conversations (and mail). Basis: E4. Cost and frequency are unknown. | Approved |
+| P2 | Connecting an archive that contains restricted material (for example work conversations) to a cloud LLM client can send that material outside. Cost and frequency are unknown. | To confirm |
+| G1 | Needed information in past items can be found through LLM search. Resolves P1. Verification: the correct items of the evaluation query set appear in the top K; the numbers come from U3. | Approved |
+| G2 | The backup keeps accumulating without human intervention. Resolves P1. | Approved |
+| G3 | Items the user marked as sensitive do not leave through a connection that does not allow that mark. Resolves P2. Verification: R26. | To confirm |
+
+Traceability:
+
+- P1 → G1 → R4, R5, R6, R7, R8, R17
+- P1 → G2 → R1, R2, R10, R11, R12, R16, NFR1
+- P2 → G3 → R26, R27, R28, R29, IC5, IC6
+
+Whether this set actually solves P1 depends on search quality, and the criterion for that (U3) does not exist yet. All features can be implemented and "cannot find it" can still remain.
+
+## 2. Facts
+
+### Environment
+
+- E1. The runtime environments are Windows 11 and Linux.
+- E2. Personal use, single user.
+- E3. An embedding model can be used at night.
+- E4. The most painful problem is that information in old conversations cannot be found.
+- E5. Email ingestion is implemented later. For now only the ability to extend to it is required.
+- E6. The candidate machine for local serving is a laptop with a discrete GPU. Its dedicated GPU memory is not verified (U2).
+- E7. The primary MCP client is the latest Claude Code.
+- E8. The target setup runs Claude Code through an API gateway (`ANTHROPIC_BASE_URL` is overridden).
+
+### External
+
+- F1. The FTS5 `trigram` tokenizer cannot match search terms shorter than three characters with MATCH. [SQLite FTS5 documentation, section 4.3.4]
+- F2. The default FTS5 `unicode61` tokenizer splits on whitespace and punctuation, so it cannot find a word inside a Korean space-delimited unit. [SQLite FTS5 documentation, section 4.3.1]
+- F4. Claude Code, in its v2 client runtime, first asks HTTP and stdio servers for MCP 2026-07-28 and connects with that version if the server supports it. `MCP_PROTOCOL_NEGOTIATION=legacy` turns this off. [Claude Code MCP documentation, https://code.claude.com/docs/en/mcp, checked 2026-11-27]
+- F5. MCP 2026-07-28 removed the `initialize` handshake and sessions, and requires the `Mcp-Method` and `Mcp-Name` headers on Streamable HTTP requests. [MCP 2026-07-28 changelog]
+- F6. The Skills extension (`io.modelcontextprotocol/skills`) became Final as SEP-2640 on 2026-09-13 and delivers skill files as resources on top of MCP 2026-07-28. [SEP-2640, https://modelcontextprotocol.io/seps/2640-skills-extension]
+- F7. Claude Code uses skills exported by MCP servers from v2.1.331. The `allowed-tools` of such skills is not applied. [Claude Code skills documentation, checked 2026-11-27]
+
+## 3. Assumptions
+
+- A3. The main language is Korean. Basis: the need to overcome the limits of Korean search (R4).
+- A5. The shared serving API is an OpenAI-compatible embeddings API. Basis: only that it is a common format. Verification: U7. If wrong, the host needs one more dedicated client.
+- A6. Claude Code loads MCP skills only in interactive sessions that connect directly to Anthropic. Basis: one blog post; not confirmed in official documentation. Verification: connect a server that supports the skills extension and check `/skills` once. If wrong, OOS4 removed a feature in an environment where skills would have loaded.
+
+## 4. Requirements
+
+### Functional
+
+| ID | Requirement | Priority | Verification | Basis | Status |
+|---|---|---|---|---|---|
+| R1 | WHEN ingest runs THEN the system SHALL add to the store the items that appeared in the source since the previous run. | Must | After N items are added to the source and ingest runs, the stored count grows by exactly N. | G2 | Approved |
+| R2 | IF an already stored item is ingested again THEN the system SHALL not store it twice. | Must | Running ingest twice on the same input does not change the item count. | G2 | Approved |
+| R3 | The system SHALL preserve source kind, container, sender, time and body for every item. | Must | The five fields of stored samples match the originals. | G1 | Approved |
+| R4 | WHEN a Korean search term of two or more syllables is given THEN the system SHALL include in the results the items that contain the term as a substring. | Must | Searching for "회의" returns both the items containing "회의를" and those containing "주간회의". | F1, F2 | Approved |
+| R5 | WHEN there are items whose wording differs from the search term but whose meaning is the same THEN the system SHALL also return results based on semantic similarity. | Should | In the evaluation query set, correct items that share no keyword with the query appear in the top K. Numbers come from U3. | owner | Approved |
+| R6 | WHEN an item and a count N are given THEN the system SHALL return the N items before and after it in time order within the same container. | Must | The returned items are in the same container and in time order. | G1 | Approved |
+| R7 | The system SHALL allow the search range to be restricted by source kind, container, period and sender. | Should | No item outside the conditions is in the results. | G1 | Approved |
+| R8 | The system SHALL provide search (R4, R5, R7) and context lookup (R6) through an interface that an LLM agent can call. | Must | An agent session performs a search followed by a context lookup without human intervention. | G1 | Approved |
+| R9 | The system SHALL allow stored items to be queried with the standard `sqlite3` CLI without loading extensions. | Should | The stock `sqlite3` opens the DB and a SELECT on items succeeds. | owner, C2 | Approved |
+| R10 | IF ingest, index or embed is interrupted THEN the system SHALL complete on rerun without loss or duplication. | Must | Killing the process mid-work and rerunning gives the same final state as an uninterrupted run. | G2 | Approved |
+| R11 | WHERE embedding is enabled, WHEN the configured time arrives THEN the system SHALL start the embed job. | Must | With embedding enabled, a record of the embed run appears at the configured time without human intervention. | owner, E3, R23 | Approved; the `WHERE` clause is Proposed |
+| R12 | The system SHALL be able to run as a daemon (a resident process). | Must | The process survives closing the terminal, and scheduled runs and MCP responses continue. | owner | Approved |
+| R13 | WHILE the daemon is running the system SHALL report the current state through a CLI command. | Must | The running job, the last run result and the next scheduled time are printed. | owner | Approved |
+| R14 | WHILE the daemon is running the system SHALL run ingest, index and embed immediately through a CLI command. | Must | A run record for the job appears right after the command, outside the scheduled time. | owner | Approved |
+| R15 | WHILE the daemon is running the system SHALL stop the daemon through a CLI command. | Must | The process is gone after the command, and the job that was in progress recovers on rerun as in R10. | owner | Approved |
+| R16 | IF the PC was off or the daemon was down at the scheduled time THEN the system SHALL run the missed job at the next startup. | Should | Starting after the scheduled time has passed begins embedding without human intervention. | G2, R11 | Approved |
+| R17 | WHEN items of a new source kind are stored THEN the system SHALL apply the existing search, context lookup and MCP tools to those items without change. | Must | After an email source is added, mail items are searched and looked up with the same tool names and arguments. | owner | Approved |
+| R18 | The system SHALL take the bind address of the HTTP transport from configuration. | Must | With a loopback address, connections from other devices are refused; with a LAN address they are accepted. | owner | Approved |
+| R19 | IF an HTTP request has no valid token THEN the system SHALL reject it. On a loopback bind, requests without a token are the exception when anonymous loopback is enabled in configuration. | Should | On a loopback bind, a request without a token cannot call a tool. With anonymous loopback enabled, it is served with the configured scope. | E1, G3 | Proposed revision |
+| R20 | Implementation of email ingestion. | Won't | Not done this time. Extensibility is guaranteed by R17 and NFR4. | E5 | Approved |
+| R21 | The system SHALL allow a new source kind to be added without rebuilding the host. | Should | With the host executable unchanged, adding only a plugin file and configuration makes that source's items ingested and searchable. | owner | Approved |
+| R22 | IF a plugin fails or emits items that violate the contract THEN the system SHALL record the run as failed and leave already stored items unchanged. | Must | After running a plugin that deliberately emits broken output, the stored count and content are unchanged and a failure record exists. | R10, R21 | Approved |
+| R23 | WHERE embedding is disabled, the system SHALL provide ingest, index, keyword search, context lookup and the MCP tools without an embedding endpoint. | Should | With embedding disabled, the tests for R1-R4 and R6-R8 pass and the embedding endpoint is not called. | owner | Proposed |
+| R24 | WHEN an item is given THEN the system SHALL return the ancestor and descendant items connected to it by reply relations. | Should | Looking up the middle item of a three-level reply chain returns both ancestors and descendants. | owner | Proposed |
+| R25 | The system SHALL accept Windows UNC paths in every path entry of the configuration exactly as it accepts drive paths. | Must | With the plugin input folder, the plugin executable, the data folder and the DB each placed on a UNC path, ingest and search work. | owner | Proposed |
+| R26 | IF an item carries a label that the scope does not allow THEN the system SHALL not include that item in any MCP tool response of that scope. | Should | An item labeled `corp` is absent from the responses of all five tools in a scope that does not allow `corp`, and present in a scope that does. | P2, owner | To confirm |
+| R27 | The system SHALL record, for every query request over MCP and the CLI, the time, connection path, scope, tool and result count, without item bodies. | Should | Each query leaves one line, and the line contains no item body. Authentication failures are also recorded. | G3 | Proposed |
+| R28 | IF a plugin declares fewer labels than before THEN the system SHALL keep the labels already attached until the user explicitly instructs otherwise. | Should | Re-ingesting with a plugin whose label declaration was removed keeps the items hidden in the narrower scope. After the explicit instruction they are visible. | G3 | Proposed |
+| R29 | IF a chunk contains an item with a label that the embedding endpoint is not allowed to receive THEN the system SHALL not send that chunk to the endpoint. | Should | After ingesting a source with a disallowed label, the requests of the embed stage do not contain its content. The items are still found by keyword search. | G3 | To confirm |
+| R30 | IF the endpoint's model changes so that the same input yields a different vector THEN the system SHALL stop semantic search and show the reason in the status. | Should | After the fake endpoint's vectors are changed, `semantic` in the search response is `unavailable` and `status` shows the reason. | R5, C6 | To confirm |
+| R32 | IF the configured chunk length exceeds the input length the embedding endpoint can use THEN the system SHALL not start embedding and SHALL report the reason. | Should | Running the embed stage against a fake endpoint that silently truncates input at N characters, with a chunk length above N, leaves the stage failed and zero vectors stored. | R5, C6 | Proposed |
+
+Notes:
+
+- R11 and R19 as approved, before the proposed revisions:
+  - R11: WHEN the configured time arrives THEN the system SHALL start the embed job.
+  - R19: IF the bind address is not loopback THEN the system SHALL reject unauthenticated requests.
+- R19 revision, reason: on Linux a loopback port is open to every user of the machine. The approved R19 assumed loopback can be trusted, and E1 breaks that assumption. The anonymous-loopback setting remains for a PC used by one person.
+- R22 interpretation (pending approval): the design commits at each `cursor` record a plugin emits. The span confirmed by a `cursor` record before the broken output is stored as a valid partial success, and only the span after it is discarded. The approved verification wording ("stored count unchanged") holds for a run with no `cursor` record.
+- R5 and R26, additional verification: in a scope where 90% of the chunks are hidden, a correct item with different wording among the visible chunks still appears in the results. Semantic results do not shrink because many chunks are hidden.
+- R12-R15 and IC3 are verified on each of the two platforms.
+- R24 covers only reply relations between items inside a container. Chat rooms and mail threads are containers and are covered by R3, R6 and R7.
+- R25 applies to the daemon and plugins that run on Windows. Path entries of a Linux daemon are POSIX paths.
+- R25 conflicts with R9 when the DB is on a UNC share: SQLite must then be opened with an exclusive lock, and `sqlite3` cannot open the DB while the daemon runs. The basis is the SQLite WAL documentation. Whether to keep the DB local or accept this limit is the owner's decision. Details are in [Paths](design/overview.md#paths-r25).
+- R28 and plugin declarations: a plugin's declaration counts as the user's intent (see IC5). R28 follows declarations that add labels as they are and requires an explicit instruction only for declarations that remove them. Exposing hidden material through a mistake during a plugin update is judged more costly than giving one more instruction. This judgment is to be confirmed.
+- R32, reason: the serving side chooses the model, so the input limit is not known in advance. If the server silently truncates input over the limit, the tail of the chunk drops out of search and no error reveals it.
+- Remote plugin execution is not a separate requirement. It follows from R21 and NFR2; the method is in [Remote execution (SSH)](design/plugins.md#remote-execution-ssh).
+
+### Non-functional
+
+| ID | Requirement | Priority | Verification | Basis | Status |
+|---|---|---|---|---|---|
+| NFR1 | The system SHALL finish scheduled runs without human intervention. | Must | The new items of one day are searchable the next morning. | E3 | Approved |
+| NFR2 | The system SHALL not send item bodies, during ingest, index and embed, to any machine other than those the user named in the configuration. | Should | While those stages run, no connection sends item bodies to a machine that is not in the configuration. Connections that fetch from the source are excluded. | E2, E1 | Approved |
+| NFR3 | Upper bound on the response time of one search. | Undecided | Number undecided; depends on U1. | G1 | Approved |
+| NFR4 | The system SHALL not require re-ingest or conversion of already stored items when a new source kind is added. | Must | The count, content and search results of messenger items are the same before and after an email source is added. | owner | Approved |
+| NFR5 | The system SHALL keep the requests sent to the embedding endpoint at or below the configured requests per minute. | Could | The requests per minute counted by a fake endpoint do not exceed the configured value. | C6 (shared server) | Proposed |
+
+Notes:
+
+- NFR2: content crosses machines when the daemon and a source are on different machines, for example a Linux daemon that runs a plugin on Windows 11 over SSH. The embedding endpoint is a machine the user named in the configuration, so it complies; item bodies and search queries do go to that server.
+- NFR3: the time of one search is set by the query embedding call and the vector scan. The scan took 0.1 s over 300,000 chunks in the design's measurement. The query embedding time depends on the endpoint and is settled by U7.
+
+## 5. Interface contracts
+
+- IC1. The DB file opens with the `sqlite3` CLI without extensions, and the item table is readable with a plain SELECT. Verifies: R9.
+- IC2. The MCP server provides the same tool set over the stdio and HTTP transports. Verifies: R8, R26. Basis: C5, C7.
+  - The tools are `search`, `context`, `range`, `sources` and `containers`. Argument formats and defaults are defined in [Tools](design/mcp.md#tools). `source`, `kind` and `container_id` accept multiple values. (Proposed)
+  - The server targets MCP 2026-07-28 and also accepts legacy clients, without sessions. The tool set and the scope behavior are the same in both cases.
+- IC3. IF the daemon is not running, the control CLI exits with a non-zero exit code and prints the reason. Verifies: R13-R15.
+- IC4. Every item has a source kind value, and both the MCP tools and the DB distinguish and filter items by it. Verifies: R7, R17, NFR4.
+- IC5. A plugin tells the host the source kind once per source (in `describe`) and passes, for every item, an identifier unique within the source, the container, the sender, the time and the body. Verifies: R1, R2, R3, R21, R22.
+  - Optional fields: the order within the same timestamp (`seq`) and the identifier of the parent item (`reply_to`). Verifies: R6, R24. (Proposed)
+  - The host passes the previous cursor and a per-source state folder in the request. The host stores a cursor and the items received before it in one transaction. Verifies: R1, R2, R10. (Proposed)
+  - Requests and records are UTF-8. Before ingest the host checks the protocol version and the source identity with `describe`. (Proposed)
+  - Optional labels: for the whole source (`labels` in `describe`) and for one item (`labels` in `item`). Configuration can also attach labels to a source. The host merges them. Verifies: R26.
+  - The user chooses and configures plugins, so a plugin's declaration is the user's intent. Plugin labels and configuration labels therefore carry the same weight. The plugin marks sensitivity; filtering is the host's job.
+- IC6. An MCP connection belongs to exactly one scope. HTTP gets its scope only from a token (anonymous loopback, when enabled, gets the scope named in the configuration); stdio gets it from a launch argument or, when that is omitted, from `mcp.stdio.default_scope`. A connection with no scope sees only unlabeled items. The host does not store the token itself; only its hash is in the configuration. Verifies: R26.
+- IC7. The host sends the embedding endpoint a model name and an array of strings and receives an array of vectors in the same order. The host adds the query and document prefixes and normalizes the vectors it receives. Verifies: R5, R11.
+
+## 6. Constraints
+
+- C1. The host is implemented in Rust.
+- C2. The store is SQLite + FTS5.
+- C3. The daemon and the CLI run on Windows 11 and Linux, with the same functionality on both.
+- C4. The development process follows the project's development rules ([conventions](dev/conventions.md), [test process](dev/test-process.md), [versioning](dev/versioning.md)): code and commits in English, RED → GREEN, branches, Conventional Commits.
+- C5. The LLM interface is MCP, and both the stdio and HTTP transports are supported.
+- C6. Embeddings are obtained only from a served endpoint: either a shared endpoint that someone else operates or a model served on a local machine. The host does not load a model in its own process. With a shared endpoint the operator chooses the model, so the host cannot assume a particular one; local models are used the same way.
+- C7. The MCP server targets the 2026-07-28 specification.
+
+## 7. Out of scope
+
+- OOS1. Write actions such as sending or replying to messages and mail. The archive is a read-only backup.
+- OOS2. Multi-user and permission management (E2). Scopes are not permission management; they let one user divide what each of their own MCP clients may receive.
+- OOS3. A GUI for search. Only LLM tools and the CLI.
+- OOS4. Exporting search guidance through the MCP skills extension. Reason: according to E8 and A6, skills do not load in the target setup. Guidance is delivered through tool descriptions instead, which limits it to the size of a tool description; longer guidance goes into a local skill file. The conditions for revisiting are in [Skills over MCP: not included](design/mcp.md#skills-over-mcp-not-included).
+
+Proposed exclusions, pending approval:
+
+- Linking the same person across sources.
+- A two-level container structure (threads inside a chat room, mail folders).
+- TLS termination.
+- Encryption of the DB at rest (conflicts with R9).
+- A plugin sandbox.
+
+## 8. Open decisions
+
+| ID | Decision | Decided when | Design proposal |
+|---|---|---|---|
+| D1 | Which messenger, and the first source plugin | Implementation | Fix only the plugin contract |
+| D2 | Handling of items edited or deleted at the origin (depends on D1) | Implementation | An edit overwrites. A delete leaves a tombstone and removes the item from FTS and chunks; a deleted item that arrives again is restored. The host deletes only the items a plugin names with a `delete` record; items that are no longer seen in a re-ingest are kept |
+| D3 | Embedding model | After evaluation | With shared serving, the serving side decides. With local serving, choose by evaluation only if a choice exists |
+| D5 | Behavior of stdio MCP search when the daemon is not running | Design | The daemon is required; fail with a clear error |
+| D6 | How autostart is registered | Start of work | Windows 11: the current user's Run registry key. Linux: a systemd user service. A Task Scheduler logon trigger is not the default: there is a reported case of `schtasks` requiring elevation to register one (not verified) |
+| D7 | Run interval of ingest and keyword indexing | Start of work | The same scheduled time as embedding |
+| D8 | Which email source | When email is added | - |
+| D9 | Default bind address | Start of work | `127.0.0.1` |
+| D11 | Backup range for attachments | Start of work | Text, plus only the file name and type of attachments |
+| D12 | Plugin transfer format and language restrictions | Design | A separate executable + JSON Lines, no language restriction |
+| D13 | Whether to rely on scopes or on an isolated deployment | Owner | Single-account deployment (prevents mistakes) or isolated deployment (a boundary) |
+| D14 | Which source's bodies go to which endpoint | Owner | All to shared serving, all to local serving, or restricted by label (R29) |
+
+## 9. Unverified items
+
+- U1. The order of magnitude of the conversation volume (total items, daily growth). The numbers for NFR1 and NFR3 depend on it. How to resolve: check the export file size or the messenger's statistics once. **Highest priority.** The vector index needs 102 MB per 100,000 chunks (1024 dimensions, int8); multiply by the volume once it is known.
+- U2. The dedicated GPU memory of the local serving machine (E6). How to resolve: check once on that machine.
+- U3. The evaluation criteria for R5 and G1. How to resolve: pick 20 to 30 queries from real conversations and mark the correct items.
+- U5. Whether the PC is on at the scheduled time. If it sleeps, the scheduled run slips until it wakes and the verification of NFR1 can fail. How to resolve: check the power settings.
+- U6. The `sqlite3` version of the Linux distribution. Below 3.43, querying the FTS table drops out of the verification of R9. How to resolve: run `sqlite3 --version` once.
+- U7. The shared serving's embedding model name, API format, authentication method, input length limit and rate limit. How to resolve: check the endpoint's documentation or make one call. **Highest priority on the embedding side.** If the API is OpenAI-compatible, A5 holds and the design stands. Otherwise A5 is rejected and the host needs one more dedicated client.
+- U8. Which client will attach to scopes other than the unlabeled-only scope (`cloud` in the example configuration), and which protocol version it speaks. How to resolve: check its documentation when the client is chosen. This is why legacy clients are still accepted.
+
+## 10. Risks
+
+| ID | Risk | Status |
+|---|---|---|
+| RISK1 (D1, D2) | The messenger is undecided. The definition of "source" in R1-R3 and the handling of edits and deletes can change during implementation. | Accepted |
+| RISK3 (U3) | There are no search evaluation criteria, so the numbers for R5 and G1 are empty. Email bodies are long and quoted replies repeat, so an evaluation set built on messenger data may not fit. | Accepted |
+| RISK4 (U1) | The conversation volume is not verified, so the numbers for NFR1 and NFR3 are empty. | Accepted |
+| RISK5 (U2) | Whether the local serving machine can serve a candidate model is not verified. Query embedding during the day is an endpoint call and works whenever the endpoint responds. | Accepted |
+| RISK6 (D12) | The plugin transfer format is decided in the design. | Accepted |
+| RISK7 | Within one account a scope is not a security boundary. A process with the same user's rights can run with a different scope or read the DB directly with `sqlite3`; this remains as long as R9 is kept. A boundary exists only when the credentials that can see a label and the DB file are not in the client's account. Placing the daemon on another machine or under another account achieves that with no new feature. The user decides which deployment to use (D13). | To confirm |
+| RISK8 | Plugins run with the user's rights and without a sandbox. A malicious plugin can read the user's files. Accepted on the premise that plugins are code the user chose. | Proposed |
+| RISK9 | Instructions embedded in archived content can steer an LLM that reads the results. The host's tools only read and cannot change the scope, so damage through the host is limited to exposure within the allowed scope. The host cannot prevent misuse of other tools the LLM has. | Proposed |
+| RISK10 | Plain HTTP opened beyond loopback exposes the token and content to eavesdropping. Remote access uses stdio over SSH. | Proposed |
+| RISK11 | With shared serving, embedding and semantic search depend on that server's uptime, rate limits and model replacement. The content of personal conversations goes to that server, and logging on the server side is out of the user's control. Whether the archived material may be stored on the machine and sent to that endpoint is for the user to check against the rules that apply to it. | Open |

@@ -1,0 +1,95 @@
+# Daemon
+
+## Startup and single instance
+
+- `msgarc start` launches `msgarc daemon` as a detached process, waits until it can connect to the control channel, and then returns (R12). On Linux under systemd, systemd runs `msgarc daemon` directly.
+- One daemon runs per user. On Win11 the named pipe is created as first-instance-only. On Linux the daemon takes a lock file and then opens the socket. If a daemon already exists, the new one exits with "already running".
+- Startup order: read the configuration → open the DB and run migrations → mark `job_runs` rows left in `running` as `failed` (interrupted) → control server → MCP HTTP → scheduler.
+- If HTTP is enabled and no scope has a token, the daemon refuses to start (R19). A configuration that binds to loopback and sets `anonymous_loopback_scope` is the exception.
+
+## Configuration changes
+
+- The daemon reads the configuration once at startup. After changing the configuration, restart with `msgarc stop` and `msgarc start`.
+- A source's `name` is its identifier. If the name changes, the host treats it as a new source and ingests from the beginning. The same items are then stored twice, under the old name and the new name. Do not rename sources.
+- Removing a source from the configuration or setting `enabled = false` only stops ingest. Items already stored remain and are searchable.
+- A schedule entry's `name` is also an identifier. If the name changes, it is registered as a new entry.
+- Source labels and scopes in the configuration take effect as soon as the daemon restarts. No re-ingest is needed. Labels declared by a plugin take effect at the next ingest.
+
+## Job runner
+
+- The stages are `ingest` (sequential per source), `index` (FTS) and `embed` (re-chunking + embedding). They always run in this order. If embedding is disabled, `embed` is skipped.
+- Stages do not depend on each other's output. `index` does not need to know about chunks, and `embed` does its own re-chunking, so running it alone converges to the same state.
+- Only one job runs at a time. If a request for the same stage arrives while it is running, the requests are merged. Stages are idempotent, so the result is the same.
+- Each stage finds its own unprocessed rows, so re-running is the recovery wherever a run was interrupted (R10).
+- Every run is recorded in `job_runs`. This is the verification evidence for R11 and R14.
+- On a stop request, the job runner sets a cancel flag, commits the current batch, and stops. Plugins are terminated (R15).
+
+## Scheduler (R11, R16, NFR1)
+
+- For each schedule entry, the scheduler computes the most recent scheduled time before now (`due`).
+- If `done_due_at < due`, the entry runs. On success, `done_due_at = due`.
+- On failure, only `last_attempt_at` is updated and the entry is retried after `retry_after_minutes`. When the next `due` arrives, the scheduler moves on to that one.
+- The loop wakes at intervals of at most 60 seconds and re-reads the wall clock. After the PC resumes from sleep or the clock changes, a missed schedule is picked up right away.
+- Schedules missed while the daemon was down are caught up at the next startup by the same rule. However many were missed, the entry runs once.
+- The daemon does not wake the PC. If the PC is asleep at the scheduled time, the entry runs after it wakes. Whether this breaks the verification of NFR1 depends on U5 (overnight power state). If needed, a wake timer in Task Scheduler is set up separately.
+- When a schedule entry is first registered, `done_due_at` is set to the current `due`. The entry does not run right after registration; it runs from the next scheduled time. To run immediately, use `msgarc run`.
+- D7: the default configuration puts all three stages in one schedule entry. To run ingest and index more often, add `[[schedule]]` entries.
+
+## Control channel (R13-R15, IC3)
+
+- The transport is a local-only channel. On Win11 it is the named pipe `\\.\pipe\msgarc-<user>` with an ACL that grants access to the current user only. On Linux it is the Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`, created with mode 0600. The content carried on both channels is the same.
+- The HTTP port is not used for control because changing the bind address to the LAN would expose the control functions as well.
+- The daemon and the CLI each check that the other runs as the same user. The method is in [Authentication and channels](security.md#authentication-and-channels).
+- The format is JSON Lines. Each connection sends one request line and receives one or more response lines.
+
+```json
+{"op": "status"}
+{"ok": true, "data": {"running": {"stage": "embed", "done": 1200, "total": 5400}, "last": [{"stage": "ingest", "status": "ok", "finished_at": "2026-11-27T02:31:10+09:00"}], "next": [{"entry": "nightly", "at": "2026-11-28T02:30:00+09:00"}]}}
+```
+
+| op | Arguments | Purpose |
+|---|---|---|
+| `status` | - | R13 |
+| `run` | `stages`, `source`, `full`, `reset_labels`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line |
+| `stop` | - | R15 |
+| `search`, `context`, `range`, `sources`, `containers` | Same as the [MCP tools](mcp.md#tools) | CLI search, stdio MCP |
+
+- An error response is `{"ok": false, "error": {"code": "...", "message": "..."}}`.
+- If the CLI fails to connect to the control channel, it prints "daemon is not running" and exits with exit code 3 (IC3).
+
+## Autostart (D6)
+
+`msgarc autostart enable` registers autostart and `msgarc autostart disable` removes it. The registration mechanism differs per platform.
+
+**Win11.**
+
+- `msgarc start` is registered under the current user's Run registry key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). It is a per-user key, so elevation is assumed not to be required. To be verified in Phase 0.
+- A Task Scheduler logon trigger is not the default for this reason: there is a reported case where creating a logon-trigger task with `schtasks` was denied access and was resolved from an administrator prompt. Whether this still holds on Win11 is not verified.
+- A Windows service is not used for this reason: a service runs in session 0, which makes it awkward to access files under the user profile (export folders, configuration) and the per-user pipe. For personal use, a process in the user session is the right fit.
+
+**Linux.**
+
+- `autostart enable` writes `~/.config/systemd/user/msgarc.service` and runs `systemctl --user enable --now msgarc`. The unit runs `msgarc daemon` directly.
+
+```ini
+[Unit]
+Description=msgarc daemon
+
+[Service]
+ExecStart=/home/me/.local/bin/msgarc daemon
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+```
+
+- `ExecStart` holds the absolute path of the `msgarc` binary that ran `autostart enable`.
+- A daemon stopped with `msgarc stop` exits with exit code 0, so systemd does not restart it. systemd restarts it only after an abnormal exit.
+- If the unit is registered, `msgarc start` calls `systemctl --user start msgarc`. This keeps the daemon from being started separately outside systemd.
+- A user service runs while that user has a login session. Running without a login requires `loginctl enable-linger <user>`. `autostart enable` only prints this command as guidance and does not run it.
+- A system service is not used for the same reason as a Windows service. The configuration, the data and the control channel are all owned by the user.
+
+## Logs
+
+- Logs are written with `tracing` to daily-rotated files. Item bodies are not logged; only counts and identifiers are.

@@ -1,0 +1,186 @@
+# MCP
+
+## Transports (C5, IC2)
+
+- HTTP: the daemon serves `/mcp` over Streamable HTTP.
+- stdio: `msgarc mcp` receives MCP requests and forwards them to the control channel operations `search`, `context`, `range`, `sources` and `containers`. If the daemon is on another machine, the MCP client runs `ssh <host> msgarc mcp`. Both transports share one tool definition module, so the tool set is the same.
+- On stdio, if the daemon is not running, a tool call returns the error "daemon is not running, `msgarc start` required" (D5). Standalone operation (opening the DB directly) is not included because it would create a second search path and require a vector index and an embedding client in every process.
+
+## Protocol version (2026-07-28)
+
+The baseline protocol version is MCP 2026-07-28. It is commonly called MCP 2.0, but its official name is the date. This version removes the `initialize` handshake and sessions, and carries the protocol version and client information on every request.
+
+msgarc fits the shape of the new protocol version.
+
+- The five tools use no session state. Each request carries everything it needs.
+- The scope is determined per request by the token. No permission is bound to a session.
+- `range` and `containers` pass `cursor` as a tool argument. This is the approach the new protocol version recommends.
+
+The server is configured as follows.
+
+- It accepts both 2026-07-28 clients and legacy clients (2025-11-25 and earlier). Neither gets a session.
+- Legacy clients are accepted for this reason: Claude Code, which connects to the unlabeled-only scope (`cloud` in the example configuration), uses the new protocol version, but the versions of clients that will connect to other scopes are not decided.
+- Responses are a single JSON body. SSE streams and progress notifications are not used.
+- `tools/list` returns the five tools in a fixed order, with `ttlMs` set to 1 hour and `cacheScope` set to `private`. The tool list does not change at runtime.
+- Header/body consistency validation, `server/discover` and `resultType` are handled by the SDK.
+- Authentication is a static Bearer token, not the OAuth flow of the specification. The token goes into the client configuration as a header.
+
+Features not used:
+
+- Logging, Sampling, Roots. They are deprecated in the new protocol version.
+- resources, prompts, subscriptions (`subscriptions/listen`), the tasks extension, the skills extension.
+- `x-mcp-header`. This feature copies tool arguments into HTTP headers. If the search query were carried in a header, it would end up in the logs of intermediate devices, so it is not used.
+
+In its v2 client runtime, Claude Code first asks HTTP servers and stdio servers for the new protocol version, and connects with it if the server supports it. With the environment variable `MCP_PROTOCOL_NEGOTIATION=legacy`, it connects to every server with a legacy version. It must be able to connect in that case too, so accepting legacy clients is required.
+
+Four things are to be verified in Phase 0.
+
+- Whether rmcp's 2026-07-28 support is in a crates.io release.
+- Whether the configuration that accepts legacy clients without sessions behaves as expected.
+- Whether the server answers `server/discover` on the stdio transport.
+- Whether the latest Claude Code actually connects with the new protocol version on both HTTP and stdio.
+
+## Bind and authentication (R18, R19)
+
+- `mcp.http.bind` takes the address and port. The default address is `127.0.0.1` (D9); the example configuration uses port 7801.
+- Every request must carry an `Authorization: Bearer` token. Loopback is not an exception by default. There is one token per scope, and the configuration holds only the SHA-256 of the token. The reason and the issuing procedure are in [Authentication and channels](security.md#authentication-and-channels).
+- If the bind address is loopback and `mcp.http.anonymous_loopback_scope` is set, requests without a token are accepted into that scope.
+- The `Origin` header is checked on loopback as well, to block requests that come through a browser (DNS rebinding). Requests without `Origin` (ordinary MCP clients) pass.
+- The transport is plaintext HTTP. If it is opened beyond loopback, the token crosses the network in plaintext. msgarc does not handle TLS. Use it only on a trusted LAN or put it behind a reverse proxy.
+
+## Scopes and labels (R26)
+
+A label is a name that expresses the sensitivity of an item. `corp` is an example. A scope is the set of labels that one MCP connection may see. Plugins and the configuration attach labels; the host does the filtering. An item that carries at least one label the scope does not allow is called a hidden item in that scope.
+
+**Where labels are attached.**
+
+| Location | Applies to | Takes effect |
+|---|---|---|
+| The plugin's `describe.labels` | Every item of that source | At the next ingest. The host stores it in `sources.label_mask` |
+| `[[source]] labels` in the configuration | Every item of that source | When the daemon reads the configuration |
+| The plugin's `item.labels` | That one item | When that item is stored |
+
+- Labels from the three locations are combined. The user is the one who chooses and configures the plugin, so the plugin's declaration and the configuration's declaration carry the same weight. Neither can remove the other's labels.
+- Source labels are applied at query time. Items ingested before the label was declared are therefore hidden as well.
+- An item's labels change only when that item is ingested again. Incremental ingest does not emit old items again. To add labels to old items, re-ingest with `--full`.
+- Labels attached by a plugin are only ever added automatically. To remove them, pass `--reset-labels`. The reason is in [Plugin execution](security.md#plugin-execution).
+- Label names use lowercase ASCII letters, digits, `-` and `_`.
+
+**Scopes.** Each `[[mcp.scope]]` has `allow_labels`. An item is visible only when all of its labels are in `allow_labels`. An item with no labels is visible in every scope. `allow_labels = ["*"]` allows every label. A label not listed in a scope is blocked, including labels created later.
+
+The access path determines the scope a request belongs to.
+
+| Access path | Scope |
+|---|---|
+| HTTP, with token | The scope that holds that token. If no scope matches, the request is rejected with 401 |
+| HTTP, without token | Rejected with 401. If the bind address is loopback and `mcp.http.anonymous_loopback_scope` is set, that scope |
+| stdio | `msgarc mcp --scope <name>`. If omitted, `mcp.stdio.default_scope` |
+| CLI commands such as `msgarc search` | Unrestricted |
+
+- If `mcp.stdio.default_scope` is not set, or there is no `[[mcp.scope]]` at all, the host uses a scope with `allow_labels = []`. In a configuration that uses no labels, this default is the same as full visibility.
+- A scope name that is not in the configuration ends in an error.
+- The MCP tools have no argument that selects a scope. The stdio scope is fixed by the launch arguments in the MCP client configuration, so the LLM cannot change the scope through a tool call.
+
+**How filtering works.** For each request, the host builds the bit set of labels that the scope blocks. A source whose source labels hit this set is excluded entirely. Items of the remaining sources are filtered with the condition `(items.label_mask & :deny) = 0`. Every query of the five tools applies this condition.
+
+- `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking.
+- The chunk decision is made at query time through `chunk_items`. Labels are not stored on chunks. Chunks are therefore not rebuilt when labels change.
+- `context`, `range`: hidden items are skipped. A hidden `item_id` gets the same error as a nonexistent id.
+- `sources`, `containers`: hidden sources, and containers with no visible item, are not listed. Counts and time spans are computed from visible items only. The aggregate cache of `sources` is kept separately per scope.
+
+This condition was verified by running it against the schema. With 3 sources, 30,000 items and 3,000 chunks, the per-scope counts, the dropped chunks and the container listing matched expectations. Deciding 100 candidate chunks took less than 1 ms (SQLite 3.53.1).
+
+**Limitations.**
+
+- There can be at most 63 labels. Beyond that, the host refuses to ingest that source.
+- Within a single account, a scope is a guard against exposing data by mistake and is not a security boundary. A process with the same user privileges can run with a different `--scope` or read the DB directly with `sqlite3`. How to establish a boundary is in [Isolated deployment](security.md#isolated-deployment).
+
+## Tools
+
+There are five tools. Tool names and arguments do not change as source kinds are added (R17). A new kind shows up only as a `kind` value. Arguments cannot be changed later, so their types and defaults are fixed here.
+
+| Tool | Purpose | Requirements |
+|---|---|---|
+| `search` | Finds items by keyword and meaning | R4, R5, R7 |
+| `context` | Shows what surrounds one item, or its reply relations | R6, R24 |
+| `range` | Reads the items of one container in chronological order | R6 |
+| `sources` | Shows the source list and per-source aggregates | IC4 |
+| `containers` | Finds containers and yields their `container_id` | R7 |
+
+**Arguments of `search`.**
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `query` | string | required | Search terms separated by whitespace |
+| `mode` | `all` or `any` | `all` | Whether the terms are combined with AND or with OR |
+| `semantic` | boolean | `true` | Whether semantic search is used as well |
+| `source` | string array | all | Source names. With several, items that belong to any one of them are found |
+| `kind` | string array | all | Source kinds |
+| `container_id` | integer array | all | Ids returned by `containers` |
+| `sender` | string | none | Substring of the sender name. Case-insensitive |
+| `from`, `to` | date or datetime | none | Time span. Interpreted by the common rules below |
+| `limit` | integer | 10 (max 50) | Number of hits to return |
+
+The return value is the [Result format](search.md#result-format).
+
+**Arguments of `context`.**
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `item_id` | integer | required | The reference item |
+| `before`, `after` | integer | 10 (max 100) | Number of items to fetch before and after it in the same container |
+| `thread` | boolean | `false` | If true, `before` and `after` are ignored and the reply ancestors and descendants are returned in chronological order. At most 200 items |
+
+**Arguments of `range`.**
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `container_id` | integer | required | The container to read |
+| `from`, `to` | date or datetime | none | Time span |
+| `limit` | integer | 50 (max 200) | Number of items returned per call |
+| `cursor` | string | none | The `next_cursor` of the previous response. Passed to continue reading |
+
+**`sources`.** No arguments. For each source it returns the name, kind, item count, container count, and the earliest and latest timestamps. The daemon keeps this aggregate in memory and discards it when an ingest commits.
+
+**Arguments of `containers`.**
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `source` | string array | all | Source names |
+| `kind` | string array | all | Source kinds |
+| `query` | string | none | Substring of the container name |
+| `limit` | integer | 50 (max 200) | Number of containers returned per call |
+| `cursor` | string | none | The `next_cursor` of the previous response |
+
+For each container it returns the id, name, source, kind, item count and time span, ordered by most recent activity. The container list is a separate tool rather than part of `sources` because of the count. A mail thread is a container, so there can be tens of thousands.
+
+Ordering uses `containers.last_ts_ms`. Measured with 200,000 items and 20,000 containers, the query that aggregates `items` every time had a median of 238 ms, and the query that uses the index on this column took 14 ms. The aggregate query scans all items, so it slows down in proportion to the item count. Measurement conditions: SQLite 3.53.1, file DB, warm cache, 7 runs from Python.
+
+**Common rules.**
+
+- An array argument also accepts a single value without the array.
+- Dates are given as `YYYY-MM-DD` or as an RFC 3339 datetime. Without an offset, they are interpreted in the daemon's local time zone.
+- With a date only, `from` is the start of that day and `to` is the end of that day. With a datetime, the span is from `from` inclusive to `to` exclusive.
+- Returned timestamps are RFC 3339 strings with an offset.
+- `container_id` and `item_id` are integer ids. Names can change or collide, so they are not used as arguments.
+- A nonexistent `item_id` or `container_id` gets a tool error, not an empty result.
+- Deleted items do not appear in any tool.
+- Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and labels](#scopes-and-labels-r26).
+
+The tool description of `search` carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result.
+
+## Skills over MCP: not included
+
+Exporting the search guidelines through the MCP skills extension (`io.modelcontextprotocol/skills`, SEP-2640) was considered and rejected (OOS4).
+
+- Reason: the target setup runs Claude Code through an API gateway (`ANTHROPIC_BASE_URL`). Claude Code's MCP skills support is reported to cover only configurations that connect directly to Anthropic. If so, skills do not load in that setup.
+- The basis for this constraint is a single blog post. It is not verified in the official documentation.
+- The search guidelines live in the `search` tool description. Tool descriptions are delivered to every client and under every protocol version.
+- To use the same guidelines as a skill, put a `SKILL.md` in Claude Code's local skills folder. Local skills do not go through the MCP extension.
+
+There are two conditions for revisiting this.
+
+- Claude Code supports MCP skills in gateway configurations.
+- Another client that uses the skills extension is connected.
+
+The server is based on the 2026-07-28 protocol version, so adding skills later does not change the existing tools. If skills are added, the skill files are fixed in the executable and are not generated from archive content, because a skill is text that the model reads as instructions.
