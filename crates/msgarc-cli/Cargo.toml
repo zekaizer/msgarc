@@ -1,0 +1,16 @@
+[package]
+name = "msgarc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+publish.workspace = true
+
+# src/bin/msgarc-plugin-jsonl.rs is auto-discovered as the second binary.
+[[bin]]
+name = "msgarc"
+path = "src/main.rs"
+
+[dependencies]
+msgarc-core.workspace = true
+msgarc-protocol.workspace = true
