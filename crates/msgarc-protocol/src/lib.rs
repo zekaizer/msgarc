@@ -52,7 +52,7 @@ pub struct Capabilities {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Record<V> {
-    Item(Item<V>),
+    Item(Box<Item<V>>),
     Delete { id: String },
     Cursor { value: V },
     Log { level: String, msg: String },
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn records_are_written_without_empty_optional_fields() {
-        let item = Record::Item(Item {
+        let item = Record::Item(Box::new(Item {
             id: "1".into(),
             container: Container {
                 id: "c".into(),
@@ -246,7 +246,7 @@ mod tests {
             attachments: vec![],
             extra: None::<Value>,
             labels: vec![],
-        });
+        }));
         assert_eq!(
             serde_json::to_value(&item).unwrap(),
             json!({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-01-01T00:00:00Z", "text": "t"})

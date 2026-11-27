@@ -171,9 +171,11 @@ impl Store {
         Ok(Store { conn })
     }
 
-    pub fn begin(&mut self) -> Result<Tx<'_>> {
+    /// Starts a write transaction. Only one can be open at a time; a second `begin` fails.
+    pub fn begin(&self) -> Result<Tx<'_>> {
+        let behavior = rusqlite::TransactionBehavior::Immediate;
         Ok(Tx {
-            tx: self.conn.transaction()?,
+            tx: rusqlite::Transaction::new_unchecked(&self.conn, behavior)?,
         })
     }
 
@@ -656,7 +658,7 @@ mod tests {
 
     #[test]
     fn an_item_is_stored_once_with_its_fields() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let mut new = item("m1", 1_000, "주간회의 자료 공유합니다");
         new.seq = Some(3);
         new.reply_to = Some("m0".to_string());
@@ -727,7 +729,7 @@ mod tests {
 
     #[test]
     fn the_same_id_in_two_sources_is_two_items() {
-        let (mut store, first) = store_with_source();
+        let (store, first) = store_with_source();
         let second = store
             .create_source("chat-other", "chat", "jsonl", 1)
             .unwrap()
@@ -750,7 +752,7 @@ mod tests {
 
     #[test]
     fn an_edit_overwrites_and_requests_reindexing() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
         tx.upsert_item(source, &item("m1", 5_000, "old"), 1, false)
             .unwrap();
@@ -792,7 +794,7 @@ mod tests {
 
     #[test]
     fn a_title_change_is_an_edit() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let mut mail = item("m1", 1, "body");
         mail.title = Some("first".to_string());
         let tx = store.begin().unwrap();
@@ -808,7 +810,7 @@ mod tests {
 
     #[test]
     fn delete_leaves_a_tombstone_and_the_item_can_come_back() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
         tx.upsert_item(source, &item("m1", 7_000, "text"), 1, false)
             .unwrap();
@@ -856,7 +858,7 @@ mod tests {
 
     #[test]
     fn labels_get_bits_and_are_only_added_unless_reset() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
         let corp = tx.label_mask(&["corp".to_string()]).unwrap();
         let both = tx
@@ -902,7 +904,7 @@ mod tests {
 
     #[test]
     fn the_sixty_fourth_label_is_refused() {
-        let mut store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory().unwrap();
         let tx = store.begin().unwrap();
         let names: Vec<String> = (0..63).map(|i| format!("l{i}")).collect();
         assert_eq!(tx.label_mask(&names).unwrap(), i64::MAX);
@@ -914,7 +916,7 @@ mod tests {
 
     #[test]
     fn cursor_meta_and_job_runs() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
         tx.set_cursor(source, r#"{"line":3}"#).unwrap();
         tx.set_meta("tokenizer_version", "1").unwrap();
@@ -965,7 +967,7 @@ mod tests {
 
     #[test]
     fn a_dropped_transaction_changes_nothing() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
         tx.upsert_item(source, &item("m1", 1, "kept"), 1, false)
             .unwrap();
@@ -981,7 +983,7 @@ mod tests {
 
     #[test]
     fn fts_rows_follow_write_and_reset() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
         tx.upsert_item(source, &item("m1", 1, "주간회의"), 1, false)
             .unwrap();
@@ -1052,7 +1054,7 @@ mod tests {
 
     #[test]
     fn a_deleted_item_is_not_a_hit_even_before_reindexing() {
-        let (mut store, source) = store_with_source();
+        let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
         tx.upsert_item(source, &item("m1", 1, "회의"), 1, false)
             .unwrap();
