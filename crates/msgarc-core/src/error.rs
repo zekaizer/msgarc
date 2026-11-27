@@ -9,6 +9,8 @@ pub enum Error {
     /// A file or process operation failed. The text says what was being done.
     Io(String, std::io::Error),
     Db(rusqlite::Error),
+    /// A plugin failed or broke its contract.
+    Plugin(crate::plugin::PluginError),
     /// The archive cannot hold more than 63 distinct labels.
     TooManyLabels,
 }
@@ -19,6 +21,7 @@ impl fmt::Display for Error {
             Error::Config(message) => write!(f, "configuration: {message}"),
             Error::Io(context, source) => write!(f, "{context}: {source}"),
             Error::Db(source) => write!(f, "database: {source}"),
+            Error::Plugin(error) => write!(f, "{error}"),
             Error::TooManyLabels => write!(f, "more than 63 labels"),
         }
     }
@@ -29,7 +32,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io(_, source) => Some(source),
             Error::Db(source) => Some(source),
-            Error::Config(_) | Error::TooManyLabels => None,
+            Error::Config(_) | Error::Plugin(_) | Error::TooManyLabels => None,
         }
     }
 }

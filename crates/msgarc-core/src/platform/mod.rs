@@ -26,6 +26,32 @@ pub fn default_data_dir() -> Option<PathBuf> {
     imp::default_data_dir()
 }
 
+/// Whether a process cannot be started with this folder as its working directory because of its length.
+pub fn working_dir_too_long(path: &Path) -> bool {
+    imp::working_dir_too_long(path)
+}
+
+/// Names of the environment variables every plugin receives: the search path, the home and temporary
+/// folders, the locale, and what the platform needs to start a process at all.
+pub const PLUGIN_ENV: &[&str] = imp::PLUGIN_ENV;
+
+/// The processes that a plugin started, so that they can be ended together.
+pub struct ProcessGroup(imp::ProcessGroup);
+
+/// Starts `command` so that the child and its descendants can be ended as one group.
+pub fn spawn_grouped(
+    command: &mut std::process::Command,
+) -> std::io::Result<(std::process::Child, ProcessGroup)> {
+    imp::spawn_grouped(command).map(|(child, group)| (child, ProcessGroup(group)))
+}
+
+impl ProcessGroup {
+    /// Ends the child and its descendants and waits for the child.
+    pub fn terminate(&self, child: &mut std::process::Child) {
+        self.0.terminate(child);
+    }
+}
+
 /// Looks an executable up in the directories of the `PATH` that `env` returns.
 pub fn find_in_path(name: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let path = env("PATH")?;

@@ -77,6 +77,18 @@ fn default_idle_timeout_minutes() -> f64 {
     10.0
 }
 
+/// A source name becomes the name of its state folder and of its log file.
+fn is_source_name(name: &str) -> bool {
+    let forbidden = |c: char| {
+        c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+    };
+    !name.is_empty()
+        && !name.contains(forbidden)
+        && name.trim() == name
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+}
+
 /// Label names use lowercase ASCII letters, digits, `-` and `_`.
 pub fn is_label_name(name: &str) -> bool {
     !name.is_empty()
@@ -125,8 +137,10 @@ impl Config {
         for source in raw.source {
             let name = source.name;
             let fail = |problem: String| Error::Config(format!("source {name:?}: {problem}"));
-            if name.is_empty() {
-                return Err(Error::Config("a source has an empty name".to_string()));
+            if !is_source_name(&name) {
+                return Err(Error::Config(format!(
+                    "source name {name:?} cannot be used as a folder name (no path separators, no < > : \" | ? *)"
+                )));
             }
             if sources.iter().any(|other| other.name == name) {
                 return Err(fail("the name is used more than once".to_string()));
@@ -374,9 +388,12 @@ nested = {{ on = true, names = ['a'] }}
             "{BASE}[[source]]\nname = 's'\nplugin = '/p'\n[[source]]\nname = 's'\nplugin = '/q'\n"
         );
         assert!(config_error(&twice).contains("more than once"));
-        assert!(
-            config_error(&format!("{BASE}[[source]]\nname = ''\nplugin = '/p'\n")).contains("name")
-        );
+        for name in ["", "../up", "a/b", "a\\b", "C:x", ".hidden", "dot.", " pad"] {
+            let text = format!("{BASE}[[source]]\nname = '{name}'\nplugin = '/p'\n");
+            assert!(config_error(&text).contains("folder name"), "{name:?}");
+        }
+        let korean = format!("{BASE}[[source]]\nname = '회사 메신저-2'\nplugin = '/p'\n");
+        assert!(parse(&korean).is_ok());
         let label = format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nlabels = ['Corp']\n");
         assert!(config_error(&label).contains("Corp"));
         let timeout =

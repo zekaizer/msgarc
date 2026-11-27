@@ -57,3 +57,89 @@ pub fn executable_in(
         .map(|extension| dir.join(format!("{name}{extension}")))
         .find(|path| path.is_file())
 }
+
+pub const PLUGIN_ENV: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "COMSPEC",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+];
+
+/// A job object that ends its processes when its last handle closes, which also covers the end of the host.
+pub struct ProcessGroup(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a job object handle may be used from any thread.
+unsafe impl Send for ProcessGroup {}
+
+pub fn spawn_grouped(
+    command: &mut std::process::Command,
+) -> std::io::Result<(std::process::Child, ProcessGroup)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    // SAFETY: plain FFI calls with valid pointers; the handle is owned by the returned ProcessGroup.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let group = ProcessGroup(job);
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `limits` is a valid structure of the size passed.
+    let configured = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if configured == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut child = command.spawn()?;
+    // SAFETY: both handles are valid for the duration of the call.
+    if unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
+        let error = std::io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok((child, group))
+}
+
+impl ProcessGroup {
+    pub fn terminate(&self, child: &mut std::process::Child) {
+        // SAFETY: the job handle is valid until drop.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+        let _ = child.wait();
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // SAFETY: the handle was created by CreateJobObjectW and is closed exactly once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// Long paths work for files, but CreateProcess refuses a working directory beyond MAX_PATH.
+pub fn working_dir_too_long(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    path.as_os_str().encode_wide().count() > 258
+}

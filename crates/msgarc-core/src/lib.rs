@@ -4,6 +4,7 @@ pub mod clock;
 pub mod config;
 mod error;
 pub mod platform;
+pub mod plugin;
 pub mod store;
 pub mod text;
 
