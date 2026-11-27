@@ -45,8 +45,9 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 - `msgarc token new --scope <name>` creates a token. It is 32 random bytes and is printed only once. The configuration holds only its SHA-256 (`token_sha256`). The token is not revealed even if the configuration file is read, and the daemon's environment variables hold no secret.
 - The daemon compares the hash of a received token in constant time. Authentication failures are written to the audit log.
 - If plaintext HTTP is opened beyond loopback, the daemon warns at startup and in `status`.
-- The control channel verifies its peer. On Linux, the uid obtained with `SO_PEERCRED` must equal the daemon's uid. On Win11, the pipe ACL is restricted to the current user and remote clients are rejected.
-- On Win11, the CLI checks that the owner of the pipe is the same user as itself before sending a request. This prevents another process from creating a pipe with the same name first and intercepting requests. The Win11 behavior is to be verified in Phase 0.
+- The control channel verifies its peer. On Linux, the uid obtained with `SO_PEERCRED` must equal the daemon's uid; the CLI checks the daemon's uid the same way before it sends a request. On Win11, the pipe ACL is restricted to the current user and remote clients are rejected. The daemon also reads the client's user SID by impersonating the pipe client and compares it with its own.
+- On Win11, the CLI checks that the owner of the pipe is the same user as itself before sending a request. This prevents another process from creating a pipe with the same name first and intercepting requests. The daemon creates the pipe with a security descriptor that names the user as owner. Without it, a pipe created by an elevated process is owned by the Administrators group and the check fails for the same user. Both the interception case and the owner rule were measured in [Phase 0](phase0-results.md#windows-named-pipe).
+- The CLI opens the pipe at identification level, so that a process that took the pipe name cannot act with the user's token.
 
 ## File permissions
 

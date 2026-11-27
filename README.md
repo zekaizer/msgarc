@@ -71,7 +71,7 @@ flowchart LR
 | 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
 | 5 | The first real messenger plugin |
 
-Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
+Phase 0 is done: [results](docs/design/phase0-results.md). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
 
 ## Documentation
 

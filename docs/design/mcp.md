@@ -21,7 +21,7 @@ The server is configured as follows.
 - It accepts both 2026-07-28 clients and legacy clients (2025-11-25 and earlier). Neither gets a session.
 - Legacy clients are accepted for this reason: Claude Code, which connects to the unlabeled-only scope (`cloud` in the example configuration), uses the new protocol version, but the versions of clients that will connect to other scopes are not decided.
 - Responses are a single JSON body. SSE streams and progress notifications are not used.
-- `tools/list` returns the five tools in a fixed order, with `ttlMs` set to 1 hour and `cacheScope` set to `private`. The tool list does not change at runtime.
+- `tools/list` returns the five tools in a fixed order, with `ttlMs` set to 1 hour and `cacheScope` set to `private`. The tool list does not change at runtime. The SDK's generated handler answers `ttlMs` 0 and `cacheScope` `public`, so msgarc implements `list_tools` itself. Legacy clients get no cache hints.
 - Header/body consistency validation, `server/discover` and `resultType` are handled by the SDK.
 - Authentication is a static Bearer token, not the OAuth flow of the specification. The token goes into the client configuration as a header.
 
@@ -33,19 +33,20 @@ Features not used:
 
 In its v2 client runtime, Claude Code first asks HTTP servers and stdio servers for the new protocol version, and connects with it if the server supports it. With the environment variable `MCP_PROTOCOL_NEGOTIATION=legacy`, it connects to every server with a legacy version. It must be able to connect in that case too, so accepting legacy clients is required.
 
-Four things are to be verified in Phase 0.
+Four things were verified in [Phase 0](phase0-results.md#1-rmcp-server-over-stdio-and-http).
 
-- Whether rmcp's 2026-07-28 support is in a crates.io release.
-- Whether the configuration that accepts legacy clients without sessions behaves as expected.
-- Whether the server answers `server/discover` on the stdio transport.
-- Whether the latest Claude Code actually connects with the new protocol version on both HTTP and stdio.
+- rmcp 3.12.0 on crates.io supports 2026-07-28.
+- The session-less configuration is `legacy_session_mode` off and `json_response` on. Legacy clients complete `initialize`, `tools/list` and `tools/call` without a session id.
+- The server answers `server/discover` on the stdio transport.
+- Claude Code 2.1.332 connects with the new protocol version on both HTTP and stdio, and with a legacy version on both when `MCP_PROTOCOL_NEGOTIATION=legacy` is set.
 
 ## Bind and authentication (R18, R19)
 
 - `mcp.http.bind` takes the address and port. The default address is `127.0.0.1` (D9); the example configuration uses port 7801.
 - Every request must carry an `Authorization: Bearer` token. Loopback is not an exception by default. There is one token per scope, and the configuration holds only the SHA-256 of the token. The reason and the issuing procedure are in [Authentication and channels](security.md#authentication-and-channels).
 - If the bind address is loopback and `mcp.http.anonymous_loopback_scope` is set, requests without a token are accepted into that scope.
-- The `Origin` header is checked on loopback as well, to block requests that come through a browser (DNS rebinding). Requests without `Origin` (ordinary MCP clients) pass.
+- The `Origin` header is checked on loopback as well, to block requests that come through a browser (DNS rebinding). Requests without `Origin` (ordinary MCP clients) pass. The SDK checks `Origin` only when an allowlist is configured, so msgarc always configures one.
+- The SDK also checks the `Host` header and accepts only loopback names by default. When the bind address is not loopback, msgarc passes the bind address and the names in `mcp.http.allowed_hosts` to the SDK; a request with any other `Host` is answered with 403.
 - The transport is plaintext HTTP. If it is opened beyond loopback, the token crosses the network in plaintext. msgarc does not handle TLS. Use it only on a trusted LAN or put it behind a reverse proxy.
 
 ## Scopes and labels (R26)

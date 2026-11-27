@@ -3,6 +3,7 @@
 ## Startup and single instance
 
 - `msgarc start` launches `msgarc daemon` as a detached process, waits until it can connect to the control channel, and then returns (R12). On Linux under systemd, systemd runs `msgarc daemon` directly.
+- On Win11, `msgarc start` is for a local logon session. Inside an OpenSSH session the detached daemon is killed when the session ends ([Phase 0](phase0-results.md#windows-starting-over-ssh)). A daemon on a remote Win11 machine is started by autostart at logon.
 - One daemon runs per user. On Win11 the named pipe is created as first-instance-only. On Linux the daemon takes a lock file and then opens the socket. If a daemon already exists, the new one exits with "already running".
 - Startup order: read the configuration → open the DB and run migrations → mark `job_runs` rows left in `running` as `failed` (interrupted) → control server → MCP HTTP → scheduler.
 - If HTTP is enabled and no scope has a token, the daemon refuses to start (R19). A configuration that binds to loopback and sets `anonymous_loopback_scope` is the exception.
@@ -37,7 +38,8 @@
 
 ## Control channel (R13-R15, IC3)
 
-- The transport is a local-only channel. On Win11 it is the named pipe `\\.\pipe\msgarc-<user>` with an ACL that grants access to the current user only. On Linux it is the Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`, created with mode 0600. The content carried on both channels is the same.
+- The transport is a local-only channel. On Win11 it is the named pipe `\\.\pipe\msgarc-<user>` with an ACL that grants access to the current user only. On Linux it is the Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`, created with mode 0600 in a directory of mode 0700. The content carried on both channels is the same.
+- An error on one connection (a client that hangs up, a malformed line) ends that connection only. The daemon keeps serving.
 - The HTTP port is not used for control because changing the bind address to the LAN would expose the control functions as well.
 - The daemon and the CLI each check that the other runs as the same user. The method is in [Authentication and channels](security.md#authentication-and-channels).
 - The format is JSON Lines. Each connection sends one request line and receives one or more response lines.
@@ -63,7 +65,7 @@
 
 **Win11.**
 
-- `msgarc start` is registered under the current user's Run registry key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). It is a per-user key, so elevation is assumed not to be required. To be verified in Phase 0.
+- `msgarc start` is registered under the current user's Run registry key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). It is a per-user key and needs no elevation: a standard user wrote it, and at the next logon the command ran in that user's session and left the daemon running ([Phase 0](phase0-results.md#windows-run-key)).
 - A Task Scheduler logon trigger is not the default for this reason: there is a reported case where creating a logon-trigger task with `schtasks` was denied access and was resolved from an administrator prompt. Whether this still holds on Win11 is not verified.
 - A Windows service is not used for this reason: a service runs in session 0, which makes it awkward to access files under the user profile (export folders, configuration) and the per-user pipe. For personal use, a process in the user session is the right fit.
 
