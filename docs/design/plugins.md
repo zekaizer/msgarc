@@ -56,6 +56,8 @@ The fields of `item` are as follows (IC5).
 
 The source kind (`kind`) is declared by `describe`, and the host records it in `sources.kind` (IC4).
 
+A source name is also the name of its state folder and of its log file `<data folder>/logs/plugin-<source name>.log`, which receives the plugin's stderr and its `log` records. A name therefore may not contain a path separator or one of `< > : " | ? *`, and may not begin or end with a dot or a space.
+
 ## Execution and format rules
 
 The host runs an ingest in the following order.
@@ -91,7 +93,7 @@ Only the plugin interprets the cursor value. The host stores the value in `sourc
 | Event | Host behavior |
 |---|---|
 | A `cursor` record is received | Commits the items received so far and the cursor |
-| `done` is received | Commits the items received after the last `cursor`. Does not change the cursor |
+| `done` is received, the output ends and the plugin exits with code 0 | Commits the items received after the last `cursor`. Does not change the cursor |
 | Failure (validation failure, abnormal exit, no-output timeout) | Discards the items received after the last commit |
 
 Items committed at `done` are outside the cursor, so they arrive again in the next run. The host filters duplicates, so the result is the same. A plugin that does not want to resend them emits a `cursor` right before `done`.
@@ -172,7 +174,21 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 
 ## Test plugin
 
-`msgarc-plugin-jsonl` is built along with the host. It reads the JSONL files in a given folder and emits them as is. It is the input device for integration tests, and it is also a production plugin for sources whose export files only need to be converted to JSONL. It has failure injection options (broken lines, exit midway, delay). Its cursor is the identifying information of the file (path, size, hash of the leading part) and the line number. It also has a synthetic id mode, which reproduces as test input the case of splitting a batch of items with the same timestamp.
+`msgarc-plugin-jsonl` is built along with the host. It reads the `*.jsonl` files in a given folder and emits their lines as they are. It is the input device for integration tests, and it is also a production plugin for sources whose export files only need to be converted to JSONL.
+
+- An input line is a record of protocol v1 (`item` or `delete`). The plugin passes the bytes on unchanged and adds the `cursor` and `done` records. A broken line, a line that is not UTF-8 and a line over the size limit therefore reach the host exactly as they are in the file, which is how the tests produce them.
+- Files are read in name order and are expected to grow only at the end. A last line without a line ending is emitted, but the cursor stays in front of it, so the next run reads it again.
+- The cursor is the name of the file it stands in, that file's size, a hash of its first 4096 bytes (or of the whole file while it is shorter), and the line number. If the file is gone, shorter, or its head differs, the plugin starts from the beginning again. A file added later whose name sorts before the cursor file is not read; give new files later names.
+
+| `[source.config]` key | Default | Meaning |
+|---|---|---|
+| `path` | required | The folder with the `*.jsonl` files |
+| `kind` | `"chat"` | The source kind that `describe` answers |
+| `labels` | `[]` | The labels that `describe` answers |
+| `cursor_every` | 1000 | A cursor follows at least this many lines |
+| `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. A cursor is placed only between batches |
+
+For tests, `fail_after_records`, `stall_after_records` with `stall_seconds`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, stall or break the contract at a chosen record.
 
 ## Remote execution (SSH)
 

@@ -50,4 +50,19 @@ The order is RED → GREEN. The clock and the embedder are injected through trai
 | Audit log | Each lookup and each authentication failure leaves one line, and the line contains neither an item body nor the query |
 | NFR2 | The ingest and index paths send nothing outside. The embed path goes out only to the configured `base_url` |
 
+## Implemented so far
+
+The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes are in `crates/msgarc-core/src/` next to the code. Tests that run the `msgarc` binary against the real `msgarc-plugin-jsonl` process are in `crates/msgarc-cli/tests/phase1.rs`; their names start with the row they cover.
+
+| Row | Where |
+|---|---|
+| R1, R2, R3 | `pipeline::ingest` tests; `r1_r2_...`, `r3_...` in `phase1.rs` |
+| R4, Query injection | `text` table tests, `search` tests including the substring property test; `r4_...` |
+| R10, ingest and index stages | `r10_ingest_killed_...`, `r10_index_killed_...`: the host process is killed while a batch is open |
+| R22, Plugin format | `pipeline::ingest` tests with a fake plugin; `r22_...` and `plugin_format_...` with the real process |
+| Cursor, Full re-ingest, Source identity, Synthetic id, Deletion | `cursor_...`, `full_reingest_...`, `source_identity_...`, `synthetic_ids_...`, `deletion_...` |
+| R17, NFR4 (storage and keyword search only) | `r17_...` |
+| R21 | `r21_...`, with a Python script as the plugin |
+| Plugin isolation (environment only) | `plugin_isolation_...` |
+
 The evaluation harness (U3) takes a file that holds queries and the lists of correct item ids, and reports recall@10 and MRR. It is used for choosing a model and for tuning chunk settings.
