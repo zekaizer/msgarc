@@ -43,3 +43,15 @@ pub fn is_network_path(path: &Path) -> bool {
 pub fn is_network_path(_path: &Path) -> bool {
     false
 }
+
+pub fn executable_in(
+    dir: &Path,
+    name: &str,
+    _env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let candidate = dir.join(name);
+    let metadata = std::fs::metadata(&candidate).ok()?;
+    (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+}

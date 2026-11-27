@@ -39,3 +39,21 @@ pub fn is_network_path(path: &Path) -> bool {
         _ => false,
     }
 }
+
+/// A name without an extension is tried with each extension of `PATHEXT`.
+pub fn executable_in(
+    dir: &Path,
+    name: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let candidate = dir.join(name);
+    if candidate.extension().is_some() {
+        return candidate.is_file().then_some(candidate);
+    }
+    let extensions = env("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+    extensions
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| dir.join(format!("{name}{extension}")))
+        .find(|path| path.is_file())
+}
