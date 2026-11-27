@@ -7,10 +7,10 @@ description.workspace = true
 publish.workspace = true
 
 [dependencies]
-blake3 = "1.8.8"
-jiff = "1.0.3"
+blake3.workspace = true
+jiff.workspace = true
 msgarc-protocol.workspace = true
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml = "1.2.3"
@@ -18,7 +18,7 @@ unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 proptest = "1.12.0"
-tempfile = "3.27.0"
+tempfile.workspace = true
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

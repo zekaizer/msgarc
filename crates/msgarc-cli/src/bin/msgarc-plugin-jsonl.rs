@@ -1,1 +1,258 @@
-fn main() {}
+//! The reference source plugin: emits the records found in the `*.jsonl` files of a folder.
+//!
+//! It is the input device of the integration tests and a usable plugin for a source whose export is
+//! converted to JSON Lines by other means. Input lines are records of protocol v1 (`item`, `delete`)
+//! and are passed on byte for byte; the plugin adds the `cursor` and `done` records.
+//!
+//! Keys of `[source.config]`:
+//!
+//! | Key | Default | Meaning |
+//! |---|---|---|
+//! | `path` | required | Folder whose `*.jsonl` files are read in name order |
+//! | `kind` | `"chat"` | The source kind that `describe` answers |
+//! | `labels` | `[]` | The labels that `describe` answers |
+//! | `cursor_every` | 1000 | A cursor follows at least this many lines |
+//! | `synthetic_ids` | false | Lines are items without `id`; one is built from container, time, sender and text |
+//!
+//! Files are read in name order and are expected to grow only at the end. The cursor names the file it
+//! stands in, with its size and a hash of its head; if that file is gone, shorter or different, the
+//! plugin starts from the beginning again. A file that sorts before the cursor file is not seen.
+//!
+//! For tests: `fail_after_records`, `stall_after_records` with `stall_seconds`, `omit_done`,
+//! `line_after_done` and `describe_protocol` make the plugin misbehave at a chosen point.
+
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+
+use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Request};
+use serde_json::{Value, json};
+
+/// How much of a file's head identifies it.
+const HEAD_BYTES: u64 = 4096;
+
+fn main() {
+    if let Err(message) = run() {
+        eprintln!("msgarc-plugin-jsonl: {message}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("reading the request: {e}"))?;
+    let request: Request<Value> =
+        serde_json::from_str(&line).map_err(|e| format!("the request is not valid: {e}"))?;
+    if request.protocol != PROTOCOL_VERSION {
+        return Err(format!("protocol {} is not supported", request.protocol));
+    }
+    let config = &request.config;
+    let mut out = Output {
+        out: std::io::stdout().lock(),
+        written: 0,
+        fail_after: integer(config, "fail_after_records"),
+    };
+    match request.op {
+        Op::Describe => {
+            out.fail_after = None;
+            let describe = Describe {
+                protocol: integer(config, "describe_protocol")
+                    .map_or(PROTOCOL_VERSION, |p| p as u32),
+                name: "jsonl".to_string(),
+                kind: config["kind"].as_str().unwrap_or("chat").to_string(),
+                labels: serde_json::from_value(config["labels"].clone()).unwrap_or_default(),
+                capabilities: Capabilities {
+                    incremental: true,
+                    deletes: true,
+                },
+            };
+            out.record(
+                serde_json::to_string(&describe)
+                    .expect("describe serializes")
+                    .as_bytes(),
+            );
+            out.flush();
+            Ok(())
+        }
+        Op::Fetch => fetch(&request, &mut out),
+    }
+}
+
+fn integer(config: &Value, key: &str) -> Option<u64> {
+    config[key].as_u64()
+}
+
+/// Where the next run continues: lines of `file` before `line` and every file before `file` are done.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Cursor {
+    file: String,
+    size: u64,
+    head: String,
+    line: u64,
+}
+
+/// The hash of the first `HEAD_BYTES` of a file that had `size` bytes when the cursor was taken.
+/// Bytes appended later do not change it.
+fn head_hash(path: &Path, size: u64) -> std::io::Result<String> {
+    let mut head = Vec::new();
+    std::fs::File::open(path)?
+        .take(size.min(HEAD_BYTES))
+        .read_to_end(&mut head)?;
+    Ok(blake3::hash(&head).to_hex().to_string())
+}
+
+/// The writer of records. A failed write means the host is gone, so the plugin exits at once.
+struct Output<'a> {
+    out: std::io::StdoutLock<'a>,
+    written: u64,
+    /// Test hook: exit with code 3 instead of writing the record after this many.
+    fail_after: Option<u64>,
+}
+
+impl Output<'_> {
+    fn record(&mut self, line: &[u8]) {
+        if self.fail_after == Some(self.written) {
+            self.flush();
+            std::process::exit(3);
+        }
+        let written = self
+            .out
+            .write_all(line)
+            .and_then(|()| self.out.write_all(b"\n"));
+        if written.is_err() {
+            std::process::exit(1);
+        }
+        self.written += 1;
+    }
+
+    fn flush(&mut self) {
+        if self.out.flush().is_err() {
+            std::process::exit(1);
+        }
+    }
+}
+
+fn fetch(request: &Request<Value>, out: &mut Output) -> Result<(), String> {
+    let config = &request.config;
+    let folder = PathBuf::from(config["path"].as_str().ok_or("config.path is required")?);
+    let cursor_every = integer(config, "cursor_every").unwrap_or(1000).max(1);
+    let synthetic = config["synthetic_ids"].as_bool().unwrap_or(false);
+    let stall_after = integer(config, "stall_after_records");
+    let stall = std::time::Duration::from_secs_f64(config["stall_seconds"].as_f64().unwrap_or(0.0));
+
+    let mut files: Vec<String> = std::fs::read_dir(&folder)
+        .map_err(|e| format!("reading {}: {e}", folder.display()))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".jsonl"))
+        .collect();
+    files.sort();
+
+    // The cursor is honored only while the file it names is still the file it was taken in.
+    let resume = request
+        .cursor
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<Cursor>(value.clone()).ok())
+        .filter(|cursor| {
+            let path = folder.join(&cursor.file);
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            files.contains(&cursor.file)
+                && size >= cursor.size
+                && head_hash(&path, cursor.size).is_ok_and(|head| head == cursor.head)
+        });
+
+    let mut since_cursor = 0;
+    let mut last = None;
+    for name in &files {
+        let skip = match &resume {
+            Some(cursor) if name < &cursor.file => continue,
+            Some(cursor) if name == &cursor.file => cursor.line,
+            _ => 0,
+        };
+        let path = folder.join(name);
+        let content =
+            std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let size = content.len() as u64;
+        let head = blake3::hash(&content[..content.len().min(HEAD_BYTES as usize)])
+            .to_hex()
+            .to_string();
+        let cursor_at = |line: u64| {
+            serde_json::to_value(Cursor {
+                file: name.clone(),
+                size,
+                head: head.clone(),
+                line,
+            })
+            .map(|value| json!({"type": "cursor", "value": value}).to_string())
+            .expect("a cursor serializes")
+        };
+
+        // In synthetic id mode, lines of one container and time form a batch that a cursor never splits:
+        // the ordinal that tells identical messages apart is counted from the start of the batch.
+        let mut batch_key = None;
+        let mut ordinals: HashMap<String, u32> = HashMap::new();
+        let mut line_number = 0;
+        // Lines that end with a line ending. A last line without one may still be growing: it is
+        // emitted, but the cursor stays in front of it so that the next run reads it again.
+        let mut complete = 0;
+        for line in content.split_inclusive(|&byte| byte == b'\n') {
+            line_number += 1;
+            complete += u64::from(line.ends_with(b"\n"));
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line_number <= skip || line.is_empty() {
+                continue;
+            }
+            let mut emitted = line.to_vec();
+            if synthetic {
+                let mut item: Value = serde_json::from_slice(line)
+                    .map_err(|e| format!("{name} line {line_number}: {e}"))?;
+                let key = format!("{}\u{1f}{}", item["container"]["id"], item["ts"]);
+                if batch_key.as_ref() != Some(&key) {
+                    if since_cursor >= cursor_every {
+                        out.record(cursor_at(line_number - 1).as_bytes());
+                        out.flush();
+                        since_cursor = 0;
+                    }
+                    batch_key = Some(key.clone());
+                    ordinals.clear();
+                }
+                let identity = format!(
+                    "{key}\u{1f}{}\u{1f}{}",
+                    item["sender"]["name"], item["text"]
+                );
+                let hash = blake3::hash(identity.as_bytes()).to_hex();
+                let ordinal = ordinals.entry(identity).or_insert(0);
+                item["id"] = json!(format!("{}:{ordinal}", &hash[..32]));
+                *ordinal += 1;
+                emitted = item.to_string().into_bytes();
+            }
+            if stall_after == Some(out.written) {
+                out.flush();
+                std::thread::sleep(stall);
+            }
+            out.record(&emitted);
+            since_cursor += 1;
+            if !synthetic && since_cursor >= cursor_every {
+                out.record(cursor_at(line_number).as_bytes());
+                out.flush();
+                since_cursor = 0;
+            }
+        }
+        last = Some(cursor_at(complete));
+    }
+    // The final cursor makes the next run start where this one ended.
+    if let Some(cursor) = last.filter(|_| since_cursor > 0 || resume.is_none()) {
+        out.record(cursor.as_bytes());
+    }
+    if !config["omit_done"].as_bool().unwrap_or(false) {
+        out.record(br#"{"type": "done"}"#);
+    }
+    if config["line_after_done"].as_bool().unwrap_or(false) {
+        out.record(br#"{"type": "log", "level": "info", "msg": "too late"}"#);
+    }
+    out.flush();
+    Ok(())
+}
