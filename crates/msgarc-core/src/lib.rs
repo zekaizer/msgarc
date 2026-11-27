@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod config;
 mod error;
+pub mod pipeline;
 pub mod platform;
 pub mod plugin;
 pub mod store;

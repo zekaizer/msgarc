@@ -229,6 +229,20 @@ impl Store {
         })
     }
 
+    /// Sets the source of a run that started before the source row existed.
+    pub fn set_job_source(&self, id: i64, source_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE job_runs SET source_id = ?2 WHERE id = ?1",
+            params![id, source_id],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Records the start of a run and returns its id.
     pub fn start_job(
         &self,
