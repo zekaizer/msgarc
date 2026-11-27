@@ -58,7 +58,7 @@ The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes
 |---|---|
 | R1, R2, R3 | `pipeline::ingest` tests; `r1_r2_...`, `r3_...` in `phase1.rs` |
 | R4, Query injection | `text` table tests, `search` tests including the substring property test; `r4_...` |
-| R10, ingest and index stages | `r10_ingest_killed_...`, `r10_index_killed_...`: the host process is killed while a batch is open |
+| R10, ingest and index stages | `r10_ingest_killed_...`, `r10_index_killed_...`. The test kills the host process while a batch is open |
 | R22, Plugin format | `pipeline::ingest` tests with a fake plugin; `r22_...` and `plugin_format_...` with the real process |
 | Cursor, Full re-ingest, Source identity, Synthetic id, Deletion | `cursor_...`, `full_reingest_...`, `source_identity_...`, `synthetic_ids_...`, `deletion_...` |
 | R17, NFR4 (storage and keyword search only) | `r17_...` |
