@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Scans every pushed commit, ref name and tag message for private data, and runs the
+# full test suite before main reaches the remote. Feature branches are pushed without tests.
+# Enable once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+
+hooks=$(dirname "$0")
+remote=$1
+zero=$(git hash-object --stdin </dev/null | tr '0-9a-f' '0')
+main_sha=""
+
+while read -r _local_ref local_sha remote_ref remote_sha; do
+    [[ "$local_sha" == "$zero" ]] && continue # ref deletion
+
+    printf '%s\n' "$remote_ref" | "$hooks/check-private" --text
+    if [[ "$(git cat-file -t "$local_sha")" == tag ]]; then
+        git cat-file tag "$local_sha" | "$hooks/check-private" --text
+    fi
+
+    # Known remote tip: scan what is new on top of it. New ref, or a remote tip this clone
+    # has not fetched: scan everything this remote does not have yet. Only this remote's
+    # tracking refs count - commits fetched from another remote are still unpublished here.
+    if [[ "$remote_sha" != "$zero" ]] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+        "$hooks/check-private" "$remote_sha..$local_sha" </dev/null
+    else
+        "$hooks/check-private" "$local_sha" --not --remotes="$remote" </dev/null
+    fi
+
+    [[ "$remote_ref" == refs/heads/main ]] && main_sha=$local_sha
+done
+
+if [[ -n "$main_sha" ]]; then
+    # cargo tests the working tree, so it must be exactly the commit being pushed.
+    if [[ "$(git rev-parse HEAD)" != "$main_sha" || -n "$(git status --porcelain)" ]]; then
+        echo "pre-push: check out the main commit being pushed with a clean working tree (no modified or untracked files); the full test run must cover exactly that commit." >&2
+        exit 1
+    fi
+    echo "pre-push: running the full test suite before pushing main" >&2
+    cargo test --workspace --locked </dev/null
+fi

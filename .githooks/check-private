@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Fails when the given changes would publish private data.
+#   check-private --cached            staged changes (pre-commit)
+#   check-private --message FILE      a commit message (commit-msg)
+#   check-private --text              text on stdin, e.g. ref names and tag messages (pre-push)
+#   check-private <git log revs...>   every commit in the range, with its message and author (pre-push)
+# Private terms live in .local/denylist.txt of the main worktree: one fixed string per line,
+# case-insensitive, whole-line '#' comments only. The file is never committed.
+set -euo pipefail
+
+# grep exits 1 on "no match"; only higher codes are errors. -a: lines with invalid UTF-8 still count.
+match() {
+    local rc=0
+    grep -a "$@" || rc=$?
+    ((rc <= 1))
+}
+
+# Linked worktrees share the denylist of the main worktree - .local/ is untracked.
+main_root=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+deny="$main_root/.local/denylist.txt"
+if [[ ! -f "$deny" ]]; then
+    echo "check-private: $deny is missing. Set it up as described in docs/dev/public-repo.md." >&2
+    exit 1
+fi
+if ! tr -d '\0' <"$deny" | cmp -s - "$deny"; then
+    echo "check-private: $deny contains NUL bytes (UTF-16?). Save it as UTF-8." >&2
+    exit 1
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+: >"$tmp/names"
+: >"$tmp/added"
+: >"$tmp/meta"
+
+# Added lines only. The header block of each file diff is skipped by position, because
+# a content line that starts with '++' looks exactly like the '+++ b/path' header.
+# NULs are dropped first, so UTF-16 text is matched by its ASCII characters.
+added_lines() {
+    tr -d '\0' | LC_ALL=C awk '/^diff --git /{h=1} /^@@/{h=0} !h && /^\+/'
+}
+
+# --text: scan binary-attributed files too. --no-ext-diff/--no-textconv: user diff
+# drivers must not hide content. --diff-filter=d: everything except deletions.
+diff_opts=(--no-ext-diff --no-textconv --text --no-color --diff-filter=d)
+
+case "${1:-}" in
+--cached)
+    git diff --cached --name-only -z "${diff_opts[@]}" | tr '\0' '\n' >"$tmp/names"
+    git diff --cached -U0 "${diff_opts[@]}" | added_lines >"$tmp/added"
+    ;;
+--message)
+    # Drop the `git commit -v` diff below the scissors line and comment lines.
+    sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$2" >"$tmp/meta"
+    ;;
+--text)
+    cat >"$tmp/meta"
+    ;;
+"")
+    echo "usage: check-private --cached | --message FILE | --text | <git log revs...>" >&2
+    exit 2
+    ;;
+*)
+    # --diff-merges=remerge: content added while resolving a merge is in no parent.
+    # --root: the first commit has a patch regardless of log.showRoot.
+    log_opts=("${diff_opts[@]}" --root --diff-merges=remerge)
+    git log --format= --name-only -z "${log_opts[@]}" "$@" | tr '\0' '\n' >"$tmp/names"
+    git log --format= -p -U0 "${log_opts[@]}" "$@" | added_lines >"$tmp/added"
+    git log --format='%an <%ae>%n%cn <%ce>%n%B' "$@" >"$tmp/meta"
+    ;;
+esac
+
+fail=0
+report() {
+    echo "check-private: $1" >&2
+    cut -c1-160 <<<"$2" >&2
+    fail=1
+}
+
+# Paths that must not be committed even when forced past .gitignore.
+bad_paths=$(match -i -E '(^|/)(\.env[^/]*|CLAUDE\.local\.md)$|(^|/)\.local/|\.(db|sqlite3?)(-wal|-shm|-journal)?$|\.(pem|key)$' "$tmp/names")
+if [[ -n "$bad_paths" ]]; then
+    report "these paths must not be committed:" "$bad_paths"
+fi
+
+# Denylist terms, in paths, added content, commit messages, authors and ref names.
+sed -e '1s/^\xef\xbb\xbf//' -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$deny" |
+    match -v -e '^#' -e '^$' >"$tmp/terms"
+if [[ -s "$tmp/terms" ]]; then
+    hits=$(cd "$tmp" && match -n -i -F -f terms names added meta)
+    if [[ -n "$hits" ]]; then
+        report "terms from .local/denylist.txt found (file:line:text):" "$hits"
+    fi
+fi
+
+# Private keys and common token prefixes.
+secrets=$(cd "$tmp" && match -n -E -e '-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----' \
+    -e '\b(sk-ant-|sk-proj-|ghp_|gho_|github_pat_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{10,}' added meta)
+if [[ -n "$secrets" ]]; then
+    report "this looks like a credential:" "$(cut -c1-80 <<<"$secrets")"
+fi
+
+# E-mail addresses in content. Reserved example domains, noreply addresses and
+# `git@host` SSH remotes are allowed. Commit authors are not checked here.
+emails=$(match -n -o -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$tmp/added" |
+    match -v -i -E '@([a-z0-9-]+\.)*(example\.(com|org|net)|example|test|invalid|localhost)$|@users\.noreply\.github\.com$|:(git@[a-z0-9.-]+|noreply@anthropic\.com)$')
+if [[ -n "$emails" ]]; then
+    report "real-looking e-mail addresses in content (use example.com):" "$emails"
+fi
+
+exit "$fail"

@@ -1,0 +1,23 @@
+/target
+
+# Personal and machine-specific files. Real data, real configs and evaluation
+# query sets live under .local/ and never enter the repository.
+.local/
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Archive data and runtime state
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.log
+
+# Credentials
+.env*
+*.pem
+*.key
