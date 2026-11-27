@@ -1,0 +1,98 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" width="112" alt="msgarc logo: a round speech bubble that is also a magnifying glass">
+</p>
+
+<h1 align="center">msgarc</h1>
+
+<p align="center"><strong>A personal message archive your LLM can search and cite.</strong></p>
+
+<p align="center">
+  <img alt="Status: design stage" src="https://img.shields.io/badge/status-design%20stage-orange">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+  <img alt="Platforms: Windows 11 and Linux" src="https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux-lightgrey">
+</p>
+
+msgarc keeps a continuous backup of your messenger conversations (email later) on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
+
+> [!NOTE]
+> msgarc is at the design stage. The requirements and the design are written; the code is a workspace skeleton. Nothing described below runs yet.
+
+## Why
+
+- The answer you need is somewhere in an old conversation, and in-app search does not find it. It matches whole words, in one app at a time.
+- Korean makes this worse. Stock full-text tokenizers split on spaces, so a search for `회의` misses `주간회의`. msgarc indexes character bigrams, so any substring of two or more syllables matches.
+- LLM clients cannot see your chats. msgarc gives them tools that return the matching messages with their source, room, sender and time, so an answer can point at what was actually said.
+
+## How it works
+
+```mermaid
+flowchart LR
+    SRC["Messenger exports<br>(email later)"] --> PLG["Source plugins"]
+    PLG -->|JSON Lines| DAEMON
+    subgraph DAEMON["msgarc daemon"]
+        direction TB
+        ING["ingest"] --> IDX["index"] --> EMB["embed<br>(optional)"]
+    end
+    DAEMON <--> DB[("SQLite + FTS5")]
+    CLI["msgarc CLI"] -->|control channel| DAEMON
+    LLM["LLM client"] -->|MCP: stdio or HTTP| DAEMON
+```
+
+- **Source plugins.** A source is a separate executable that speaks JSON Lines on stdin and stdout. It can be written in any language, and a new source is added without rebuilding msgarc.
+- **One SQLite file.** Messages are the canonical data; the FTS5 index and the vectors are derived from them. The stock `sqlite3` CLI can read the archive directly.
+- **Keyword search that works for Korean.** Text is normalized and split into bigrams before it reaches FTS5.
+- **Optional semantic search.** Embeddings come from an OpenAI-compatible endpoint that you configure, on your own machine or on a shared server. msgarc never loads a model itself. Keyword and vector rankings are fused with reciprocal rank fusion. With embedding turned off, everything else still works.
+- **MCP server.** stdio and Streamable HTTP expose the same five read-only tools: `search`, `context`, `range`, `sources`, `containers`.
+- **Daemon and CLI.** One daemon owns the database, runs ingest, index and embed on a daily schedule, and catches up on runs it missed. `msgarc start`, `status`, `run` and `stop` control it.
+- **Scopes and labels.** A source or an item can carry a label such as `corp`. Every MCP connection belongs to a scope that lists the labels it may see, so a client that forwards results to a cloud model can be limited to unlabeled items.
+
+## What it is not
+
+- It does not send or reply to messages. The archive is read-only.
+- It is not a multi-user service. It is built for one person and their own LLM clients.
+- It has no search GUI. The interfaces are the MCP tools and the CLI.
+- Scopes are not a security boundary inside one OS account. [Security hardening](docs/design/security.md) describes what they protect against and how to deploy when a real boundary is needed.
+
+## Privacy
+
+- Ingest and index do not send message content to any machine other than the ones you configure.
+- Embedding sends chunk text only to the endpoint named in the configuration, and labels can keep chosen sources out of it.
+- HTTP access requires a token unless you explicitly enable anonymous loopback.
+- Every query is recorded in an audit log that contains no message content.
+
+## Roadmap
+
+| Phase | Content |
+|---|---|
+| 0 | Spikes: MCP SDK over stdio and HTTP, control channel on both platforms, autostart, UNC paths, remote plugins over SSH |
+| 1 | Storage, text normalization, plugin protocol, reference JSON Lines plugin, ingest, FTS index |
+| 2 | Daemon, control channel, scheduler, `start` / `stop` / `status` / `run`, autostart |
+| 3 | MCP over HTTP and stdio, keyword search and context tools, authentication, scopes and labels, audit log |
+| 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
+| 5 | The first real messenger plugin |
+
+Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
+
+## Documentation
+
+- [Requirements](docs/requirements.md): what msgarc must do, open decisions, risks.
+- [Design overview](docs/design/overview.md): architecture, subcommands, configuration, and links to the per-topic design files (storage, plugins, indexing, embedding, search, daemon, MCP, security, testing).
+- Development: [conventions](docs/dev/conventions.md), [test process](docs/dev/test-process.md), [versioning](docs/dev/versioning.md), [public repository rules](docs/dev/public-repo.md).
+
+## Development
+
+A Cargo workspace with three crates: `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`.
+
+```bash
+cargo build
+```
+
+```bash
+cargo test --workspace
+```
+
+This is a public repository for a tool that handles private messages. Fixtures, examples and docs use synthetic data only. Before the first commit in a clone, enable the hooks and create the private denylist as described in the [public repository rules](docs/dev/public-repo.md).
+
+## License
+
+[MIT](LICENSE)
