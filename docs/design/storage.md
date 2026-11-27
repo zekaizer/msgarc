@@ -182,6 +182,7 @@ WHERE container = '가족방' ORDER BY ts_local DESC LIMIT 20;
 
 -- keyword search by hand: 2-syllable words work as is,
 -- longer words must be written as overlapping bigrams
+-- (and can also match two adjacent words that share the middle syllable)
 SELECT i.ts_local, i.sender, i.text
 FROM items_fts f JOIN v_items i ON i.id = f.rowid
 WHERE items_fts MATCH '"주간 간회 회의"';

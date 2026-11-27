@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3f4c4ad46cfd4fc494cb25a5b4eea8f3bdb19d9e6fb836a20cd17d2d3e51ce0c # shrinks to documents = ["가가"]
+cc 8e96554438d0b6395023f628c2a489f41bc2b3819abebf69ad91404d2f33d71c # shrinks to documents = ["나가주", "나가 가주"]

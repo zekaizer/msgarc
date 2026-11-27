@@ -10,9 +10,10 @@ pub const TOKENIZER_VERSION: i64 = 1;
 pub struct Term {
     /// An FTS5 phrase, quoted, with `*` appended for a prefix match.
     pub phrase: String,
-    /// The normalized term that the normalized title or body must contain. Set when the phrase alone
-    /// is weaker than the term, because FTS5 has no suffix match.
-    pub must_contain: Option<String>,
+    /// Normalized strings that the normalized title or body must contain. The phrase alone is weaker
+    /// than the term in two cases: FTS5 has no suffix match, and the bigrams of two adjacent words can
+    /// form the phrase of a longer word (`나가 가주` matches `"나가 가주"`, the phrase of `나가주`).
+    pub must_contain: Vec<String>,
 }
 
 pub fn normalize(text: &str) -> String {
@@ -128,11 +129,17 @@ fn translate_term(raw: &str) -> Option<Term> {
     let mut runs = runs(&normalized);
     let is_single_cjk = |run: &(Class, Vec<char>)| run.0 == Class::Cjk && run.1.len() == 1;
 
-    // A leading single CJK character is the tail of a bigram in the index, which FTS5 cannot match.
-    let mut must_contain = None;
+    let mut must_contain = Vec::new();
     if runs.len() > 1 && is_single_cjk(&runs[0]) {
+        // A leading single CJK character is the tail of a bigram in the index, which FTS5 cannot match.
         runs.remove(0);
-        must_contain = Some(normalized.clone());
+        must_contain.push(normalized.clone());
+    } else {
+        // Two or more bigrams in a row only prove that each pair occurs, not that the run does.
+        let long_cjk = runs
+            .iter()
+            .filter(|(class, chars)| *class == Class::Cjk && chars.len() >= 3);
+        must_contain.extend(long_cjk.map(|(_, chars)| chars.iter().collect::<String>()));
     }
     // A trailing single CJK character is the head of a bigram in the index.
     let prefix = is_single_cjk(runs.last()?) || explicit_prefix;
@@ -243,35 +250,49 @@ mod tests {
         assert_eq!(index_tokens("a회b"), "a 회 b");
     }
 
-    fn translated(query: &str) -> (String, Vec<Option<String>>) {
+    /// The MATCH expression and, flattened over the terms, the strings the text must contain.
+    fn translated(query: &str) -> (String, Vec<String>) {
         let terms = translate_query(query);
         (
             match_expr(&terms),
-            terms.into_iter().map(|t| t.must_contain).collect(),
+            terms.into_iter().flat_map(|t| t.must_contain).collect(),
         )
     }
 
     #[test]
     fn query_translation_of_the_design_table() {
-        for (query, expr) in [
-            ("회의", r#""회의""#),
-            ("주간회의", r#""주간 간회 회의""#),
-            ("주간 회의", r#""주간" "회의""#),
-            ("USB케이블", r#""usb 케이 이블""#),
-            ("회", r#""회"*"#),
-            ("3시", r#""3 시"*"#),
-            ("kern*", r#""kern"*"#),
+        for (query, expr, checks) in [
+            ("회의", r#""회의""#, vec![]),
+            ("주간회의", r#""주간 간회 회의""#, vec!["주간회의"]),
+            ("주간 회의", r#""주간" "회의""#, vec![]),
+            ("USB케이블", r#""usb 케이 이블""#, vec!["케이블"]),
+            ("회", r#""회"*"#, vec![]),
+            ("3시", r#""3 시"*"#, vec![]),
+            ("시30분", r#""30 분"*"#, vec!["시30분"]),
+            ("kern*", r#""kern"*"#, vec![]),
         ] {
-            let (got, checks) = translated(query);
+            let (got, got_checks) = translated(query);
             assert_eq!(got, expr, "{query}");
-            assert!(
-                checks.iter().all(Option::is_none),
-                "{query} needs no substring check"
-            );
+            assert_eq!(got_checks, checks, "{query}");
         }
+    }
+
+    #[test]
+    fn long_cjk_runs_are_confirmed_against_the_text() {
         assert_eq!(
-            translated("시30분"),
-            (r#""30 분"*"#.to_string(), vec![Some("시30분".to_string())])
+            translated("주간회의록 kernel 東京タワー 회의").1,
+            ["주간회의록", "東京タワー"]
+        );
+        assert_eq!(
+            translated("가나-다라마").1,
+            ["다라마"],
+            "each run is checked on its own"
+        );
+        assert_eq!(translated("에가나다").1, ["에가나다"]);
+        assert_eq!(
+            translated("ㅋㅋㅋㅋ").1,
+            Vec::<String>::new(),
+            "collapsed to a run of two"
         );
     }
 
@@ -305,15 +326,12 @@ mod tests {
         );
         assert_eq!(translated("ㅋㅋㅋㅋㅋ").0, r#""ㅋㅋ""#);
         assert_eq!(translated("에usb").0, r#""usb""#);
-        assert_eq!(
-            translate_query("에usb")[0].must_contain.as_deref(),
-            Some("에usb")
-        );
+        assert_eq!(translate_query("에usb")[0].must_contain, ["에usb"]);
         assert_eq!(
             translate_query("에").len(),
             1,
             "a single syllable alone is kept"
         );
-        assert_eq!(translate_query("에")[0].must_contain, None);
+        assert!(translate_query("에")[0].must_contain.is_empty());
     }
 }

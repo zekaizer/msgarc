@@ -31,13 +31,14 @@ The input is split on whitespace into search terms. The rules below apply to eac
 2. If the last run is a CJK run of length 1, append `*` to the phrase.
 3. If the first run is a CJK run of length 1 and more runs follow, drop that token and filter the results with a substring check against the original text. FTS5 has no suffix match.
 4. A term that ends with `*` is a prefix search.
+5. A CJK run of three or more characters is also confirmed with a substring check against the original text. The phrase only proves that each bigram follows the previous one, and the bigrams of two adjacent words can form the same sequence: the text `나가 가주` has the tokens `나가 가주`, which is the phrase of the term `나가주`.
 
 | Search term | FTS5 expression | Rules applied |
 |---|---|---|
 | `회의` ("meeting") | `"회의"` | 1 |
-| `주간회의` ("weekly meeting") | `"주간 간회 회의"` | 1 |
+| `주간회의` ("weekly meeting") | `"주간 간회 회의"` + substring check | 1, 5 |
 | `주간 회의` ("weekly meeting", spaced) | `"주간" "회의"` | 1, AND |
-| `USB케이블` ("USB cable") | `"usb 케이 이블"` | 1 |
+| `USB케이블` ("USB cable") | `"usb 케이 이블"` + substring check of `케이블` | 1, 5 |
 | `회` (one syllable) | `"회"*` | 2 |
 | `3시` ("3 o'clock") | `"3 시"*` | 2 |
 | `시30분` ("... o'clock 30 minutes") | `"30 분"*` + substring check | 2, 3 |
@@ -51,7 +52,7 @@ The rules above were implemented with Python `sqlite3` (SQLite 3.53.1) and check
 
 - 16 kinds of search terms (attached particles, compounds, mixed runs, a single character, prefix, injected syntax characters) returned only the expected items.
 - All 7,536 substrings of length 2 or more taken from 2,000 random Hangul documents found their source document.
-- Of the 37 hits for 500 random search terms, 0 lacked the string in the original text.
+- Of the 37 hits for 500 random search terms, 0 lacked the string in the original text. This sample missed the case that rule 5 covers; the property test of Phase 1 found it with a small alphabet, where words share bigrams often.
 - On a contentless table, DELETE followed by re-insert with the same rowid works.
 - Also run and confirmed: a top-K query with joins and filters, `delete-all`, and DELETE of a rowid that was never indexed all work. If only `deleted_at` is set and the item is not re-indexed, the FTS row remains. Child lookups use the `items_reply` index, and in-container order lookups use the `items_container_ts` index.
 - With 200,000 synthetic documents (14.5 MB of original text), the FTS index is 25.8 MB (about 1.8x), MATCH averages 0.11 ms, and a `LIKE` scan over the same data averages 39 ms. The data is synthetic, so the ratio may differ for real conversations.
