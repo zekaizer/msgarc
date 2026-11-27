@@ -125,22 +125,44 @@ mod tests {
             r#"{"type": "item", "id": "r1:8812", "container": {"id": "r1", "name": "가족방"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00", "text": "주간회의 자료 공유합니다"}"#,
         )
         .unwrap();
-        let Record::Item(item) = item else { panic!("not an item") };
+        let Record::Item(item) = item else {
+            panic!("not an item")
+        };
         assert_eq!(item.id, "r1:8812");
-        assert_eq!(item.container, Container { id: "r1".into(), name: Some("가족방".into()) });
-        assert_eq!(item.sender, Sender { id: None, name: "홍길동".into() });
+        assert_eq!(
+            item.container,
+            Container {
+                id: "r1".into(),
+                name: Some("가족방".into())
+            }
+        );
+        assert_eq!(
+            item.sender,
+            Sender {
+                id: None,
+                name: "홍길동".into()
+            }
+        );
         assert_eq!(item.text, "주간회의 자료 공유합니다");
         assert!(item.attachments.is_empty() && item.labels.is_empty() && item.seq.is_none());
 
         assert_eq!(
             record(r#"{"type": "cursor", "value": {"last_id": 8812}}"#).unwrap(),
-            Record::Cursor { value: json!({"last_id": 8812}) }
+            Record::Cursor {
+                value: json!({"last_id": 8812})
+            }
         );
         assert_eq!(record(r#"{"type": "done"}"#).unwrap(), Record::Done);
-        assert_eq!(record(r#"{"type": "delete", "id": "r1:1"}"#).unwrap(), Record::Delete { id: "r1:1".into() });
+        assert_eq!(
+            record(r#"{"type": "delete", "id": "r1:1"}"#).unwrap(),
+            Record::Delete { id: "r1:1".into() }
+        );
         assert_eq!(
             record(r#"{"type": "log", "level": "warn", "msg": "skipped a file"}"#).unwrap(),
-            Record::Log { level: "warn".into(), msg: "skipped a file".into() }
+            Record::Log {
+                level: "warn".into(),
+                msg: "skipped a file".into()
+            }
         );
 
         let describe: Describe = serde_json::from_str(
@@ -153,14 +175,18 @@ mod tests {
 
     #[test]
     fn optional_parts_of_describe_may_be_absent() {
-        let describe: Describe = serde_json::from_str(r#"{"protocol": 1, "name": "x", "kind": "chat"}"#).unwrap();
+        let describe: Describe =
+            serde_json::from_str(r#"{"protocol": 1, "name": "x", "kind": "chat"}"#).unwrap();
         assert!(describe.labels.is_empty());
         assert_eq!(describe.capabilities, Capabilities::default());
     }
 
     #[test]
     fn unknown_fields_are_ignored() {
-        assert_eq!(record(r#"{"type": "done", "elapsed_ms": 12}"#).unwrap(), Record::Done);
+        assert_eq!(
+            record(r#"{"type": "done", "elapsed_ms": 12}"#).unwrap(),
+            Record::Done
+        );
         assert!(record(r#"{"type": "item", "id": "1", "container": {"id": "c", "color": "red"}, "sender": {"name": "n"}, "ts": "2026-01-01T00:00:00Z", "text": "", "future": [1]}"#).is_ok());
     }
 
@@ -172,7 +198,10 @@ mod tests {
         for missing in ["id", "container", "sender", "ts", "text"] {
             let mut item = json!({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-01-01T00:00:00Z", "text": "t"});
             item.as_object_mut().unwrap().remove(missing);
-            assert!(serde_json::from_value::<Record<Value>>(item).is_err(), "{missing} must be required");
+            assert!(
+                serde_json::from_value::<Record<Value>>(item).is_err(),
+                "{missing} must be required"
+            );
         }
         assert!(record(r#"{"type": "item", "id": "1", "container": {}, "sender": {"name": "n"}, "ts": "t", "text": ""}"#).is_err());
         assert!(record(r#"{"type": "item", "id": "1", "container": {"id": "c"}, "sender": {}, "ts": "t", "text": ""}"#).is_err());
@@ -192,7 +221,8 @@ mod tests {
             serde_json::to_value(&request).unwrap(),
             json!({"protocol": 1, "op": "fetch", "source": "chat-main", "cursor": null, "state_dir": "/data/plugin-state/chat-main", "config": {"path": "/exports/chat"}})
         );
-        let back: Request<Value> = serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        let back: Request<Value> =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
         assert_eq!(back, request);
     }
 
@@ -200,8 +230,14 @@ mod tests {
     fn records_are_written_without_empty_optional_fields() {
         let item = Record::Item(Item {
             id: "1".into(),
-            container: Container { id: "c".into(), name: None },
-            sender: Sender { id: None, name: "n".into() },
+            container: Container {
+                id: "c".into(),
+                name: None,
+            },
+            sender: Sender {
+                id: None,
+                name: "n".into(),
+            },
             ts: "2026-01-01T00:00:00Z".into(),
             seq: None,
             text: "t".into(),
@@ -215,6 +251,9 @@ mod tests {
             serde_json::to_value(&item).unwrap(),
             json!({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-01-01T00:00:00Z", "text": "t"})
         );
-        assert_eq!(serde_json::to_value(Record::<Value>::Done).unwrap(), json!({"type": "done"}));
+        assert_eq!(
+            serde_json::to_value(Record::<Value>::Done).unwrap(),
+            json!({"type": "done"})
+        );
     }
 }

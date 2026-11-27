@@ -8,3 +8,4 @@ publish.workspace = true
 
 [dependencies]
 msgarc-protocol.workspace = true
+unicode-normalization = "0.1.26"
