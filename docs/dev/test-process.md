@@ -1,0 +1,32 @@
+# Test process
+
+What to test for each requirement is in [../design/testing.md](../design/testing.md). This file covers when to run which tests.
+
+## While developing
+
+The default is to run only the tests of what changed, to keep the loop fast.
+
+```bash
+cargo test -p <crate> <name-filter>
+```
+
+- Report which scope was run.
+- Widen the scope, up to the full suite, when the change calls for it: unclear impact, shared code, a contract that crosses crates.
+
+## Before `main` is pushed
+
+The full suite must pass before `main` reaches the remote.
+
+```bash
+cargo test --workspace
+```
+
+`.githooks/pre-push` enforces this. When the push updates `refs/heads/main`, it requires that the working tree is a clean checkout of exactly the commit being pushed, with no modified and no untracked files, then runs `cargo test --workspace --locked` and aborts the push on failure. Feature branches are pushed without the full run.
+
+The hook only covers pushes from a clone that has `core.hooksPath` set (see [public-repo.md](public-repo.md#setup-once-per-clone)). A merge performed on the remote does not pass through it.
+
+## Where tests go
+
+- `crates/msgarc-core`: unit and integration tests with fakes injected through traits (clock, embedder, plugin). They spawn no process.
+- `crates/msgarc-cli/tests/`: tests that need a real plugin process or the real binary. Cargo sets `CARGO_BIN_EXE_msgarc` and `CARGO_BIN_EXE_msgarc-plugin-jsonl` only for this package.
+- Order is RED then GREEN. A RED test must build and fail on an assertion; add a stub first if the call target does not exist yet.

@@ -1,0 +1,53 @@
+# Test strategy
+
+The order is RED → GREEN. The clock and the embedder are injected through traits and replaced with fakes in tests.
+
+| Requirement | Test |
+|---|---|
+| R1, R2 | Ingest N items with the jsonl plugin and check the count; re-ingest the same input and check that the count is unchanged |
+| R3 | Compare the five fields of the ingested items against the input |
+| R4 | Table tests for tokenization and query translation + a property test (any substring must match) |
+| R5 | Verify the fusion logic with a fake embedder; measure real models with the evaluation harness. Check the request format, retries, and response validation with a fake endpoint |
+| R29 | A chunk that contains an item with a label not allowed by `embed.allow_labels` is not included in endpoint requests, and is still found by keyword search |
+| R30 | When the fake endpoint's vectors are changed, the embed stage fails and `semantic` becomes `unavailable`. After `--reembed` it returns to `ok` |
+| R32 | With a fake endpoint that silently truncates input at N characters and with one that rejects it, the length measurement finds a value near N. If `chunk.max_chars` is larger than that, the embed stage fails and no vectors are stored |
+| Vector index | The top 10 after the int8 scan and f32 re-scoring equal the top 10 of an exhaustive f32 comparison. Even in a scope where 90% of the chunks are hidden, 100 visible chunks are filled. After the idle time passes, the index memory is released |
+| NFR5 | The requests per minute counted by the fake endpoint do not exceed `requests_per_minute`. When `max_runtime_minutes` has passed, the stage stops and the next run continues. Recent chunks are embedded first |
+| Chunking configuration change | After `max_chars` is changed, the next embed stage re-chunks everything, and vectors of chunks with the same content are not requested again |
+| R6, R7 | Container boundaries and chronological order; items outside the filter are not included |
+| R8, IC2 | The tool list is the same over stdio and HTTP, and a context lookup after a search works. Run once with a 2026-07-28 client and once with a legacy client. The scope filter gives the same result on the legacy path |
+| R9, IC1 | SELECT from `v_items` with the system `sqlite3` |
+| R10 | For each stage, kill the process in the middle of a batch, rerun, and compare the result with that of an uninterrupted run |
+| R11, R16 | With a fake clock: passing a scheduled time, starting up after a missed schedule, the retry interval after a failure |
+| R12-R15, IC3 | The daemon survives closing the terminal after `start`; `status`, `run`, `stop`; exit code 3 when there is no daemon. Run on both Win11 and Linux. On Linux, a SIGTERM sent by systemd also stops the daemon the same way as `stop` |
+| R17, NFR4 | After adding a jsonl source whose `kind` is `email`, the existing item count and search results are unchanged, and mail items are found with the same tools |
+| R18, R19 | An external connection to a loopback bind is refused; startup is refused when HTTP is enabled without a scope that has a token; a request without a token is refused |
+| R21 | Ingest by only adding a plugin to the configuration, without rebuilding the host |
+| R22 | For each of a broken line, a non-zero exit, a missing `done`, and a no-output timeout, the items received after the last commit are discarded and the failure is recorded |
+| R23 | With embedding disabled in the configuration, ingest, index, keyword search, `context`, and MCP work, and the endpoint is not called |
+| R24 | A `thread` lookup on the middle item of a three-level reply chain returns both the ancestors and the descendants. An item without a parent returns only itself, without an error |
+| Deletion | Running the index stage after a `delete` record removes the item from FTS and from the chunks, and when it arrives again as an `item` it comes back |
+| Ordering | Items with the same `ts` that were ingested in reverse order are still returned in `seq` order |
+| Cursor | Killing the process at every record boundary of the plugin output and rerunning produces no missing and no duplicate items. The tail segment right before `done` is also stored |
+| Full re-ingest | Re-ingesting with `--full` does not change the item count, and items that are no longer visible are not deleted |
+| Source identity | Configuring a different plugin or a different `kind` under the same source name makes the ingest refuse |
+| Synthetic id | When input with two identical messages at the same time is received in parts split by a cursor aligned to the batch boundary, both are stored |
+| Plugin format | For each of non-UTF-8 output, a line over 8MB, an unknown `type`, and a `describe` whose `protocol` is not 1, the ingest is recorded as failed. Unknown fields are ignored |
+| Search filters | When `source` and `kind` are given two values, only items that belong to one of the two are returned. A `to` given as a date only includes the items of that day. `sender` matches by substring |
+| Container list | `containers` returns in order of most recent activity, and `next_cursor` reads the following pages without gaps |
+| Missing id | A nonexistent `item_id` or `container_id` is answered with a tool error, not an empty result |
+| Configuration | After a source is changed to `enabled = false` and the daemon is restarted, ingest stops and the existing items are still found by search |
+| R25 | Create a local share and check with a `\\localhost\<share>` path. With the plugin input folder, the plugin executable, `data_dir`, and `db` each placed on UNC, ingest and search work. Slash notation and paths longer than 260 characters also work. The path the plugin receives has no `\\?\` prefix |
+| Network DB | When the DB is on UNC, no `-shm` file is created, and search responds during ingest |
+| C3 | The whole set of tests that are not tied to a platform runs on Win11 and Linux. There is no platform branching outside the `platform` module |
+| Remote plugin | A Linux daemon runs the jsonl plugin on Win11 through `ssh` and ingests items with Korean text. If the connection drops, a failure is recorded and no plugin process is left on the remote side |
+| R26 | A labeled item appears in none of `search`, `context`, `range`, `containers`, `sources` for a scope that does not allow the label. It appears in a scope that allows it. A chunk with mixed labels is left out of semantic search. Re-ingesting with a label added hides the item. Re-ingesting with the label removed leaves it hidden unless `--reset-labels` is given |
+| Authentication | An HTTP request without a token is refused even on loopback. If `anonymous_loopback_scope` is set, it is answered with that scope. The configuration file contains no token plaintext |
+| Control channel peer verification | On Linux, a connection from a different uid is refused. On Win11, if a pipe with the same name already exists the daemon does not start, and the CLI does not send requests to a pipe with a different owner |
+| Plugin isolation | The plugin process has no environment variables outside the allowlist. An executable that other users can write to is refused |
+| Query injection | A query containing FTS5 syntax characters and operators causes no SQLite error, and the operators are searched as ordinary words |
+| Limits | A query, a response, and an HTTP body that exceed their limits each behave as the table in [Limits](security.md#limits) specifies |
+| Audit log | Each lookup and each authentication failure leaves one line, and the line contains neither an item body nor the query |
+| NFR2 | The ingest and index paths send nothing outside. The embed path goes out only to the configured `base_url` |
+
+The evaluation harness (U3) takes a file that holds queries and the lists of correct item ids, and reports recall@10 and MRR. It is used for choosing a model and for tuning chunk settings.

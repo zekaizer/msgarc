@@ -1,0 +1,325 @@
+# msgarc design overview
+
+This is the implementation design for msgarc. It satisfies the requirements in [`../requirements.md`](../requirements.md). Requirement IDs appear in parentheses.
+
+Documents:
+
+- [storage.md](storage.md): SQLite schema, connections and concurrency, migrations, querying with the `sqlite3` CLI.
+- [plugins.md](plugins.md): source plugin form, protocol v1, incremental ingest, host processing rules, authoring rules, remote execution over SSH.
+- [indexing.md](indexing.md): normalization, tokenization, and query translation for FTS, with prototype results.
+- [embedding.md](embedding.md): chunking, the embedding endpoint contract, endpoint probing, backfill, vector storage and the vector index.
+- [search.md](search.md): search procedure, result format, degraded behavior.
+- [daemon.md](daemon.md): startup, job runner, scheduler, control channel, autostart, logs.
+- [mcp.md](mcp.md): transports, protocol version, bind and authentication, scopes and labels, tools.
+- [security.md](security.md): threat model, isolated deployment, authentication, file permissions, plugin execution, limits, audit log.
+- [testing.md](testing.md): mapping from requirements to tests.
+
+## Scope
+
+- The design documents cover: process structure, storage schema, the source plugin contract, indexing, chunking, embedding, search, the daemon, scheduling, the control CLI, MCP, security hardening, testing, and the phase plan.
+- They do not cover: the implementation of a plugin for a specific messenger (D1), or the implementation of an email plugin (R20).
+- Status labels: **Fixed** is set by the requirements, **Proposed** is a choice made by this design, and **Needs verification** is to be confirmed in Phase 0 or before the relevant phase starts.
+
+## Decision summary
+
+| Item | Decision | Requirements | Status |
+|---|---|---|---|
+| Process | A single daemon owns the DB, the schedule, MCP HTTP, and control | R12 | Proposed |
+| Control channel | Local-only channel + JSON Lines. Named pipe on Win11, Unix domain socket on Linux | R13-R15, IC3 | Proposed |
+| stdio MCP | A thin client that attaches to the daemon. The daemon is required | C5, IC2, D5 | Proposed |
+| MCP protocol version | Based on 2026-07-28. Legacy clients are also accepted, without sessions | C5, C7, IC2 | Fixed, needs verification |
+| Schedule | Built into the daemon, daily at configured times, missed runs are made up | R11, R16 | Proposed |
+| Storage | Single SQLite file, canonical data separated from derived indexes | C2, R9 | Fixed + Proposed |
+| Paths | Every path setting accepts UNC paths. If the DB is on the network, it is opened with an exclusive lock | R25, R9 | Proposed, needs verification |
+| Platforms | The daemon runs on Win11 and Linux. Everything that differs by platform lives in one place, the `platform` module | C3 | Fixed + Proposed |
+| Remote plugins | `ssh` is used as the plugin command to run a plugin on another PC. The protocol is unchanged | R21, NFR2 | Proposed, needs verification |
+| Visibility | Plugins and configuration mark sensitivity with labels, and the host filters by scope | R26 | Proposed |
+| Security hardening | HTTP requires a token unless anonymous loopback is explicitly enabled. The control channel verifies its peer. Automatically, plugin labels are only ever added. When a boundary is needed, the daemon is placed on another machine or account | R19, R27, R28 | Proposed |
+| Korean indexing | Application-side bigram preprocessing + contentless FTS5 | R4 | Proposed, verified by prototype |
+| Source plugins | Separate executable + JSON Lines over stdin/stdout | R21, R22, IC5 | Proposed |
+| Links between items | One level of containers + reply relation (`reply_to`) | R24 | Proposed |
+| Embedding | Optional feature. A served endpoint is called over HTTP. Shared serving and local serving are used the same way, and the host does not load a model | R5, R23, C6, D3 | Fixed + Proposed |
+| Vector search | Stored as f32 BLOBs. An int8 index is loaded into memory only when searching, scanned exhaustively, and re-scored with f32. Filters and scope are applied before scoring | R5, R26 | Proposed, verified with proxy vectors |
+| Endpoint probing | Input length, batch limit, and throughput are measured with requests. Vectors made from truncated input are not stored | R32, NFR5 | Proposed |
+| Fusion | BM25 and vector ranks are fused with RRF | R4, R5 | Proposed |
+| Autostart | Current-user Run registry key on Win11, systemd user service on Linux | R12, D6 | Proposed, needs verification |
+
+## Architecture
+
+### Process structure
+
+```mermaid
+flowchart TD
+    CLI["msgarc CLI"] -->|control channel| CTL
+    STDIO["msgarc mcp (stdio)"] -->|control channel| CTL
+    HC["MCP client (HTTP)"] -->|Streamable HTTP| MH
+    subgraph DAEMON["msgarc daemon"]
+        CTL["Control server"]
+        MH["MCP HTTP"]
+        SCH["Scheduler"]
+        RUN["Job runner"]
+        SR["Search"]
+        SCH --> RUN
+        CTL --> RUN
+        CTL --> SR
+        MH --> SR
+    end
+    RUN -->|JSON Lines| PLG["Source plugin (separate process)"]
+    RUN --> DB[("SQLite")]
+    SR --> DB
+    SQL["sqlite3 CLI"] -.->|read-only| DB
+```
+
+- The daemon is the only process that opens the DB file. Write contention is structurally absent.
+- The CLI and stdio MCP only send requests to the daemon. The search logic, the embedding client, and the vector index exist once, in the daemon.
+- The `sqlite3` CLI opens the DB directly, read-only (R9).
+
+### Subcommands
+
+| Command | Behavior | Needs daemon |
+|---|---|---|
+| `msgarc start` | Starts the daemon as a detached process and returns once the control channel is open | - |
+| `msgarc daemon` | Runs the daemon in the foreground. For debugging; `start` calls it internally. The systemd unit on Linux also runs this command | - |
+| `msgarc stop` | Stops the daemon (R15) | Yes |
+| `msgarc status` | Running jobs, last run result, next scheduled time (R13) | Yes |
+| `msgarc run [STAGE...] [--source NAME] [--full] [--reset-labels] [--reembed] [--wait]` | Runs stages immediately (R14). STAGE is `ingest`, `index`, or `embed`; all of them if omitted. `--full` ignores the cursor and ingests from the beginning. `--reset-labels` replaces the labels a plugin attached with the declarations of this ingest. `--reembed` deletes the vectors of the current model and rebuilds them | Yes |
+| `msgarc search QUERY [FILTERS]` | CLI search. For evaluation and debugging | Yes |
+| `msgarc plugin list`, `msgarc plugin check NAME` | Lists plugins; checks the contract by calling `describe` | No |
+| `msgarc autostart enable`, `msgarc autostart disable` | Registers or unregisters autostart at logon | No |
+| `msgarc token new --scope NAME` | Creates an HTTP token for a scope. The token is printed once, together with the `token_sha256` line to put in the configuration | No |
+| `msgarc embed check` | Measures and reports the embedding endpoint's dimension, usable input length, batch limit, and throughput | No |
+| `msgarc eval --queries FILE` | Reports recall@10 and MRR of keyword, semantic, and hybrid search side by side for an evaluation query set | Yes |
+| `msgarc mcp [--scope NAME]` | stdio MCP server. Launched by the MCP client. `--scope` selects the scope | Yes |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Failure (including job failure) |
+| 2 | Usage error |
+| 3 | The daemon is not running (IC3) |
+
+### Platforms (C3)
+
+The daemon and the CLI provide the same features on Win11 and Linux. The configuration format, the DB format, the plugin protocol, the control channel messages, and the MCP tools are the same on both platforms. The table below lists every difference, and in code they live only in the `platform` module.
+
+| Item | Win11 | Linux |
+|---|---|---|
+| Control channel | Named pipe `\\.\pipe\msgarc-<user>`. An ACL restricts access to the current user | Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`. Permissions are 0600 |
+| Single instance | The pipe is created as first-instance only | The lock file is taken first, then the socket is created |
+| Staying resident | `msgarc start` launches a detached process without a console | A systemd user service runs `msgarc daemon`. Starting with `msgarc start` without the service also works |
+| Autostart | Current-user Run registry key | systemd user service |
+| Config folder | `%APPDATA%\msgarc` | `$XDG_CONFIG_HOME/msgarc`. Defaults to `~/.config/msgarc` |
+| Data folder | `%LOCALAPPDATA%\msgarc` | `$XDG_DATA_HOME/msgarc`. Defaults to `~/.local/share/msgarc` |
+| Child process cleanup | Job Object | SIGTERM to the process group, then SIGKILL if it does not exit |
+| Stop request | `stop` on the control channel | `stop` on the control channel, SIGTERM, SIGINT |
+| Network DB detection | The path is UNC or the drive type is remote | The filesystem type is NFS or CIFS |
+
+- The build targets are `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`. SQLite is built into the executable on both platforms, so that nothing depends on the distribution's SQLite version.
+- On Linux, a stop request received as a signal takes the same path as `stop`. A running job stops at its last commit and the next run continues from there (R10, R15).
+- On Linux, a socket file left behind by an abnormal exit is removed and recreated by the daemon that holds the lock file.
+- If `XDG_RUNTIME_DIR` is not set, `/run/user/<uid>` is used. Whether this variable is set in a non-interactive SSH session is not verified; it is checked in Phase 0.
+- R9 on Linux: if the distribution's `sqlite3` is older than 3.43, it cannot query `items_fts` directly, because it does not know the `contentless_delete` option. Queries on `items` and `v_items` are assumed to work. Not verified.
+
+### File layout
+
+The default locations of the config folder and the data folder are in the table in [Platforms](#platforms-c3). The layout below them is the same on both platforms.
+
+| Path | Content |
+|---|---|
+| `<config folder>/config.toml` | Configuration |
+| `<data folder>/archive.db` | DB (including WAL files) |
+| `<data folder>/logs/` | Daemon logs, plugin stderr |
+| `<data folder>/plugins/` | Plugin executables (recommended location) |
+| `<data folder>/plugin-state/<source name>/` | State the plugin keeps for itself (tokens, cache) |
+
+The data folder is changed with `storage.data_dir` and the DB location with `storage.db`. On Windows, UNC paths are also accepted. Keeping the DB on a local disk is recommended. The behavior when the DB is on a network share is described in [Paths](#paths-r25). Do not place the DB on a path reached through WSL's `/mnt/c`.
+
+### Paths (R25)
+
+Every path setting in the configuration accepts a UNC path (`\\server\share\...`) exactly as it accepts a drive path.
+
+| Path setting | UNC | Notes |
+|---|---|---|
+| Paths inside `[source.config]` | Supported | The host passes the value to the plugin unchanged |
+| `plugin` executable | Supported | |
+| `storage.data_dir` | Supported | Base location for logs and the plugin state folders |
+| `storage.db` | Supported, with restrictions | See below |
+
+The rules for handling paths are as follows.
+
+- The host preserves paths as the user wrote them. It does not emit paths with the `\\?\` prefix to plugins, logs, or CLI output. Rust's `std::fs::canonicalize` adds this prefix on Windows, so it is not used.
+- Both backslash notation (`\\server\share`) and slash notation (`//server/share`) are accepted.
+- Paths longer than 260 characters are accepted.
+- On a Linux daemon, `storage.db` and `storage.data_dir` are POSIX paths. UNC paths are meaningful in the path settings of a Windows daemon and in values passed to plugins that run on Windows.
+- Environment variables are written as `${VAR}` on both platforms. On Windows, `%VAR%` is also accepted.
+- In TOML, paths are written as single-quoted literal strings. In double-quoted strings every backslash has to be escaped.
+- The daemon runs in the user session, so it accesses shares with the user's credentials. This is one more reason the daemon is not a Windows service.
+- UNC paths are recommended over network drives mapped to a drive letter. A mapped drive may not be attached yet right after logon.
+- If a share is unreachable, only the ingest of that source fails. The host records the failure and the scheduler retries.
+
+**DB on a network share.** The SQLite documentation states that WAL does not work on network filesystems, because WAL uses shared memory. There is one exception. If `locking_mode=EXCLUSIVE` is set before the first access, SQLite does not use shared memory.
+
+- If `storage.db` is a UNC path or is on a network drive, the host keeps a single connection and opens the DB with an exclusive lock. On Linux, it opens the DB the same way when the DB is on an NFS or CIFS mount.
+- There are three costs. While the daemon runs, the `sqlite3` CLI cannot open the DB; in this configuration R9 is satisfied only after the daemon is stopped. Search and writes use the same connection, so search responds only between write batches. If the network drops, the running job fails.
+- What has been verified is the behavior on a local filesystem. A WAL DB opened with an exclusive lock created no `-shm` file, and a second connection was refused with "database is locked". The behavior on an SMB share is not verified; it is checked in Phase 0.
+- The recommended configuration keeps the DB local and puts only source data and plugins on UNC.
+
+### Configuration file
+
+```toml
+[storage]
+data_dir = "%LOCALAPPDATA%/msgarc"         # Windows example; omit both keys to use the platform default
+db       = "%LOCALAPPDATA%/msgarc/archive.db"
+
+[[schedule]]
+name   = "nightly"
+at     = ["02:30"]                        # local time, daily
+stages = ["ingest", "index", "embed"]
+retry_after_minutes = 30
+
+[[source]]
+name    = "chat-main"                     # instance name, unique
+plugin  = "plugins/msgarc-plugin-jsonl.exe"
+args    = []
+labels  = ["corp"]                        # optional; added to the plugin's own labels
+enabled = true
+idle_timeout_minutes = 10                 # kill the plugin after this long without output
+[source.config]                           # passed to the plugin verbatim
+path = '\\nas\exports\chat'              # UNC path in a TOML literal string
+
+[chunk]                                   # used only when embed is enabled
+session_gap_minutes = 30
+max_chars           = 1200
+
+[embed]
+enabled    = true                         # false: keyword search only, the endpoint is never called
+base_url   = "http://127.0.0.1:8080/v1"    # shared server or a local serving process
+model      = "qwen3-embedding-0.6b"        # the name the endpoint expects
+batch_size = 16
+allow_labels = []                         # labels that may be sent to the endpoint; every [embed] key is listed in embedding.md
+
+[mcp.http]
+enabled       = true
+bind          = "127.0.0.1:7801"
+# anonymous_loopback_scope = "cloud"                   # opt-in: tokenless loopback requests get this scope
+
+[mcp.stdio]
+default_scope = "cloud"                   # scope for `msgarc mcp` without --scope
+
+[[mcp.scope]]
+name         = "cloud"                    # a client that forwards results to a cloud LLM
+allow_labels = []                         # sees unlabeled items only
+token_sha256 = "<hex>"                    # printed by `msgarc token new --scope cloud`
+
+[[mcp.scope]]
+name         = "internal"
+allow_labels = ["corp"]
+token_sha256 = "<hex>"
+```
+
+The example is not exhaustive. The remaining `[embed]` keys are in [embedding.md](embedding.md#serving-only-c6-d3), the per-source `state_dir` in [plugins.md](plugins.md#execution-and-format-rules), the per-source `env` in [Plugin execution](security.md#plugin-execution), and `audit.log_queries` in [Audit log](security.md#audit-log).
+
+## Module layout
+
+The repository is a Cargo workspace with three crates under `crates/`. The dependency direction is `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`.
+
+- `msgarc-protocol` (lib): the plugin protocol v1 record types and their serialization rules. It depends on `serde` only. It is used by the host's `plugin` module and by plugins written in Rust.
+- `msgarc-core` (lib): every module in the table below. It returns typed errors and knows nothing about exit codes or argument parsing. Running the daemon and running the stdio MCP bridge are library functions that the CLI calls.
+- `msgarc-cli`: two binaries. `msgarc` parses arguments (`clap`), maps each subcommand to one core call, converts errors to the exit codes 0/1/2/3, and formats output for people. `msgarc-plugin-jsonl` is the reference and test plugin; it uses only `msgarc-protocol` types. It lives in this package so that integration tests can find it through `CARGO_BIN_EXE_msgarc-plugin-jsonl`, which Cargo provides only for binaries of the same package.
+
+Tests that need a real plugin process live in `crates/msgarc-cli/tests/`. `msgarc-core` tests inject fakes through traits and spawn no process.
+
+| Module | Crate | Responsibility |
+|---|---|---|
+| `config` | `msgarc-core` | Parsing and validating the configuration file |
+| `store` | `msgarc-core` | Schema, migrations, queries |
+| `text` | `msgarc-core` | Normalization, tokenization, query translation (pure functions) |
+| `plugin` | `msgarc-core` | Protocol types (from `msgarc-protocol`), process execution, record validation |
+| `pipeline` | `msgarc-core` | The `ingest`, `index`, and `embed` stages. Chunking runs inside `embed` |
+| `embed` | `msgarc-core` | The `Embedder` trait and its HTTP client implementation, model change detection |
+| `search` | `msgarc-core` | Hybrid search, vector index |
+| `daemon` | `msgarc-core` | Runtime, scheduler, job runner, control server |
+| `control` | `msgarc-core` | Control channel client |
+| `mcp` | `msgarc-core` | Tool definitions, HTTP mount, stdio bridge |
+| `platform` | `msgarc-core` | Gathers everything that differs by platform in one place: the control channel, process detaching, autostart, child process cleanup, default folders, and network path detection. It has a Windows implementation and a Unix implementation |
+
+| Purpose | Dependency |
+|---|---|
+| SQLite + FTS5 | `rusqlite` (`bundled`) |
+| Async runtime, named pipe, Unix socket | `tokio` |
+| MCP | `rmcp`. A version that supports 2026-07-28 |
+| HTTP | `axum` |
+| Calling the embedding endpoint | `reqwest` |
+| Normalization | `unicode-normalization` |
+| Hash | `blake3` |
+| Configuration and serialization | `toml`, `serde`, `serde_json` |
+| CLI | `clap` (in `msgarc-cli`) |
+| Time | `jiff` |
+| Logging | `tracing`, `tracing-appender` |
+| Tests | `proptest` |
+
+There are three candidates for ADRs in the repository: the plugin protocol (an external contract), the embedding endpoint contract, and the choice of MCP SDK.
+
+## Phase plan
+
+| Phase | Content | Evidence of completion |
+|---|---|---|
+| Phase 0 (spike) | Minimal rmcp server over stdio + HTTP (2026-07-28 and legacy clients, connecting with the latest Claude Code), named pipe and Unix socket round trip, autostart registration method, UTF-8 output from a Python plugin, UNC path handling, plugin execution over SSH, peer verification on the control channel | The result of running each of the seven |
+| Phase 1 | `store`, `text`, `plugin`, the jsonl plugin, `ingest`, FTS `index`, foreground execution | The tests for R1-R4, R22, and R10 of the ingest and index stages pass |
+| Phase 2 | Daemon, control channel on both platforms, scheduler, `start`, `stop`, `status`, `run`, autostart | The R11-R16 and IC3 tests pass on Win11 and Linux |
+| Phase 3 | MCP over HTTP and stdio, keyword search, `context`, `range`, `sources`, `containers`, bind and authentication, scopes and labels, token issuance, limits, audit log | R6-R8, R18, R19, R23, R24, R26, IC2 pass; called from a real client |
+| Phase 4 | First build `embed check` and measure the endpoint's dimension, input length, batch limit, and throughput. Then chunking, the HTTP embedder, model change detection, the int8 index and re-scoring, hybrid search, the evaluation harness | R5 measurements; the R10 test of the embed stage passes; the R29, R30, and R32 tests pass; re-scoring accuracy confirmed with real-model vectors |
+| Phase 5 | The first real messenger plugin (D1) | Ingest and search of real data |
+
+Phases 1-3 alone give a tool that is usable without embedding (R23). Phase 4 is an optional feature on top of that.
+
+Phase 1 can be verified with the jsonl plugin alone, but real data arrives only with Phase 5. Once the messenger is chosen, Phase 5 may be moved ahead of Phase 2.
+
+## Open items
+
+| ID | Content | How to close |
+|---|---|---|
+| U1 | Order of magnitude of the conversation volume | Check the size of the export files. Feeds into vector memory and the NFR3 figures |
+| U7 | Model name, API format, authentication, input limit, and rate limit of the shared serving | Check the endpoint's documentation, or make one call |
+| U2 | GPU memory of the local serving machine and the actual usage of the candidate models | Check Task Manager; run local serving once |
+| D14 | Which source's bodies are sent to which endpoint | Owner decision. Can be restricted with `embed.allow_labels` |
+| Index accuracy | The accuracy of the int8 scan and f32 re-scoring was checked with proxy vectors only | Measure again with real-model vectors in Phase 4 |
+| R32, NFR5 | Proposed requirements for embedding | Approve the Proposed items (R32, NFR5) in the [requirements](../requirements.md) |
+| U3 | Search evaluation query set | Write 20-30 queries from real conversations |
+| D1, D2 | Messenger kind; whether edits and deletions can be reflected | Implementation phase |
+| D3 | Embedding model | With shared serving, the serving side decides. If local serving allows a choice, choose by the Phase 4 evaluation |
+| D11 | Attachment scope | The current design stores metadata only. If storing originals becomes necessary, add file storage named by content hash |
+| R22 interpretation | Partial success in units of `cursor` records | Approve the R22 interpretation note in the [requirements](../requirements.md) |
+| rmcp integration | How to mount Streamable HTTP on axum, and the API of each version | Phase 0 |
+| MCP protocol version | Fixed on 2026-07-28 (C7). What remains is rmcp's support status, accepting legacy clients without sessions, the `server/discover` response over stdio, and confirming that Claude Code actually connects | Phase 0 |
+| U8 | The clients to attach to scopes other than `cloud`, and their protocol versions | Confirm when the clients are chosen. If they speak the new protocol version, remove legacy client acceptance |
+| U5 | Whether the PC is on at the scheduled time | Check the power settings. If it sleeps, add a wake timer |
+| Autostart | Whether registering the Run registry key works on Win11 without elevation | Phase 0 |
+| R11, R23, R24 | Proposed requirement changes and additions | Approve the Proposed items (R11, R23, R24) in the [requirements](../requirements.md) |
+| R26, P2, G3, RISK7 | The priority and wording of R26, the problem and goal items, acceptance of the limits of scopes | Confirm the items marked To confirm (R26, P2, G3, RISK7) in the [requirements](../requirements.md) |
+| Container levels | Whether to promote threads inside a room, or mail folders, to containers | The current design has one level. If needed, add a parent column to `containers` |
+| Same-person linking | Linking one person's messenger account and mail address | Not in the current design. If needed, add it as a requirement |
+| Resident plugins | Sources that have no export and must be watched continuously | Add `watch` to the protocol. Decide when the messenger is chosen (D1) |
+| Conflict between R25 and R9 | With the DB on UNC, the `sqlite3` CLI cannot open it while the daemon runs | Decide whether to keep the DB local or accept this restriction |
+| UNC behavior check | The `\\?\` prefix added by Rust's path canonicalization, long paths, running a plugin from a share, exclusive-lock WAL on SMB | Phase 0 |
+| Remote execution check | Whether Windows OpenSSH passes stdout through byte for byte, whether the remote process is cleaned up when the connection drops, whether a key can be restricted to plugin execution only | Phase 0 |
+| Linux behavior check | systemd user service registration, finding the socket in an SSH session without `XDG_RUNTIME_DIR`, querying `items` with a `sqlite3` older than 3.43 | Phase 0 |
+| Limits of scopes | Within one account, processes with the same user privileges and the `sqlite3` CLI cannot be blocked | When a boundary is needed, use [Isolated deployment](security.md#isolated-deployment). Decide which deployment to use |
+| R19, R27, R28 | Proposed requirements for security hardening | Approve the Proposed items (R19, R27, R28) in the [requirements](../requirements.md) |
+
+## References
+
+- SQLite FTS5 Extension — https://sqlite.org/fts5.html
+- fastembed-rs — https://github.com/Anush008/fastembed-rs (reviewed, not adopted; embedding is unified on serving)
+- Qwen3-Embedding-0.6B model card — https://huggingface.co/Qwen/Qwen3-Embedding-0.6B
+- rmcp — https://docs.rs/crate/rmcp, https://github.com/modelcontextprotocol/rust-sdk
+- MCP 2026-07-28 changelog — https://modelcontextprotocol.io/specification/2026-07-28/changelog
+- MCP 2026-07-28 Streamable HTTP — https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+- Claude Code MCP documentation — https://code.claude.com/docs/en/mcp
+- Claude Code skills documentation — https://code.claude.com/docs/en/skills
+- SEP-2640 Skills Extension — https://modelcontextprotocol.io/seps/2640-skills-extension (reviewed, not adopted)
+- MCP Skills extension overview — https://modelcontextprotocol.io/extensions/skills/overview
+- Blog post on how Claude Code handles MCP skills — https://stacktoheap.com/blog/2026/11/27/skills-over-mcp-skillwell/ (secondary source)
+- lindera-sqlite — https://docs.rs/lindera-sqlite (reviewed, not adopted)

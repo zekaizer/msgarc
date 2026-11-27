@@ -1,0 +1,53 @@
+# Search
+
+## Procedure
+
+1. Turn the filters (source, source kind, container, sender, time range) into conditions (R7, IC4). Deleted items are always excluded. Items with a label that the scope does not allow are also always excluded (R26).
+2. Run keyword search and semantic search at the same time.
+   - Keyword: [Query translation](indexing.md#query-translation) → `items_fts` MATCH → top 100 items by BM25. Chunks are not used.
+   - Semantic: runs only when embedding is turned on. The query vector is looked up in the cache and, if absent, requested from the endpoint. With that vector, the top 100 chunks are obtained following the order in [Vector index](embedding.md#vector-index).
+   - If the query vector is not obtained within `query_timeout_ms`, the response uses keyword results only and sets `semantic` to `unavailable`.
+3. Determine the fusion units. If a keyword item belongs to a chunk, that chunk is the unit; if it does not, that single item is the unit. When one item is split into several chunks, as with a long mail, the chunk with the smallest `part_no` is used.
+   - The keyword rank of a unit is the highest rank among the items that belong to it. Several items of the same chunk do not take up several rank positions.
+   - Units with the same `text_hash` are merged into one.
+4. Fuse the two rankings with RRF (k = 60) and pick the top `limit`. The two rankings have equal weight. If there is no semantic ranking, the keyword ranking is the result as is.
+5. Return: for a chunk unit, the lines are the items of the chunk; for an item unit, the lines are that item and the 2 items before and after it in the same container. Items matched by keyword are marked. `anchor_item_id` is the highest-ranked item among those matched by keyword. If no item is matched by keyword, it is the first item of the unit.
+
+Weights and a reranker model are not included. If the evaluation query set (U3) shows that the fused results fall short, the weights are then opened as configuration, and if a served reranker model is available, a step that applies it to the top candidates is considered.
+
+## Result format
+
+```json
+{
+  "semantic": "ok",
+  "hits": [
+    {
+      "anchor_item_id": 48213,
+      "matched": ["keyword", "semantic"],
+      "source": "chat-main",
+      "kind": "chat",
+      "container": {"id": 7, "name": "Family chat"},
+      "ts_start": "2026-11-27T19:30:00+09:00",
+      "ts_end": "2026-11-27T19:41:00+09:00",
+      "lines": [
+        {"item_id": 48213, "ts": "2026-11-27T19:35:00+09:00", "sender": "Hong Gildong", "text": "Sharing the weekly meeting materials", "hit": true}
+      ]
+    }
+  ]
+}
+```
+
+- `anchor_item_id` is an item that can be passed as is to the `context` tool (see [Tools](mcp.md#tools)).
+- The response size is limited. When the limit on lines per chunk or on total characters is exceeded, only the lines around the hits are kept. The character limits are in the table under [Limits](security.md#limits); the per-chunk line limit is not defined yet.
+
+## Degraded behavior
+
+The `semantic` field reports the state of semantic search.
+
+| Value | Situation | Result |
+|---|---|---|
+| `ok` | Semantic search ran | Fused results |
+| `unavailable` | Embedding is turned on, but the endpoint did not respond in time or the model changed | Keyword results only. Not treated as an error |
+| `disabled` | Embedding is turned off (R23) | Keyword results only |
+
+Recent items that are not embedded yet are matched by keyword only. They enter semantic search after the next embed stage.
