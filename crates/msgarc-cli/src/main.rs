@@ -1,6 +1,7 @@
 //! The `msgarc` command: parses arguments, calls the core once per subcommand, prints for people and
 //! turns errors into exit codes (0 success, 1 failure, 2 usage).
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -67,11 +68,23 @@ enum StageName {
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(code) => code,
+        // The reader stopped early, as `msgarc search x | head` does. Nothing is wrong.
+        Err(Error::Io(_, error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// `println!` that returns the error instead of panicking when standard output is closed.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        writeln!(std::io::stdout().lock(), $($arg)*)
+            .map_err(|e| Error::Io("writing to standard output".to_string(), e))?
+    };
 }
 
 fn run(command: Command) -> Result<ExitCode, Error> {
@@ -98,15 +111,15 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             let report = pipeline::run(&config, &SystemClock, &options)?;
             for (name, ingest) in &report.ingest {
                 match &ingest.error {
-                    None => println!("ingest {name}: {} items", ingest.items),
-                    Some(error) => println!(
+                    None => out!("ingest {name}: {} items", ingest.items),
+                    Some(error) => out!(
                         "ingest {name}: failed, {} items kept: {error}",
                         ingest.items
                     ),
                 }
             }
             if let Some(indexed) = report.indexed {
-                println!("index: {indexed} items");
+                out!("index: {indexed} items");
             }
             Ok(if report.failed() {
                 ExitCode::FAILURE
@@ -121,7 +134,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                     .title
                     .map(|title| format!("[{title}] "))
                     .unwrap_or_default();
-                println!(
+                out!(
                     "{} | {} | {} | {title}{}",
                     local_time(hit.ts_ms),
                     hit.container.unwrap_or_default(),
@@ -140,7 +153,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 } else {
                     "disabled"
                 };
-                println!(
+                out!(
                     "{}\t{state}\t{} {}",
                     source.name,
                     source.plugin.display(),
@@ -158,12 +171,13 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 .find(|source| source.name == name)
                 .ok_or_else(|| Error::Config(format!("there is no source named {name:?}")))?;
             let describe = ProcessPlugin::for_source(&config, source)?.describe()?;
-            println!("plugin {} (protocol {})", describe.name, describe.protocol);
-            println!("kind {}", describe.kind);
-            println!("labels {}", describe.labels.join(" "));
-            println!(
+            out!("plugin {} (protocol {})", describe.name, describe.protocol);
+            out!("kind {}", describe.kind);
+            out!("labels {}", describe.labels.join(" "));
+            out!(
                 "incremental {} deletes {}",
-                describe.capabilities.incremental, describe.capabilities.deletes
+                describe.capabilities.incremental,
+                describe.capabilities.deletes
             );
             Ok(ExitCode::SUCCESS)
         }

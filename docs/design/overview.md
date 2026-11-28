@@ -131,11 +131,12 @@ The default locations of the config folder and the data folder are in the table 
 |---|---|
 | `<config folder>/config.toml` | Configuration |
 | `<data folder>/archive.db` | DB (including WAL files) |
+| `<data folder>/archive.db.lock` | Held by the process that writes the DB. The operating system releases it when the process ends |
 | `<data folder>/logs/` | Daemon logs, plugin stderr |
 | `<data folder>/plugins/` | Plugin executables (recommended location) |
 | `<data folder>/plugin-state/<source name>/` | State the plugin keeps for itself (tokens, cache) |
 
-The data folder is changed with `storage.data_dir` and the DB location with `storage.db`. On Windows, UNC paths are also accepted. Keeping the DB on a local disk is recommended. The behavior when the DB is on a network share is described in [Paths](#paths-r25). Do not place the DB on a path reached through WSL's `/mnt/c`.
+The data folder is changed with `storage.data_dir` and the DB location with `storage.db`. Both must be absolute paths, after variables are expanded. A relative path would depend on the folder msgarc starts in. On Windows, UNC paths are also accepted. Keeping the DB on a local disk is recommended. The behavior when the DB is on a network share is described in [Paths](#paths-r25). Do not place the DB on a path reached through WSL's `/mnt/c`.
 
 ### Paths (R25)
 
@@ -278,7 +279,7 @@ There are three candidates for ADRs in the repository: the plugin protocol (an e
 
 Phase 0 is complete. The results, and what they changed in this design, are in [Phase 0 results](phase0-results.md).
 
-Phase 1 is complete. Until Phase 2 adds the daemon, `msgarc run` and `msgarc search` do their work in the calling process, and only one `msgarc` process may work on an archive at a time. Of the subcommands in the table above, Phase 1 provides `run` (the stages `ingest` and `index`, with `--source`, `--full` and `--reset-labels`), `search QUERY [--limit N]`, `plugin list` and `plugin check`. The tests that are its evidence are listed in [testing.md](testing.md#implemented-so-far); they pass on Linux and on Win11.
+Phase 1 is complete. It provides these subcommands of the table above: `run` with the stages `ingest` and `index` and the flags `--source`, `--full` and `--reset-labels`, `search QUERY [--limit N]`, `plugin list` and `plugin check`. Until Phase 2 adds the daemon, `msgarc run` and `msgarc search` work in the calling process, and only one `msgarc run` may work on an archive at a time. It holds the lock file `<db>.lock` while it runs, and a second `run` exits with an error. `msgarc search` takes no lock and reads while a run writes. [testing.md](testing.md#implemented-so-far) lists the tests for Phase 1. They pass on Linux and on Win11.
 
 Phases 1-3 alone give a tool that is usable without embedding (R23). Phase 4 is an optional feature on top of that.
 
@@ -310,7 +311,7 @@ Phase 1 can be verified with the jsonl plugin alone, but real data arrives only 
 | Share on another machine | Exclusive-lock WAL and plugin execution were measured on a share of the same machine only | Repeat `spike-platform sqlite lock` against a share on another machine |
 | Remote execution, network drop | What happens to a remote plugin when the network drops was not produced; only the end of the local `ssh` process was | Measure with a firewall rule, or rely on `ServerAliveInterval` and the no-output timeout |
 | Daemon start over SSH on Win11 | A detached daemon started inside an OpenSSH session is killed with the session, or keeps `ssh` from returning | Decide in Phase 2 whether remote start on Win11 is needed. Autostart covers the normal case |
-| Plugin executable permissions | The refusal of a plugin executable that another user can write ([Plugin execution](security.md#plugin-execution)) is not implemented. Where each user has a group of their own, a group-writable file is not writable by another user, so the rule needs a definition before it is coded | Decide with the security hardening of Phase 3 |
+| Plugin executable permissions | The host does not yet refuse a plugin executable that another user can write ([Plugin execution](security.md#plugin-execution)). Where each user has a group of their own, another user cannot write a group-writable file, so the rule needs an exact definition before it is coded | Decide with the security hardening of Phase 3 |
 | `XDG_RUNTIME_DIR` over SSH | Whether `sshd` on Linux sets the variable in a non-interactive session | Run `ssh <linux host> 'echo $XDG_RUNTIME_DIR'`. The fallback works either way |
 | Limits of scopes | Within one account, processes with the same user privileges and the `sqlite3` CLI cannot be blocked | When a boundary is needed, use [Isolated deployment](security.md#isolated-deployment). Decide which deployment to use |
 | R19, R27, R28 | Proposed requirements for security hardening | Approve the Proposed items (R19, R27, R28) in the [requirements](../requirements.md) |

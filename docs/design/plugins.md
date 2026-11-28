@@ -174,11 +174,11 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 
 ## Test plugin
 
-`msgarc-plugin-jsonl` is built along with the host. It reads the `*.jsonl` files in a given folder and emits their lines as they are. It is the input device for integration tests, and it is also a production plugin for sources whose export files only need to be converted to JSONL.
+`msgarc-plugin-jsonl` is built along with the host. It reads the `*.jsonl` files in a given folder and emits their lines as they are. The integration tests use it as their input. It also works as a production plugin for a source whose export files only need to be converted to JSONL.
 
-- An input line is a record of protocol v1 (`item` or `delete`). The plugin passes the bytes on unchanged and adds the `cursor` and `done` records. A broken line, a line that is not UTF-8 and a line over the size limit therefore reach the host exactly as they are in the file, which is how the tests produce them.
-- Files are read in name order and are expected to grow only at the end. A last line without a line ending is emitted, but the cursor stays in front of it, so the next run reads it again.
-- The cursor is the name of the file it stands in, that file's size, a hash of its first 4096 bytes (or of the whole file while it is shorter), and the line number. If the file is gone, shorter, or its head differs, the plugin starts from the beginning again. A file added later whose name sorts before the cursor file is not read; give new files later names.
+- An input line is a record of protocol v1 (`item` or `delete`). The plugin passes the bytes on unchanged and adds the `cursor` and `done` records. A broken line, a line that is not UTF-8 and a line over the size limit therefore reach the host exactly as they are in the file. The tests produce these cases by writing such lines.
+- The plugin reads files in name order and expects them to grow only at the end. A last line without a line ending may still be being written. The plugin emits it only when it is already a complete JSON value, and the cursor stays in front of it either way, so the next run reads it again.
+- The cursor holds the name of the current file, its size, a hash of its first 4096 bytes (of the whole file while it is shorter), and the line number. If the file is gone, shorter, or its head differs, the plugin starts from the beginning again. The plugin skips a file added later whose name sorts before the cursor file, so give new files later names.
 
 | `[source.config]` key | Default | Meaning |
 |---|---|---|
@@ -186,7 +186,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | `kind` | `"chat"` | The source kind that `describe` answers |
 | `labels` | `[]` | The labels that `describe` answers |
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
-| `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. A cursor is placed only between batches |
+| `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |
 
 For tests, `fail_after_records`, `stall_after_records` with `stall_seconds`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, stall or break the contract at a chosen record.
 

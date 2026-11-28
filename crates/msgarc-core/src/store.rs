@@ -1082,4 +1082,93 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn an_item_that_moves_marks_both_containers() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 4_000, "text"), 1, false)
+            .unwrap();
+        tx.tx
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+        let mut moved = item("m1", 6_000, "text edited");
+        moved.container_id = "room-2".to_string();
+        moved.container_name = None;
+        assert_eq!(
+            tx.upsert_item(source, &moved, 2, false).unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+        let dirty: Vec<(String, Option<String>, i64, i64)> = store
+            .conn
+            .prepare("SELECT src_container_id, name, dirty_from_ms, last_ts_ms FROM containers ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            dirty,
+            [
+                (
+                    "room-1".to_string(),
+                    Some("가족방".to_string()),
+                    4_000,
+                    4_000
+                ),
+                ("room-2".to_string(), None, 6_000, 6_000),
+            ]
+        );
+        assert_eq!(
+            one::<String>(
+                &store,
+                "SELECT c.src_container_id FROM items i JOIN containers c ON c.id = i.container_id"
+            ),
+            "room-2"
+        );
+    }
+
+    #[test]
+    fn a_container_keeps_its_name_when_an_item_omits_it() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 1, "a"), 1, false)
+            .unwrap();
+        let mut unnamed = item("m2", 2, "b");
+        unnamed.container_name = None;
+        tx.upsert_item(source, &unnamed, 1, false).unwrap();
+        let mut renamed = item("m3", 3, "c");
+        renamed.container_name = Some("새 이름".to_string());
+        tx.upsert_item(source, &renamed, 1, false).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<String>(&store, "SELECT name FROM containers"),
+            "새 이름"
+        );
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM containers"), 1);
+    }
+
+    #[test]
+    fn an_item_deleted_before_it_was_ever_indexed_loses_a_row_it_never_had() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 1, "회의"), 1, false)
+            .unwrap();
+        tx.delete_item(source, "m1", 2).unwrap();
+        tx.write_fts(1, None, 1).unwrap();
+        tx.commit().unwrap();
+        assert!(store.pending_fts(10).unwrap().is_empty());
+        assert_eq!(
+            one::<i64>(&store, "SELECT count(*) FROM items_fts_docsize"),
+            0
+        );
+    }
+
+    #[test]
+    fn a_second_transaction_cannot_start_while_one_is_open() {
+        let (store, _) = store_with_source();
+        let _open = store.begin().unwrap();
+        assert!(store.begin().is_err());
+    }
 }

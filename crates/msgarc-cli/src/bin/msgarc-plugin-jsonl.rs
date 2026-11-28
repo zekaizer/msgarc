@@ -14,7 +14,9 @@
 //! | `cursor_every` | 1000 | A cursor follows at least this many lines |
 //! | `synthetic_ids` | false | Lines are items without `id`; one is built from container, time, sender and text |
 //!
-//! Files are read in name order and are expected to grow only at the end. The cursor names the file it
+//! Files are read in name order and are expected to grow only at the end. A last line without a line
+//! ending is passed on only when it is complete JSON, so that a file still being written does not fail
+//! the run. The cursor names the file it
 //! stands in, with its size and a hash of its head; if that file is gone, shorter or different, the
 //! plugin starts from the beginning again. A file that sorts before the cursor file is not seen.
 //!
@@ -194,16 +196,21 @@ fn fetch(request: &Request<Value>, out: &mut Output) -> Result<(), String> {
         let mut batch_key = None;
         let mut ordinals: HashMap<String, u32> = HashMap::new();
         let mut line_number = 0;
-        // Lines that end with a line ending. A last line without one may still be growing: it is
-        // emitted, but the cursor stays in front of it so that the next run reads it again.
+        // Lines that end with a line ending. A last line without one may still be being written. It is
+        // emitted only when it is already a complete JSON value, and the cursor stays in front of it
+        // either way, so that the next run reads it again.
         let mut complete = 0;
         for line in content.split_inclusive(|&byte| byte == b'\n') {
             line_number += 1;
-            complete += u64::from(line.ends_with(b"\n"));
+            let terminated = line.ends_with(b"\n");
+            complete += u64::from(terminated);
             let line = line.strip_suffix(b"\n").unwrap_or(line);
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line_number <= skip || line.is_empty() {
                 continue;
+            }
+            if !terminated && serde_json::from_slice::<Value>(line).is_err() {
+                break;
             }
             let mut emitted = line.to_vec();
             if synthetic {

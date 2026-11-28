@@ -13,7 +13,8 @@
 - Each run of consecutive characters of the same class produces tokens.
   - CJK run: a run of length 1 yields that one character; a run of length 2 or more yields overlapping bigrams.
   - Word run: the whole run is one token.
-- The tokens are joined with spaces and stored in the `title` and `body` columns of `items_fts`. The FTS5 tokenizer stays `unicode61`.
+- The tokens are joined with spaces and stored in the `title` and `body` columns of `items_fts`. The FTS5 table uses the built-in `ascii` tokenizer. It splits only at ASCII characters that are not letters or digits, and treats every other character as part of a token, so FTS5 stores the tokens of this module unchanged.
+- `unicode61` is not used, because its character table is older than the one of the host: a letter that the host treats as part of a word may be a separator for `unicode61`. FTS5 then drops the token, and a query for that word becomes an empty phrase that matches nothing. The Phase 1 property test found this with U+19B0, a letter of the New Tai Lue script.
 - A custom FTS5 tokenizer is not used: it needs FFI `unsafe`, and the database could no longer be opened without the extension, which conflicts with R9.
 
 | Original text | Index tokens |
@@ -31,7 +32,7 @@ The input is split on whitespace into search terms. The rules below apply to eac
 2. If the last run is a CJK run of length 1, append `*` to the phrase.
 3. If the first run is a CJK run of length 1 and more runs follow, drop that token and filter the results with a substring check against the original text. FTS5 has no suffix match.
 4. A term that ends with `*` is a prefix search.
-5. A CJK run of three or more characters is also confirmed with a substring check against the original text. The phrase only proves that each bigram follows the previous one, and the bigrams of two adjacent words can form the same sequence: the text `나가 가주` has the tokens `나가 가주`, which is the phrase of the term `나가주`.
+5. For a CJK run of three or more characters, search also checks that the original text contains the run. The phrase only proves that each bigram follows the previous one, and the bigrams of two adjacent words can form the same sequence. The text `나가 가주` has the tokens `나가 가주`, which is also the phrase of the term `나가주`.
 
 | Search term | FTS5 expression | Rules applied |
 |---|---|---|
@@ -52,7 +53,7 @@ The rules above were implemented with Python `sqlite3` (SQLite 3.53.1) and check
 
 - 16 kinds of search terms (attached particles, compounds, mixed runs, a single character, prefix, injected syntax characters) returned only the expected items.
 - All 7,536 substrings of length 2 or more taken from 2,000 random Hangul documents found their source document.
-- Of the 37 hits for 500 random search terms, 0 lacked the string in the original text. This sample missed the case that rule 5 covers; the property test of Phase 1 found it with a small alphabet, where words share bigrams often.
+- Of the 37 hits for 500 random search terms, 0 lacked the string in the original text. This sample missed the case that rule 5 covers. The property test of Phase 1 found it, because its small alphabet makes words share bigrams often.
 - On a contentless table, DELETE followed by re-insert with the same rowid works.
 - Also run and confirmed: a top-K query with joins and filters, `delete-all`, and DELETE of a rowid that was never indexed all work. If only `deleted_at` is set and the item is not re-indexed, the FTS row remains. Child lookups use the `items_reply` index, and in-container order lookups use the `items_container_ts` index.
 - With 200,000 synthetic documents (14.5 MB of original text), the FTS index is 25.8 MB (about 1.8x), MATCH averages 0.11 ms, and a `LIKE` scan over the same data averages 39 ms. The data is synthetic, so the ratio may differ for real conversations.

@@ -969,3 +969,416 @@ else:
         3
     );
 }
+
+/// A source whose plugin is the Python script `body`, with `request` bound to the parsed request.
+/// Returns None when no interpreter is available.
+fn python_source(world: &World, name: &str, body: &str, source_keys: &str) -> Option<String> {
+    let python = python()?;
+    let script = world.dir.path().join(format!("{name}.py"));
+    let prelude = "import json, os, sys, time\nrequest = json.loads(sys.stdin.readline())\n";
+    std::fs::write(&script, format!("{prelude}{body}")).unwrap();
+    Some(format!(
+        "[[source]]\nname = '{name}'\nplugin = '{python}'\nargs = [{}]\n{source_keys}\n",
+        literal(&script)
+    ))
+}
+
+const DESCRIBE: &str = r#"if request["op"] == "describe":
+    print(json.dumps({"protocol": 1, "name": "script", "kind": "chat"}))
+    sys.exit(0)
+"#;
+
+fn python_item(id: &str) -> String {
+    format!(
+        r#"print(json.dumps({{"type": "item", "id": "{id}", "container": {{"id": "c"}}, "sender": {{"name": "n"}}, "ts": "2026-11-27T19:35:00+09:00", "text": "주간회의 {id}"}}, ensure_ascii=False), flush=True)
+"#
+    )
+}
+
+#[test]
+fn a_plugin_that_cannot_be_started_fails_only_its_own_source() {
+    let world = World::new();
+    world.write("a.jsonl", &[item("1", "주간회의")]);
+    let missing = world.dir.path().join("no-such-plugin");
+    let broken = format!(
+        "[[source]]\nname = 'broken'\nplugin = {}\n",
+        literal(&missing)
+    );
+    world.configure_raw(&format!("{broken}\n{}", world.source("chat-main", "", "")));
+    let run = world.msgarc(&["run"]).failed();
+    assert!(run.stdout.contains("broken: failed"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("could not be started"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(world.items(), 1, "the other source is ingested");
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs WHERE status = 'failed' AND source_id IS NULL"),
+        1,
+        "a source that never answered describe has no row yet"
+    );
+    assert_eq!(world.count("SELECT count(*) FROM sources"), 1);
+}
+
+#[test]
+fn a_plugin_that_closes_its_output_but_does_not_exit_is_ended_after_the_idle_timeout() {
+    let world = World::new();
+    let body = format!(
+        "{DESCRIBE}{}{}print(json.dumps({{\"type\": \"cursor\", \"value\": 2}}))\n{}print(json.dumps({{\"type\": \"done\"}}), flush=True)\nos.close(1)\ntime.sleep(120)\n",
+        python_item("1"),
+        python_item("2"),
+        python_item("3"),
+    );
+    let Some(source) = python_source(&world, "lingers", &body, "idle_timeout_minutes = 0.01")
+    else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    let started = Instant::now();
+    let run = world.msgarc(&["run"]).failed();
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "the lingering plugin was not ended"
+    );
+    assert!(run.stdout.contains("no output for"), "{}", run.stdout);
+    assert_eq!(
+        world.items(),
+        2,
+        "the items after the last cursor wait for a successful exit and are discarded"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plugin_ended_by_a_signal_fails_the_run() {
+    let world = World::new();
+    let body = format!(
+        "{DESCRIBE}{}import signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+        python_item("1")
+    );
+    let Some(source) = python_source(&world, "killed", &body, "") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    let run = world.msgarc(&["run"]).failed();
+    assert!(run.stdout.contains("ended by a signal"), "{}", run.stdout);
+    assert_eq!(world.items(), 0);
+}
+
+#[test]
+fn a_describe_answer_that_breaks_the_contract_fails_the_run() {
+    let cases = [
+        (
+            "silent",
+            "if request[\"op\"] == \"describe\":\n    sys.exit(0)\n",
+            "no answer",
+        ),
+        (
+            "twice",
+            "if request[\"op\"] == \"describe\":\n    print(json.dumps({\"protocol\": 1, \"name\": \"s\", \"kind\": \"chat\"}))\n    print(json.dumps({\"protocol\": 1, \"name\": \"s\", \"kind\": \"chat\"}))\n    sys.exit(0)\n",
+            "one line",
+        ),
+        (
+            "garbled",
+            "if request[\"op\"] == \"describe\":\n    print(\"hello\")\n    sys.exit(0)\n",
+            "line 1",
+        ),
+        (
+            "failing",
+            "if request[\"op\"] == \"describe\":\n    sys.exit(5)\n",
+            "code 5",
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let world = World::new();
+        let Some(source) = python_source(&world, name, body, "") else {
+            eprintln!("skipped: no Python interpreter in PATH");
+            return;
+        };
+        world.configure_raw(&source);
+        let run = world.msgarc(&["run"]).failed();
+        assert!(run.stdout.contains(expected), "{name}: {}", run.stdout);
+        assert!(
+            world
+                .msgarc(&["plugin", "check", name])
+                .failed()
+                .stderr
+                .contains(expected),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn stderr_and_log_records_go_to_the_log_file_of_the_source() {
+    let world = World::new();
+    let body = format!(
+        "{DESCRIBE}print(\"진단 메시지\", file=sys.stderr, flush=True)\nprint(json.dumps({{\"type\": \"log\", \"level\": \"warn\", \"msg\": \"건너뜀\"}}, ensure_ascii=False))\n{}print(json.dumps({{\"type\": \"done\"}}))\n",
+        python_item("1")
+    );
+    let Some(source) = python_source(&world, "talks", &body, "") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    world.msgarc(&["run"]).ok();
+    let log = std::fs::read_to_string(world.data().join("logs/plugin-talks.log")).unwrap();
+    assert!(log.contains("진단 메시지"), "{log}");
+    assert!(log.contains("[warn] 건너뜀"), "{log}");
+    assert_eq!(world.items(), 1, "a log record is not an item");
+}
+
+#[test]
+fn the_state_folder_is_created_and_is_the_working_directory_unless_the_configuration_names_one() {
+    let world = World::new();
+    let body = r#"if request["op"] == "describe":
+    print(json.dumps({"protocol": 1, "name": "script", "kind": "chat"}))
+    sys.exit(0)
+text = json.dumps({"cwd": os.getcwd(), "state_dir": request["state_dir"], "source": request["source"]})
+print(json.dumps({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00+09:00", "text": text}))
+print(json.dumps({"type": "done"}))
+"#;
+    let seen = |world: &World| -> serde_json::Value {
+        world.msgarc(&["run", "ingest", "--full"]).ok();
+        let text: String = world
+            .db()
+            .query_row("SELECT text FROM items", [], |row| row.get(0))
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let Some(source) = python_source(&world, "where", body, "") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    let default = seen(&world);
+    let state = world.data().join("plugin-state").join("where");
+    assert!(state.is_dir());
+    assert_eq!(default["state_dir"], state.to_str().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(default["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&state).unwrap()
+    );
+    assert_eq!(default["source"], "where");
+
+    let remote = world.dir.path().join("elsewhere");
+    let explicit = python_source(
+        &world,
+        "where",
+        body,
+        &format!("state_dir = {}", literal(&remote)),
+    )
+    .unwrap();
+    world.configure_raw(&explicit);
+    let named = seen(&world);
+    assert_eq!(
+        named["state_dir"],
+        remote.to_str().unwrap(),
+        "passed on unchanged"
+    );
+    assert!(
+        !remote.exists(),
+        "a named folder is not created; it may be on another machine"
+    );
+    assert_eq!(
+        std::fs::canonicalize(named["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(world.data()).unwrap()
+    );
+}
+
+#[test]
+fn a_disabled_source_is_not_run_and_cannot_be_selected() {
+    let world = World::new();
+    world.configure("enabled = false", "");
+    world.write("a.jsonl", &[item("1", "하나")]);
+    let run = world.msgarc(&["run"]).ok();
+    assert!(!run.stdout.contains("chat-main"), "{}", run.stdout);
+    assert_eq!(world.items(), 0);
+    assert!(
+        world
+            .msgarc(&["run", "--source", "chat-main"])
+            .failed()
+            .stderr
+            .contains("disabled")
+    );
+}
+
+#[test]
+fn an_archive_that_is_not_a_database_is_refused_and_left_alone() {
+    let world = World::new();
+    world.write("a.jsonl", &[item("1", "하나")]);
+    std::fs::create_dir_all(world.data()).unwrap();
+    let garbage = b"this is not an SQLite file, and it must stay as it is".repeat(100);
+    std::fs::write(world.data().join("archive.db"), &garbage).unwrap();
+    let run = world.msgarc(&["run"]).failed();
+    assert!(run.stderr.contains("database"), "{}", run.stderr);
+    assert!(
+        world
+            .msgarc(&["search", "하나"])
+            .failed()
+            .stderr
+            .contains("database")
+    );
+    assert_eq!(
+        std::fs::read(world.data().join("archive.db")).unwrap(),
+        garbage
+    );
+}
+
+#[test]
+fn a_second_run_is_refused_while_one_is_working_on_the_archive() {
+    let world = World::new();
+    world.configure(
+        "",
+        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 4",
+    );
+    world.write("a.jsonl", &numbered(0..4));
+    let mut first = world.spawn(&["run"]);
+    world.wait_for("SELECT count(*) FROM items", |items| items == 1);
+
+    let second = world.msgarc(&["run"]).failed();
+    assert!(
+        second.stderr.contains("another msgarc process"),
+        "{}",
+        second.stderr
+    );
+    let searching = world.msgarc(&["search", "메시지"]).ok();
+    assert_eq!(
+        searching.stdout, "",
+        "search reads while the run writes; nothing is indexed yet"
+    );
+
+    assert!(
+        first.wait().unwrap().success(),
+        "the first run is not disturbed"
+    );
+    assert_eq!(world.items(), 4);
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs WHERE status != 'ok'"),
+        0,
+        "no run was marked as interrupted"
+    );
+    world.msgarc(&["run"]).ok();
+}
+
+#[test]
+fn a_closed_output_ends_search_quietly() {
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..3000));
+    world.msgarc(&["run"]).ok();
+    let mut search = world.command(&["search", "메시지", "--limit", "3000"]);
+    let mut child = search
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 16];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut first).unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a reader that stops early is not a failure: {stderr}"
+    );
+}
+
+#[test]
+fn jsonl_a_replaced_or_truncated_file_is_read_from_the_beginning() {
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..4));
+    world.msgarc(&["run"]).ok();
+
+    // Same name, other content: the head no longer matches the cursor.
+    world.write("a.jsonl", &numbered(100..106));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 10, "all six lines of the new file are read");
+
+    // Shorter than at the cursor.
+    world.write("a.jsonl", &numbered(200..201));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 11);
+
+    // The cursor file is gone: the remaining files are read from the start.
+    std::fs::remove_file(world.input().join("a.jsonl")).unwrap();
+    world.write("b.jsonl", &numbered(300..302));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 13);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 13, "and the new cursor holds");
+}
+
+#[test]
+fn jsonl_an_empty_folder_is_an_empty_run_and_a_missing_one_a_failure() {
+    let world = World::new();
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 0);
+    std::fs::remove_dir(world.input()).unwrap();
+    let run = world.msgarc(&["run"]).failed();
+    assert!(run.stdout.contains("exited with code 1"), "{}", run.stdout);
+}
+
+#[test]
+fn jsonl_a_last_line_that_is_still_being_written_waits_for_the_next_run() {
+    let world = World::new();
+    let complete = item("2", "둘");
+    let half = &complete[..complete.len() / 2];
+    std::fs::write(
+        world.input().join("a.jsonl"),
+        format!("{}\n{half}", item("1", "하나")),
+    )
+    .unwrap();
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.dump().len(),
+        1,
+        "the half line is neither stored nor a failure"
+    );
+
+    std::fs::write(
+        world.input().join("a.jsonl"),
+        format!("{}\n{complete}", item("1", "하나")),
+    )
+    .unwrap();
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.items(),
+        2,
+        "a complete last line without a line ending is read"
+    );
+
+    world.append("a.jsonl", &[String::new(), item("3", "셋")]);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.items(),
+        3,
+        "and read once: the cursor stood in front of it"
+    );
+}
+
+#[test]
+fn jsonl_labels_reach_the_archive() {
+    let world = World::new();
+    world.configure("", "labels = ['corp']");
+    let mut labeled: serde_json::Value = serde_json::from_str(&item("1", "하나")).unwrap();
+    labeled["labels"] = serde_json::json!(["hr"]);
+    world.write("a.jsonl", &[labeled.to_string(), item("2", "둘")]);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.count("SELECT label_mask FROM sources"),
+        world.count("SELECT 1 << id FROM labels WHERE name = 'corp'")
+    );
+    assert_eq!(
+        world.count("SELECT label_mask FROM items WHERE src_item_id = '1'"),
+        world.count("SELECT 1 << id FROM labels WHERE name = 'hr'")
+    );
+    assert_eq!(
+        world.count("SELECT label_mask FROM items WHERE src_item_id = '2'"),
+        0
+    );
+}
