@@ -7,6 +7,14 @@ use serde_json::{Value, json};
 /// A body longer than this is cut, so that the item's line stays under the protocol's 8 MB.
 pub const MAX_TEXT_CHARS: usize = 1_000_000;
 
+/// Limits of the other fields. Even at their worst (every character escaped in JSON) they leave
+/// room in the 8 MB line; the body is cut further when the whole still does not fit.
+const MAX_NAME_CHARS: usize = 1_000;
+const MAX_ADDRESSES: usize = 1_000;
+const MAX_ADDRESS_CHARS: usize = 320;
+const MAX_ATTACHMENTS: usize = 1_000;
+const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
+
 /// Reply and forward prefixes removed from a subject to name its thread.
 const PREFIXES: [&str; 6] = ["re:", "fwd:", "fw:", "회신:", "답장:", "전달:"];
 
@@ -28,11 +36,13 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
         .or_else(|| parent.clone())
         .unwrap_or_else(|| id.clone());
     let from = message.from().and_then(|list| list.mailboxes().next());
-    let address = from.and_then(|from| from.address()).map(str::to_lowercase);
+    let address = from
+        .and_then(|from| from.address())
+        .map(|a| first(&a.to_lowercase(), MAX_ADDRESS_CHARS));
     let name = from
         .and_then(|from| from.name())
         .filter(|name| !name.trim().is_empty())
-        .map(str::to_string)
+        .map(|name| first(name, MAX_NAME_CHARS))
         .or_else(|| address.clone())
         .unwrap_or_default();
     let ts = message
@@ -47,16 +57,20 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
                 .and_then(|received| received.date())
                 .and_then(readable)
         })?;
-    let subject = message.subject().map(str::to_string);
+    let subject = message.subject().map(|s| first(s, MAX_NAME_CHARS));
     let mut text = strip_quotes(&message.body_text(0).unwrap_or_default());
-    let cut = text.chars().count() > MAX_TEXT_CHARS;
+    let mut cut = text.chars().count() > MAX_TEXT_CHARS;
     if cut {
         text = text.chars().take(MAX_TEXT_CHARS).collect();
     }
     let attachments = message
         .attachments()
+        .take(MAX_ATTACHMENTS)
         .map(|part| Attachment {
-            name: part.attachment_name().unwrap_or("attachment").to_string(),
+            name: first(
+                part.attachment_name().unwrap_or("attachment"),
+                MAX_ATTACHMENT_NAME_CHARS,
+            ),
             mime: part.content_type().map(|ct| match ct.subtype() {
                 Some(sub) => format!("{}/{sub}", ct.ctype()),
                 None => ct.ctype().to_string(),
@@ -64,7 +78,7 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
             size: Some(part.decoded_len() as u64),
         })
         .collect();
-    let item = Item {
+    let mut item = Item {
         id,
         container: Container {
             id: root,
@@ -85,7 +99,22 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
         })),
         labels: Vec::new(),
     };
+    // The body gives way until the line fits; the other fields are bounded above.
+    while line_len(&item) >= msgarc_protocol::MAX_LINE_BYTES && !item.text.is_empty() {
+        let half = item.text.chars().count() / 2;
+        item.text = item.text.chars().take(half).collect();
+        cut = true;
+    }
     Some((item, cut))
+}
+
+fn line_len(item: &Item<Value>) -> usize {
+    serde_json::to_string(item).map_or(usize::MAX, |line| line.len()) + r#"{"type":"item",}"#.len()
+}
+
+/// The first `n` characters of `text`.
+fn first(text: &str, n: usize) -> String {
+    text.chars().take(n).collect()
 }
 
 /// `date` in RFC 3339, when the host reads it as a time: a header can name the 31st of February.
@@ -104,7 +133,8 @@ fn addresses(header: Option<AddressList>) -> Vec<String> {
         .map(|list| {
             list.mailboxes()
                 .filter_map(|mailbox| mailbox.address())
-                .map(str::to_lowercase)
+                .take(MAX_ADDRESSES)
+                .map(|address| first(&address.to_lowercase(), MAX_ADDRESS_CHARS))
                 .collect()
         })
         .unwrap_or_default()
@@ -252,6 +282,34 @@ mod tests {
         assert_eq!(found.text.chars().count(), MAX_TEXT_CHARS);
         let line = serde_json::to_string(&found).unwrap();
         assert!(line.len() < msgarc_protocol::MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn no_mail_makes_a_line_over_the_protocol_limit() {
+        let to: Vec<String> = (0..400_000).map(|i| format!("r{i}@example.com")).collect();
+        let mut raw = format!(
+            "Message-ID: <huge@example.com>\r\nFrom: {}<a@example.com>\r\nTo: {}\r\nCc: {}\r\nSubject: {}\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+            "이름".repeat(200_000),
+            to.join(", "),
+            to.join(", "),
+            "제목".repeat(1_500_000),
+            "\u{1}".repeat(MAX_TEXT_CHARS + 1)
+        );
+        for i in 0..20_000 {
+            raw.push_str(&format!(
+                "--b\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{}{i}.bin\"\r\n\r\nx\r\n",
+                "파일".repeat(50)
+            ));
+        }
+        raw.push_str("--b--\r\n");
+        let (found, _) = item(raw.as_bytes(), "INBOX", None).unwrap();
+        acceptable(&found);
+        let line = serde_json::to_string(&msgarc_protocol::Record::Item(Box::new(found))).unwrap();
+        assert!(
+            line.len() < msgarc_protocol::MAX_LINE_BYTES,
+            "{} bytes",
+            line.len()
+        );
     }
 
     #[test]

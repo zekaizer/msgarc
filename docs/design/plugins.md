@@ -200,12 +200,14 @@ The keys are those of the table above without `mailboxes`.
 | `sender` | `name`: the display name of `From`, else its address; `id`: the address in lower case |
 | `ts` | `Date`; else the server's `INTERNALDATE` (IMAP); else the date of the newest `Received` header. A mail with none of them is skipped with a `log` record |
 | `title` | `Subject` |
-| `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, with a `log` record, so that a line stays under 8 MB |
+| `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, and shorter when the item's line would still reach 8 MB, with a `log` record |
 | `attachments` | Name, MIME type and size of every attachment |
 | `extra` | `message_id`, `to`, `cc` (addresses) and `mailbox` |
 
 - Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The mail quoted is usually in the archive as an item of its own.
 - Mail deleted on the server stays in the archive: neither plugin writes `delete` records.
+- Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, at most 1,000 addresses in each of `to` and `cc`, at most 1,000 attachments with names of 255 characters.
+- A time is written only when the host reads it as RFC 3339: a `Date` such as the 31st of February falls back to the next time in the order above.
 
 ## Remote execution (SSH)
 
