@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
+pub mod semantic;
 pub mod vector;
 use crate::query::ItemFilter;
 use crate::store::Store;

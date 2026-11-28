@@ -168,16 +168,34 @@ pub struct ProgressLine {
     pub total: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub pid: u32,
     /// Where MCP over HTTP listens, when it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpLine>,
+    /// The state of embedding, when it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed: Option<EmbedStatus>,
     pub running: Option<ProgressLine>,
     pub queued: usize,
     pub last: Vec<LastLine>,
     pub next: Vec<NextLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbedStatus {
+    /// The model of the stored vectors; absent before the embed stage first ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Chunks that may be sent and have no vector of that model.
+    pub remaining: i64,
+    /// Why semantic search answers `unavailable`, such as a changed model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Chunks per minute in the last embed run that embedded any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_minute: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +491,12 @@ mod tests {
                 http: Some(HttpLine {
                     address: "127.0.0.1:7801".to_string(),
                     warning: None,
+                }),
+                embed: Some(EmbedStatus {
+                    model_id: Some("m/1024/abcd".to_string()),
+                    remaining: 3,
+                    problem: None,
+                    per_minute: Some(36.5),
                 }),
                 running: None,
                 queued: 0,

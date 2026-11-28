@@ -355,6 +355,20 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                         ..
                     } => {
                         out!("daemon: running, pid {}", status.pid);
+                        if let Some(embed) = &status.embed {
+                            let rate = embed
+                                .per_minute
+                                .map(|rate| format!(", last run {rate:.1} chunks per minute"))
+                                .unwrap_or_default();
+                            out!(
+                                "embed: {}, {} chunks without a vector{rate}",
+                                embed.model_id.as_deref().unwrap_or("not run yet"),
+                                embed.remaining
+                            );
+                            if let Some(problem) = &embed.problem {
+                                out!("warning: semantic search is unavailable: {problem}");
+                            }
+                        }
                         if let Some(http) = &status.http {
                             out!("mcp: http://{}/mcp", http.address);
                             if let Some(warning) = &http.warning {

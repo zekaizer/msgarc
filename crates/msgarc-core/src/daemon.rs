@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use rusqlite::OptionalExtension;
 use tokio::sync::{Notify, mpsc};
 
 use crate::clock::Clock;
@@ -20,6 +21,7 @@ use crate::pipeline::{self, IngestOptions, Job, Progress, RunOptions, Stage};
 use crate::platform::control::{self, ListenError};
 use crate::query::{Allow, Archive, QueryError, Tool};
 use crate::scheduler::{self, Decision};
+use crate::search::semantic::SemanticService;
 use crate::store::{ScheduleState, Store};
 use crate::{Error, Result};
 
@@ -165,6 +167,7 @@ struct Queries {
     audit: Arc<Log>,
     clock: Arc<dyn Clock + Send + Sync>,
     refusals: Mutex<Throttle>,
+    semantic: Option<Arc<SemanticService>>,
 }
 
 impl Queries {
@@ -231,6 +234,7 @@ impl Queries {
             }
         };
         let sources = self.config.clone();
+        let semantic = self.semantic.clone();
         let outcome = self
             .readers
             .with(move |store| {
@@ -238,7 +242,9 @@ impl Queries {
                     store,
                     sources: &sources.sources,
                     tz: jiff::tz::TimeZone::system(),
-                    semantic: None,
+                    semantic: semantic
+                        .as_deref()
+                        .map(|s| s as &dyn crate::query::SemanticSource),
                 };
                 archive.call(&allow, tool, args)
             })
@@ -342,6 +348,8 @@ struct Shared {
     job_ended: Notify,
     /// Where MCP over HTTP listens, for `status`.
     http: Option<crate::control::HttpLine>,
+    /// Semantic search, when embedding is on.
+    semantic: Option<Arc<SemanticService>>,
 }
 
 impl Shared {
@@ -520,6 +528,11 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
                 .expect("the in-flight lock is not poisoned")
                 .remove(entry);
         }
+        let embedded = options.stages.is_empty() || options.stages.contains(&Stage::Embed);
+        if let Some(semantic) = shared.semantic.as_ref().filter(|_| embedded) {
+            // The next semantic search loads the vectors as they are now.
+            semantic.drop_index();
+        }
         for waiter in finished.waiters {
             let _ = waiter.send(Event::Done(result.clone()));
         }
@@ -634,6 +647,22 @@ fn serve_until_stopped(
         }
     };
 
+    let semantic = match &config.embed {
+        None => None,
+        Some(settings) => {
+            if settings.base_url.starts_with("http://")
+                && !crate::embed::is_loopback(&settings.base_url)
+            {
+                log.line(&format!(
+                    "warning: the embedding endpoint {} is plaintext HTTP beyond loopback: chunks and queries cross the network unencrypted",
+                    settings.base_url
+                ));
+            }
+            Some(Arc::new(SemanticService::new(
+                crate::embed::Embedder::from_config(settings)?,
+            )))
+        }
+    };
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue::default()),
         wake: Condvar::new(),
@@ -642,6 +671,7 @@ fn serve_until_stopped(
         in_flight: Mutex::new(HashSet::new()),
         job_ended: Notify::new(),
         http: http_listener.as_ref().map(|(_, line)| line.clone()),
+        semantic: semantic.clone(),
     });
     let config = Arc::new(config);
     let runner = {
@@ -660,6 +690,7 @@ fn serve_until_stopped(
         audit: Arc::new(Log::open_file(&config, "audit.log")?),
         clock: clock.clone(),
         refusals: Mutex::new(Throttle::default()),
+        semantic: semantic.clone(),
     });
     let stop = Arc::new(Notify::new());
     let http_stop = Arc::new(Notify::new());
@@ -827,6 +858,11 @@ async fn schedule_loop(
     let tz = jiff::tz::TimeZone::system();
     let mut first = true;
     loop {
+        if let (Some(semantic), Some(settings)) = (&shared.semantic, &config.embed)
+            && semantic.drop_if_idle(Instant::now(), settings.index_idle)
+        {
+            log.line("vector index released after index_idle_minutes without a semantic search");
+        }
         let now = timestamp(clock.now_ms());
         let mut wake = now
             .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
@@ -1060,6 +1096,40 @@ async fn serve(
     connection.finish().await;
 }
 
+/// The embedding line of `status`, read from the archive.
+fn embed_status(
+    store: &Store,
+    config: &Config,
+    known: Option<String>,
+) -> Result<crate::control::EmbedStatus> {
+    let model_id = store.meta("embed.model_id")?;
+    let (remaining, problem) = match &model_id {
+        Some(model) => (
+            pipeline::embed::pending(store, config, model)?.len() as i64,
+            store
+                .meta(&pipeline::embed::meta_key("changed", model))?
+                .or(known),
+        ),
+        None => (0, None),
+    };
+    let per_minute = store
+        .conn()
+        .query_row(
+            "SELECT items_in, finished_at - started_at FROM job_runs
+             WHERE stage = 'embed' AND items_in > 0 AND finished_at > started_at ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+        .map(|(items, ms)| items as f64 * 60_000.0 / ms as f64);
+    Ok(crate::control::EmbedStatus {
+        model_id,
+        remaining,
+        problem,
+        per_minute,
+    })
+}
+
 async fn status(
     shared: &Shared,
     config: &Config,
@@ -1084,16 +1154,28 @@ async fn status(
         (running, queue.waiting.len())
     };
     // A connection of its own, so that status answers while a job holds the write connection.
-    let db = config.db.clone();
-    let last =
-        tokio::task::spawn_blocking(move || Store::open(&db).and_then(|store| store.last_runs()))
-            .await
-            .map_err(|e| {
-                Error::Io(
-                    "reading the last runs".to_string(),
-                    std::io::Error::other(e),
-                )
-            })??;
+    let reading = {
+        let config = config.clone();
+        let known = shared
+            .semantic
+            .as_ref()
+            .and_then(|semantic| semantic.known_problem());
+        move || -> Result<_> {
+            let store = Store::open(&config.db)?;
+            let last = store.last_runs()?;
+            let embed = match &config.embed {
+                None => None,
+                Some(_) => Some(embed_status(&store, &config, known)?),
+            };
+            Ok((last, embed))
+        }
+    };
+    let (last, embed) = tokio::task::spawn_blocking(reading).await.map_err(|e| {
+        Error::Io(
+            "reading the last runs".to_string(),
+            std::io::Error::other(e),
+        )
+    })??;
     let now = timestamp(clock.now_ms());
     let tz = jiff::tz::TimeZone::system();
     let schedule = shared
@@ -1120,6 +1202,7 @@ async fn status(
     Ok(Status {
         pid: std::process::id(),
         http: shared.http.clone(),
+        embed,
         running,
         queued,
         last: last.into_iter().map(LastLine::from_run).collect(),

@@ -17,7 +17,7 @@ use crate::store::{JobStatus, Stage, Store};
 use crate::{Error, Result};
 
 /// Fixed sentences whose vectors tell whether the model behind the name is still the same (R30).
-const CANARIES: [&str; 3] = [
+pub const CANARIES: [&str; 3] = [
     "오늘 회의는 3시에 시작합니다",
     "The quick brown fox jumps over the lazy dog.",
     "주말에 가족과 저녁을 먹었다",

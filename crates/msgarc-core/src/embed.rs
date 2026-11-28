@@ -145,6 +145,16 @@ impl Embedder {
         Ok(self.finish(vectors, 1)?.remove(0))
     }
 
+    /// Vectors of documents in one attempt within the query timeout: for checks a search waits for.
+    pub fn embed_docs_once(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let inputs: Vec<String> = texts
+            .iter()
+            .map(|text| format!("{}{text}", self.doc_prefix))
+            .collect();
+        let vectors = self.endpoint.post(&inputs, self.query_timeout)?;
+        self.finish(vectors, inputs.len())
+    }
+
     /// Raw texts as they are, one attempt: for measuring the endpoint.
     pub fn embed_raw(
         &self,
