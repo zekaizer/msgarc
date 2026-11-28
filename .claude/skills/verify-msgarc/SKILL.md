@@ -1,6 +1,6 @@
 ---
 name: verify-msgarc
-description: Drive a real, isolated msgarc (the `msgarc` CLI, its daemon, and the MCP tools over stdio and HTTP) on Linux and capture evidence that a feature works as a user or an MCP client sees it. Use it to prove a change to ingest, search, the five MCP tools, scopes and labels, tokens, or the audit log end to end, beyond `cargo test`.
+description: Drive a real, isolated msgarc (the `msgarc` CLI, its daemon, and the MCP tools over stdio and HTTP) on Linux and capture evidence that a feature works as a user or an MCP client sees it. Use it to prove a change to ingest, search, the five MCP tools, scopes and labels, tokens, the audit log, or the embed stage and semantic search (with an embedding endpoint) end to end, beyond `cargo test`.
 ---
 
 # Verify msgarc
@@ -23,8 +23,9 @@ RUN=$(.claude/skills/verify-msgarc/verify.sh up)
 - Two sources from `seed/`. `chat-main` (kind `chat`) has 7 items in `팀 채팅` and `가족방`; `c5` is labeled `corp`, and `c1` ← `c2` ← `c3` is a reply chain. `work-mail` (kind `email`) has 1 item, and its plugin labels the whole source `corp`.
 - Two scopes. `cloud` allows no label and is the stdio default; `internal` allows `corp`. Each scope has a fresh HTTP token in `run.env` (`CLOUD_TOKEN`, `INTERNAL_TOKEN`). HTTP binds `127.0.0.1:0`, and the bound URL is recorded as `MCP_URL`.
 - The daemon is started with `msgarc start`, and `msgarc run --wait` ingests and indexes the seed.
+- With `VERIFY_EMBED_URL` set to an OpenAI-compatible endpoint (`http://host:port/v1`), the configuration also gets `[embed]`, and the seed run embeds the chunks that no label blocks. `VERIFY_EMBED_MODEL` (default `qwen3-embedding-0.6b`) and `VERIFY_QUERY_PREFIX` (TOML basic-string content, default the Qwen3 question instruction) name the model. Without it there is no `[embed]`, and `search` answers `semantic: disabled` (R23).
 
-Ready means `up` printed the run id and exited 0: the daemon answered `status` and the seed is ingested and indexed. `up` prints the run id only. If it exits non-zero, read `/tmp/msgarc-verify-$RUN/data/logs/daemon.log`.
+Ready means `up` printed the run id and exited 0: the daemon answered `status` and the seed is ingested, indexed and, with an endpoint, embedded. `up` prints the run id only. If the daemon does not start, `up` exits non-zero and names `daemon.log`. If the seed run fails, `up` removes the instance itself, keeps `up.txt`, `audit.log` and `daemon.log` in the evidence folder it names, and exits non-zero.
 
 The seed is ingested in a fixed order, so the item ids are stable: `c1`…`c5` are 1…5, `f1` is 6, `f2` is 7, `m1` is 8.
 
@@ -36,7 +37,7 @@ Several runs can exist at once. Each has its own folder, socket, port and archiv
 .claude/skills/verify-msgarc/verify.sh doctor "$RUN"
 ```
 
-It is read-only. It checks that the folder is private, the daemon answers at this run's socket with the pid that `up` recorded, `status` shows the recorded MCP URL, the binary was built from the current commit (`-dirty` included), and the archive holds the 8 seed items. Run it first, and again whenever something looks off. Any `FAIL` line means: run `down` and start a new instance; do not drive this one.
+It is read-only. It checks that the folder is private, the daemon answers at this run's socket with the pid that `up` recorded, `status` shows the recorded MCP URL, the binary was built from the current commit (`-dirty` included), and the archive holds the 8 seed items. With an endpoint, it also checks that `status` shows `0 chunks without a vector` and no `semantic search is unavailable` warning. Run it first, and again whenever something looks off. Any `FAIL` line means: run `down` and start a new instance; do not drive this one.
 
 ## Drive
 
@@ -83,7 +84,7 @@ Proof standards:
 - Drive the path a user or an MCP client takes. Call the tools through `msgarc mcp` or `/mcp`. Do not call `query::Archive` from a test or read the DB in place of a tool answer.
 - Capture the action and the resulting state. For a tool, that is the request and the answer in the transcript. For a scope or a token, show the same query answered differently by two scopes.
 - Verify side effects too. Each tool call adds one line to `audit.log`, with the access path, the scope, the tool and the result count, and never the item text or the query. A refused HTTP request adds a `refused=` line. Copy the log with `logs` and quote the lines.
-- No mocks. The plugin is the real `msgarc-plugin-jsonl` reading the seed files. There is no embedding endpoint, and `search` answers `semantic: disabled` (R23).
+- No mocks. The plugin is the real `msgarc-plugin-jsonl` reading the seed files. The embedding endpoint is a real server the user runs, given with `VERIFY_EMBED_URL`; without one, semantic search is unreachable and `search` answers `semantic: disabled` (R23).
 - A tool error is a result. A missing or hidden id answers `tool-error there is no item with id N`. Report it as such, not as a failure of the run.
 
 ## Cleanup
@@ -96,6 +97,6 @@ Proof standards:
 
 ## Helpers
 
-- `verify.sh`: `up`, `doctor RUN`, `cli RUN NAME -- ARGS...`, `mcp RUN NAME stdio|http [new|legacy] [WHO] [--header 'K: V']...`, `logs RUN`, `down RUN`.
+- `verify.sh`: `up` (with `VERIFY_EMBED_URL` for an endpoint), `doctor RUN`, `cli RUN NAME -- ARGS...`, `mcp RUN NAME stdio|http [new|legacy] [WHO] [--header 'K: V']...`, `logs RUN`, `down RUN`.
 - `mcp_client.py`: the MCP client that `verify.sh mcp` runs. Its usage is in its docstring (`python3 mcp_client.py --help`).
 - `seed/chat/a.jsonl`, `seed/mail/a.jsonl`: the synthetic input, plugin protocol v1 item records. Keep them synthetic; the repository is public.

@@ -4,7 +4,7 @@ The user starts one daemon per account, asks it for its state, and stops it; com
 
 ## Sub-features
 
-- `status` shows the pid, the MCP address, the running job and the last runs.
+- `status` shows the pid, the MCP address, the running job and the last runs; with `[embed]`, an `embed:` line after the pid (see [Semantic search](./semantic-search.md)).
 - `start-again` answers that a daemon already runs.
 - `stop` stops the daemon at its last commit.
 - `no-daemon` makes `status`, `run`, `stop` and `search` exit with 3 and say so.

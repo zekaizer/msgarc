@@ -1,6 +1,6 @@
 # Search and context
 
-A user, or an LLM through MCP, finds stored messages by keyword and then reads what surrounds a hit or the reply thread it belongs to. Korean terms match as substrings: `회의` finds `주간회의` and `대회의실`.
+A user, or an LLM through MCP, finds stored messages by keyword (and by meaning, with `[embed]`; see [Semantic search](./semantic-search.md)) and then reads what surrounds a hit or the reply thread it belongs to. Korean terms match as substrings: `회의` finds `주간회의` and `대회의실`.
 
 ## Sub-features
 
@@ -23,8 +23,8 @@ Preconditions:
 
 - The baseline instance.
 
-- **CLI search.** Run `$V cli "$RUN" search-cli -- search 회의`. Exit 0; five lines, one per hit, each `time | container | sender | text`, including `[회의록 공유] 지난 회의록 첨부합니다` from `work-mail`.
-- **MCP search, new protocol.** Run `$V mcp "$RUN" search-stdio-new stdio new <<< 'call search {"query": "회의"}'`. One `ok` line whose `hits` hold anchors 1, 2, 3 and 6; `semantic` is `disabled`. Each hit has `lines` with the items around it and `hit: true` on the ones that matched.
+- **CLI search.** Run `$V cli "$RUN" search-cli -- search 회의`. Exit 0; five lines, one per hit, each `time | container | sender | text`, with `[title] ` before the text of an item that has a title: `2026-11-28T09:00:00+09:00 | 회의록 공유 | Park | [회의록 공유] 지난 회의록 첨부합니다` is the `work-mail` item.
+- **MCP search, new protocol.** Run `$V mcp "$RUN" search-stdio-new stdio new <<< 'call search {"query": "회의"}'`. One `ok` line whose `hits` hold anchors 1, 2, 3 and 6; `semantic` is `disabled`. Each hit has `lines` with the items around it and `hit: true` on every line that matched, not only the anchor: the lines of anchor 3 are 1, 2, 3 (all `hit: true`) and 4.
 - **Context window.** Run `$V mcp "$RUN" context-window stdio new <<< 'call context {"item_id": 3, "before": 1, "after": 1}'`. `items` holds ids 2, 3, 4 of `팀 채팅`, in time order.
 - **Reply thread.** Run `$V mcp "$RUN" context-thread stdio new <<< 'call context {"item_id": 2, "thread": true}'`. `items` holds ids 1, 2, 3: the parent `c1`, the item itself and its reply `c3`. Item 4 is not part of the thread.
 - **Any mode.** Run `$V mcp "$RUN" search-any stdio new <<< 'call search {"query": "출장 저녁", "mode": "any"}'`. Anchors 4, 6 and 7; with `"mode": "all"` the hits are empty.
@@ -38,4 +38,6 @@ Preconditions:
 - `msgarc search` (the CLI) is unrestricted; MCP over stdio defaults to the `cloud` scope. The CLI therefore finds `m1` and MCP does not. That is the design, not a failure.
 - Write spaced terms for spaced text: `주간 회의` finds `주간회의`, but `주간회의` does not find `주간 회의`.
 - `limit` is at most 50 for `search` and is lowered silently; a CLI `--limit 100` prints 50 hits at most.
-- The seed has no item that `semantic` could add; every hit says `matched: ["keyword"]`.
+- The baseline has no `[embed]`, so semantic search never runs: `semantic` is `disabled` and every hit says `matched: ["keyword"]`. With `semantic: ok`, a keyword hit becomes its chunk and its `lines` are the chunk's items, unless the chunk holds an item the scope hides.
+- The CLI prints neither `semantic` nor `matched`; prove the rankings over MCP.
+- Times are printed in the daemon's time zone. The recipes assume `+09:00`; on another host the offsets differ.

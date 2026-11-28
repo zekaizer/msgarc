@@ -41,6 +41,19 @@ cmd_up() {
   cloud="$("$BIN/msgarc" token new --scope cloud)"
   internal="$("$BIN/msgarc" token new --scope internal)"
   local plugin="$BIN/msgarc-plugin-jsonl"
+  # With VERIFY_EMBED_URL, an OpenAI-compatible endpoint the user runs, the embed stage and semantic
+  # search are on. VERIFY_QUERY_PREFIX is the content of a TOML basic string.
+  local embed=""
+  if [ -n "${VERIFY_EMBED_URL:-}" ]; then
+    embed="[embed]
+base_url = '$VERIFY_EMBED_URL'
+model = '${VERIFY_EMBED_MODEL:-qwen3-embedding-0.6b}'
+query_prefix = \"${VERIFY_QUERY_PREFIX:-Instruct: Given a question, retrieve the messages that answer it\\nQuery:}\"
+batch_size = 4
+timeout_seconds = 600
+query_timeout_ms = 30000
+"
+  fi
   umask 077
   cat > "$ROOT/config/msgarc/config.toml" <<EOF
 [storage]
@@ -74,22 +87,29 @@ $(echo "$cloud" | grep '^token_sha256')
 name = 'internal'
 allow_labels = ['corp']
 $(echo "$internal" | grep '^token_sha256')
+
+$embed
 EOF
   {
     echo "XDG_CONFIG_HOME='$ROOT/config'"
     echo "MSGARC_CONTROL='$ROOT/c.sock'"
     echo "CLOUD_TOKEN='$(echo "$cloud" | sed -n 's/^token: //p')'"
     echo "INTERNAL_TOKEN='$(echo "$internal" | sed -n 's/^token: //p')'"
+    echo "EMBED_URL='${VERIFY_EMBED_URL:-}'"
     echo "BUILD_REV='$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD || echo -dirty)'"
   } > "$ROOT/run.env"
   load "$RUN"
-  msgarc start > "$EVIDENCE/up.txt"
-  msgarc run --wait >> "$EVIDENCE/up.txt" 2>&1
+  msgarc start > "$EVIDENCE/up.txt" || die "the daemon did not start; see $ROOT/data/logs/daemon.log"
   local pid http
   pid="$(status_value 'daemon: running, pid ')"
   http="$(status_value 'mcp: ')"
   [ -n "$pid" ] && [ -n "$http" ] || die "the daemon did not come up; see $ROOT/data/logs/daemon.log"
+  # Recorded before the seed run, so that `down` can stop this daemon whatever the run does.
   { echo "DAEMON_PID='$pid'"; echo "MCP_URL='$http'"; } >> "$ROOT/run.env"
+  if ! msgarc run --wait >> "$EVIDENCE/up.txt" 2>&1; then
+    cmd_down "$RUN" >&2
+    die "the seed run failed and the instance was removed; see $EVIDENCE/up.txt and daemon.log there"
+  fi
   echo "$RUN"
 }
 
@@ -102,6 +122,10 @@ cmd_doctor() {
   check "it is the daemon this run started (pid $DAEMON_PID)" '[ "$(status_value "daemon: running, pid ")" = "$DAEMON_PID" ]'
   check "MCP HTTP is at $MCP_URL" '[ "$(status_value "mcp: ")" = "$MCP_URL" ]'
   check "the binary was built from $BUILD_REV" '[ "$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD || echo -dirty)" = "$BUILD_REV" ]'
+  if [ -n "${EMBED_URL:-}" ]; then
+    check "the embed stage ran and left no chunk without a vector" 'status_value "embed: " | grep -q ", 0 chunks without a vector"'
+    check "semantic search is not marked unavailable" '! msgarc status 2>/dev/null | grep -q "semantic search is unavailable"'
+  fi
   check "the archive holds the seed (8 items)" '[ "$(python3 -I -c "import sqlite3,sys; print(sqlite3.connect(\"file:\"+sys.argv[1]+\"?mode=ro\",uri=True).execute(\"SELECT count(*) FROM items\").fetchone()[0])" "$ROOT/data/archive.db")" = 8 ]'
   [ $ok = 1 ]
 }

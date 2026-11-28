@@ -31,8 +31,8 @@ Preconditions:
 - **Hidden id.** Run `$V mcp "$RUN" scope-hidden-id stdio new` with the steps `call context {"item_id": 5}` and `call context {"item_id": 999}`. The answers are `tool-error there is no item with id 5` and `tool-error there is no item with id 999`: the same message with another number.
 - **Unknown scope.** Run `$V mcp "$RUN" scope-unknown stdio new nope <<< 'call sources {}'`. `tool-error there is no scope named "nope" in the configuration`.
 - **HTTP scopes.** Run `$V mcp "$RUN" scope-http-cloud http new cloud <<< 'call search {"query": "회의록"}'` and `$V mcp "$RUN" scope-http-internal http new internal <<< 'call search {"query": "회의록"}'`. `cloud` has no hits; `internal` has anchor 8 from `work-mail`.
-- **No or wrong token.** Run `$V mcp "$RUN" http-no-token http new none <<< 'list'` and `$V mcp "$RUN" http-wrong-token http new wrong-token <<< 'list'`. Both print `http 401`.
-- **Browser and host guards.** Run `$V mcp "$RUN" http-origin http new cloud --header 'Origin: http://localhost' <<< 'list'` and `$V mcp "$RUN" http-host http new cloud --header 'Host: evil.example' <<< 'list'`. Both print `http 403`.
+- **No or wrong token.** Run `$V mcp "$RUN" http-no-token http new none <<< 'list'` and `$V mcp "$RUN" http-wrong-token http new wrong-token <<< 'list'`. They print `http 401 a Bearer token is required` and `http 401 the token belongs to no scope`.
+- **Browser and host guards.** Run `$V mcp "$RUN" http-origin http new cloud --header 'Origin: http://localhost' <<< 'list'` and `$V mcp "$RUN" http-host http new cloud --header 'Host: evil.example' <<< 'list'`. They print `http 403 Forbidden: Origin header is not allowed` and `http 403 Forbidden: Host header is not allowed`.
 - **Large body.** Run `curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(. /tmp/msgarc-verify-$RUN/run.env; echo $CLOUD_TOKEN)" -H 'Content-Type: application/json' --data-binary @<(head -c 1100000 /dev/zero | tr '\0' 'a') "$(. /tmp/msgarc-verify-$RUN/run.env; echo $MCP_URL)" | tee "target/verify-msgarc/$RUN/http-large.txt"`. It prints `413`.
 - **New token.** Run `$V cli "$RUN" token-new -- token new --scope cloud`. Exit 0; stdout has `token: msgarc_` and a `token_sha256 = "..."` line. Run `grep -c msgarc_ /tmp/msgarc-verify-$RUN/config/msgarc/config.toml`: it prints `0`, because the configuration holds hashes only.
 - **Audit.** Run `$V logs "$RUN"` and read `target/verify-msgarc/$RUN/audit.log`. It has `via=stdio scope=cloud tool=search results=0`, `via=stdio scope=internal tool=search results=1`, `via=stdio scope="nope" tool=sources error=unknown_scope`, `via=http scope=internal tool=search results=1`, and `via=http refused="401 no token"`, `refused="401 unknown token"`, `refused="403 Host or Origin not allowed"` and `refused="413 body over 1 MB"` lines with `peer=127.0.0.1:...`. `grep -c -e 보고서 -e 회의록 audit.log` prints `0`.
@@ -40,6 +40,6 @@ Preconditions:
 ## Gotchas
 
 - The CLI is unrestricted and cannot show a scope. Prove scopes through `msgarc mcp` or `/mcp` only.
-- Only 60 refusals per minute are written to the audit log; a loop of refused requests stops adding lines, and the next minute's first line carries `unlogged_before=<n>`.
+- Only 60 refusals in a 60-second window, counted from the first refusal, are written to the audit log; a loop of refused requests stops adding lines, and the first line of the next window carries `unlogged_before=<n>` when some went unlogged.
 - Anonymous loopback (`mcp.http.anonymous_loopback_scope`) is off in the seed configuration, so a request without a token must get 401. Proving the anonymous path needs another configuration; it is not in this map.
 - The `Host` header that `--header` sets replaces the one urllib sends; keep its value a plain host name.

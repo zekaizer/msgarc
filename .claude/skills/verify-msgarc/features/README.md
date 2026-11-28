@@ -9,6 +9,7 @@ This folder is the maintained source for verifying what msgarc users see. Read t
 - Scopes: `cloud` allows no label and is the stdio default; `internal` allows `corp`. `c5` and all of `work-mail` (`m1`) are labeled `corp`.
 - The CLI sees everything; MCP sees its scope.
 - Never drive an instance that this run did not start.
+- The baseline has no `[embed]`: `search` answers `semantic: disabled`. [Semantic search](./semantic-search.md) needs an instance started with `VERIFY_EMBED_URL` and an endpoint the user runs.
 
 ## Driving conventions
 
@@ -40,4 +41,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Search and context](./search-and-context.md): `search` by CLI and MCP, then `context` around a hit and along a reply thread.
 - [Browse the archive](./browse.md): `sources`, `containers` and `range` with cursors.
 - [Scopes, tokens and the audit log](./scopes-tokens-audit.md): what each scope sees, HTTP authentication and refusals, the audit lines.
+- [Semantic search and the embed stage](./semantic-search.md): chunking and embedding, `semantic: ok` and fused hits, `embed check`, `eval`, `--reembed`. It needs an embedding endpoint and an instance of its own.
 - [Daemon lifecycle](./daemon-lifecycle.md): `status`, `stop`, exit code 3 without a daemon. It ends the instance.
