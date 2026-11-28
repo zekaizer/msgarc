@@ -258,6 +258,23 @@ pub fn serve_stdio(address: Address, scope: Option<String>) -> crate::Result<()>
     })
 }
 
+/// A new HTTP token and the `token_sha256` value of it in hexadecimal. The token is 32 random bytes
+/// in hexadecimal after the prefix `msgarc_`, which lets secret scanners recognize it.
+pub fn new_token() -> crate::Result<(String, String)> {
+    use sha2::Digest;
+
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| Error::Io("reading random bytes".to_string(), std::io::Error::other(e)))?;
+    let token = format!("msgarc_{}", hex(&bytes));
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    Ok((token, hex(&digest)))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// An HTTP request body may not be larger.
 pub const MAX_BODY_BYTES: usize = 1 << 20;
 

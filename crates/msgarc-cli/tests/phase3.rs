@@ -615,3 +615,52 @@ fn r18_a_loopback_bind_is_closed_to_other_interfaces_and_a_lan_bind_is_open() {
         "the warning is logged at startup"
     );
 }
+
+#[test]
+fn a_new_token_is_shown_once_and_the_configuration_holds_only_its_hash() {
+    let world = World::new();
+    let created = world
+        .msgarc(&["token", "new", "--scope", "cloud"])
+        .ok()
+        .stdout;
+    let token = created
+        .lines()
+        .find_map(|line| line.strip_prefix("token: "))
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_string();
+    let hash_line = created
+        .lines()
+        .find(|line| line.starts_with("token_sha256 = "))
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_string();
+    assert!(token.len() >= 64, "{token}");
+    let again = world
+        .msgarc(&["token", "new", "--scope", "cloud"])
+        .ok()
+        .stdout;
+    assert!(!again.contains(&token), "every token is new");
+    assert!(
+        world
+            .command(&["token", "new", "--scope", "Not A Name"])
+            .output()
+            .unwrap()
+            .status
+            .code()
+            == Some(2)
+    );
+
+    world.configure_raw(&format!(
+        "{}\n[mcp.http]\nbind = '127.0.0.1:0'\n[[mcp.scope]]\nname = 'cloud'\n{hash_line}\n",
+        world.source("chat-main", "", "")
+    ));
+    world.write("a.jsonl", &[item("1", "주간회의 자료")]);
+    world.msgarc(&["run"]).ok();
+    let address = http_address(&world);
+    assert_eq!(hits_over_http(&address, Some(&token), "주간회의"), 1);
+    let config =
+        std::fs::read_to_string(world.dir.path().join("config/msgarc/config.toml")).unwrap();
+    assert!(
+        !config.contains(&token),
+        "the configuration does not hold the token"
+    );
+}

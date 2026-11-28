@@ -74,6 +74,11 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         scope: Option<String>,
     },
+    /// Create HTTP tokens.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
     /// Inspect the configured source plugins.
     Plugin {
         #[command(subcommand)]
@@ -83,6 +88,15 @@ enum Command {
     Autostart {
         #[command(subcommand)]
         command: AutostartCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Create a token for a scope. It is printed once; the configuration holds only its hash.
+    New {
+        #[arg(long, value_name = "NAME")]
+        scope: String,
     },
 }
 
@@ -459,6 +473,25 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 Ok(())
             })?;
             Ok(sent.unwrap_or(code))
+        }
+        Command::Token {
+            command: TokenCommand::New { scope },
+        } => {
+            if !msgarc_core::config::is_label_name(&scope) {
+                eprintln!(
+                    "error: {scope:?} is not a scope name (lowercase letters, digits, - and _)"
+                );
+                return Ok(ExitCode::from(2));
+            }
+            let (token, hash) = msgarc_core::mcp::new_token()?;
+            out!("token: {token}");
+            out!("");
+            out!("Put this line in the [[mcp.scope]] named {scope:?} of the configuration:");
+            out!("token_sha256 = \"{hash}\"");
+            out!("");
+            out!("The token is shown only now. MCP clients send it as the header");
+            out!("Authorization: Bearer <token>");
+            Ok(ExitCode::SUCCESS)
         }
         Command::Mcp { scope } => {
             msgarc_core::mcp::serve_stdio(platform::control::address(), scope)?;
