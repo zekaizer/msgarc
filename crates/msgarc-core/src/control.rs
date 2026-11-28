@@ -271,7 +271,14 @@ impl std::fmt::Display for ClientError {
 
 /// Sends `request` and passes every answer line to `on_answer`, the final one last.
 pub fn send(request: &Request, on_answer: &mut dyn FnMut(Answer)) -> Result<(), ClientError> {
-    let address = control::address();
+    send_to(control::address(), request, on_answer)
+}
+
+fn send_to(
+    address: Address,
+    request: &Request,
+    on_answer: &mut dyn FnMut(Answer),
+) -> Result<(), ClientError> {
     let mut client = match control::connect(&address) {
         Ok(client) => client,
         Err(ConnectError::NotRunning) => return Err(ClientError::NotRunning(address)),
@@ -297,7 +304,26 @@ pub fn send(request: &Request, on_answer: &mut dyn FnMut(Answer)) -> Result<(), 
 
 /// Whether a daemon answers at the address.
 pub fn reachable() -> bool {
-    control::connect(&control::address()).is_ok()
+    reachable_at(&control::address())
+}
+
+/// Whether a daemon answers a status request at `address`.
+///
+/// A connection alone is not enough: a daemon takes its address before it opens the archive, and one
+/// that then fails accepts connections for a moment without serving them. The daemon serves requests
+/// only once it is ready, so this waits while it starts and fails when it exits instead.
+pub fn reachable_at(address: &Address) -> bool {
+    let mut ready = false;
+    let sent = send_to(address.clone(), &Request::Status, &mut |answer| {
+        ready = matches!(
+            answer,
+            Answer::Ok {
+                data: Data::Status(_),
+                ..
+            }
+        );
+    });
+    sent.is_ok() && ready
 }
 
 #[cfg(test)]
@@ -360,6 +386,33 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Answer::error("peer", "x")).unwrap(),
             json!({"ok": false, "error": {"code": "peer", "message": "x"}})
+        );
+    }
+
+    /// A daemon takes its address before it opens the archive, and exits if the archive cannot be
+    /// opened. In that window it accepts connections but never answers; it must not count as running.
+    #[cfg(unix)]
+    #[test]
+    fn a_listener_that_never_answers_is_not_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Takes the connection and the request, then closes without an answer. The order comes from
+        // the exchange itself, not from a pause.
+        let silent = std::thread::spawn(move || {
+            use std::io::BufRead;
+            let (stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            std::io::BufReader::new(stream)
+                .read_line(&mut request)
+                .unwrap();
+            request
+        });
+        let address = crate::platform::control::address_from(path.to_str().unwrap());
+        assert!(!reachable_at(&address));
+        assert!(
+            silent.join().unwrap().contains("status"),
+            "a status request was sent"
         );
     }
 }
