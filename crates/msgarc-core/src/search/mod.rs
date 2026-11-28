@@ -4,6 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+
+pub mod vector;
 use crate::query::ItemFilter;
 use crate::store::Store;
 use crate::text::{Term, match_expr, normalize, translate_query};
