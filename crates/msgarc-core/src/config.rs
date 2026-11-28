@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::store::Stage;
 use crate::{Error, Result, platform};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +15,18 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub db: PathBuf,
     pub sources: Vec<SourceConfig>,
+    pub schedules: Vec<ScheduleConfig>,
+}
+
+/// A `[[schedule]]` entry: run `stages` every day at each local time in `at`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleConfig {
+    /// Identifies the entry in `schedule_state`; a renamed entry is a new one.
+    pub name: String,
+    pub at: Vec<jiff::civil::Time>,
+    /// In pipeline order. `embed` is accepted and left out until the embed stage exists (R23).
+    pub stages: Vec<Stage>,
+    pub retry_after: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +53,27 @@ struct Raw {
     storage: RawStorage,
     #[serde(default)]
     source: Vec<RawSource>,
+    #[serde(default)]
+    schedule: Vec<RawSchedule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSchedule {
+    name: String,
+    at: Vec<String>,
+    #[serde(default = "all_stages")]
+    stages: Vec<String>,
+    #[serde(default = "default_retry_after_minutes")]
+    retry_after_minutes: f64,
+}
+
+fn all_stages() -> Vec<String> {
+    ["ingest", "index", "embed"].map(String::from).to_vec()
+}
+
+fn default_retry_after_minutes() -> f64 {
+    30.0
 }
 
 #[derive(Deserialize, Default)]
@@ -185,12 +219,85 @@ impl Config {
                 name,
             });
         }
+        let mut schedules: Vec<ScheduleConfig> = Vec::new();
+        for entry in raw.schedule {
+            schedules.push(schedule(entry, &schedules)?);
+        }
         Ok(Config {
             data_dir,
             db,
             sources,
+            schedules,
         })
     }
+}
+
+fn schedule(raw: RawSchedule, earlier: &[ScheduleConfig]) -> Result<ScheduleConfig> {
+    let name = raw.name;
+    if name.is_empty() {
+        return Err(Error::Config(
+            "a schedule entry has an empty name".to_string(),
+        ));
+    }
+    let fail = |problem: String| Error::Config(format!("schedule {name:?}: {problem}"));
+    if earlier.iter().any(|other| other.name == name) {
+        return Err(fail("the name is used more than once".to_string()));
+    }
+    if raw.at.is_empty() {
+        return Err(fail("at must list at least one time".to_string()));
+    }
+    let at = raw
+        .at
+        .iter()
+        .map(|text| {
+            local_time(text)
+                .ok_or_else(|| fail(format!("{text:?} is not a time of day (HH:MM or HH:MM:SS)")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut stages = Vec::new();
+    for stage in &raw.stages {
+        match stage.as_str() {
+            "ingest" => stages.push(Stage::Ingest),
+            "index" => stages.push(Stage::Index),
+            "embed" => {}
+            other => {
+                return Err(fail(format!(
+                    "{other:?} is not a stage (ingest, index, embed)"
+                )));
+            }
+        }
+    }
+    if raw.stages.is_empty() {
+        return Err(fail("stages must list at least one stage".to_string()));
+    }
+    stages.sort_by_key(|stage| *stage as u8);
+    stages.dedup();
+    let retry_after = Duration::try_from_secs_f64(raw.retry_after_minutes * 60.0)
+        .ok()
+        .filter(|retry| !retry.is_zero())
+        .ok_or_else(|| {
+            fail("retry_after_minutes must be a positive number of minutes".to_string())
+        })?;
+    Ok(ScheduleConfig {
+        name,
+        at,
+        stages,
+        retry_after,
+    })
+}
+
+/// `HH:MM` or `HH:MM:SS`, two digits each, on a 24-hour clock.
+fn local_time(text: &str) -> Option<jiff::civil::Time> {
+    let parts: Vec<&str> = text.split(':').collect();
+    if !(2..=3).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let number = |i: usize| parts.get(i).map_or(Some(0), |part| part.parse::<i8>().ok());
+    jiff::civil::Time::new(number(0)?, number(1)?, number(2)?, 0).ok()
 }
 
 /// A rooted path is taken as written, a relative path with a separator is relative to the data folder,
@@ -459,6 +566,67 @@ nested = {{ on = true, names = ['a'] }}
     fn a_byte_order_mark_at_the_start_is_accepted() {
         let config = parse(&format!("\u{FEFF}{BASE}")).unwrap();
         assert_eq!(config.data_dir, abs("/data/msgarc"));
+    }
+
+    #[test]
+    fn schedule_entries() {
+        let text = format!(
+            "{BASE}[[schedule]]\nname = 'nightly'\nat = ['02:30', '13:05:09']\nstages = ['index', 'embed', 'ingest']\nretry_after_minutes = 0.5\n[[schedule]]\nname = 'all'\nat = ['23:59']\n"
+        );
+        let config = parse(&text).unwrap();
+        let nightly = &config.schedules[0];
+        assert_eq!(nightly.name, "nightly");
+        assert_eq!(
+            nightly.at,
+            [
+                jiff::civil::Time::constant(2, 30, 0, 0),
+                jiff::civil::Time::constant(13, 5, 9, 0)
+            ]
+        );
+        assert_eq!(
+            nightly.stages,
+            [Stage::Ingest, Stage::Index],
+            "pipeline order, embed left out"
+        );
+        assert_eq!(nightly.retry_after, Duration::from_secs(30));
+        let all = &config.schedules[1];
+        assert_eq!(all.stages, [Stage::Ingest, Stage::Index]);
+        assert_eq!(all.retry_after, Duration::from_secs(30 * 60));
+        assert!(
+            parse(BASE).unwrap().schedules.is_empty(),
+            "no entry, no schedule"
+        );
+    }
+
+    #[test]
+    fn schedule_mistakes_are_reported() {
+        let entry = |keys: &str| format!("{BASE}[[schedule]]\nname = 'n'\n{keys}\n");
+        for (keys, expected) in [
+            ("at = []", "at"),
+            ("at = ['2:30']", "2:30"),
+            ("at = ['24:00']", "24:00"),
+            ("at = ['02:60']", "02:60"),
+            ("at = ['02:30:00.5']", "02:30:00.5"),
+            ("at = ['02:30']\nstages = ['fetch']", "fetch"),
+            ("at = ['02:30']\nstages = []", "stages"),
+            (
+                "at = ['02:30']\nretry_after_minutes = 0",
+                "retry_after_minutes",
+            ),
+            ("at = ['02:30']\ncron = '* * *'", "cron"),
+        ] {
+            let message = config_error(&entry(keys));
+            assert!(message.contains(expected), "{keys}: {message}");
+        }
+        let twice = format!(
+            "{}[[schedule]]\nname = 'n'\nat = ['03:00']\n",
+            entry("at = ['02:30']")
+        );
+        assert!(config_error(&twice).contains("more than once"));
+        assert!(
+            config_error(&format!("{BASE}[[schedule]]\nname = ''\nat = ['02:30']\n"))
+                .contains("name")
+        );
     }
 
     #[test]

@@ -78,6 +78,8 @@ impl Stage {
 pub enum JobStatus {
     Ok,
     Failed,
+    /// Stopped on request before it finished (R15).
+    Cancelled,
 }
 
 impl JobStatus {
@@ -85,8 +87,29 @@ impl JobStatus {
         match self {
             JobStatus::Ok => "ok",
             JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
         }
     }
+}
+
+/// What `schedule_state` holds for one schedule entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScheduleState {
+    /// The latest scheduled instant whose run completed.
+    pub done_due_at: Option<i64>,
+    pub last_attempt_at: Option<i64>,
+}
+
+/// The latest finished run of one stage and source, for `status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastRun {
+    pub stage: String,
+    pub source: Option<String>,
+    pub status: String,
+    pub trigger: String,
+    pub finished_at: i64,
+    pub items: Option<i64>,
+    pub error: Option<String>,
 }
 
 /// An item that waits for the index stage.
@@ -278,6 +301,63 @@ impl Store {
         Ok(self.conn.execute(
             "UPDATE job_runs SET status = 'failed', error = 'interrupted', finished_at = ?1 WHERE status = 'running'",
             [now_ms],
+        )?)
+    }
+
+    pub fn schedule_state(&self, entry: &str) -> Result<Option<ScheduleState>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT done_due_at, last_attempt_at FROM schedule_state WHERE entry = ?1",
+                [entry],
+                |row| {
+                    Ok(ScheduleState {
+                        done_due_at: row.get(0)?,
+                        last_attempt_at: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn save_schedule_state(&self, entry: &str, state: ScheduleState) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO schedule_state (entry, done_due_at, last_attempt_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (entry) DO UPDATE SET done_due_at = excluded.done_due_at,
+                                               last_attempt_at = excluded.last_attempt_at",
+            params![entry, state.done_due_at, state.last_attempt_at],
+        )?;
+        Ok(())
+    }
+
+    /// The latest finished run of every stage and source, ordered by stage name and source name.
+    pub fn last_runs(&self) -> Result<Vec<LastRun>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT j.stage, s.name, j.status, j.trigger, j.finished_at, j.items_in, j.error
+             FROM job_runs j LEFT JOIN sources s ON s.id = j.source_id
+             WHERE j.id IN (SELECT max(id) FROM job_runs WHERE status != 'running' GROUP BY stage, source_id)
+             ORDER BY j.stage, s.name",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(LastRun {
+                stage: row.get(0)?,
+                source: row.get(1)?,
+                status: row.get(2)?,
+                trigger: row.get(3)?,
+                finished_at: row.get(4)?,
+                items: row.get(5)?,
+                error: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many items wait for the index stage.
+    pub fn pending_fts_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM items WHERE fts_version IS NULL",
+            [],
+            |row| row.get(0),
         )?)
     }
 
@@ -1170,5 +1250,59 @@ mod tests {
         let (store, _) = store_with_source();
         let _open = store.begin().unwrap();
         assert!(store.begin().is_err());
+    }
+
+    #[test]
+    fn schedule_state_and_last_runs() {
+        let (store, source) = store_with_source();
+        assert_eq!(store.schedule_state("nightly").unwrap(), None);
+        let state = ScheduleState {
+            done_due_at: Some(5),
+            last_attempt_at: None,
+        };
+        store.save_schedule_state("nightly", state).unwrap();
+        let later = ScheduleState {
+            done_due_at: Some(5),
+            last_attempt_at: Some(9),
+        };
+        store.save_schedule_state("nightly", later).unwrap();
+        assert_eq!(store.schedule_state("nightly").unwrap(), Some(later));
+
+        let first = store
+            .start_job(Stage::Ingest, Some(source), "schedule", 10)
+            .unwrap();
+        store
+            .finish_job(first, JobStatus::Failed, 1, Some("broken"), 11)
+            .unwrap();
+        let second = store
+            .start_job(Stage::Ingest, Some(source), "cli", 20)
+            .unwrap();
+        store
+            .finish_job(second, JobStatus::Ok, 4, None, 21)
+            .unwrap();
+        let index = store.start_job(Stage::Index, None, "cli", 30).unwrap();
+        store
+            .finish_job(index, JobStatus::Cancelled, 0, None, 31)
+            .unwrap();
+        store.start_job(Stage::Index, None, "cli", 40).unwrap();
+        let last = store.last_runs().unwrap();
+        assert_eq!(last.len(), 2, "{last:?}");
+        assert_eq!(
+            (
+                last[1].stage.as_str(),
+                last[1].source.as_deref(),
+                last[1].status.as_str(),
+                last[1].items
+            ),
+            ("ingest", Some("chat-main"), "ok", Some(4))
+        );
+        assert_eq!(
+            (
+                last[0].stage.as_str(),
+                last[0].status.as_str(),
+                last[0].finished_at
+            ),
+            ("index", "cancelled", 31)
+        );
     }
 }
