@@ -837,6 +837,8 @@ mod tests {
                 db: dir.path().join("data").join("archive.db"),
                 sources,
                 schedules,
+                mcp: Default::default(),
+                audit: Default::default(),
             };
             Fixture {
                 _dir: dir,
