@@ -1,0 +1,355 @@
+//! A fake IMAP server and a runner for the plugin binary.
+//!
+//! The server speaks the part of IMAP4rev1 the plugin uses: `CAPABILITY`, `LOGIN`, `LIST`,
+//! `EXAMINE`, `SELECT`, `UID SEARCH UID <n>:*`, `UID FETCH <set> (...)` and `LOGOUT`, over plain TCP
+//! on loopback. Its mailboxes can change between runs, and it records every command it received.
+
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+pub const USER: &str = "tester@example.com";
+pub const PASSWORD: &str = "s3cret pass";
+pub const PASSWORD_ENV: &str = "MSGARC_TEST_IMAP_PASSWORD";
+
+pub struct Mailbox {
+    pub name: String,
+    pub attributes: Vec<String>,
+    pub uidvalidity: u32,
+    /// UID and raw message, in UID order.
+    pub mails: Vec<(u32, String)>,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub mailboxes: Vec<Mailbox>,
+    pub commands: Vec<String>,
+}
+
+pub struct FakeImap {
+    pub port: u16,
+    pub state: Arc<Mutex<State>>,
+}
+
+impl FakeImap {
+    pub fn start() -> FakeImap {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(State::default()));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let shared = shared.clone();
+                std::thread::spawn(move || serve(stream, &shared));
+            }
+        });
+        FakeImap { port, state }
+    }
+
+    pub fn mailbox(&self, name: &str, attributes: &[&str], uidvalidity: u32) {
+        self.state.lock().unwrap().mailboxes.push(Mailbox {
+            name: name.to_string(),
+            attributes: attributes.iter().map(|a| a.to_string()).collect(),
+            uidvalidity,
+            mails: Vec::new(),
+        });
+    }
+
+    /// Adds a mail with the next UID of the mailbox.
+    pub fn add(&self, mailbox: &str, raw: &str) -> u32 {
+        let mut state = self.state.lock().unwrap();
+        let mailbox = state
+            .mailboxes
+            .iter_mut()
+            .find(|m| m.name == mailbox)
+            .unwrap();
+        let uid = mailbox.mails.last().map_or(1, |(uid, _)| uid + 1);
+        mailbox.mails.push((uid, raw.replace('\n', "\r\n")));
+        uid
+    }
+
+    /// The server renumbers the mailbox: another UIDVALIDITY, UIDs from 1 again.
+    pub fn renumber(&self, mailbox: &str, uidvalidity: u32) {
+        let mut state = self.state.lock().unwrap();
+        let mailbox = state
+            .mailboxes
+            .iter_mut()
+            .find(|m| m.name == mailbox)
+            .unwrap();
+        mailbox.uidvalidity = uidvalidity;
+        for (i, mail) in mailbox.mails.iter_mut().enumerate() {
+            mail.0 = i as u32 + 1;
+        }
+    }
+
+    pub fn commands(&self) -> Vec<String> {
+        self.state.lock().unwrap().commands.clone()
+    }
+
+    /// A `[source.config]` for this server.
+    pub fn config(&self) -> Value {
+        json!({"host": "127.0.0.1", "port": self.port, "tls": false, "user": USER, "password_env": PASSWORD_ENV})
+    }
+}
+
+/// Splits a command's arguments, keeping quoted strings and parenthesized lists whole.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c == ' ' {
+            chars.next();
+        } else if c == '"' {
+            chars.next();
+            let mut word = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => word.extend(chars.next()),
+                    '"' => break,
+                    c => word.push(c),
+                }
+            }
+            out.push(word);
+        } else if c == '(' {
+            let mut word = String::new();
+            let mut depth = 0;
+            for c in chars.by_ref() {
+                word.push(c);
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(word);
+        } else {
+            let mut word = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == ' ' {
+                    break;
+                }
+                word.push(c);
+                chars.next();
+            }
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// The UIDs of `set` (`1,3:5`, `7:*`) among `uids`. `n:*` holds the highest UID even when `n` is
+/// above it, as RFC 3501 says.
+fn in_set(set: &str, uids: &[u32]) -> Vec<u32> {
+    let max = uids.iter().copied().max().unwrap_or(0);
+    let mut out: Vec<u32> = Vec::new();
+    for part in set.split(',') {
+        let (low, high) = match part.split_once(':') {
+            Some((a, b)) => {
+                let value = |s: &str| if s == "*" { max } else { s.parse().unwrap() };
+                let (a, b) = (value(a), value(b));
+                (a.min(b), a.max(b))
+            }
+            None => {
+                let uid = part.parse().unwrap();
+                (uid, uid)
+            }
+        };
+        out.extend(uids.iter().filter(|uid| (low..=high).contains(*uid)));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn serve(stream: TcpStream, state: &Mutex<State>) {
+    let mut out = stream.try_clone().unwrap();
+    let mut lines = BufReader::new(stream);
+    let mut selected: Option<String> = None;
+    let _ = out.write_all(b"* OK [CAPABILITY IMAP4rev1] fake ready\r\n");
+    loop {
+        let mut line = String::new();
+        if lines.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let line = line.trim_end().to_string();
+        let (tag, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        let args = words(rest);
+        let command = args
+            .first()
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or_default();
+        {
+            // The password is not kept in the record of commands.
+            let recorded = if command == "LOGIN" {
+                format!("LOGIN {}", args.get(1).cloned().unwrap_or_default())
+            } else {
+                rest.to_string()
+            };
+            state.lock().unwrap().commands.push(recorded);
+        }
+        let mut reply = String::new();
+        match command.as_str() {
+            "CAPABILITY" => reply.push_str("* CAPABILITY IMAP4rev1\r\n"),
+            "LOGIN" => {
+                if args.get(1).map(String::as_str) != Some(USER)
+                    || args.get(2).map(String::as_str) != Some(PASSWORD)
+                {
+                    let _ = out
+                        .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] wrong\r\n").as_bytes());
+                    continue;
+                }
+            }
+            "LIST" => {
+                for mailbox in &state.lock().unwrap().mailboxes {
+                    reply.push_str(&format!(
+                        "* LIST ({}) \"/\" \"{}\"\r\n",
+                        mailbox.attributes.join(" "),
+                        mailbox.name
+                    ));
+                }
+            }
+            "EXAMINE" | "SELECT" => {
+                let state = state.lock().unwrap();
+                let Some(mailbox) = state
+                    .mailboxes
+                    .iter()
+                    .find(|m| Some(&m.name) == args.get(1))
+                else {
+                    let _ = out.write_all(format!("{tag} NO no such mailbox\r\n").as_bytes());
+                    continue;
+                };
+                let next = mailbox.mails.last().map_or(1, |(uid, _)| uid + 1);
+                reply.push_str(&format!(
+                    "* {} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {}] ok\r\n* OK [UIDNEXT {next}] ok\r\n",
+                    mailbox.mails.len(),
+                    mailbox.uidvalidity
+                ));
+                selected = Some(mailbox.name.clone());
+            }
+            "UID" => {
+                let state = state.lock().unwrap();
+                let mailbox = state
+                    .mailboxes
+                    .iter()
+                    .find(|m| Some(&m.name) == selected.as_ref())
+                    .unwrap();
+                let uids: Vec<u32> = mailbox.mails.iter().map(|(uid, _)| *uid).collect();
+                match args.get(1).map(|a| a.to_ascii_uppercase()).as_deref() {
+                    Some("SEARCH") => {
+                        // `UID SEARCH UID <set>` or `UID SEARCH ALL`.
+                        let found = match args.get(2).map(|a| a.to_ascii_uppercase()).as_deref() {
+                            Some("UID") => in_set(&args[3], &uids),
+                            _ => uids.clone(),
+                        };
+                        let list: Vec<String> = found.iter().map(u32::to_string).collect();
+                        reply.push_str(
+                            &format!("* SEARCH {}\r\n", list.join(" "))
+                                .replace("SEARCH \r", "SEARCH\r"),
+                        );
+                    }
+                    Some("FETCH") => {
+                        for uid in in_set(&args[2], &uids) {
+                            let seq = uids.iter().position(|u| *u == uid).unwrap() + 1;
+                            let raw = &mailbox.mails[seq - 1].1;
+                            reply.push_str(&format!(
+                                "* {seq} FETCH (UID {uid} INTERNALDATE \"28-Nov-2026 09:00:00 +0900\" BODY[] {{{}}}\r\n{raw})\r\n",
+                                raw.len()
+                            ));
+                        }
+                    }
+                    other => panic!("unexpected UID command {other:?}"),
+                }
+            }
+            "LOGOUT" => {
+                let _ = out.write_all(format!("* BYE bye\r\n{tag} OK done\r\n").as_bytes());
+                return;
+            }
+            other => {
+                let _ = out.write_all(format!("{tag} BAD unknown {other}\r\n").as_bytes());
+                continue;
+            }
+        }
+        reply.push_str(&format!("{tag} OK done\r\n"));
+        if out.write_all(reply.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+/// What the plugin wrote, and how it ended.
+pub struct Run {
+    pub records: Vec<Value>,
+    pub stderr: String,
+    pub success: bool,
+}
+
+impl Run {
+    pub fn items(&self) -> Vec<&Value> {
+        self.records
+            .iter()
+            .filter(|r| r["type"] == "item")
+            .collect()
+    }
+
+    pub fn ids(&self) -> Vec<&str> {
+        self.items()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect()
+    }
+
+    pub fn last_cursor(&self) -> Value {
+        self.records
+            .iter()
+            .rev()
+            .find(|r| r["type"] == "cursor")
+            .map(|r| r["value"].clone())
+            .unwrap_or(Value::Null)
+    }
+}
+
+/// Runs the plugin once with `op`, `config` and `cursor`, with the password in its variable.
+pub fn plugin(op: &str, config: &Value, cursor: &Value) -> Run {
+    plugin_with_env(op, config, cursor, &[(PASSWORD_ENV, PASSWORD)])
+}
+
+pub fn plugin_with_env(op: &str, config: &Value, cursor: &Value, env: &[(&str, &str)]) -> Run {
+    let state = tempfile_dir();
+    let request = json!({"protocol": 1, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
+    let mut command = Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-imap"));
+    command
+        .env_remove(PASSWORD_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    Run {
+        records: stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+            .collect(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        success: output.status.success(),
+    }
+}
+
+fn tempfile_dir() -> String {
+    std::env::temp_dir().to_string_lossy().into_owned()
+}

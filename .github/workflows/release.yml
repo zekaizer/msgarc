@@ -67,7 +67,7 @@ jobs:
         # musl targets link as static-pie; `file` says "static-pie linked" and `ldd` says
         # "statically linked". Any `=>` in the ldd output means a shared library got in.
         run: |
-          for name in msgarc msgarc-plugin-jsonl; do
+          for name in msgarc msgarc-plugin-jsonl msgarc-plugin-imap; do
             bin="target/$TARGET/release/$name"
             file "$bin"
             file "$bin" | grep -Eq 'static(-pie)? linked'
@@ -84,6 +84,7 @@ jobs:
           name="msgarc-$TARGET"
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/msgarc" "target/$TARGET/release/msgarc-plugin-jsonl" \
+            "target/$TARGET/release/msgarc-plugin-imap" \
             README.md LICENSE crates/msgarc-protocol/PROTOCOL.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
@@ -125,15 +126,17 @@ jobs:
           & "$bin/msgarc.exe" --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & "$bin/msgarc.exe" plugin protocol | Select-Object -First 1
-          $imports = & dumpbin /dependents "$bin/msgarc.exe" 2>$null
-          if ($imports -match 'VCRUNTIME|MSVCP') { Write-Error "msgarc.exe needs the Visual C++ runtime"; exit 1 }
+          foreach ($exe in "msgarc.exe", "msgarc-plugin-imap.exe") {
+            $imports = & dumpbin /dependents "$bin/$exe" 2>$null
+            if ($imports -match 'VCRUNTIME|MSVCP') { Write-Error "$exe needs the Visual C++ runtime"; exit 1 }
+          }
 
       - name: Package
         shell: pwsh
         run: |
           $name = "msgarc-$env:TARGET"
           New-Item -ItemType Directory -Force "dist/$name" | Out-Null
-          Copy-Item "target/$env:TARGET/release/msgarc.exe", "target/$env:TARGET/release/msgarc-plugin-jsonl.exe", README.md, LICENSE, crates/msgarc-protocol/PROTOCOL.md "dist/$name/"
+          Copy-Item "target/$env:TARGET/release/msgarc.exe", "target/$env:TARGET/release/msgarc-plugin-jsonl.exe", "target/$env:TARGET/release/msgarc-plugin-imap.exe", README.md, LICENSE, crates/msgarc-protocol/PROTOCOL.md "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash -Algorithm SHA256 "dist/$name.zip").Hash.ToLower()
           Set-Content -NoNewline -Path "dist/$name.zip.sha256" -Value "$hash  $name.zip`n"
