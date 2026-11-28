@@ -15,7 +15,7 @@
 msgarc keeps a continuous backup of your mail and messenger conversations on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
 
 > [!NOTE]
-> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`), serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log, and with `[embed]` adds semantic search through an embedding endpoint. `msgarc-plugin-imap` reads a mail account over IMAP; a messenger plugin comes later.
+> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`), serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log, and with `[embed]` adds semantic search through an embedding endpoint. `msgarc-plugin-imap` and `msgarc-plugin-pop3` read a mail account over IMAP or POP3; a messenger plugin comes later.
 
 ## Why
 
@@ -69,7 +69,7 @@ flowchart LR
 | 2 | Daemon, control channel, scheduler, `start` / `stop` / `status` / `run`, autostart |
 | 3 | MCP over HTTP and stdio, keyword search and context tools, authentication, scopes and labels, audit log |
 | 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
-| 5 | The first real source plugin: mail over IMAP. A messenger plugin follows |
+| 5 | The first real source plugins: mail over IMAP and POP3. A messenger plugin follows |
 
 Phases 0 to 4 are done ([Phase 0 results](docs/design/phase0-results.md)). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
 
