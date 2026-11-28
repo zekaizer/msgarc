@@ -1,0 +1,277 @@
+{"type": "item", "id": "dev-0001", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-01T09:07:00+09:00", "text": "굿모닝요"}
+{"type": "item", "id": "dev-0002", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-01T09:31:00+09:00", "text": "오늘 스탠드업 10시 반으로 밀게요. 아침에 인프라팀 미팅 있어서"}
+{"type": "item", "id": "dev-0003", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-01T09:32:00+09:00", "text": "넵"}
+{"type": "item", "id": "dev-0004", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-01T10:41:00+09:00", "text": "어제 올린 PR #451 리뷰 부탁드려요. 주문 조회 N+1 잡은 거예요"}
+{"type": "item", "id": "dev-0005", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-01T11:20:00+09:00", "text": "#451 인덱스 하나 더 있어야 할 것 같아요. 코멘트 남겼어요"}
+{"type": "item", "id": "dev-0006", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-01T11:25:00+09:00", "text": "확인했어요 감사합니다 ㅎㅎ"}
+{"type": "item", "id": "dev-0007", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-01T12:40:00+09:00", "text": "점심 뭐 먹지"}
+{"type": "item", "id": "dev-0008", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-01T12:41:00+09:00", "text": "순두부 ㄱ?"}
+{"type": "item", "id": "dev-0009", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-01T12:42:00+09:00", "text": "ㅇㅇ 콜"}
+{"type": "item", "id": "dev-0010", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-07T09:58:00+09:00", "text": "주간회의 10시죠? 회의실 어디예요?"}
+{"type": "item", "id": "dev-0011", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-07T09:59:00+09:00", "text": "4층 소회의실이요"}
+{"type": "item", "id": "dev-0012", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-07T13:20:00+09:00", "text": "회의록 위키에 올렸어요"}
+{"type": "item", "id": "dev-0013", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-07T17:45:00+09:00", "text": "내일 오전에 #460 올리겠습니다. 결제 API 응답 시간 로그 추가하는 거예요"}
+{"type": "item", "id": "dev-0014", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-07T17:46:00+09:00", "text": "넵 리뷰할게요"}
+{"type": "item", "id": "dev-0015", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-08T10:00:00+09:00", "text": "프로젝트 알파 TF 방 만들었어요. 그린물류 물류관리 시스템 리뉴얼 건입니다"}
+{"type": "item", "id": "dev-0016", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-08T10:01:00+09:00", "text": "수고했어요 ㅎㅎ"}
+{"type": "item", "id": "dev-0017", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-08T10:02:00+09:00", "text": "안녕하세요~"}
+{"type": "item", "id": "dev-0018", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-08T10:03:00+09:00", "text": "잘 부탁드립니다"}
+{"type": "item", "id": "dev-0019", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-08T10:10:00+09:00", "text": "킥오프는 9/11 금요일 오후 2시로 잡으려고 하는데 어떠세요?"}
+{"type": "item", "id": "dev-0020", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-08T10:15:00+09:00", "text": "저는 가능"}
+{"type": "item", "id": "dev-0021", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-08T10:20:00+09:00", "text": "저도요"}
+{"type": "item", "id": "dev-0022", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-09T14:10:00+09:00", "text": "그린물류에서 연락 왔는데 담당 이사님 일정 때문에 킥오프를 9/14 월요일 오후 2시로 옮겨달래요"}
+{"type": "item", "id": "dev-0023", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-09T14:12:00+09:00", "text": "월요일 2시면 가능합니다"}
+{"type": "item", "id": "dev-0024", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-09T14:13:00+09:00", "text": "저도 가능해요"}
+{"type": "item", "id": "dev-0025", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-09T14:15:00+09:00", "text": "넵 가능"}
+{"type": "item", "id": "dev-0026", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-09T14:20:00+09:00", "text": "장소는 그린물류 본사 회의실로 확정이에요. 저는 차 가져가요 같이 타실 분?"}
+{"type": "item", "id": "dev-0027", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-09T14:25:00+09:00", "text": "저 탈게요!"}
+{"type": "item", "id": "dev-0028", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-09T14:26:00+09:00", "text": "저도요"}
+{"type": "item", "id": "dev-0029", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-10T10:15:00+09:00", "text": "공지) 하늘노트 3.2 릴리즈 10/29 목요일로 잡혔어요. 기획 쪽이랑 확정"}
+{"type": "item", "id": "dev-0030", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-10T10:16:00+09:00", "text": "코드 프리즈는 10/22 입니다"}
+{"type": "item", "id": "dev-0031", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-10T10:17:00+09:00", "text": "오 한 달 반 남았네요"}
+{"type": "item", "id": "dev-0032", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-10T10:20:00+09:00", "text": "3.2에 오프라인 모드 들어가는 거 맞죠?"}
+{"type": "item", "id": "dev-0033", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-10T10:22:00+09:00", "text": "네 맞아요. 동기화 쪽이 제일 큽니다"}
+{"type": "item", "id": "dev-0034", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-10T15:30:00+09:00", "text": "동기화 충돌 처리 설계 초안 올렸어요. 시간 되실 때 봐주세요"}
+{"type": "item", "id": "dev-0035", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-14T09:40:00+09:00", "text": "오늘 2시에 알파 TF 킥오프라 그 시간 자리 비웁니다"}
+{"type": "item", "id": "dev-0036", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-14T09:41:00+09:00", "text": "저도요 ㅎㅎ 같이 가죠"}
+{"type": "item", "id": "dev-0037", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-14T11:05:00+09:00", "text": "#460 리뷰 완료됐습니다. 머지해도 되겠죠?"}
+{"type": "item", "id": "dev-0038", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-14T11:07:00+09:00", "text": "네 승인했어요"}
+{"type": "item", "id": "dev-0039", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-14T13:20:00+09:00", "text": "1시 40분에 1층 로비에서 모여요"}
+{"type": "item", "id": "dev-0040", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-14T16:50:00+09:00", "text": "킥오프 끝! 고생하셨어요. 회의록은 오늘 중으로 공유할게요"}
+{"type": "item", "id": "dev-0041", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-14T17:30:00+09:00", "text": "회의록 올렸어요. 요구사항 1차 목록이랑 일정 포함입니다"}
+{"type": "item", "id": "dev-0042", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-14T17:35:00+09:00", "text": "마감이 11/27 금요일이죠?"}
+{"type": "item", "id": "dev-0043", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-14T17:36:00+09:00", "text": "네 맞아요. 11/27 오픈이 목표입니다"}
+{"type": "item", "id": "dev-0044", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-14T17:50:00+09:00", "text": "오늘 알파 킥오프 어땠어요?"}
+{"type": "item", "id": "dev-0045", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-14T17:55:00+09:00", "text": "고객사 담당자분 엄청 꼼꼼하신 듯ㅋㅋ 질문만 한 시간"}
+{"type": "item", "id": "dev-0046", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-14T17:56:00+09:00", "text": "ㅋㅋㅋㅋ 맞아요 ㅠㅠ"}
+{"type": "item", "id": "dev-0047", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-15T11:00:00+09:00", "text": "견적 금액 정리해서 공유드려요. 총 1억 2천만원, VAT 별도고 계약서 초안은 메일로 갈 거예요"}
+{"type": "item", "id": "dev-0048", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-15T11:02:00+09:00", "text": "인건비 비중이 높네요"}
+{"type": "item", "id": "dev-0049", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-15T11:05:00+09:00", "text": "네 인프라는 별도로 월 320만원 정도 잡혀 있어요"}
+{"type": "item", "id": "dev-0050", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-16T10:20:00+09:00", "text": "스테이징 푸시 알림이 10분씩 늦게 와요. 저만 그런가요"}
+{"type": "item", "id": "dev-0051", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-16T10:24:00+09:00", "text": "큐 소비자가 하나 죽어있네요. 재시작했습니다"}
+{"type": "item", "id": "dev-0052", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-16T16:12:00+09:00", "text": "큐 소비자 메모리 누수 맞았어요. 핫픽스 PR #468 올렸습니다"}
+{"type": "item", "id": "dev-0053", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-16T16:20:00+09:00", "text": "리뷰했어요 하나만 수정요"}
+{"type": "item", "id": "dev-0054", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-17T15:30:00+09:00", "text": "요구사항 정리하다가 궁금한 건데 기존 시스템 데이터는 이관해야 하나요?"}
+{"type": "item", "id": "dev-0055", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-17T15:35:00+09:00", "text": "네 최근 2년치만 이관이요"}
+{"type": "item", "id": "dev-0056", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-17T15:40:00+09:00", "text": "이관 스크립트는 제가 맡을게요"}
+{"type": "item", "id": "dev-0057", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-17T15:42:00+09:00", "text": "좋아요 준호님이 하시죠"}
+{"type": "item", "id": "dev-0058", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-18T11:30:00+09:00", "text": "오늘 회식 6시 반 삼겹살집 '돼지네'입니다. 예약했어요"}
+{"type": "item", "id": "dev-0059", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-18T11:31:00+09:00", "text": "오 불판 ㅎㅎ"}
+{"type": "item", "id": "dev-0060", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-18T11:33:00+09:00", "text": "저 오늘 7시까진 가능한데 괜찮을까요"}
+{"type": "item", "id": "dev-0061", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-18T11:34:00+09:00", "text": "그럼 늦어도 7시까지만 오세요"}
+{"type": "item", "id": "dev-0062", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-18T17:10:00+09:00", "text": "저 먼저 출발합니다 자리 맡아놓을게요"}
+{"type": "item", "id": "dev-0063", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-18T22:40:00+09:00", "text": "오늘 잘 먹었습니다 ㅎㅎ 다들 조심히 들어가세요"}
+{"type": "item", "id": "dev-0064", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-18T22:41:00+09:00", "text": "살아서 도착함 ㅋㅋ"}
+{"type": "item", "id": "dev-0065", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-22T10:05:00+09:00", "text": "주간 회의 시간 변경 공지입니다. 추석 지나고 9/29부터 월요일 10시 말고 화요일 오후 3시로 갑니다"}
+{"type": "item", "id": "dev-0066", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-22T10:06:00+09:00", "text": "알파 TF 일정이랑 월요일 오전이 계속 겹쳐서요"}
+{"type": "item", "id": "dev-0067", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-22T10:07:00+09:00", "text": "화요일 3시 확인했습니다"}
+{"type": "item", "id": "dev-0068", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-22T10:08:00+09:00", "text": "넵"}
+{"type": "item", "id": "dev-0069", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-22T10:15:00+09:00", "text": "월요일 오전 편해서 좋았는데 아쉽네요 ㅋㅋ"}
+{"type": "item", "id": "dev-0070", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-22T17:30:00+09:00", "text": "내일이 추석 연휴 전 마지막 날이라 배포는 오늘까지만 합시다"}
+{"type": "item", "id": "dev-0071", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-22T17:32:00+09:00", "text": "동의"}
+{"type": "item", "id": "dev-0072", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-29T09:30:00+09:00", "text": "다들 연휴 잘 보내셨어요? 저는 먹고 자고만 했어요 ㅋㅋ"}
+{"type": "item", "id": "dev-0073", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-29T14:55:00+09:00", "text": "주간 회의 3시죠? 오늘부터 화요일"}
+{"type": "item", "id": "dev-0074", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-29T14:56:00+09:00", "text": "네 지금 들어오세요"}
+{"type": "item", "id": "dev-0075", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-29T16:20:00+09:00", "text": "회의에서 얘기한 것: 이번 달 안에 정산 배치 쿼리 개선 들어갑니다. 지훈님 담당"}
+{"type": "item", "id": "dev-0076", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-09-29T16:21:00+09:00", "text": "넵 #482 로 갈 예정입니다"}
+{"type": "item", "id": "dev-0077", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-30T10:20:00+09:00", "text": "서버는 클라우드로 갈 건지 고객사 서버로 갈 건지 정리해야 해요"}
+{"type": "item", "id": "dev-0078", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-30T10:25:00+09:00", "text": "그린물류는 클라우드 쓰고 싶다고 했어요"}
+{"type": "item", "id": "dev-0079", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-30T10:30:00+09:00", "text": "트래픽 예상치 받아야 해요. 동시접속자 수요"}
+{"type": "item", "id": "dev-0080", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-30T10:40:00+09:00", "text": "동시접속 최대 300명 정도라고 들었어요"}
+{"type": "item", "id": "dev-0081", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-01T10:00:00+09:00", "text": "어제 배포 이후에 로그인 실패율이 좀 올랐어요"}
+{"type": "item", "id": "dev-0082", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-01T10:30:00+09:00", "text": "토큰 만료 시간 계산 버그였어요. 핫픽스 올립니다 #475"}
+{"type": "item", "id": "dev-0083", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-01T10:40:00+09:00", "text": "승인했어요"}
+{"type": "item", "id": "dev-0084", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-01T11:15:00+09:00", "text": "프로덕션 배포 끝. 실패율 정상으로 돌아왔어요"}
+{"type": "item", "id": "dev-0085", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-01T11:16:00+09:00", "text": "굿 대응 빨랐네요"}
+{"type": "item", "id": "dev-0086", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-06T10:12:00+09:00", "text": "그린물류에서 서버 사양 확정해서 알려달래요. 어떻게 할까요?"}
+{"type": "item", "id": "dev-0087", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-06T10:20:00+09:00", "text": "처음엔 앱서버 4코어 16GB 2대 생각했는데 동시접속 300에 배치까지 돌리면 빠듯할 것 같아요", "reply_to": "dev-0086"}
+{"type": "item", "id": "dev-0088", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-06T10:25:00+09:00", "text": "물류 재고 연동 붙으면 배치 때문에 8코어는 있어야 해요. DB는 메모리 넉넉하게요", "reply_to": "dev-0087"}
+{"type": "item", "id": "dev-0089", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-06T10:40:00+09:00", "text": "앱서버 8코어 32GB 2대, DB 8코어 64GB 1대로 갑시다. 스테이징은 4코어 16GB 1대요", "reply_to": "dev-0088"}
+{"type": "item", "id": "dev-0090", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-06T10:42:00+09:00", "text": "좋아요! 그 내용으로 회신할게요", "reply_to": "dev-0089"}
+{"type": "item", "id": "dev-0091", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-06T10:50:00+09:00", "text": "DB 이중화는요?"}
+{"type": "item", "id": "dev-0092", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-06T10:55:00+09:00", "text": "그건 2차 오픈 때 보죠"}
+{"type": "item", "id": "dev-0093", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-07T10:02:00+09:00", "text": "저 10월에 연차 쓰려고요"}
+{"type": "item", "id": "dev-0094", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-07T10:03:00+09:00", "text": "10/22 목, 23 금 이틀이요"}
+{"type": "item", "id": "dev-0095", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-07T10:05:00+09:00", "text": "그때 코드 프리즈 날이긴 한데 괜찮아요. 승인했습니다"}
+{"type": "item", "id": "dev-0096", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-07T10:10:00+09:00", "text": "저는 10/30 금 연차 쓸게요"}
+{"type": "item", "id": "dev-0097", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-07T10:12:00+09:00", "text": "넵 캘린더에 올려주세요"}
+{"type": "item", "id": "dev-0098", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-07T14:30:00+09:00", "text": "저 내일 연차예요. 급한 건 민수님한테"}
+{"type": "item", "id": "dev-0099", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-07T14:31:00+09:00", "text": "넵"}
+{"type": "item", "id": "dev-0100", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-08T11:20:00+09:00", "text": "그린물류에서 서버 구성 승인했대요"}
+{"type": "item", "id": "dev-0101", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-08T16:00:00+09:00", "text": "API 명세 초안 올렸어요. 입출고 쪽부터요"}
+{"type": "item", "id": "dev-0102", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-08T16:30:00+09:00", "text": "봤어요. 재고 수량 필드는 정수로 통일하면 좋겠어요"}
+{"type": "item", "id": "dev-0103", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-08T16:35:00+09:00", "text": "반영할게요"}
+{"type": "item", "id": "dev-0104", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-13T10:30:00+09:00", "text": "1차 데모 일정 잡았어요. 10/27 화요일 오후 3시 그린물류 본사요"}
+{"type": "item", "id": "dev-0105", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-13T10:31:00+09:00", "text": "확인"}
+{"type": "item", "id": "dev-0106", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-13T10:33:00+09:00", "text": "저는 그날 괜찮아요"}
+{"type": "item", "id": "dev-0107", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-13T10:35:00+09:00", "text": "저도요"}
+{"type": "item", "id": "dev-0108", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-13T11:00:00+09:00", "text": "#482 올렸어요. 정산 배치 쿼리 개선이고 배치 도는 시간 40분에서 10분 정도로 줄었습니다"}
+{"type": "item", "id": "dev-0109", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-13T11:05:00+09:00", "text": "오 대박"}
+{"type": "item", "id": "dev-0110", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-13T11:40:00+09:00", "text": "리뷰 남겼어요. 커넥션 쓰는 부분만 한 번 더 봐주세요"}
+{"type": "item", "id": "dev-0111", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-13T14:20:00+09:00", "text": "확인했어요 수정 반영했습니다"}
+{"type": "item", "id": "dev-0112", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-13T14:30:00+09:00", "text": "저도 봤는데 LGTM이요"}
+{"type": "item", "id": "dev-0113", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-13T14:31:00+09:00", "text": "그럼 내일 배포 갑시다. 스테이징에서 한 번 더 돌려보고"}
+{"type": "item", "id": "dev-0114", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-13T17:10:00+09:00", "text": "스테이징에서 정산 배치 정상 완료됐어요"}
+{"type": "item", "id": "dev-0115", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-14T10:15:00+09:00", "text": "오늘 #482 배포는 오후 6시쯤으로 합니다. 트래픽 줄어든 뒤에"}
+{"type": "item", "id": "dev-0116", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-14T10:16:00+09:00", "text": "넵 그때 하겠습니다"}
+{"type": "item", "id": "dev-0117", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-14T12:30:00+09:00", "text": "점심 한식뷔페 가요"}
+{"type": "item", "id": "dev-0118", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-14T18:12:00+09:00", "text": "#482 프로덕션 배포했습니다. 배치는 밤 11시부터 돌아요"}
+{"type": "item", "id": "dev-0119", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-14T18:14:00+09:00", "text": "수고했어요"}
+{"type": "item", "id": "dev-0120", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-14T19:42:00+09:00", "text": "결제 API 5xx 알림 올라오는데 다들 보고 계신가요?"}
+{"type": "item", "id": "dev-0121", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-14T19:43:00+09:00", "text": "어 저도 봤어요. 확인중"}
+{"type": "item", "id": "dev-0122", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-14T19:45:00+09:00", "text": "상황 공유해주세요. 고객사 공지 필요하면 말해줘요"}
+{"type": "item", "id": "dev-0123", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-14T19:49:00+09:00", "text": "헬스체크는 살아있는데 결제 요청이 타임아웃 나요"}
+{"type": "item", "id": "dev-0124", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-14T19:53:00+09:00", "text": "DB 쪽 보니까 active connection이 꽉 찼어요"}
+{"type": "item", "id": "dev-0125", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-14T19:55:00+09:00", "text": "최근에 배포한 건 #482뿐인데"}
+{"type": "item", "id": "dev-0126", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-14T20:03:00+09:00", "text": "커넥션 풀이 터져서 그런 거네요 ㅠㅠ 정산 배치가 커넥션을 안 돌려주고 있어요"}
+{"type": "item", "id": "dev-0127", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-14T20:04:00+09:00", "text": "어 배치 밤 11시 아니었나요"}
+{"type": "item", "id": "dev-0128", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-14T20:06:00+09:00", "text": "시작할 때 검증 쿼리 한 번 쏘잖아요 거기서 안 닫혀요"}
+{"type": "item", "id": "dev-0129", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-14T20:08:00+09:00", "text": "아 finally에서 close 빼먹었네요 ㅠㅠ 죄송합니다"}
+{"type": "item", "id": "dev-0130", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-14T20:09:00+09:00", "text": "사과는 나중에. 롤백이 제일 빠를 듯. 지훈님 바로 가능해요?"}
+{"type": "item", "id": "dev-0131", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-14T20:10:00+09:00", "text": "네 바로 롤백하겠습니다"}
+{"type": "item", "id": "dev-0132", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-14T20:15:00+09:00", "text": "롤백 돌고 있는 거 확인했어요. 파드 새로 뜨는 중"}
+{"type": "item", "id": "dev-0133", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-14T20:24:00+09:00", "text": "롤백 완료. 결제 요청 아직 일부 실패 중"}
+{"type": "item", "id": "dev-0134", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-14T20:31:00+09:00", "text": "에러율 0으로 내려왔어요. 복구된 것 같아요"}
+{"type": "item", "id": "dev-0135", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-14T20:32:00+09:00", "text": "확인. 공지 올릴게요. 장애 시간은 19:42~20:31 로 기록합니다"}
+{"type": "item", "id": "dev-0136", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-14T20:35:00+09:00", "text": "실패한 결제 건 재처리는 내일 아침에 제가 볼게요"}
+{"type": "item", "id": "dev-0137", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-14T20:40:00+09:00", "text": "핫픽스는 제가 오늘 밤에 만들게요. close 처리랑 풀 모니터링 지표도 추가"}
+{"type": "item", "id": "dev-0138", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-14T20:41:00+09:00", "text": "제가 만든 건데 ㅠㅠ 제가 할게요"}
+{"type": "item", "id": "dev-0139", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-14T20:42:00+09:00", "text": "이미 코드 다 봐서 제가 하는 게 빨라요 ㅎㅎ 내일 리뷰만 해줘요"}
+{"type": "item", "id": "dev-0140", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-14T20:43:00+09:00", "text": "감사합니다.. 커피 쏩니다"}
+{"type": "item", "id": "dev-0141", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-14T20:44:00+09:00", "text": "ㅋㅋㅋ 저도 마시겠습니다"}
+{"type": "item", "id": "dev-0142", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-15T09:10:00+09:00", "text": "어제 실패한 결제 12건 재처리했습니다. 고객사 문의 들어온 건은 CS팀에 넘겼어요"}
+{"type": "item", "id": "dev-0143", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-15T10:30:00+09:00", "text": "핫픽스 #497 올렸어요. try-with-resources로 바꾸고 풀 사용량 메트릭 추가"}
+{"type": "item", "id": "dev-0144", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-15T10:50:00+09:00", "text": "리뷰했어요 승인합니다"}
+{"type": "item", "id": "dev-0145", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-15T11:20:00+09:00", "text": "스테이징 먼저 가고 오후 4시에 프로덕션 배포합시다"}
+{"type": "item", "id": "dev-0146", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-15T16:05:00+09:00", "text": "프로덕션 배포 완료. 풀 사용량 정상입니다"}
+{"type": "item", "id": "dev-0147", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-15T16:06:00+09:00", "text": "감사합니다 ㅠㅠ"}
+{"type": "item", "id": "dev-0148", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-15T16:30:00+09:00", "text": "내일 오전 11시에 포스트모템 합니다. 비난 없는 회고니까 부담 갖지 마요 ㅎㅎ"}
+{"type": "item", "id": "dev-0149", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-16T12:20:00+09:00", "text": "아침에 보니 풀 알림 임계치도 너무 높게 잡혀 있었더라구요"}
+{"type": "item", "id": "dev-0150", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-16T12:25:00+09:00", "text": "그건 액션아이템으로 넣었어요. 알림 임계치 낮추기, 배포 후 모니터링 30분"}
+{"type": "item", "id": "dev-0151", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-16T14:00:00+09:00", "text": "이관 스크립트 1차 완료. 스테이징에서 2년치 돌리는 데 4시간 걸려요"}
+{"type": "item", "id": "dev-0152", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-16T14:05:00+09:00", "text": "너무 긴데 쿼리 튜닝 한 번 해봐요"}
+{"type": "item", "id": "dev-0153", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-16T14:10:00+09:00", "text": "넵 인덱스 먼저 보겠습니다"}
+{"type": "item", "id": "dev-0154", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-16T15:00:00+09:00", "text": "금요일 배포 금지 규칙 만들까요 ㅋㅋ"}
+{"type": "item", "id": "dev-0155", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-16T15:01:00+09:00", "text": "수요일 저녁도 금지로 합시다"}
+{"type": "item", "id": "dev-0156", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-20T10:30:00+09:00", "text": "하늘노트 3.2 일정 조정이 있어요. 결제 쪽 영향 확인한다고 QA를 일주일 더 돌리기로 해서 릴리즈가 10/29에서 11/5 목요일로 밀립니다"}
+{"type": "item", "id": "dev-0157", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-20T10:33:00+09:00", "text": "코드 프리즈도 같이 밀리나요?"}
+{"type": "item", "id": "dev-0158", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-20T10:35:00+09:00", "text": "프리즈는 10/29로 일주일 밀어요"}
+{"type": "item", "id": "dev-0159", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-20T10:36:00+09:00", "text": "확인했습니다"}
+{"type": "item", "id": "dev-0160", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-20T10:40:00+09:00", "text": "저도 그 사이에 동기화 충돌 케이스 더 테스트할게요"}
+{"type": "item", "id": "dev-0161", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-20T15:10:00+09:00", "text": "오프라인 모드 쪽 버그 3개 정리했어요. 이슈 번호는 위키에"}
+{"type": "item", "id": "dev-0162", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-21T09:50:00+09:00", "text": "데모 일정 변경 요청이 왔어요. 그린물류 쪽 회의가 겹쳐서 10/28 수요일 오후 3시로 하루 밀어달래요"}
+{"type": "item", "id": "dev-0163", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-21T09:55:00+09:00", "text": "수요일 3시 가능합니다"}
+{"type": "item", "id": "dev-0164", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-21T09:56:00+09:00", "text": "저도요"}
+{"type": "item", "id": "dev-0165", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-21T09:58:00+09:00", "text": "가능합니다"}
+{"type": "item", "id": "dev-0166", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-21T10:05:00+09:00", "text": "시연 시나리오는 입고 → 재고 확인 → 출고 순서로 가려고 해요"}
+{"type": "item", "id": "dev-0167", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-21T10:12:00+09:00", "text": "샘플 데이터는 제가 만들게요"}
+{"type": "item", "id": "dev-0168", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-26T17:00:00+09:00", "text": "내일모레 데모라 이관된 샘플 데이터 확인했어요. 입고 화면 로딩이 좀 느려요"}
+{"type": "item", "id": "dev-0169", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-26T17:20:00+09:00", "text": "캐시 걸었어요 다시 봐주세요"}
+{"type": "item", "id": "dev-0170", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-26T17:40:00+09:00", "text": "빨라졌어요 ㅎㅎ"}
+{"type": "item", "id": "dev-0171", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-26T18:00:00+09:00", "text": "내일 오전 10시에 리허설 합시다"}
+{"type": "item", "id": "dev-0172", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-27T11:30:00+09:00", "text": "리허설 좋았어요. 내일 1시 반에 로비에서 봬요"}
+{"type": "item", "id": "dev-0173", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-27T11:31:00+09:00", "text": "넵"}
+{"type": "item", "id": "dev-0174", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-27T14:00:00+09:00", "text": "3.2 RC 스테이징에 올렸습니다. 이쪽에서 회귀 테스트 돌려주세요"}
+{"type": "item", "id": "dev-0175", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-27T14:50:00+09:00", "text": "푸시 알림 문구 깨지는 거 있어요. 이모지 쪽"}
+{"type": "item", "id": "dev-0176", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-10-27T14:55:00+09:00", "text": "인코딩 이슈네요 확인할게요"}
+{"type": "item", "id": "dev-0177", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-27T17:20:00+09:00", "text": "동기화 충돌 3건 실패했어요. 이슈 올렸습니다"}
+{"type": "item", "id": "dev-0178", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-28T16:50:00+09:00", "text": "데모 끝났어요. 반응 좋았습니다!"}
+{"type": "item", "id": "dev-0179", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-10-28T16:52:00+09:00", "text": "다행이다 ㅠㅠ"}
+{"type": "item", "id": "dev-0180", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-28T16:55:00+09:00", "text": "다만 담당 이사님이 재고 연동 기능을 하나 더 넣고 싶어 하세요. 기존 창고 시스템이랑 실시간 연동이요"}
+{"type": "item", "id": "dev-0181", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-28T17:00:00+09:00", "text": "범위가 꽤 커지는 건데요. 일정이랑 비용 같이 얘기해야 해요"}
+{"type": "item", "id": "dev-0182", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-28T17:02:00+09:00", "text": "네 내일 견적이랑 일정 영향 정리해서 공유할게요"}
+{"type": "item", "id": "dev-0183", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-28T17:05:00+09:00", "text": "연동 대상 시스템 스펙부터 받아야겠어요"}
+{"type": "item", "id": "dev-0184", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-10-29T09:40:00+09:00", "text": "원래 오늘이 릴리즈였는데 ㅋㅋ 오늘 되게 조용하네요"}
+{"type": "item", "id": "dev-0185", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-10-29T11:00:00+09:00", "text": "창고 시스템 연동 문서 받았어요. 올려둘게요"}
+{"type": "item", "id": "dev-0186", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-29T11:10:00+09:00", "text": "오늘부로 코드 프리즈입니다. 이제부터는 3.2 버그픽스만 받습니다"}
+{"type": "item", "id": "dev-0187", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-29T14:20:00+09:00", "text": "문서 봤는데 폴링 방식밖에 안 되네요. 실시간은 어려울 수도"}
+{"type": "item", "id": "dev-0188", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-29T14:30:00+09:00", "text": "그럼 5분 주기 동기화로 제안해봅시다"}
+{"type": "item", "id": "dev-0189", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-11-03T09:30:00+09:00", "text": "어제 3.2 RC2 올렸어요. 알려진 이슈 목록은 위키"}
+{"type": "item", "id": "dev-0190", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-03T10:30:00+09:00", "text": "그린물류와 협의 결과 공유합니다. 재고 연동 추가로 마감이 11/27에서 12/11 금요일로 2주 밀립니다"}
+{"type": "item", "id": "dev-0191", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-03T10:31:00+09:00", "text": "추가 금액은 2천4백만원이고 VAT 별도예요. 본계약은 그대로 두고 변경계약으로 따로 갑니다"}
+{"type": "item", "id": "dev-0192", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-03T10:33:00+09:00", "text": "범위 대비해서는 합리적이네요"}
+{"type": "item", "id": "dev-0193", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-03T10:35:00+09:00", "text": "2주면 빡빡하지만 가능할 것 같아요"}
+{"type": "item", "id": "dev-0194", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-03T10:36:00+09:00", "text": "넵 12/11 기준으로 일정 다시 짜겠습니다"}
+{"type": "item", "id": "dev-0195", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-03T10:40:00+09:00", "text": "이번이 마지막 변경이에요. 더 늘리진 않기로 못 박았어요 ㅋㅋ"}
+{"type": "item", "id": "dev-0196", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-03T15:02:00+09:00", "text": "들어갑니다"}
+{"type": "item", "id": "dev-0197", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-03T16:45:00+09:00", "text": "회의 정리: 목요일 3.2 릴리즈, 저녁 7시 배포 예정. 당번은 준호님, 지훈님"}
+{"type": "item", "id": "dev-0198", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-03T16:46:00+09:00", "text": "넵"}
+{"type": "item", "id": "dev-0199", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-05T18:50:00+09:00", "text": "슬슬 시작할까요? 스테이징 최종 확인 끝났어요"}
+{"type": "item", "id": "dev-0200", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-11-05T19:10:00+09:00", "text": "3.2 프로덕션 배포 완료"}
+{"type": "item", "id": "dev-0201", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-05T19:12:00+09:00", "text": "헬스체크 이상 없고 알림도 정상이에요. 모니터링 켜놨습니다"}
+{"type": "item", "id": "dev-0202", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-05T19:16:00+09:00", "text": "드디어 나갔네요 ㅠㅠ"}
+{"type": "item", "id": "dev-0203", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-05T21:30:00+09:00", "text": "30분 모니터링 끝. 이상 없음, 퇴근합니다"}
+{"type": "item", "id": "dev-0204", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-06T10:05:00+09:00", "text": "3.2 설치한 사용자가 오프라인 모드에서 크래시 난다는 문의가 들어왔어요"}
+{"type": "item", "id": "dev-0205", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-06T10:20:00+09:00", "text": "재현됩니다. 동기화 큐 비었을 때 널 참조예요"}
+{"type": "item", "id": "dev-0206", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-06T10:50:00+09:00", "text": "핫픽스 #503 올렸어요 3.2.1용"}
+{"type": "item", "id": "dev-0207", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-06T11:00:00+09:00", "text": "재고 연동 설계 초안 올렸어요. 폴링 5분 주기에 실패 시 재시도 3회요"}
+{"type": "item", "id": "dev-0208", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-11-06T11:05:00+09:00", "text": "승인했어요"}
+{"type": "item", "id": "dev-0209", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-06T11:30:00+09:00", "text": "재시도 간격은 지수로 늘리는 게 좋겠어요"}
+{"type": "item", "id": "dev-0210", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-06T11:35:00+09:00", "text": "그럴게요"}
+{"type": "item", "id": "dev-0211", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-06T14:00:00+09:00", "text": "10% 배포했어요. 크래시 로그 안 올라와요"}
+{"type": "item", "id": "dev-0212", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-06T15:00:00+09:00", "text": "일정 다시 정리: 12/4 기능 완료, 12/7~12/10 통합 테스트, 12/11 마감"}
+{"type": "item", "id": "dev-0213", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-06T15:02:00+09:00", "text": "좋아요 그렇게 공유할게요"}
+{"type": "item", "id": "dev-0214", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-06T16:00:00+09:00", "text": "100%로 확대했습니다"}
+{"type": "item", "id": "dev-0215", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-06T16:30:00+09:00", "text": "다음주 주간 회의는 11/11 수요일 11시로 한 번만 옮깁니다. 화요일에 고객사 일정이 생겨서요"}
+{"type": "item", "id": "dev-0216", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-06T16:32:00+09:00", "text": "그다음 주부터는 다시 화요일 3시죠?"}
+{"type": "item", "id": "dev-0217", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-06T16:33:00+09:00", "text": "네 그렇습니다"}
+{"type": "item", "id": "dev-0218", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-10T11:30:00+09:00", "text": "11/20 금요일 저녁 회식입니다. 초밥집 '해오름 초밥' 예약했어요"}
+{"type": "item", "id": "dev-0219", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-10T11:31:00+09:00", "text": "오 초밥 좋아요"}
+{"type": "item", "id": "dev-0220", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-10T11:33:00+09:00", "text": "ㅎㅎ 기대됩니다"}
+{"type": "item", "id": "dev-0221", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-10T11:35:00+09:00", "text": "넵"}
+{"type": "item", "id": "dev-0222", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-10T13:10:00+09:00", "text": "이관 스크립트 4시간에서 50분으로 줄였어요. 인덱스랑 배치 크기 조정"}
+{"type": "item", "id": "dev-0223", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-10T13:15:00+09:00", "text": "대박 ㅋㅋ"}
+{"type": "item", "id": "dev-0224", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-10T17:30:00+09:00", "text": "2차 데모는 11/18 수요일 오전 11시 화상으로 합니다"}
+{"type": "item", "id": "dev-0225", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-10T17:32:00+09:00", "text": "확인"}
+{"type": "item", "id": "dev-0226", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-12T10:15:00+09:00", "text": "로그인 API 응답이 평소보다 느려요. p95가 2초 넘어요"}
+{"type": "item", "id": "dev-0227", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-12T10:25:00+09:00", "text": "캐시 서버 키가 한꺼번에 만료됐네요. TTL을 똑같이 줬나봐요"}
+{"type": "item", "id": "dev-0228", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-12T10:40:00+09:00", "text": "TTL에 랜덤 값 넣는 패치 올렸어요 #512"}
+{"type": "item", "id": "dev-0229", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-12T10:55:00+09:00", "text": "승인"}
+{"type": "item", "id": "dev-0230", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-12T11:50:00+09:00", "text": "배포했고 p95 400ms로 내려왔어요"}
+{"type": "item", "id": "dev-0231", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-13T09:10:00+09:00", "text": "오늘 오후 반차 연차로 처리할게요. 점심 먹고 갑니다"}
+{"type": "item", "id": "dev-0232", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-13T09:11:00+09:00", "text": "넵 푹 쉬어요"}
+{"type": "item", "id": "dev-0233", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-13T10:10:00+09:00", "text": "오늘 오후에 자리 비웁니다. 알파 쪽 PR은 월요일에 마무리할게요"}
+{"type": "item", "id": "dev-0234", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-13T10:12:00+09:00", "text": "넵 괜찮아요"}
+{"type": "item", "id": "dev-0235", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-16T10:30:00+09:00", "text": "11/20 회식 장소 바꿔야 해요. 초밥집 '해오름 초밥' 예약이 꽉 차서 취소됐어요"}
+{"type": "item", "id": "dev-0236", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-16T10:31:00+09:00", "text": "헐"}
+{"type": "item", "id": "dev-0237", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-16T10:33:00+09:00", "text": "대안으로 곱창집 '불꽃곱창' 잡았어요. 같은 날 금요일 저녁 7시"}
+{"type": "item", "id": "dev-0238", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-11-16T10:35:00+09:00", "text": "저 곱창 잘 못 먹는데.. 다른 메뉴도 있나요?"}
+{"type": "item", "id": "dev-0239", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-16T10:37:00+09:00", "text": "볶음밥이랑 전골 있다고 해요"}
+{"type": "item", "id": "dev-0240", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-11-16T10:38:00+09:00", "text": "그럼 괜찮아요 ㅎㅎ"}
+{"type": "item", "id": "dev-0241", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-16T10:40:00+09:00", "text": "좋아요 회사 앞이면 걸어서 가면 되겠네요"}
+{"type": "item", "id": "dev-0242", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-16T10:41:00+09:00", "text": "네 회사 앞 골목이에요"}
+{"type": "item", "id": "dev-0243", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-17T16:40:00+09:00", "text": "내일 2차 데모 준비됐죠? 시나리오는 재고 연동 위주로 가요"}
+{"type": "item", "id": "dev-0244", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-17T16:45:00+09:00", "text": "스테이징 상태 확인했어요 ok"}
+{"type": "item", "id": "dev-0245", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-17T16:50:00+09:00", "text": "시연 데이터 초기화해뒀어요"}
+{"type": "item", "id": "dev-0246", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-18T11:55:00+09:00", "text": "2차 데모 끝! 연동 쪽 반응 좋았어요"}
+{"type": "item", "id": "dev-0247", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-18T12:10:00+09:00", "text": "점심 쏘실 건가요 ㅋㅋ"}
+{"type": "item", "id": "dev-0248", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-18T12:11:00+09:00", "text": "좋아요 오늘 점심은 제가 쏩니다"}
+{"type": "item", "id": "dev-0249", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-19T10:00:00+09:00", "text": "내일 회식 인원 확인. 5명 전원 참석 맞죠?"}
+{"type": "item", "id": "dev-0250", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-19T10:01:00+09:00", "text": "네"}
+{"type": "item", "id": "dev-0251", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-19T10:02:00+09:00", "text": "네!"}
+{"type": "item", "id": "dev-0252", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-19T10:03:00+09:00", "text": "네~"}
+{"type": "item", "id": "dev-0253", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-11-19T10:05:00+09:00", "text": "참석입니다"}
+{"type": "item", "id": "dev-0254", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-19T10:06:00+09:00", "text": "7시 불꽃곱창 기억하세요 ㅎㅎ"}
+{"type": "item", "id": "dev-0255", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-20T12:20:00+09:00", "text": "오늘 점심 가볍게 먹어야겠다 저녁 곱창이라 ㅋㅋ"}
+{"type": "item", "id": "dev-0256", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-20T18:45:00+09:00", "text": "저 먼저 가서 자리 앉아있을게요"}
+{"type": "item", "id": "dev-0257", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-20T21:50:00+09:00", "text": "오늘 감사했습니다. 다음 주도 힘냅시다"}
+{"type": "item", "id": "dev-0258", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-20T21:51:00+09:00", "text": "잘 먹었습니다~"}
+{"type": "item", "id": "dev-0259", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-24T11:00:00+09:00", "text": "12/11 마감까지 3주 남았어요. 남은 이슈 정리해서 공유해주세요"}
+{"type": "item", "id": "dev-0260", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-24T11:20:00+09:00", "text": "미완료 항목 8개예요. 대부분 화면 쪽이에요"}
+{"type": "item", "id": "dev-0261", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-24T11:25:00+09:00", "text": "저는 이관 검증이랑 로그 정리 남았어요"}
+{"type": "item", "id": "dev-0262", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-24T11:30:00+09:00", "text": "좋습니다. 마감 끝나면 알파 TF 회식도 하죠. 장소는 나중에"}
+{"type": "item", "id": "dev-0263", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-24T11:31:00+09:00", "text": "기대됩니다 ㅎㅎ"}
+{"type": "item", "id": "dev-0264", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-24T14:50:00+09:00", "text": "주간 회의 3시죠"}
+{"type": "item", "id": "dev-0265", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-24T16:20:00+09:00", "text": "회의 정리: 3.3은 12월 중순 킥오프, 알림 센터 개편이 메인입니다"}
+{"type": "item", "id": "dev-0266", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-24T16:22:00+09:00", "text": "알림 센터 설계는 제가 먼저 초안 써볼게요"}
+{"type": "item", "id": "dev-0267", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-11-24T16:25:00+09:00", "text": "저는 서버 쪽 API 정리할게요"}
+{"type": "item", "id": "dev-0268", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-24T16:30:00+09:00", "text": "저는 알파 TF 일정 때문에 3.3 초반엔 도움 못 드릴 수도 있어요"}
+{"type": "item", "id": "dev-0269", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-24T16:31:00+09:00", "text": "알아요. 알파 마감 우선으로 갑시다"}
+{"type": "item", "id": "dev-0270", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-26T09:35:00+09:00", "text": "연말 연차 다들 언제 쓰실 거예요? 저는 12/28~30"}
+{"type": "item", "id": "dev-0271", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-26T09:36:00+09:00", "text": "저는 12/24랑 12/31 쓸 듯"}
+{"type": "item", "id": "dev-0272", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-26T09:45:00+09:00", "text": "연말 연차는 12/10까지 캘린더에 올려주세요"}
+{"type": "item", "id": "dev-0273", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-11-26T14:15:00+09:00", "text": "#520 리뷰 부탁드려요"}
+{"type": "item", "id": "dev-0274", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-26T14:40:00+09:00", "text": "봤어요 코멘트 남겼습니다"}
+{"type": "item", "id": "dev-0275", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-26T15:00:00+09:00", "text": "내일 알파 중간 점검 10시입니다"}
+{"type": "item", "id": "dev-0276", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-26T15:05:00+09:00", "text": "넵"}
+{"type": "item", "id": "dev-0277", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-26T15:06:00+09:00", "text": "넵"}

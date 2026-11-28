@@ -1,0 +1,259 @@
+{"type": "item", "id": "fam-0001", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-01T07:48:00+09:00", "text": "다들 일어났니"}
+{"type": "item", "id": "fam-0002", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-01T08:30:00+09:00", "text": "엄마 아침부터 감성ㅋㅋ"}
+{"type": "item", "id": "fam-0003", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-01T12:40:00+09:00", "text": "점심 먹었냐"}
+{"type": "item", "id": "fam-0004", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-01T12:55:00+09:00", "text": "네 구내식당이요"}
+{"type": "item", "id": "fam-0005", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-01T21:10:00+09:00", "text": "오빠 그 드라마 봤어? 어제 마지막회"}
+{"type": "item", "id": "fam-0006", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-09-02T18:30:00+09:00", "text": "오빠 오늘 퇴근 몇시야?"}
+{"type": "item", "id": "fam-0007", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-09-02T18:36:00+09:00", "text": "순두부찌개 하자 두부랑 애호박 사다줘"}
+{"type": "item", "id": "fam-0008", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-02T18:37:00+09:00", "text": "ㅇㅋ"}
+{"type": "item", "id": "fam-0009", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-03T08:12:00+09:00", "text": "오늘 저녁 김치찌개 할게"}
+{"type": "item", "id": "fam-0010", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-03T19:30:00+09:00", "text": "이번 주말에 서연이랑 마트 가서 장 볼려구요 필요한거 있으세요"}
+{"type": "item", "id": "fam-0011", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-03T19:41:00+09:00", "text": "없다 김치 보내줄까"}
+{"type": "item", "id": "fam-0012", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-03T19:42:00+09:00", "text": "네 주시면 좋죠 ㅎㅎ"}
+{"type": "item", "id": "fam-0013", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-05T10:20:00+09:00", "text": "무릎이 계속 시큰해서 정형외과 예약 잡았다"}
+{"type": "item", "id": "fam-0014", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-05T10:21:00+09:00", "text": "다음주 목요일 10일 오후 2시"}
+{"type": "item", "id": "fam-0015", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-05T10:25:00+09:00", "text": "진작 가라니까 그렇게 말을 안 듣더니"}
+{"type": "item", "id": "fam-0016", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-05T10:31:00+09:00", "text": "아빠 어느 병원이에요?"}
+{"type": "item", "id": "fam-0017", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-05T10:33:00+09:00", "text": "아파트 앞에 한빛정형외과"}
+{"type": "item", "id": "fam-0018", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-05T10:40:00+09:00", "text": "엑스레이 찍으면 바로 나올텐데 너무 걱정 마"}
+{"type": "item", "id": "fam-0019", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-05T10:41:00+09:00", "text": "아빠 계단 조심"}
+{"type": "item", "id": "fam-0020", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-09-08T21:00:00+09:00", "text": "중개사님이 토요일 오후 2시에 성남 집 보래"}
+{"type": "item", "id": "fam-0021", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-08T21:01:00+09:00", "text": "토요일 2시 ㅇㅋ"}
+{"type": "item", "id": "fam-0022", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-09T17:05:00+09:00", "text": "정형외과에서 전화 왔다"}
+{"type": "item", "id": "fam-0023", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-09T17:05:10+09:00", "text": "목요일에 원장님이 학회 가신다고 예약 옮겨야 한대"}
+{"type": "item", "id": "fam-0024", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-09T17:06:00+09:00", "text": "15일 화요일 오후 4시로 바꿨다"}
+{"type": "item", "id": "fam-0025", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-09T17:08:00+09:00", "text": "그래요 화요일엔 내가 같이 가줄게"}
+{"type": "item", "id": "fam-0026", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-09T17:10:00+09:00", "text": "혼자 가도 된다니까"}
+{"type": "item", "id": "fam-0027", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-09T17:10:10+09:00", "text": "운전하지 말고 내가 해"}
+{"type": "item", "id": "fam-0028", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-09T17:31:00+09:00", "text": "아빠 15일 화요일 4시 맞죠? 달력에 적어놨어요"}
+{"type": "item", "id": "fam-0029", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-09T17:33:00+09:00", "text": "그래"}
+{"type": "item", "id": "fam-0030", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-09-12T17:20:00+09:00", "text": "집 괜찮았지?"}
+{"type": "item", "id": "fam-0031", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-12T17:21:00+09:00", "text": "응 베란다 넓고 햇빛 좋더라"}
+{"type": "item", "id": "fam-0032", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-09-12T17:21:10+09:00", "text": "나는 주방이 좀 좁아서 아쉽긴 한데"}
+{"type": "item", "id": "fam-0033", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-12T17:22:00+09:00", "text": "그래도 역이 가깝고"}
+{"type": "item", "id": "fam-0034", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-09-12T17:23:00+09:00", "text": "맞아 역에서 5분이면 가니까"}
+{"type": "item", "id": "fam-0035", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-09-12T17:25:00+09:00", "text": "계약하자"}
+{"type": "item", "id": "fam-0036", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-12T17:25:10+09:00", "text": "그래"}
+{"type": "item", "id": "fam-0037", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-12T20:10:00+09:00", "text": "추석 계획 정하자"}
+{"type": "item", "id": "fam-0038", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-12T20:11:00+09:00", "text": "올 사람 손"}
+{"type": "item", "id": "fam-0039", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-12T20:12:00+09:00", "text": "저 갈게요! 24일 퇴근하고 바로 내려갈까 생각중"}
+{"type": "item", "id": "fam-0040", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-12T20:13:00+09:00", "text": "저도 서연이랑 24일 저녁에 내려갈게요"}
+{"type": "item", "id": "fam-0041", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-12T20:15:00+09:00", "text": "그럼 24일 저녁은 간단히 먹고 25일 아침에 차례 지내고"}
+{"type": "item", "id": "fam-0042", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-12T20:16:00+09:00", "text": "음식은 내가 전이랑 나물이랑 갈비찜 할테니까"}
+{"type": "item", "id": "fam-0043", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-12T20:17:00+09:00", "text": "지은이는 송편 사오고"}
+{"type": "item", "id": "fam-0044", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-12T20:17:10+09:00", "text": "넵 송편 오케이ㅋㅋ 떡집 예약해야겠다"}
+{"type": "item", "id": "fam-0045", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-12T20:18:00+09:00", "text": "준호는 과일 한 박스 사오고"}
+{"type": "item", "id": "fam-0046", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-12T20:19:00+09:00", "text": "배랑 사과요?"}
+{"type": "item", "id": "fam-0047", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-12T20:19:10+09:00", "text": "응 배 사과"}
+{"type": "item", "id": "fam-0048", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-12T20:20:00+09:00", "text": "나는 술 사놓으마 막걸리랑 동동주"}
+{"type": "item", "id": "fam-0049", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-12T20:22:00+09:00", "text": "아빠 그건 밤에 먹는거고ㅋㅋ"}
+{"type": "item", "id": "fam-0050", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-15T18:20:00+09:00", "text": "다녀왔다"}
+{"type": "item", "id": "fam-0051", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-15T18:21:00+09:00", "text": "연골이 조금 닳았대"}
+{"type": "item", "id": "fam-0052", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-15T18:21:10+09:00", "text": "주사 맞고 물리치료 2주 다니래"}
+{"type": "item", "id": "fam-0053", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-15T18:32:00+09:00", "text": "운동하면 괜찮단다"}
+{"type": "item", "id": "fam-0054", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-19T21:30:00+09:00", "text": "기차표 끊었어요"}
+{"type": "item", "id": "fam-0055", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-19T21:31:00+09:00", "text": "24일 수원 18:40 출발 대전 20:25 도착이요 무궁화"}
+{"type": "item", "id": "fam-0056", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-19T21:32:00+09:00", "text": "나는 서울역 19:00 KTX라서 대전역 19:55 도착이야"}
+{"type": "item", "id": "fam-0057", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-19T21:33:00+09:00", "text": "둘 다 대전역에서 보자 아빠가 차 가지고 나갈게"}
+{"type": "item", "id": "fam-0058", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-19T21:35:00+09:00", "text": "ㅇㅋ ㅎㅎ"}
+{"type": "item", "id": "fam-0059", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-19T21:40:00+09:00", "text": "올라오는건 26일 토요일 오후 3시 대전 출발로 끊었어요"}
+{"type": "item", "id": "fam-0060", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-19T21:42:00+09:00", "text": "서연이가 토요일 저녁에 약속이 있어서요 ㅠㅠ"}
+{"type": "item", "id": "fam-0061", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-22T12:10:00+09:00", "text": "엄마 나 24일 반차 안된다네 ㅠㅠ"}
+{"type": "item", "id": "fam-0062", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-22T12:10:10+09:00", "text": "막차 KTX로 바꿔야해 서울역 21:00 출발이야"}
+{"type": "item", "id": "fam-0063", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-22T12:11:00+09:00", "text": "대전역 21:55 도착"}
+{"type": "item", "id": "fam-0064", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-22T12:15:00+09:00", "text": "늦게까지 고생이다"}
+{"type": "item", "id": "fam-0065", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-22T12:16:00+09:00", "text": "그럼 아빠는 준호 먼저 태우고 와서 다시 나가야겠네 ㅋㅋ"}
+{"type": "item", "id": "fam-0066", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-22T12:18:00+09:00", "text": "아빠 저희 20:25 도착이니까 같이 기다리다 지은이 태워가요"}
+{"type": "item", "id": "fam-0067", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-09-22T12:19:00+09:00", "text": "그러자"}
+{"type": "item", "id": "fam-0068", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-23T19:00:00+09:00", "text": "송편은 24일에 찾아와야 한다"}
+{"type": "item", "id": "fam-0069", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-23T19:03:00+09:00", "text": "네 24일 점심시간에 찾아서 가져갈게"}
+{"type": "item", "id": "fam-0070", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-23T19:10:00+09:00", "text": "과일은 오늘 주문했어요 24일 오전에 와요"}
+{"type": "item", "id": "fam-0071", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-25T09:30:00+09:00", "text": "차례 잘 지냈다"}
+{"type": "item", "id": "fam-0072", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-25T13:00:00+09:00", "text": "갈비찜 남은거 싸줄게"}
+{"type": "item", "id": "fam-0073", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-26T15:00:00+09:00", "text": "지금 출발했어요"}
+{"type": "item", "id": "fam-0074", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-09-26T15:02:00+09:00", "text": "조심히 가"}
+{"type": "item", "id": "fam-0075", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-26T18:30:00+09:00", "text": "도착 잘 했어요"}
+{"type": "item", "id": "fam-0076", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-09-28T20:00:00+09:00", "text": "엄마 아빠 사진 보내줘 추석 때 찍은거"}
+{"type": "item", "id": "fam-0077", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-02T19:20:00+09:00", "text": "나 면접 붙었어!!!"}
+{"type": "item", "id": "fam-0078", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-02T19:20:10+09:00", "text": "달무리테크 최종 합격"}
+{"type": "item", "id": "fam-0079", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-02T19:21:00+09:00", "text": "어머나"}
+{"type": "item", "id": "fam-0080", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-02T19:22:00+09:00", "text": "잘했다"}
+{"type": "item", "id": "fam-0081", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-02T19:22:10+09:00", "text": "축하 ㅋㅋㅋ 쏴라"}
+{"type": "item", "id": "fam-0082", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-02T19:25:00+09:00", "text": "언제부터 출근이니"}
+{"type": "item", "id": "fam-0083", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-02T19:26:00+09:00", "text": "11월 2일 월요일부터야"}
+{"type": "item", "id": "fam-0084", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-02T19:26:10+09:00", "text": "그전에 10월 마지막주에 서류 낼게 있대"}
+{"type": "item", "id": "fam-0085", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-02T19:27:00+09:00", "text": "지금 회사는 언제 그만두는데"}
+{"type": "item", "id": "fam-0086", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-02T19:28:00+09:00", "text": "이번달 30일까지 다녀"}
+{"type": "item", "id": "fam-0087", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-03T15:00:00+09:00", "text": "계약서 썼다!!"}
+{"type": "item", "id": "fam-0088", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-03T15:01:00+09:00", "text": "보증금 3억 4천만원이고 계약금 3천4백만원은 오늘 보냈어"}
+{"type": "item", "id": "fam-0089", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-03T15:02:00+09:00", "text": "잔금은 11월 27일 금요일"}
+{"type": "item", "id": "fam-0090", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-03T15:03:00+09:00", "text": "수고했어"}
+{"type": "item", "id": "fam-0091", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-03T15:04:00+09:00", "text": "수원집 보증금은 언제 받아?"}
+{"type": "item", "id": "fam-0092", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-03T15:05:00+09:00", "text": "이사 나가는 날 2억 6천 돌려주신대"}
+{"type": "item", "id": "fam-0093", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-03T15:06:00+09:00", "text": "나머지는 모아놓은 돈이랑 전세대출로"}
+{"type": "item", "id": "fam-0094", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-03T15:07:00+09:00", "text": "ㅇㅋ 오늘 저녁은 내가 쏜다"}
+{"type": "item", "id": "fam-0095", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-04T11:00:00+09:00", "text": "다음주 월요일이 엄마 생일인거 알지?"}
+{"type": "item", "id": "fam-0096", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-04T11:00:10+09:00", "text": "선물 필요없고 밥이나 같이 먹자"}
+{"type": "item", "id": "fam-0097", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-04T11:02:00+09:00", "text": "알지 알지ㅋㅋ 토요일에 어때?"}
+{"type": "item", "id": "fam-0098", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-04T11:03:00+09:00", "text": "10일 토요일 좋아요"}
+{"type": "item", "id": "fam-0099", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-04T11:05:00+09:00", "text": "그럼 저녁 6시에 송림가 가자 아빠가 예약해"}
+{"type": "item", "id": "fam-0100", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-04T11:06:00+09:00", "text": "알았다"}
+{"type": "item", "id": "fam-0101", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-04T11:07:00+09:00", "text": "송림가 토요일 6시 5명으로 예약했다"}
+{"type": "item", "id": "fam-0102", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-04T11:08:00+09:00", "text": "서연이 데려갈게요"}
+{"type": "item", "id": "fam-0103", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-04T11:09:00+09:00", "text": "그래그래 서연이도 와야지"}
+{"type": "item", "id": "fam-0104", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-06T20:15:00+09:00", "text": "오빠 엄마 선물 뭐 할거야?"}
+{"type": "item", "id": "fam-0105", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-06T20:16:00+09:00", "text": "서연이가 스카프 보자던데"}
+{"type": "item", "id": "fam-0106", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-08T20:40:00+09:00", "text": "엄마 미안 ㅠㅠ 토요일 저녁에 회사 송별회가 잡혔어"}
+{"type": "item", "id": "fam-0107", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-08T20:40:10+09:00", "text": "일요일로 하면 안될까"}
+{"type": "item", "id": "fam-0108", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-08T20:43:00+09:00", "text": "그럼 일요일 11일에 하자", "reply_to": "fam-0107"}
+{"type": "item", "id": "fam-0109", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-08T20:44:00+09:00", "text": "송림가는 일요일 휴무일텐데"}
+{"type": "item", "id": "fam-0110", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-08T20:46:00+09:00", "text": "그럼 해오름 한정식 어때 지난번에 이모네랑 갔던데"}
+{"type": "item", "id": "fam-0111", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-08T20:47:00+09:00", "text": "거기 좋았지"}
+{"type": "item", "id": "fam-0112", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-08T20:48:00+09:00", "text": "일요일 저녁 5시 30분으로 예약했다", "reply_to": "fam-0110"}
+{"type": "item", "id": "fam-0113", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-08T20:49:00+09:00", "text": "해오름 한정식 일요일 5시 반 확인요"}
+{"type": "item", "id": "fam-0114", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-08T20:49:10+09:00", "text": "고마워요 ㅠㅠ"}
+{"type": "item", "id": "fam-0115", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-08T20:50:00+09:00", "text": "송림가 취소는 아빠가 해줘"}
+{"type": "item", "id": "fam-0116", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-08T20:51:00+09:00", "text": "벌써 했다", "reply_to": "fam-0115"}
+{"type": "item", "id": "fam-0117", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-10T20:30:00+09:00", "text": "이사업체 견적 받아봤어 세군데"}
+{"type": "item", "id": "fam-0118", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-10T20:31:00+09:00", "text": "해든 포장이사가 148만원으로 제일 낫더라"}
+{"type": "item", "id": "fam-0119", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-10T20:32:00+09:00", "text": "다른 데는 165 172"}
+{"type": "item", "id": "fam-0120", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-10T20:33:00+09:00", "text": "해든으로 하자"}
+{"type": "item", "id": "fam-0121", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-10T20:33:10+09:00", "text": "날짜는 언제로 해?"}
+{"type": "item", "id": "fam-0122", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-10T20:35:00+09:00", "text": "잔금일이 27일이니까 27일 오전으로 말해볼게"}
+{"type": "item", "id": "fam-0123", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-11T17:10:00+09:00", "text": "지금 해오름 도착했어요"}
+{"type": "item", "id": "fam-0124", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-11T17:12:00+09:00", "text": "우리도 다 왔다"}
+{"type": "item", "id": "fam-0125", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-11T20:30:00+09:00", "text": "오늘 잘 먹었다 고맙다 다들"}
+{"type": "item", "id": "fam-0126", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-12T08:00:00+09:00", "text": "엄마 생신 축하드려요"}
+{"type": "item", "id": "fam-0127", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-12T08:05:00+09:00", "text": "ㅎㅎ 어제 했는데 또"}
+{"type": "item", "id": "fam-0128", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-12T08:06:00+09:00", "text": "오늘은 내가 미역국 끓였다"}
+{"type": "item", "id": "fam-0129", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-16T09:30:00+09:00", "text": "나 어제 건강검진 받음"}
+{"type": "item", "id": "fam-0130", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-16T09:31:00+09:00", "text": "위내시경 처음이라 무서웠어ㅠㅠ"}
+{"type": "item", "id": "fam-0131", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-17T21:00:00+09:00", "text": "아 오빠 이사날짜 바꿔야 해"}
+{"type": "item", "id": "fam-0132", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-17T21:01:00+09:00", "text": "중개사님이 전 세입자가 27일 저녁에 나간대서 27일엔 못 들어가"}
+{"type": "item", "id": "fam-0133", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-17T21:02:00+09:00", "text": "28일 토요일로 하재"}
+{"type": "item", "id": "fam-0134", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-17T21:03:00+09:00", "text": "헐 업체에 연락해야겠네"}
+{"type": "item", "id": "fam-0135", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-17T21:05:00+09:00", "text": "방금 해든에 전화했어 28일 토요일 오전 8시 시작으로 바꿨어"}
+{"type": "item", "id": "fam-0136", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-17T21:06:00+09:00", "text": "오 빠르다"}
+{"type": "item", "id": "fam-0137", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-17T21:06:10+09:00", "text": "대신 토요일이라 5만원 추가래"}
+{"type": "item", "id": "fam-0138", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-17T21:08:00+09:00", "text": "그래서 153만원"}
+{"type": "item", "id": "fam-0139", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-19T14:00:00+09:00", "text": "이빨이 시큰해서 치과 예약했다"}
+{"type": "item", "id": "fam-0140", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-19T14:01:00+09:00", "text": "22일 목요일 오전 11시"}
+{"type": "item", "id": "fam-0141", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-19T14:03:00+09:00", "text": "에휴 부부가 둘다 병원이구만"}
+{"type": "item", "id": "fam-0142", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-19T14:04:00+09:00", "text": "나도 치과 가야하는데 귀찮다"}
+{"type": "item", "id": "fam-0143", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-19T14:06:00+09:00", "text": "가서 스케일링도 같이 받으세요"}
+{"type": "item", "id": "fam-0144", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-22T12:20:00+09:00", "text": "치과 다녀왔다"}
+{"type": "item", "id": "fam-0145", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-22T12:21:00+09:00", "text": "어금니 하나 임플란트 해야 한대"}
+{"type": "item", "id": "fam-0146", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-22T12:21:10+09:00", "text": "시술은 다음달 2일 월요일 오후 3시"}
+{"type": "item", "id": "fam-0147", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-24T20:00:00+09:00", "text": "오빠 이사 준비 잘 돼가?"}
+{"type": "item", "id": "fam-0148", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-24T20:01:00+09:00", "text": "슬슬 짐 정리하려구"}
+{"type": "item", "id": "fam-0149", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-24T20:02:00+09:00", "text": "성남이 어디쯤이니"}
+{"type": "item", "id": "fam-0150", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-24T20:03:00+09:00", "text": "분당 쪽이에요 수원보다 회사랑 가까워요"}
+{"type": "item", "id": "fam-0151", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-24T20:05:00+09:00", "text": "이사 날짜는 정했냐"}
+{"type": "item", "id": "fam-0152", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-24T20:06:00+09:00", "text": "11월 말에 해요 28일 토요일로 정했어요"}
+{"type": "item", "id": "fam-0153", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-24T20:07:00+09:00", "text": "그날 우리가 가보질 못하는데"}
+{"type": "item", "id": "fam-0154", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-24T20:08:00+09:00", "text": "괜찮아요 이사업체가 다 해줘요"}
+{"type": "item", "id": "fam-0155", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-24T20:09:00+09:00", "text": "나는 가서 도와줄게 짐 정리만"}
+{"type": "item", "id": "fam-0156", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-25T19:00:00+09:00", "text": "입주 청소 이모님 구했어"}
+{"type": "item", "id": "fam-0157", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-25T19:01:00+09:00", "text": "27일 금요일 오후 1시 반에 와주신대"}
+{"type": "item", "id": "fam-0158", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-25T19:02:00+09:00", "text": "잔금 치르고 열쇠 받고 바로네"}
+{"type": "item", "id": "fam-0159", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-25T19:03:00+09:00", "text": "응 열쇠는 12시쯤 받을거야"}
+{"type": "item", "id": "fam-0160", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-10-25T19:04:00+09:00", "text": "비용은 25만원"}
+{"type": "item", "id": "fam-0161", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-10-25T19:05:00+09:00", "text": "ㅇㅋ"}
+{"type": "item", "id": "fam-0162", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-28T19:10:00+09:00", "text": "입사 서류 다 냈다"}
+{"type": "item", "id": "fam-0163", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-10-30T18:30:00+09:00", "text": "오늘이 마지막 출근!!!"}
+{"type": "item", "id": "fam-0164", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-10-30T18:32:00+09:00", "text": "수고했다"}
+{"type": "item", "id": "fam-0165", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-10-30T18:33:00+09:00", "text": "새 직장에서도 잘해라"}
+{"type": "item", "id": "fam-0166", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-01T09:20:00+09:00", "text": "김치 담글 때가 됐네"}
+{"type": "item", "id": "fam-0167", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-01T09:21:00+09:00", "text": "올해 김장은 14일 토요일에 하자"}
+{"type": "item", "id": "fam-0168", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-01T09:22:00+09:00", "text": "배추 40포기 주문했다"}
+{"type": "item", "id": "fam-0169", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-01T09:25:00+09:00", "text": "14일은 힘든데 ㅠㅠ 입사 2주차라"}
+{"type": "item", "id": "fam-0170", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-01T09:26:00+09:00", "text": "21일 토요일은 안돼요?"}
+{"type": "item", "id": "fam-0171", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-01T09:30:00+09:00", "text": "그럼 21일로 하자 주문 바꿀게"}
+{"type": "item", "id": "fam-0172", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-01T09:31:00+09:00", "text": "저는 21일 괜찮아요 서연이도 같이 갈게요"}
+{"type": "item", "id": "fam-0173", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-01T09:33:00+09:00", "text": "그래 21일 토요일 아침 9시까지 와라"}
+{"type": "item", "id": "fam-0174", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-02T08:40:00+09:00", "text": "첫 출근 한다 ㅠㅠ 떨려"}
+{"type": "item", "id": "fam-0175", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-02T08:41:00+09:00", "text": "잘하고 와"}
+{"type": "item", "id": "fam-0176", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-03T12:30:00+09:00", "text": "인터넷 신청했어"}
+{"type": "item", "id": "fam-0177", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-03T12:31:00+09:00", "text": "설치 기사님 11월 30일 월요일 오후 2시~4시 사이에 온대"}
+{"type": "item", "id": "fam-0178", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-03T12:32:00+09:00", "text": "이사 이틀 뒤네"}
+{"type": "item", "id": "fam-0179", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-03T12:32:10+09:00", "text": "그동안은 핫스팟 써야겠다 ㅋㅋ"}
+{"type": "item", "id": "fam-0180", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-03T12:33:00+09:00", "text": "데이터 아껴써"}
+{"type": "item", "id": "fam-0181", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-05T20:00:00+09:00", "text": "수원집 인터넷은 12월 1일에 해지하면 위약금 없대"}
+{"type": "item", "id": "fam-0182", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-05T21:30:00+09:00", "text": "오빠 나 이사 선물 뭐 사줄까"}
+{"type": "item", "id": "fam-0183", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-05T21:31:00+09:00", "text": "휴지ㅋㅋ"}
+{"type": "item", "id": "fam-0184", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-05T21:32:00+09:00", "text": "ㅋㅋㅋㅋ 알겠어"}
+{"type": "item", "id": "fam-0185", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-06T20:20:00+09:00", "text": "오늘 성남 아파트 관리실에 전화해봤는데"}
+{"type": "item", "id": "fam-0186", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-06T20:21:00+09:00", "text": "관리비가 평균 19만 5천원 정도래"}
+{"type": "item", "id": "fam-0187", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-06T20:21:10+09:00", "text": "겨울엔 난방 때문에 25만원 넘을수도 있대"}
+{"type": "item", "id": "fam-0188", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-06T20:22:00+09:00", "text": "수원은 지금 16만원이잖아"}
+{"type": "item", "id": "fam-0189", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-06T20:23:00+09:00", "text": "그니까 ㅠㅠ 3만원 넘게 더 내야돼"}
+{"type": "item", "id": "fam-0190", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-06T20:24:00+09:00", "text": "대신 헬스장 무료라며"}
+{"type": "item", "id": "fam-0191", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-06T20:24:10+09:00", "text": "맞아 주민 헬스장"}
+{"type": "item", "id": "fam-0192", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-09T19:30:00+09:00", "text": "오빠 박스 30개 더 필요해"}
+{"type": "item", "id": "fam-0193", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-09T19:31:00+09:00", "text": "퇴근길에 가져올게"}
+{"type": "item", "id": "fam-0194", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-10T15:00:00+09:00", "text": "아빠 주사 마지막으로 맞고 왔다"}
+{"type": "item", "id": "fam-0195", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-11-10T15:01:00+09:00", "text": "이젠 좀 낫다"}
+{"type": "item", "id": "fam-0196", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-10T15:02:00+09:00", "text": "치과도 오늘 마지막 소독하고 왔다"}
+{"type": "item", "id": "fam-0197", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-12T21:10:00+09:00", "text": "11월 21일 김장 잊지마라"}
+{"type": "item", "id": "fam-0198", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-12T21:12:00+09:00", "text": "안잊었어요 ㅋㅋ"}
+{"type": "item", "id": "fam-0199", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-14T10:20:00+09:00", "text": "오늘 오빠네 짐 쌌어?"}
+{"type": "item", "id": "fam-0200", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-14T10:30:00+09:00", "text": "아직 ㅠㅠ 서연이가 열심히 하는중"}
+{"type": "item", "id": "fam-0201", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-15T11:20:00+09:00", "text": "오빠 도시가스는 28일에 해지 신청해야 돼"}
+{"type": "item", "id": "fam-0202", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-15T11:21:00+09:00", "text": "내가 할게"}
+{"type": "item", "id": "fam-0203", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-15T11:22:00+09:00", "text": "전입신고는 이사하고 바로 동주민센터 가서 해야해"}
+{"type": "item", "id": "fam-0204", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-15T11:23:00+09:00", "text": "월요일에 가자"}
+{"type": "item", "id": "fam-0205", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-18T19:20:00+09:00", "text": "김장 때 뭐 사갈까요"}
+{"type": "item", "id": "fam-0206", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-18T19:22:00+09:00", "text": "아무것도 필요없고 수육할 고기만"}
+{"type": "item", "id": "fam-0207", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-18T19:23:00+09:00", "text": "돼지고기 얼마나요"}
+{"type": "item", "id": "fam-0208", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-18T19:24:00+09:00", "text": "세근"}
+{"type": "item", "id": "fam-0209", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-18T19:30:00+09:00", "text": "나는 막걸리 사갈게"}
+{"type": "item", "id": "fam-0210", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-11-18T19:31:00+09:00", "text": "그건 내가 이미 사놨다"}
+{"type": "item", "id": "fam-0211", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-19T20:10:00+09:00", "text": "냉동실 비워야 해 이번주부터 있는거 먹자"}
+{"type": "item", "id": "fam-0212", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-19T20:11:00+09:00", "text": "ㅋㅋ 알겠어"}
+{"type": "item", "id": "fam-0213", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-19T20:12:00+09:00", "text": "내일 밥은 만두국"}
+{"type": "item", "id": "fam-0214", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-20T22:00:00+09:00", "text": "내일 아침 9시 잊지마"}
+{"type": "item", "id": "fam-0215", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-20T22:01:00+09:00", "text": "네 8시에 출발해요"}
+{"type": "item", "id": "fam-0216", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-21T07:00:00+09:00", "text": "출발합니다"}
+{"type": "item", "id": "fam-0217", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-21T12:30:00+09:00", "text": "배추 절이기 끝"}
+{"type": "item", "id": "fam-0218", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-21T15:30:00+09:00", "text": "오늘 김장 진짜 힘들었다"}
+{"type": "item", "id": "fam-0219", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-21T15:31:00+09:00", "text": "수육 맛있었어"}
+{"type": "item", "id": "fam-0220", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-21T18:00:00+09:00", "text": "김치통 8개 실었어요"}
+{"type": "item", "id": "fam-0221", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-22T09:00:00+09:00", "text": "어제 김장 후유증으로 온몸 쑤심"}
+{"type": "item", "id": "fam-0222", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-22T21:00:00+09:00", "text": "김장김치 가져온거 박스에 넣어놨어"}
+{"type": "item", "id": "fam-0223", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-22T21:01:00+09:00", "text": "이사 때 냉장고에 넣어서 가자"}
+{"type": "item", "id": "fam-0224", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-22T21:02:00+09:00", "text": "아냐 냉장고 비워야 하니까 김치통만 차 뒷자리에"}
+{"type": "item", "id": "fam-0225", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-22T21:03:00+09:00", "text": "ㅇㅋ"}
+{"type": "item", "id": "fam-0226", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-23T20:15:00+09:00", "text": "내일부터 이사 준비하느라 정신 없을 듯요"}
+{"type": "item", "id": "fam-0227", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "dad", "name": "아빠"}, "ts": "2026-11-23T20:18:00+09:00", "text": "이사 당일에 몇시에 시작하냐"}
+{"type": "item", "id": "fam-0228", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-23T20:19:00+09:00", "text": "아침 8시요 업체 와서"}
+{"type": "item", "id": "fam-0229", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-24T20:40:00+09:00", "text": "이사 전날 입주 청소 시간 잊지마 27일이야"}
+{"type": "item", "id": "fam-0230", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-24T20:41:00+09:00", "text": "1시 반 맞지"}
+{"type": "item", "id": "fam-0231", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-24T20:41:10+09:00", "text": "응응"}
+{"type": "item", "id": "fam-0232", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-24T20:45:00+09:00", "text": "종량제 봉투도 성남꺼 새로 사야해"}
+{"type": "item", "id": "fam-0233", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-25T12:30:00+09:00", "text": "이삿날 점심은 짜장면 시킬까"}
+{"type": "item", "id": "fam-0234", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-25T12:31:00+09:00", "text": "좋지"}
+{"type": "item", "id": "fam-0235", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-25T12:32:00+09:00", "text": "탕수육도"}
+{"type": "item", "id": "fam-0236", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-26T08:10:00+09:00", "text": "내일 이사 아니었니?"}
+{"type": "item", "id": "fam-0237", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-26T08:12:00+09:00", "text": "28일이요 토요일"}
+{"type": "item", "id": "fam-0238", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-26T08:13:00+09:00", "text": "아 맞다"}
+{"type": "item", "id": "fam-0239", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-26T19:00:00+09:00", "text": "오빠 내일 잔금 송금 몇시에 해?"}
+{"type": "item", "id": "fam-0240", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-26T19:01:00+09:00", "text": "오전 중에 열쇠 12시쯤 받는다며"}
+{"type": "item", "id": "fam-0241", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-26T19:02:00+09:00", "text": "맞다 11시에 은행 가기로 했지"}
+{"type": "item", "id": "fam-0242", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-26T19:03:00+09:00", "text": "ㅇㅋ"}
+{"type": "item", "id": "fam-0243", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "jieun", "name": "이지은"}, "ts": "2026-11-26T20:00:00+09:00", "text": "오빠 이삿날 비온대"}
+{"type": "item", "id": "fam-0244", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-26T20:01:00+09:00", "text": "헐"}
+{"type": "item", "id": "fam-0245", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-26T21:30:00+09:00", "text": "오늘 마트 가서 라면이랑 물 샀어 이삿날 먹을거"}
+{"type": "item", "id": "fam-0246", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-26T21:31:00+09:00", "text": "고마워"}
+{"type": "item", "id": "fam-0247", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-27T08:30:00+09:00", "text": "오늘 잔금 치르고 열쇠 받아요"}
+{"type": "item", "id": "fam-0248", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-27T08:31:00+09:00", "text": "이제 진짜네"}
+{"type": "item", "id": "fam-0249", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-27T09:00:00+09:00", "text": "오빠 잔금 잘 보냈어?"}
+{"type": "item", "id": "fam-0250", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-27T11:20:00+09:00", "text": "보냈어"}
+{"type": "item", "id": "fam-0251", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-27T12:10:00+09:00", "text": "열쇠 받았다!!!"}
+{"type": "item", "id": "fam-0252", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-27T12:11:00+09:00", "text": "오 드디어"}
+{"type": "item", "id": "fam-0253", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-27T13:40:00+09:00", "text": "이모님들 도착하셨어"}
+{"type": "item", "id": "fam-0254", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-27T18:00:00+09:00", "text": "퇴근했어 집가면서 저녁 사갈게"}
+{"type": "item", "id": "fam-0255", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-27T18:01:00+09:00", "text": "치킨!"}
+{"type": "item", "id": "fam-0256", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-27T21:40:00+09:00", "text": "내일 아침 일찍 시작이라 일찍 자야겠어요"}
+{"type": "item", "id": "fam-0257", "container": {"id": "family", "name": "가족방"}, "sender": {"id": "mom", "name": "엄마"}, "ts": "2026-11-27T21:41:00+09:00", "text": "그래 잘 자라"}
+{"type": "item", "id": "fam-0258", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "seoyeon", "name": "박서연"}, "ts": "2026-11-27T21:45:00+09:00", "text": "내일 알람 6시반"}
+{"type": "item", "id": "fam-0259", "container": {"id": "seoyeon", "name": "박서연"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-27T21:46:00+09:00", "text": "ㅇㅋ 잘자"}

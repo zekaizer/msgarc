@@ -1,0 +1,5 @@
+{
+ "chat-main": {"kind": "chat", "labels": []},
+ "work-chat": {"kind": "chat", "labels": ["corp"]},
+ "mail": {"kind": "email", "labels": []}
+}

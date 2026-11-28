@@ -16,6 +16,7 @@ A personal message archive your LLM can search and cite. Rust workspace under `c
 | Running or adding tests; pushing | `docs/dev/test-process.md` |
 | Writing Rust code; adding a crate, module or dependency; considering an ADR | `docs/dev/conventions.md` |
 | Bumping the version, tagging a release, judging whether a change is breaking | `docs/dev/versioning.md` |
+| Measuring search or the MCP tools, changing the evaluation corpus | `eval/README.md` |
 | Looking up a requirement ID or its status | `docs/requirements.md` |
 | Working on a module | its design file below |
 
