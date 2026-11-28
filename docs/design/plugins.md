@@ -165,6 +165,7 @@ password_env = "MSGARC_IMAP_PASSWORD"
 | `labels` | `[]` | The labels that `describe` answers |
 | `timeout_seconds` | 60 | How long one read from the server may wait |
 
+- Mailbox names are written in `mailboxes` as people read them, such as `보낸편지함`. The plugin speaks them to the server in the modified UTF-7 of RFC 3501, and `extra.mailbox` and the cursor hold the readable name.
 - The same mail in two mailboxes has one `id`. The host keeps the first copy and ignores the second.
 - The cursor is `{"v": 1, "mailboxes": {"<name>": {"uidvalidity": V, "uid": U}}}`: for each mailbox the `UIDVALIDITY` and the highest UID written. A run reads each mailbox from `U + 1`. When the server answers another `UIDVALIDITY`, the plugin reads that mailbox from the start, and the host drops what it already has. A cursor follows every 100 mails and the end of every mailbox.
 - Only `LOGIN`, `LIST`, `EXAMINE`, `UID SEARCH`, `UID FETCH` and `LOGOUT` are sent. `EXAMINE` opens a mailbox read-only and `BODY.PEEK[]` leaves the `\Seen` flag alone, so the plugin changes nothing on the server.

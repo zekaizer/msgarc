@@ -124,24 +124,126 @@ fn login(config: &Config) -> Result<Session, String> {
 }
 
 /// The mailboxes to read: those of the configuration, or `INBOX` and every mailbox marked `\Sent`.
-fn mailboxes(session: &mut Session, config: &Config) -> Result<Vec<String>, String> {
+/// Each is the name as the server spells it (modified UTF-7) and as people read it.
+fn mailboxes(session: &mut Session, config: &Config) -> Result<Vec<(String, String)>, String> {
     if let Some(names) = &config.mailboxes {
-        return Ok(names.clone());
+        return Ok(names
+            .iter()
+            .map(|name| (utf7::encode(name), name.clone()))
+            .collect());
     }
     let listed = session
         .list(None, Some("*"))
         .map_err(|e| format!("listing the mailboxes: {e}"))?;
-    let mut names = vec!["INBOX".to_string()];
+    let mut names = vec![("INBOX".to_string(), "INBOX".to_string())];
     for name in listed.iter() {
         let sent = name
             .attributes()
             .iter()
             .any(|a| matches!(a, imap_proto::NameAttribute::Sent));
-        if sent && !names.iter().any(|n| n == name.name()) {
-            names.push(name.name().to_string());
+        if sent && !names.iter().any(|(wire, _)| wire == name.name()) {
+            names.push((name.name().to_string(), utf7::decode(name.name())));
         }
     }
     Ok(names)
+}
+
+/// Mailbox names in the modified UTF-7 of RFC 3501, section 5.1.3.
+mod utf7 {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+
+    pub fn encode(name: &str) -> String {
+        let mut out = String::new();
+        let mut run: Vec<u16> = Vec::new();
+        for c in name.chars().chain(std::iter::once('\u{0}')) {
+            let printable = (' '..='~').contains(&c);
+            if !printable && c != '\u{0}' {
+                run.extend(c.encode_utf16(&mut [0; 2]).iter());
+                continue;
+            }
+            if !run.is_empty() {
+                out.push('&');
+                let bytes: Vec<u8> = run.iter().flat_map(|unit| unit.to_be_bytes()).collect();
+                for chunk in bytes.chunks(3) {
+                    let n = chunk.iter().fold(0u32, |n, b| n << 8 | u32::from(*b))
+                        << (8 * (3 - chunk.len()));
+                    for i in 0..=chunk.len() {
+                        out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+                    }
+                }
+                out.push('-');
+                run.clear();
+            }
+            match c {
+                '&' => out.push_str("&-"),
+                '\u{0}' => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// `name` as people read it; a name that is not valid modified UTF-7 stays as it is.
+    pub fn decode(name: &str) -> String {
+        decoded(name).unwrap_or_else(|| name.to_string())
+    }
+
+    fn decoded(name: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = name;
+        while let Some(at) = rest.find('&') {
+            out.push_str(&rest[..at]);
+            let end = rest[at..].find('-')? + at;
+            let encoded = &rest[at + 1..end];
+            if encoded.is_empty() {
+                out.push('&');
+            } else {
+                let mut bits = 0u32;
+                let mut count = 0;
+                let mut bytes = Vec::new();
+                for b in encoded.bytes() {
+                    let value = ALPHABET.iter().position(|a| *a == b)? as u32;
+                    bits = bits << 6 | value;
+                    count += 6;
+                    if count >= 8 {
+                        count -= 8;
+                        bytes.push((bits >> count) as u8);
+                        bits &= (1 << count) - 1;
+                    }
+                }
+                let units: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_be_bytes(*pair))
+                    .collect();
+                out.push_str(&String::from_utf16(&units).ok()?);
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        Some(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_examples_of_rfc_3501_and_korean_names() {
+            for (name, wire) in [
+                ("~peter/mail/台北/日本語", "~peter/mail/&U,BTFw-/&ZeVnLIqe-"),
+                ("보낸편지함", "&vPSwuNO4ycDVaA-"),
+                ("받은메일/2026", "&vBvHQLpUx3w-/2026"),
+                ("Sent & Drafts", "Sent &- Drafts"),
+                ("INBOX", "INBOX"),
+            ] {
+                assert_eq!(encode(name), wire, "{name}");
+                assert_eq!(decode(wire), name, "{wire}");
+            }
+            assert_eq!(decode("&bad"), "&bad", "not modified UTF-7: as it is");
+        }
+    }
 }
 
 fn fetch(
@@ -151,9 +253,9 @@ fn fetch(
     out: &mut impl Write,
 ) -> Result<(), String> {
     cursor.v = CURSOR_VERSION;
-    for name in mailboxes(session, config)? {
+    for (wire, name) in mailboxes(session, config)? {
         let mailbox = session
-            .examine(&name)
+            .examine(&wire)
             .map_err(|e| format!("opening mailbox {name}: {e}"))?;
         let uidvalidity = mailbox
             .uid_validity

@@ -299,3 +299,33 @@ fn a_line_break_in_the_credentials_never_reaches_the_server() {
         server.commands()
     );
 }
+
+#[test]
+fn mailbox_names_beyond_ascii_are_spoken_in_modified_utf7() {
+    let server = FakeImap::start();
+    server.mailbox("INBOX", &[], 7);
+    server.mailbox("&vPSwuNO4ycDVaA-", &["\\Sent"], 9);
+    server.mailbox("Sent &- Drafts", &[], 10);
+    server.add("&vPSwuNO4ycDVaA-", REPLY);
+    server.add("Sent &- Drafts", LEGACY);
+    let found = plugin("fetch", &server.config(), &Value::Null);
+    assert!(found.success, "{}", found.stderr);
+    assert_eq!(
+        item(&found, "t2@example.com")["extra"]["mailbox"],
+        "보낸편지함"
+    );
+    assert_eq!(
+        found.last_cursor()["mailboxes"]["보낸편지함"],
+        json!({"uidvalidity": 9, "uid": 1})
+    );
+
+    let mut config = server.config();
+    config["mailboxes"] = json!(["보낸편지함", "Sent & Drafts"]);
+    let named = plugin("fetch", &config, &Value::Null);
+    assert!(named.success, "{}", named.stderr);
+    assert_eq!(named.ids(), ["t2@example.com", "k1@example.com"]);
+    assert_eq!(
+        item(&named, "k1@example.com")["extra"]["mailbox"],
+        "Sent & Drafts"
+    );
+}
