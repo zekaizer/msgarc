@@ -21,7 +21,7 @@ The full suite must pass before `main` reaches the remote.
 cargo test --workspace
 ```
 
-`.githooks/pre-push` enforces this. When the push updates `refs/heads/main`, it requires that the working tree is a clean checkout of exactly the commit being pushed, with no modified and no untracked files, then runs `cargo test --workspace --locked` and aborts the push on failure. Feature branches are pushed without the full run.
+`.githooks/pre-push` enforces this. When the push updates `refs/heads/main`, it requires that the working tree is a clean checkout of exactly the commit being pushed, with no modified and no untracked files, then runs `cargo fmt --all --check` and `cargo test --workspace --locked` and aborts the push on failure. Feature branches are pushed without the full run.
 
 The hook only covers pushes from a clone that has `core.hooksPath` set (see [public-repo.md](public-repo.md#setup-once-per-clone)). A merge performed on the remote does not pass through it.
 
