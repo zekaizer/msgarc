@@ -264,6 +264,9 @@ impl World {
     /// waits for the job; `run_queued` sends it without waiting.
     pub fn msgarc(&self, args: &[&str]) -> Run {
         let mut args = args.to_vec();
+        if args.first() == Some(&"search") {
+            self.ensure_daemon();
+        }
         if args.first() == Some(&"run") {
             self.ensure_daemon();
             if !args.contains(&"--wait") {

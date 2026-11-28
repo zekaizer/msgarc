@@ -149,6 +149,24 @@ impl Store {
         Store::configure(conn)
     }
 
+    /// A connection that only reads, beside the writer. The writer has already brought the schema up
+    /// to date; this one refuses any other version.
+    pub fn open_read(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != MIGRATIONS.len() as i64 {
+            return Err(Error::Config(format!(
+                "the archive has schema version {version}, this build reads {}",
+                MIGRATIONS.len()
+            )));
+        }
+        Ok(Store { conn })
+    }
+
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> Result<Store> {
         Store::configure(Connection::open_in_memory()?)

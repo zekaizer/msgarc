@@ -13,9 +13,12 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::clock::Clock;
 use crate::config::Config;
-use crate::control::{Answer, Data, LastLine, NextLine, ProgressLine, Report, Request, Status};
+use crate::control::{
+    Answer, Data, ErrorBody, LastLine, NextLine, ProgressLine, Report, Request, Status, Via,
+};
 use crate::pipeline::{self, IngestOptions, Job, Progress, RunOptions, Stage};
 use crate::platform::control::{self, ListenError};
+use crate::query::{Allow, Archive, QueryError, Tool};
 use crate::scheduler::{self, Decision};
 use crate::store::{ScheduleState, Store};
 use crate::{Error, Result};
@@ -53,6 +56,142 @@ impl Log {
         if let Ok(mut file) = self.0.lock() {
             // The log is diagnostics; a full disk must not stop the daemon.
             let _ = writeln!(file, "{stamp} {message}");
+        }
+    }
+}
+
+/// The read connections of the query operations. Each query takes one; at most `READERS` run at once
+/// and the others wait.
+struct Readers {
+    db: std::path::PathBuf,
+    idle: Mutex<Vec<Store>>,
+    permits: tokio::sync::Semaphore,
+}
+
+const READERS: usize = 4;
+
+impl Readers {
+    fn new(db: std::path::PathBuf) -> Readers {
+        Readers {
+            db,
+            idle: Mutex::new(Vec::new()),
+            permits: tokio::sync::Semaphore::new(READERS),
+        }
+    }
+
+    /// Runs `work` on a read connection, off the runtime thread.
+    async fn with<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> Result<T> {
+        let _permit = self.permits.acquire().await.expect("never closed");
+        let readers = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let pooled = readers
+                .idle
+                .lock()
+                .expect("the reader lock is not poisoned")
+                .pop();
+            let store = match pooled {
+                Some(store) => store,
+                None => Store::open_read(&readers.db)?,
+            };
+            let out = work(&store);
+            readers
+                .idle
+                .lock()
+                .expect("the reader lock is not poisoned")
+                .push(store);
+            Ok(out)
+        })
+        .await
+        .map_err(|e| Error::Io("running a query".to_string(), std::io::Error::other(e)))?
+    }
+}
+
+/// Answers the query operations for every access path.
+struct Queries {
+    config: Arc<Config>,
+    readers: Arc<Readers>,
+    log: Arc<Log>,
+}
+
+impl Queries {
+    /// The scope a request gets: its own when it names one, everything for the CLI, and the default
+    /// scope of stdio MCP, which allows no label when the configuration names none.
+    fn resolve(
+        &self,
+        via: Via,
+        scope: Option<&str>,
+    ) -> std::result::Result<(String, Allow), ErrorBody> {
+        let named = |name: &str| {
+            self.config
+                .mcp
+                .scopes
+                .iter()
+                .find(|scope| scope.name == name)
+                .map(|scope| (scope.name.clone(), Allow::of(scope)))
+                .ok_or_else(|| ErrorBody {
+                    code: "unknown_scope".to_string(),
+                    message: format!("there is no scope named {name:?} in the configuration"),
+                })
+        };
+        match (scope, via) {
+            (Some(name), _) => named(name),
+            (None, Via::Cli) => Ok(("*".to_string(), Allow::All)),
+            (None, _) => match &self.config.mcp.stdio_default_scope {
+                Some(name) => named(name),
+                None => Ok(("-".to_string(), Allow::Labels(Vec::new()))),
+            },
+        }
+    }
+
+    async fn call(
+        &self,
+        via: Via,
+        scope: Option<&str>,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        let (_name, allow) = self.resolve(via, scope)?;
+        let sources = self.config.clone();
+        let outcome = self
+            .readers
+            .with(move |store| {
+                let archive = Archive {
+                    store,
+                    sources: &sources.sources,
+                    tz: jiff::tz::TimeZone::system(),
+                };
+                archive.call(&allow, tool, args)
+            })
+            .await;
+        let failed = |message: String| ErrorBody {
+            code: "failed".to_string(),
+            message,
+        };
+        match outcome {
+            Ok(Ok((result, _count))) => Ok(result),
+            Ok(Err(error)) => {
+                let code = match &error {
+                    QueryError::BadArgument(_) => "bad_argument",
+                    QueryError::NotFound(_) => "not_found",
+                    QueryError::Archive(detail) => {
+                        self.log
+                            .line(&format!("query {} failed: {detail}", tool.as_str()));
+                        "failed"
+                    }
+                };
+                Err(ErrorBody {
+                    code: code.to_string(),
+                    message: error.to_string(),
+                })
+            }
+            Err(error) => {
+                self.log
+                    .line(&format!("query {} failed: {error}", tool.as_str()));
+                Err(failed(QueryError::Archive(error).to_string()))
+            }
         }
     }
 }
@@ -375,6 +514,11 @@ fn serve_until_stopped(
             .map_err(|e| Error::Io("starting the job runner".to_string(), e))?
     };
 
+    let queries = Arc::new(Queries {
+        config: config.clone(),
+        readers: Arc::new(Readers::new(config.db.clone())),
+        log: log.clone(),
+    });
     let stop = Arc::new(Notify::new());
     let mut connections = tokio::task::JoinSet::new();
     runtime.block_on(async {
@@ -395,6 +539,7 @@ fn serve_until_stopped(
                             clock.clone(),
                             stop.clone(),
                             log.clone(),
+                            queries.clone(),
                         ));
                         // Forget the connections that are done, so that the set does not grow.
                         while connections.try_join_next().is_some() {}
@@ -575,6 +720,7 @@ async fn serve(
     clock: Arc<dyn Clock + Send + Sync>,
     stop: Arc<Notify>,
     log: Arc<Log>,
+    queries: Arc<Queries>,
 ) {
     // A client that connects and sends nothing does not hold its connection open.
     let Ok(Ok(line)) = tokio::time::timeout(REQUEST_TIMEOUT, connection.read_request()).await
@@ -609,6 +755,28 @@ async fn serve(
             let reply = match status {
                 Ok(status) => Answer::ok(Data::Status(status)),
                 Err(error) => Answer::error("failed", error.to_string()),
+            };
+            let _ = answer(&mut connection, reply).await;
+        }
+        Request::Query {
+            tool,
+            args,
+            scope,
+            via,
+        } => {
+            let reply = if via == Via::Http {
+                Answer::error(
+                    "bad_request",
+                    "http is not an access path of the control channel",
+                )
+            } else {
+                match queries.call(via, scope.as_deref(), tool, args).await {
+                    Ok(result) => Answer::ok(Data::Result { result }),
+                    Err(error) => Answer::Error {
+                        ok: crate::control::monostate::False,
+                        error,
+                    },
+                }
             };
             let _ = answer(&mut connection, reply).await;
         }

@@ -203,6 +203,42 @@ pub struct ContainersArgs {
     pub cursor: Option<String>,
 }
 
+/// `sources` takes no argument.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourcesArgs {}
+
+/// The five operations, by the names of their MCP tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tool {
+    Search,
+    Context,
+    Range,
+    Sources,
+    Containers,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 5] = [
+        Tool::Search,
+        Tool::Context,
+        Tool::Range,
+        Tool::Sources,
+        Tool::Containers,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tool::Search => "search",
+            Tool::Context => "context",
+            Tool::Range => "range",
+            Tool::Sources => "sources",
+            Tool::Containers => "containers",
+        }
+    }
+}
+
 /// One item in an answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
@@ -491,7 +527,57 @@ fn parse_cursor<const N: usize>(text: &str, prefix: &str) -> QueryResult<[i64; N
     numbers.try_into().map_err(|_| bad_cursor())
 }
 
+fn arguments<T: serde::de::DeserializeOwned>(args: serde_json::Value) -> QueryResult<T> {
+    // A tool without arguments may be called with none at all.
+    let args = if args.is_null() {
+        serde_json::Value::Object(Default::default())
+    } else {
+        args
+    };
+    serde_json::from_value(args).map_err(|error| QueryError::BadArgument(error.to_string()))
+}
+
+fn answer<T: Serialize>(result: &T, count: usize) -> QueryResult<(serde_json::Value, usize)> {
+    Ok((
+        serde_json::to_value(result).expect("answers serialize"),
+        count,
+    ))
+}
+
 impl Archive<'_> {
+    /// Runs `tool` with arguments in their JSON form. Returns the answer and the number of hits,
+    /// items, sources or containers it holds.
+    pub fn call(
+        &self,
+        allow: &Allow,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> QueryResult<(serde_json::Value, usize)> {
+        match tool {
+            Tool::Search => {
+                let result = self.search(allow, &arguments(args)?)?;
+                answer(&result, result.hits.len())
+            }
+            Tool::Context => {
+                let result = self.context(allow, &arguments(args)?)?;
+                answer(&result, result.items.len())
+            }
+            Tool::Range => {
+                let result = self.range(allow, &arguments(args)?)?;
+                answer(&result, result.items.len())
+            }
+            Tool::Sources => {
+                let SourcesArgs {} = arguments(args)?;
+                let result = self.sources(allow)?;
+                answer(&result, result.sources.len())
+            }
+            Tool::Containers => {
+                let result = self.containers(allow, &arguments(args)?)?;
+                answer(&result, result.containers.len())
+            }
+        }
+    }
+
     fn visible(&self, allow: &Allow) -> QueryResult<Visible> {
         let conn = self.store.conn();
         let mut deny = 0;

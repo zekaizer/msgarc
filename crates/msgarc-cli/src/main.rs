@@ -12,7 +12,7 @@ use msgarc_core::clock::SystemClock;
 use msgarc_core::config::Config;
 use msgarc_core::control::{self, Answer, ClientError, Data, Report, Request};
 use msgarc_core::plugin::{Plugin, ProcessPlugin};
-use msgarc_core::{Error, daemon, pipeline, platform, query};
+use msgarc_core::{Error, daemon, platform, query};
 
 /// `println!` that returns the error instead of panicking when standard output is closed.
 macro_rules! out {
@@ -414,29 +414,38 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             }))
         }
         Command::Search { query, limit } => {
-            let config = load_config()?;
-            let store = pipeline::open_store(&config)?;
-            let archive = query::Archive {
-                store: &store,
-                sources: &config.sources,
-                tz: jiff::tz::TimeZone::system(),
-            };
             let mut args = query::SearchArgs::new(query);
             args.limit = Some(limit);
-            match archive.search(&query::Allow::All, &args) {
-                Ok(result) => {
-                    print_hits(&result)?;
-                    Ok(ExitCode::SUCCESS)
+            let request = Request::Query {
+                tool: query::Tool::Search,
+                args: serde_json::to_value(&args).expect("arguments serialize"),
+                scope: None,
+                via: control::Via::Cli,
+            };
+            let mut code = ExitCode::SUCCESS;
+            let sent = call(&request, &mut |answer| {
+                match answer {
+                    Answer::Ok {
+                        data: Data::Result { result },
+                        ..
+                    } => {
+                        let result: query::SearchResult = serde_json::from_value(result)
+                            .map_err(|e| Error::Config(format!("the daemon answered: {e}")))?;
+                        print_hits(&result)?;
+                    }
+                    Answer::Error { error, .. } => {
+                        eprintln!("error: {}", error.message);
+                        code = if error.code == "bad_argument" {
+                            ExitCode::from(2)
+                        } else {
+                            ExitCode::FAILURE
+                        };
+                    }
+                    _ => {}
                 }
-                Err(error @ query::QueryError::BadArgument(_)) => {
-                    eprintln!("error: {error}");
-                    Ok(ExitCode::from(2))
-                }
-                Err(error) => {
-                    eprintln!("error: {error}");
-                    Ok(ExitCode::FAILURE)
-                }
-            }
+                Ok(())
+            })?;
+            Ok(sent.unwrap_or(code))
         }
         Command::Plugin {
             command: PluginCommand::List,
