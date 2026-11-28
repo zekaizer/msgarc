@@ -70,7 +70,7 @@ impl Log {
 struct Readers {
     db: std::path::PathBuf,
     idle: Mutex<Vec<Store>>,
-    permits: tokio::sync::Semaphore,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 const READERS: usize = 4;
@@ -80,7 +80,7 @@ impl Readers {
         Readers {
             db,
             idle: Mutex::new(Vec::new()),
-            permits: tokio::sync::Semaphore::new(READERS),
+            permits: Arc::new(tokio::sync::Semaphore::new(READERS)),
         }
     }
 
@@ -89,9 +89,16 @@ impl Readers {
         self: &Arc<Self>,
         work: impl FnOnce(&Store) -> T + Send + 'static,
     ) -> Result<T> {
-        let _permit = self.permits.acquire().await.expect("never closed");
+        // The permit moves into the work: a caller that stops waiting does not free it early.
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("never closed");
         let readers = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let pooled = readers
                 .idle
                 .lock()
