@@ -155,7 +155,7 @@ fn r15_stop_ends_the_job_at_its_last_commit_and_a_rerun_completes_it() {
     let pid_file = world.dir.path().join("plugin.pid");
     std::fs::write(&flag, "").unwrap();
     let body = format!(
-        "{DESCRIBE}{}{}print(json.dumps({{\"type\": \"cursor\", \"value\": 2}}), flush=True)\nif os.path.exists({flag:?}):\n    open({pid:?}, \"w\").write(str(os.getpid()))\n    time.sleep(120)\n{}{}print(json.dumps({{\"type\": \"done\"}}))\n",
+        "{DESCRIBE}{}{}print(json.dumps({{\"type\": \"cursor\", \"value\": 2}}), flush=True)\nif os.path.exists({flag:?}):\n    open({pid:?} + \".tmp\", \"w\").write(str(os.getpid()))\n    os.replace({pid:?} + \".tmp\", {pid:?})\n    time.sleep(120)\n{}{}print(json.dumps({{\"type\": \"done\"}}))\n",
         python_item("1"),
         python_item("2"),
         python_item("3"),
@@ -170,7 +170,13 @@ fn r15_stop_ends_the_job_at_its_last_commit_and_a_rerun_completes_it() {
     world.configure_raw(&source);
     world.run_queued(&[]).ok();
     world.wait_for("SELECT count(*) FROM items", |items| items == 2);
+    // The plugin renames a complete file into place, so the file is whole once it exists.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !pid_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the plugin did not write its pid"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     let plugin: u32 = std::fs::read_to_string(&pid_file)
