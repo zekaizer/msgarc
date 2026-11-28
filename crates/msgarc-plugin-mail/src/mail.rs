@@ -1,6 +1,6 @@
-//! One mail as one item of protocol v1 (`docs/design/plugins.md`, "IMAP plugin").
+//! One mail as one item of protocol v1 (`docs/design/plugins.md`, "The mapping of a mail to an item").
 
-use mail_parser::{AddressList, DateTime, Message, MessageParser, TextList};
+use mail_parser::{AddressList, DateTime, MessageParser, TextList};
 use msgarc_protocol::{Attachment, Container, Item, Sender};
 use serde_json::{Value, json};
 
@@ -22,30 +22,39 @@ const PREFIXES: [&str; 6] = ["re:", "fwd:", "fw:", "회신:", "답장:", "전달
 /// Lines from which the rest of a body is an earlier mail that Outlook-style clients quote.
 const QUOTE_HEADERS: [&str; 2] = ["-----original message-----", "-----원본 메시지-----"];
 
+/// What a mail holds, from its MIME text or from the properties Outlook keeps, before the rules of
+/// this module make an item of it.
+pub struct Parts {
+    pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    /// The first id of `References`: the thread root.
+    pub references_root: Option<String>,
+    pub sender_name: Option<String>,
+    pub sender_address: Option<String>,
+    /// RFC 3339 that the host reads.
+    pub ts: String,
+    pub subject: Option<String>,
+    /// The body with the quoted earlier mail still in it.
+    pub body: String,
+    /// Name, MIME type and size.
+    pub attachments: Vec<(String, Option<String>, Option<u64>)>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    /// The internet header block, as sent.
+    pub headers: Option<Vec<u8>>,
+    /// Identifies a mail without `Message-ID`: the same values give the same id on every run.
+    pub fallback: [String; 4],
+    /// What the source adds to `extra`, such as `mailbox`.
+    pub extra: serde_json::Map<String, Value>,
+}
+
 /// The item of `raw`, a whole message as the server holds it, found in `mailbox`. The time is the
 /// mail's `Date`, else `internal` (the IMAP server's INTERNALDATE in RFC 3339), else the date of
 /// the newest `Received` header; without any of them there is no item. The second value is true
-/// when the body was cut at `MAX_TEXT_CHARS`.
+/// when the body was cut.
 pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<Value>, bool)> {
     let message = MessageParser::default().parse(raw)?;
-    let id = message
-        .message_id()
-        .map(str::to_string)
-        .unwrap_or_else(|| synthetic_id(&message));
-    let parent = first_id(message.in_reply_to());
-    let root = first_id(message.references())
-        .or_else(|| parent.clone())
-        .unwrap_or_else(|| id.clone());
     let from = message.from().and_then(|list| list.mailboxes().next());
-    let address = from
-        .and_then(|from| from.address())
-        .map(|a| first(&a.to_lowercase(), MAX_ADDRESS_CHARS));
-    let name = from
-        .and_then(|from| from.name())
-        .filter(|name| !name.trim().is_empty())
-        .map(|name| first(name, MAX_NAME_CHARS))
-        .or_else(|| address.clone())
-        .unwrap_or_default();
     let ts = message
         .date()
         .and_then(readable)
@@ -58,27 +67,99 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
                 .and_then(|received| received.date())
                 .and_then(readable)
         })?;
-    let subject = message.subject().map(|s| first(s, MAX_NAME_CHARS));
-    let mut text = strip_quotes(&message.body_text(0).unwrap_or_default());
+    let body = message.body_text(0).unwrap_or_default().into_owned();
+    let parts = Parts {
+        message_id: message.message_id().map(str::to_string),
+        in_reply_to: first_id(message.in_reply_to()),
+        references_root: first_id(message.references()),
+        sender_name: from.and_then(|from| from.name()).map(str::to_string),
+        sender_address: from.and_then(|from| from.address()).map(str::to_string),
+        ts,
+        subject: message.subject().map(str::to_string),
+        attachments: message
+            .attachments()
+            .take(MAX_ATTACHMENTS)
+            .map(|part| {
+                (
+                    part.attachment_name().unwrap_or("attachment").to_string(),
+                    part.content_type().map(|ct| match ct.subtype() {
+                        Some(sub) => format!("{}/{sub}", ct.ctype()),
+                        None => ct.ctype().to_string(),
+                    }),
+                    Some(part.decoded_len() as u64),
+                )
+            })
+            .collect(),
+        to: addresses(message.to()),
+        cc: addresses(message.cc()),
+        headers: Some(message.root_part().raw_headers().to_vec()),
+        fallback: [
+            message.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
+            addresses(message.from()).join(","),
+            message.subject().unwrap_or_default().to_string(),
+            body.clone(),
+        ],
+        body,
+        extra: serde_json::Map::from_iter([("mailbox".to_string(), json!(mailbox))]),
+    };
+    Some(assemble(parts))
+}
+
+/// The item of `parts` by the rules of `docs/design/plugins.md`, "The mapping of a mail to an
+/// item": the thread, the quotes, the bounds of every field. The second value is true when the
+/// body was cut.
+pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
+    let present = |id: Option<String>| id.filter(|id| !id.is_empty());
+    let message_id = present(parts.message_id);
+    let parent = present(parts.in_reply_to);
+    let id = message_id
+        .clone()
+        .unwrap_or_else(|| synthetic_id(&parts.fallback));
+    let root = present(parts.references_root)
+        .or_else(|| parent.clone())
+        .unwrap_or_else(|| id.clone());
+    let address = parts
+        .sender_address
+        .filter(|a| !a.is_empty())
+        .map(|a| first(&a.to_lowercase(), MAX_ADDRESS_CHARS));
+    let name = parts
+        .sender_name
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| first(&name, MAX_NAME_CHARS))
+        .or_else(|| address.clone())
+        .unwrap_or_default();
+    let subject = parts.subject.map(|s| first(&s, MAX_NAME_CHARS));
+    let mut text = strip_quotes(&parts.body);
     let mut cut = text.chars().count() > MAX_TEXT_CHARS;
     if cut {
         text = text.chars().take(MAX_TEXT_CHARS).collect();
     }
-    let attachments = message
-        .attachments()
+    let attachments = parts
+        .attachments
+        .into_iter()
         .take(MAX_ATTACHMENTS)
-        .map(|part| Attachment {
-            name: first(
-                part.attachment_name().unwrap_or("attachment"),
-                MAX_ATTACHMENT_NAME_CHARS,
-            ),
-            mime: part.content_type().map(|ct| match ct.subtype() {
-                Some(sub) => format!("{}/{sub}", ct.ctype()),
-                None => ct.ctype().to_string(),
-            }),
-            size: Some(part.decoded_len() as u64),
+        .map(|(name, mime, size)| Attachment {
+            name: first(&name, MAX_ATTACHMENT_NAME_CHARS),
+            mime,
+            size,
         })
         .collect();
+    let bound = |list: Vec<String>| -> Vec<String> {
+        list.into_iter()
+            .take(MAX_ADDRESSES)
+            .map(|a| first(&a.to_lowercase(), MAX_ADDRESS_CHARS))
+            .collect()
+    };
+    let mut extra = serde_json::Map::from_iter([
+        ("message_id".to_string(), json!(message_id)),
+        ("to".to_string(), json!(bound(parts.to))),
+        ("cc".to_string(), json!(bound(parts.cc))),
+    ]);
+    extra.extend(parts.extra);
+    extra.insert(
+        "headers".to_string(),
+        json!(parts.headers.as_deref().map(header_block)),
+    );
     let mut item = Item {
         id,
         container: Container {
@@ -86,19 +167,13 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
             name: subject.as_deref().map(thread_name),
         },
         sender: Sender { id: address, name },
-        ts,
+        ts: parts.ts,
         seq: None,
         text,
         title: subject,
         reply_to: parent,
         attachments,
-        extra: Some(json!({
-            "message_id": message.message_id(),
-            "to": addresses(message.to()),
-            "cc": addresses(message.cc()),
-            "mailbox": mailbox,
-            "headers": header_block(message.root_part().raw_headers()),
-        })),
+        extra: Some(Value::Object(extra)),
         labels: Vec::new(),
     };
     // The body gives way until the line fits; the other fields are bounded above.
@@ -107,7 +182,7 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
         item.text = item.text.chars().take(half).collect();
         cut = true;
     }
-    Some((item, cut))
+    (item, cut)
 }
 
 fn line_len(item: &Item<Value>) -> usize {
@@ -149,14 +224,9 @@ fn addresses(header: Option<AddressList>) -> Vec<String> {
 }
 
 /// An id for a mail without `Message-ID`, the same on every run.
-fn synthetic_id(message: &Message) -> String {
+fn synthetic_id(fallback: &[String; 4]) -> String {
     let mut hasher = blake3::Hasher::new();
-    for part in [
-        message.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
-        addresses(message.from()).join(","),
-        message.subject().unwrap_or_default().to_string(),
-        message.body_text(0).unwrap_or_default().into_owned(),
-    ] {
+    for part in fallback {
         hasher.update(part.as_bytes());
         hasher.update(&[0]);
     }
