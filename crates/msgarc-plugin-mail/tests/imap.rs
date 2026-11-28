@@ -65,6 +65,13 @@ fn r20_a_thread_across_inbox_and_sent_is_one_container() {
     assert_eq!(first["title"], "주간 회의 일정");
     assert_eq!(first["text"], "이번 주 회의는 목요일 3시입니다.");
     assert_eq!(first["extra"]["mailbox"], "INBOX");
+    assert!(
+        first["extra"]["headers"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("Message-ID: <t1@example.com>\nFrom:")),
+        "{}",
+        first["extra"]
+    );
     assert!(first.get("reply_to").is_none());
 
     let reply = item(&run, "t2@example.com");

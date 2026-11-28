@@ -14,6 +14,7 @@ const MAX_ADDRESSES: usize = 1_000;
 const MAX_ADDRESS_CHARS: usize = 320;
 const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
+const MAX_HEADER_CHARS: usize = 100_000;
 
 /// Reply and forward prefixes removed from a subject to name its thread.
 const PREFIXES: [&str; 6] = ["re:", "fwd:", "fw:", "회신:", "답장:", "전달:"];
@@ -96,6 +97,7 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
             "to": addresses(message.to()),
             "cc": addresses(message.cc()),
             "mailbox": mailbox,
+            "headers": header_block(message.root_part().raw_headers()),
         })),
         labels: Vec::new(),
     };
@@ -121,6 +123,12 @@ fn first(text: &str, n: usize) -> String {
 fn readable(date: DateTime) -> Option<String> {
     let text = date.to_rfc3339();
     (date.is_valid() && text.parse::<jiff::Timestamp>().is_ok()).then_some(text)
+}
+
+/// The header block as sent, encoded words and all, with LF line ends, cut at `MAX_HEADER_CHARS`.
+pub fn header_block(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw).replace("\r\n", "\n");
+    first(text.trim_end(), MAX_HEADER_CHARS)
 }
 
 /// The first message id of an `In-Reply-To` or `References` header.
@@ -240,6 +248,18 @@ mod tests {
                 None => panic!("{date}: no item although the server gave a time"),
             }
         }
+    }
+
+    #[test]
+    fn the_whole_header_block_is_kept() {
+        let raw = b"Received: from mx.example.com by mail.example.com; Fri, 27 Nov 2026 09:00:01 +0900\r\nMessage-ID: <h@example.com>\r\nFrom: a@example.com\r\nList-Id: <team.example.com>\r\nX-Mailer: Example 1.0\r\nSubject: =?UTF-8?B?7ZqM7J2Y?=\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\n\r\nbody\r\n";
+        let (found, _) = item(raw, "INBOX", None).unwrap();
+        let headers = found.extra.as_ref().unwrap()["headers"].as_str().unwrap();
+        assert_eq!(
+            headers,
+            "Received: from mx.example.com by mail.example.com; Fri, 27 Nov 2026 09:00:01 +0900\nMessage-ID: <h@example.com>\nFrom: a@example.com\nList-Id: <team.example.com>\nX-Mailer: Example 1.0\nSubject: =?UTF-8?B?7ZqM7J2Y?=\nDate: Fri, 27 Nov 2026 09:00:00 +0900",
+            "as sent, not decoded"
+        );
     }
 
     #[test]

@@ -232,7 +232,7 @@ labels = ["corp"]
 | `title` | `Subject` |
 | `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, and shorter when the item's line would still reach 8 MB, with a `log` record |
 | `attachments` | Name, MIME type and size of every attachment |
-| `extra` | `message_id`, `to`, `cc` (addresses) and `mailbox` |
+| `extra` | `message_id`, `to`, `cc` (addresses), `mailbox`, and `headers`: the whole header block as sent, encoded words and all, with LF line ends, cut at 100,000 characters. For PST it is the copy of the internet headers that Outlook keeps, when the message has one |
 
 - Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The mail quoted is usually in the archive as an item of its own.
 - Mail deleted on the server stays in the archive: neither plugin writes `delete` records.
