@@ -258,7 +258,7 @@ Tests that need a real plugin process live in `crates/msgarc-cli/tests/`. `msgar
 | MCP | `rmcp`. A version that supports 2026-07-28 |
 | HTTP | `axum` |
 | Calling the embedding endpoint | `ureq` with rustls ([ADR 0003](../adr/0003-embeddings-from-an-openai-compatible-endpoint.md)) |
-| The mail plugins (crate `msgarc-plugin-mail`, binaries `msgarc-plugin-imap` and `msgarc-plugin-pop3`) | `imap` (exact alpha version, no default features), `rustls` with ring, `webpki-roots`, `mail-parser` with `full_encoding`, `jiff` to check times as the host reads them; POP3 by a client of its own ([ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md), [ADR 0005](../adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)) |
+| The mail plugins (crate `msgarc-plugin-mail`, binaries `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`) | `imap` (exact alpha version, no default features), `rustls` with ring, `webpki-roots`, `mail-parser` with `full_encoding`, `jiff` to check times as the host reads them; POP3 by a client of its own; `outlook-pst` for PST, `encoding_rs` for its code pages, and `pstsmith` to write test files ([ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md), [ADR 0005](../adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md), [ADR 0006](../adr/0006-pst-plugin-on-outlook-pst-with-pstsmith-fixtures.md)) |
 | Normalization | `unicode-normalization` |
 | Hash | `blake3` |
 | Configuration and serialization | `toml`, `serde`, `serde_json` |
@@ -280,7 +280,7 @@ There are three candidates for ADRs in the repository: the plugin protocol (an e
 | Phase 2 | Daemon, control channel on both platforms, scheduler, `start`, `stop`, `status`, `run`, autostart | The R11-R16 and IC3 tests pass on Win11 and Linux |
 | Phase 3 | MCP over HTTP and stdio, keyword search, `context`, `range`, `sources`, `containers`, bind and authentication, scopes and labels, token issuance, limits, audit log | R6-R8, R18, R19, R23, R24, R26, IC2 pass; called from a real client |
 | Phase 4 | First build `embed check` and measure the endpoint's dimension, input length, batch limit, and throughput. Then chunking, the HTTP embedder, model change detection, the int8 index and re-scoring, hybrid search, the evaluation harness | R5 measurements; the R10 test of the embed stage passes; the R29, R30, and R32 tests pass; re-scoring accuracy confirmed with real-model vectors |
-| Phase 5 | The first real source plugins: mail over IMAP and POP3 (D8, R20). A messenger plugin (D1) follows | The R20 tests pass against fake IMAP and POP3 servers; `msgarc` ingests and searches a real mailbox |
+| Phase 5 | The first real source plugins: mail over IMAP and POP3, and Outlook PST archives (D8, R20). A messenger plugin (D1) follows | The R20 tests pass against fake IMAP and POP3 servers and synthetic PST files; `msgarc` ingests and searches a real mailbox or archive |
 
 Phase 0 is complete. The results, and what they changed in this design, are in [Phase 0 results](phase0-results.md).
 
