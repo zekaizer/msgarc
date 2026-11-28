@@ -171,6 +171,23 @@ impl World {
         child.wait().unwrap();
     }
 
+    /// Waits for the daemon this test started to exit on its own and returns its exit code.
+    pub fn wait_daemon_exit(&self, timeout: Duration) -> Option<i32> {
+        let mut child = self.daemon.borrow_mut().take().expect("a daemon runs");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the daemon did not exit within {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub fn daemon_pid(&self) -> Option<u32> {
         self.daemon.borrow().as_ref().map(Child::id)
     }

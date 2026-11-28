@@ -359,6 +359,59 @@ fn a_control_path_that_is_too_long_is_reported_as_such() {
     }
 }
 
+/// Sends one raw line to the daemon of `world` and returns the first answer line.
+fn raw_request(world: &World, line: &str) -> String {
+    use msgarc_core::platform::control;
+    let mut client =
+        control::connect(&control::address_from(&world.control())).expect("the daemon answers");
+    client.send(line).unwrap();
+    client.read_line().unwrap().expect("an answer")
+}
+
+#[test]
+fn a_request_the_daemon_cannot_read_gets_an_error_answer() {
+    let world = World::new();
+    world.ensure_daemon();
+    for line in [
+        "",
+        "not json",
+        r#"{"op": "delete_everything"}"#,
+        r#"{"op": "run", "stages": ["embed"]}"#,
+        "[1, 2]",
+    ] {
+        let answer: serde_json::Value = serde_json::from_str(&raw_request(&world, line)).unwrap();
+        assert_eq!(answer["ok"], false, "{line:?}: {answer}");
+        assert_eq!(answer["error"]["code"], "bad_request", "{line:?}: {answer}");
+    }
+    world.msgarc(&["status"]).ok();
+}
+
+#[test]
+fn a_client_that_leaves_while_it_waits_does_not_stop_the_job() {
+    let world = World::new();
+    world.configure(
+        "",
+        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 2",
+    );
+    world.write("a.jsonl", &numbered(0..4));
+    world.ensure_daemon();
+    let mut waiting = world
+        .command(&["run", "--wait"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    world.wait_for("SELECT count(*) FROM items", |items| items >= 1);
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    world.wait_for(
+        "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
+        |runs| runs == 1,
+    );
+    assert_eq!(world.items(), 4);
+    world.msgarc(&["status"]).ok();
+}
+
 #[test]
 fn stop_drops_the_queued_jobs_and_tells_their_waiters() {
     let world = World::new();
@@ -415,4 +468,184 @@ fn stop_drops_the_queued_jobs_and_tells_their_waiters() {
         stdout.contains("cancelled"),
         "the waiter of the running job learns that it was stopped: {stdout}"
     );
+}
+
+#[test]
+fn stop_during_the_index_stage_cancels_it_between_batches() {
+    const ITEMS: usize = 30_000;
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..ITEMS));
+    world.msgarc(&["run", "ingest"]).ok();
+    world.run_queued(&["index"]).ok();
+    world.wait_for(
+        "SELECT count(*) FROM items WHERE fts_version IS NOT NULL",
+        |indexed| indexed > 0,
+    );
+    world.msgarc(&["stop"]).ok();
+    let indexed = world.count("SELECT count(*) FROM items WHERE fts_version IS NOT NULL");
+    assert!(
+        indexed < ITEMS as i64,
+        "the stage finished before it could be stopped"
+    );
+    assert_eq!(indexed % 1000, 0);
+    let (status, error): (String, Option<String>) = world
+        .db()
+        .query_row(
+            "SELECT status, error FROM job_runs WHERE stage = 'index'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("cancelled", Some("cancelled"))
+    );
+
+    world.msgarc(&["run", "index"]).ok();
+    assert_eq!(
+        world.count("SELECT count(*) FROM items WHERE fts_version IS NULL"),
+        0
+    );
+    assert_eq!(
+        world
+            .msgarc(&["search", "번호12345"])
+            .ok()
+            .stdout
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_failed_scheduled_run_is_tried_again_after_the_retry_wait() {
+    let world = World::new();
+    let at = local_time_in(2);
+    let sources = world.source("chat-main", "", "fail_after_records = 0");
+    world.configure_raw(&format!(
+        "[[schedule]]\nname = 'soon'\nat = ['{at}']\nstages = ['ingest']\nretry_after_minutes = 0.05\n\n{sources}"
+    ));
+    world.write("a.jsonl", &numbered(0..1));
+    world.ensure_daemon();
+    world.wait_for(
+        "SELECT count(*) FROM job_runs WHERE trigger = 'schedule' AND status = 'failed'",
+        |runs| runs == 2,
+    );
+    let started: Vec<i64> = world
+        .db()
+        .prepare("SELECT started_at FROM job_runs ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert!(
+        started[1] - started[0] >= 3_000,
+        "the second attempt waited for the retry: {started:?}"
+    );
+    let state: (Option<i64>, i64) = world
+        .db()
+        .query_row(
+            "SELECT done_due_at, last_attempt_at FROM schedule_state WHERE entry = 'soon'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        state.0.unwrap() < started[0],
+        "the failed time is not marked as done"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_the_daemon_like_stop_and_a_killed_daemon_leaves_nothing_in_the_way() {
+    let world = World::new();
+    world.ensure_daemon();
+    let socket = std::path::PathBuf::from(world.control());
+    let pid = world.daemon_pid().unwrap();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        world.wait_daemon_exit(Duration::from_secs(10)),
+        Some(0),
+        "SIGTERM is a clean stop"
+    );
+    assert!(!socket.exists(), "a clean stop removes the socket");
+    assert!(world.daemon_log().contains("stop signal received"));
+
+    world.ensure_daemon();
+    world.kill_daemon();
+    assert!(socket.exists(), "a killed daemon leaves its socket file");
+    assert_eq!(
+        world.command(&["status"]).output().unwrap().status.code(),
+        Some(3),
+        "nobody listens on it"
+    );
+    world.ensure_daemon();
+    world.msgarc(&["status"]).ok();
+}
+
+#[test]
+fn many_clients_at_once_are_all_answered_while_a_job_runs() {
+    let world = World::new();
+    world.configure(
+        "",
+        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 2",
+    );
+    world.write("a.jsonl", &numbered(0..2));
+    world.run_queued(&[]).ok();
+    world.wait_for("SELECT count(*) FROM items", |items| items == 1);
+    let commands: Vec<_> = (0..16).map(|_| world.command(&["status"])).collect();
+    let handles: Vec<_> = commands
+        .into_iter()
+        .map(|mut command| std::thread::spawn(move || command.output().unwrap().status.code()))
+        .collect();
+    let codes: Vec<Option<i32>> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    assert!(codes.iter().all(|code| *code == Some(0)), "{codes:?}");
+}
+
+#[test]
+fn start_shows_why_a_daemon_for_the_same_archive_cannot_start() {
+    let world = World::new();
+    world.ensure_daemon();
+    let other = world
+        .command(&["start"])
+        .env("MSGARC_CONTROL", format!("{}-2", world.control()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&other.stderr);
+    assert_eq!(other.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("did not start") && stderr.contains("another msgarc process"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_daemon_log_holds_no_item_body() {
+    let world = World::new();
+    let secret = "사적인 대화 본문 7f3a";
+    let mut broken = numbered(0..2);
+    broken.push(item("3", secret));
+    broken.push(format!(
+        "{{\"type\": \"item\", \"id\": \"4\", \"text\": \"{secret}\"}}"
+    ));
+    world.write("a.jsonl", &broken);
+    world.msgarc(&["run"]).failed();
+    let log = world.daemon_log();
+    assert!(log.contains("job ended"), "{log}");
+    assert!(!log.contains(secret) && !log.contains("7f3a"), "{log}");
+    let plugin_log =
+        std::fs::read_to_string(world.data().join("logs").join("plugin-chat-main.log"))
+            .unwrap_or_default();
+    assert!(!plugin_log.contains(secret), "{plugin_log}");
 }
