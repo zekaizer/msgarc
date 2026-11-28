@@ -7,10 +7,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CacheScope, CallToolResult, ContentBlock, Implementation, ListToolsResult,
+    CacheScope, CallToolResult, ContentBlock, Implementation, JsonObject, ListToolsResult,
     PaginatedRequestParams, ProtocolVersion, ResultType, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
@@ -60,39 +60,35 @@ pub struct Server {
     tool_router: ToolRouter<Self>,
 }
 
-fn argument_json<T: serde::Serialize>(args: &T) -> Value {
-    serde_json::to_value(args).expect("arguments serialize")
-}
-
+// The arguments reach the backend as JSON, which parses them: a malformed call is then answered and
+// audited like any other, instead of being refused inside the SDK.
 #[tool_router]
 impl Server {
-    #[tool(description = SEARCH)]
+    #[tool(description = SEARCH, input_schema = schema_for_type::<SearchArgs>())]
     async fn search(
         &self,
-        Parameters(args): Parameters<SearchArgs>,
+        args: JsonObject,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        Ok(self.run(&context, Tool::Search, argument_json(&args)).await)
+        Ok(self.run(&context, Tool::Search, Value::Object(args)).await)
     }
 
-    #[tool(description = CONTEXT)]
+    #[tool(description = CONTEXT, input_schema = schema_for_type::<ContextArgs>())]
     async fn context(
         &self,
-        Parameters(args): Parameters<ContextArgs>,
+        args: JsonObject,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        Ok(self
-            .run(&context, Tool::Context, argument_json(&args))
-            .await)
+        Ok(self.run(&context, Tool::Context, Value::Object(args)).await)
     }
 
-    #[tool(description = RANGE)]
+    #[tool(description = RANGE, input_schema = schema_for_type::<RangeArgs>())]
     async fn range(
         &self,
-        Parameters(args): Parameters<RangeArgs>,
+        args: JsonObject,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        Ok(self.run(&context, Tool::Range, argument_json(&args)).await)
+        Ok(self.run(&context, Tool::Range, Value::Object(args)).await)
     }
 
     #[tool(description = SOURCES)]
@@ -103,14 +99,14 @@ impl Server {
         Ok(self.run(&context, Tool::Sources, Value::Null).await)
     }
 
-    #[tool(description = CONTAINERS)]
+    #[tool(description = CONTAINERS, input_schema = schema_for_type::<ContainersArgs>())]
     async fn containers(
         &self,
-        Parameters(args): Parameters<ContainersArgs>,
+        args: JsonObject,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         Ok(self
-            .run(&context, Tool::Containers, argument_json(&args))
+            .run(&context, Tool::Containers, Value::Object(args))
             .await)
     }
 }
@@ -340,6 +336,7 @@ async fn gate(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
     if declared.is_some_and(|length| length > MAX_BODY_BYTES as u64) {
+        gate.backend.refused("413 body over 1 MB", peer);
         return refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
             "the request body is larger than 1 MB",
@@ -350,7 +347,7 @@ async fn gate(
         None => match &gate.anonymous {
             Some(scope) => scope.clone(),
             None => {
-                gate.backend.refused("no token", peer);
+                gate.backend.refused("401 no token", peer);
                 return refuse(StatusCode::UNAUTHORIZED, "a Bearer token is required");
             }
         },
@@ -358,12 +355,13 @@ async fn gate(
             let token = value
                 .to_str()
                 .ok()
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .map(str::trim);
+                .and_then(|value| value.split_once(' '))
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map(|(_, token)| token.trim());
             match token.and_then(|token| gate.scope_of(token)) {
                 Some(scope) => scope,
                 None => {
-                    gate.backend.refused("unknown token", peer);
+                    gate.backend.refused("401 unknown token", peer);
                     return refuse(StatusCode::UNAUTHORIZED, "the token belongs to no scope");
                 }
             }
@@ -373,7 +371,15 @@ async fn gate(
         via: Via::Http,
         scope: Some(scope),
     });
-    next.run(request).await
+    let response = next.run(request).await;
+    // The SDK refuses a foreign Host or any Origin with 403, and a body that grows past the limit
+    // while it is read with 413.
+    match response.status() {
+        StatusCode::FORBIDDEN => gate.backend.refused("403 Host or Origin not allowed", peer),
+        StatusCode::PAYLOAD_TOO_LARGE => gate.backend.refused("413 body over 1 MB", peer),
+        _ => {}
+    }
+    response
 }
 
 /// The HTTP application: `/mcp` behind the token gate, with the `Host` and `Origin` checks of the SDK.

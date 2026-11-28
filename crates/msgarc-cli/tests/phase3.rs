@@ -170,6 +170,16 @@ fn r8_ic2_stdio_new_protocol_search_then_context() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, TOOLS, "a fixed order");
+    let search = &list["result"]["tools"][0];
+    assert_eq!(
+        search["inputSchema"]["required"],
+        json!(["query"]),
+        "{search}"
+    );
+    assert!(
+        search["inputSchema"]["properties"]["mode"].is_object(),
+        "{search}"
+    );
     assert_eq!(
         (&list["result"]["ttlMs"], &list["result"]["cacheScope"]),
         (&json!(3_600_000), &json!("private"))
@@ -872,4 +882,65 @@ fn the_daemon_refuses_files_others_can_change_warns_about_readable_ones_and_keep
     chmod(&world.data().join("archive.db"), 0o666);
     let refused = daemon_refused(&world);
     assert!(refused.contains("archive.db"), "{refused}");
+}
+
+#[test]
+fn r27_requests_refused_for_their_arguments_headers_or_size_are_logged_too() {
+    let world = archive(&http_scopes("127.0.0.1:0", ""));
+    let address = http_address(&world);
+    let mut mcp = McpProcess::start(&world, &[]);
+    let (error, _) = tool_result(&mcp.send(call(1, "search", json!({"query": 5}), Some(NEW))));
+    assert!(error);
+    mcp.close();
+    let list = request(1, "tools/list", json!({}), Some(NEW));
+    assert_eq!(
+        mcp_post(
+            &address,
+            Some(CLOUD_TOKEN),
+            &list,
+            &[("Origin", "http://evil.example")]
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        mcp_post(
+            &address,
+            Some(CLOUD_TOKEN),
+            &json!(null),
+            &[("Content-Length", "2000000")]
+        )
+        .status,
+        413
+    );
+    let lower = format!("bearer {CLOUD_TOKEN}");
+    let reply = http(
+        &address,
+        "POST",
+        &[
+            ("Authorization", &lower),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+            ("MCP-Protocol-Version", NEW),
+            ("Mcp-Method", "tools/list"),
+        ],
+        &list.to_string(),
+    );
+    assert_eq!(
+        reply.status, 200,
+        "the scheme name is case-insensitive: {}",
+        reply.body
+    );
+
+    let log = audit_log(&world);
+    let has = |parts: &[&str]| {
+        log.lines()
+            .any(|line| parts.iter().all(|part| line.contains(part)))
+    };
+    assert!(
+        has(&["via=stdio", "tool=search", "error=bad_argument"]),
+        "{log}"
+    );
+    assert!(has(&["via=http", "refused", "403"]), "{log}");
+    assert!(has(&["via=http", "refused", "413"]), "{log}");
 }
