@@ -210,3 +210,30 @@ fn a_mail_with_no_time_at_all_is_logged_and_passed_over() {
     );
     assert_eq!(run.last_cursor(), json!({"v": 1, "recent": ["u1", "u2"]}));
 }
+
+#[test]
+fn a_line_break_in_the_credentials_never_reaches_the_server() {
+    let server = FakePop3::start();
+    server.add(FIRST);
+    let password = pop3_with_env(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[(PASSWORD_ENV, "x\r\nDELE 1")],
+    );
+    let mut config = server.config();
+    config["user"] = json!("tester@example.com\r\nDELE 1");
+    let user = pop3("fetch", &config, &Value::Null);
+    for run in [&password, &user] {
+        assert!(!run.success);
+        assert!(run.stderr.contains("line break"), "{}", run.stderr);
+        assert!(!run.stderr.contains("DELE"), "{}", run.stderr);
+    }
+    let commands = server.commands();
+    assert!(
+        commands
+            .iter()
+            .all(|c| !c.to_ascii_uppercase().starts_with("DELE")),
+        "{commands:?}"
+    );
+}

@@ -42,11 +42,20 @@ pub fn request() -> Result<Request<Value>, String> {
     Ok(request)
 }
 
-/// The password from the variable `name`, which the source's `env` list must name.
-pub fn password(name: &str) -> Result<String, String> {
-    std::env::var(name).map_err(|_| {
-        format!("the password variable {name} is not set; name it in the source's env list")
-    })
+/// The password from the variable `password_env`, which the source's `env` list must name. Both
+/// the password and `user` go into a command line, so neither may hold a line break.
+pub fn password(user: &str, password_env: &str) -> Result<String, String> {
+    let password = std::env::var(password_env).map_err(|_| {
+        format!("the password variable {password_env} is not set; name it in the source's env list")
+    })?;
+    let breaks = |text: &str| text.contains(['\r', '\n', '\0']);
+    if breaks(user) {
+        return Err("user holds a line break".to_string());
+    }
+    if breaks(&password) {
+        return Err(format!("the password in {password_env} holds a line break"));
+    }
+    Ok(password)
 }
 
 /// Writes one line; a failed write ends the plugin, since the host has given up on the run.

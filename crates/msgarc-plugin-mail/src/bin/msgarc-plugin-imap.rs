@@ -106,7 +106,7 @@ fn run() -> Result<(), String> {
 }
 
 fn login(config: &Config) -> Result<Session, String> {
-    let password = password(&config.password_env)?;
+    let password = password(&config.user, &config.password_env)?;
     let stream = connect(&Server {
         host: &config.host,
         port: config.port,

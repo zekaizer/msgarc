@@ -281,3 +281,21 @@ fn a_foreign_cursor_a_missing_mailbox_and_an_unknown_key_fail_the_run() {
     assert!(!refused.success);
     assert!(refused.stderr.contains("mailbox"), "{}", refused.stderr);
 }
+
+#[test]
+fn a_line_break_in_the_credentials_never_reaches_the_server() {
+    let server = server();
+    let run = plugin_with_env(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[(PASSWORD_ENV, "x\r\nA1 DELETE INBOX")],
+    );
+    assert!(!run.success);
+    assert!(run.stderr.contains("line break"), "{}", run.stderr);
+    assert!(
+        server.commands().iter().all(|c| !c.contains("DELETE")),
+        "{:?}",
+        server.commands()
+    );
+}

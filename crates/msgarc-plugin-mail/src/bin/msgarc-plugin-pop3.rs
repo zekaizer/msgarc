@@ -106,7 +106,7 @@ struct Pop3 {
 
 impl Pop3 {
     fn login(config: &Config) -> Result<Pop3, String> {
-        let password = password(&config.password_env)?;
+        let password = password(&config.user, &config.password_env)?;
         let stream = connect(&Server {
             host: &config.host,
             port: config.port,
