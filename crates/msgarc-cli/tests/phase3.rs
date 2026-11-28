@@ -750,3 +750,93 @@ fn r27_queries_are_logged_only_when_the_configuration_asks() {
         "bodies are never logged: {log}"
     );
 }
+
+#[cfg(unix)]
+fn chmod(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The standard error of `msgarc daemon`, which must refuse to start. One that starts anyway is ended
+/// and fails the test instead of running on.
+#[cfg(unix)]
+fn daemon_refused(world: &World) -> String {
+    use std::io::Read;
+
+    let mut child = world
+        .command(&["daemon"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the daemon started");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    stderr
+}
+
+#[cfg(unix)]
+#[test]
+fn the_daemon_refuses_files_others_can_change_warns_about_readable_ones_and_keeps_its_own_private()
+{
+    let world = World::new();
+    let config = world.dir.path().join("config/msgarc/config.toml");
+    world.write("a.jsonl", &[item("1", "하나")]);
+    chmod(&config, 0o646);
+    let refused = daemon_refused(&world);
+    assert!(
+        refused.contains("config.toml") && refused.contains("another user"),
+        "{refused}"
+    );
+
+    chmod(&config, 0o644);
+    world.msgarc(&["run"]).ok();
+    let log = world.daemon_log();
+    assert!(
+        log.contains("config.toml") && log.contains("read"),
+        "a warning: {log}"
+    );
+    for created in ["archive.db", "logs/daemon.log", "logs/audit.log"] {
+        let path = world.data().join(created);
+        if path.exists() {
+            assert_eq!(mode_of(&path) & 0o077, 0, "{created} is private");
+        }
+    }
+    assert_eq!(
+        mode_of(&world.data()) & 0o077,
+        0,
+        "the data folder is private"
+    );
+    world.stop_daemon();
+
+    chmod(&world.data(), 0o777);
+    let refused = daemon_refused(&world);
+    assert!(refused.contains("another user"), "{refused}");
+    chmod(&world.data(), 0o700);
+    chmod(&world.data().join("archive.db"), 0o666);
+    let refused = daemon_refused(&world);
+    assert!(refused.contains("archive.db"), "{refused}");
+}

@@ -201,6 +201,30 @@ pub fn default_data_dir() -> Option<PathBuf> {
     imp::default_data_dir()
 }
 
+/// Who besides the user can reach a file or folder, as far as its owner and mode tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exposure {
+    Private,
+    /// Another user can read it. The text says how.
+    Readable(String),
+    /// Another user can change it. The text says how.
+    Writable(String),
+}
+
+/// On Unix, another user can change a path when it belongs to neither the user nor root, when every
+/// user may write it, or when its group may write it and that group is not the user's private group:
+/// the primary group of the user, named like the user, with no other member. Reading is judged the
+/// same way. On Windows the default ACLs of the profile folders apply and every path is `Private`.
+pub fn exposure(path: &Path) -> std::io::Result<Exposure> {
+    imp::exposure(path)
+}
+
+/// Makes the files and folders this process creates from now on private to the user (umask 077 on
+/// Unix). Plugins inherit it.
+pub fn restrict_new_files() {
+    imp::restrict_new_files()
+}
+
 /// Whether a process cannot be started with this folder as its working directory because of its length.
 pub fn working_dir_too_long(path: &Path) -> bool {
     imp::working_dir_too_long(path)
@@ -319,6 +343,63 @@ mod tests {
         assert_eq!(
             expand("%MISSING%", "%", "%", &env),
             Err("MISSING".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exposure_follows_the_owner_and_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "").unwrap();
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            exposure(&file).unwrap()
+        };
+        assert_eq!(mode(0o600), Exposure::Private);
+        assert_eq!(mode(0o700), Exposure::Private);
+        assert!(matches!(mode(0o604), Exposure::Readable(_)));
+        assert!(matches!(mode(0o602), Exposure::Writable(_)));
+        assert!(
+            matches!(mode(0o666), Exposure::Writable(_)),
+            "writing outweighs reading"
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            exposure(dir.path()).unwrap(),
+            Exposure::Writable(_)
+        ));
+        assert!(
+            matches!(exposure(Path::new("/")).unwrap(), Exposure::Readable(_)),
+            "root may own it"
+        );
+        assert_eq!(
+            exposure(&dir.path().join("missing")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_is_private_when_it_is_the_users_own() {
+        use unix::private_group;
+
+        let members = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(private_group("me", 1000, 1000, "me", &members(&[])));
+        assert!(private_group("me", 1000, 1000, "me", &members(&["me"])));
+        assert!(
+            !private_group("me", 1000, 1000, "me", &members(&["you"])),
+            "another member"
+        );
+        assert!(
+            !private_group("me", 100, 100, "users", &members(&[])),
+            "a shared primary group"
+        );
+        assert!(
+            !private_group("me", 1000, 1001, "me", &members(&[])),
+            "not the primary group"
         );
     }
 

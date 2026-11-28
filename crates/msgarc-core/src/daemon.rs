@@ -464,6 +464,7 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
 /// Runs the daemon at the address of `MSGARC_CONTROL` or the default one, until a `stop` request or,
 /// on Unix, SIGTERM or SIGINT. Returns when the job in progress has stopped at its last commit.
 pub fn run(config: Config, clock: Arc<dyn Clock + Send + Sync>) -> Result<()> {
+    crate::platform::restrict_new_files();
     run_at(config, clock, control::address(), true)
 }
 
@@ -506,6 +507,9 @@ fn serve_until_stopped(
                 ListenError::Other(message) => Error::Config(message),
             })?;
     let _archive = pipeline::lock_archive(&config)?;
+    for warning in check_permissions(&config)? {
+        log.line(&format!("warning: {warning}"));
+    }
     let store = pipeline::open_store(&config)?;
     let interrupted = store.fail_interrupted_jobs(clock.now_ms())?;
 
@@ -686,6 +690,39 @@ fn serve_until_stopped(
     listener.close();
     log.line("daemon stopped");
     Ok(())
+}
+
+/// Refuses to start when another user can change the configuration, the data folder or the archive,
+/// and returns a warning for each of them another user can read.
+fn check_permissions(config: &Config) -> Result<Vec<String>> {
+    use crate::platform::{Exposure, exposure};
+
+    let mut warnings = Vec::new();
+    let checked = [
+        ("the configuration", config.file.clone()),
+        ("the data folder", Some(config.data_dir.clone())),
+        ("the archive", Some(config.db.clone())),
+    ];
+    for (what, path) in checked {
+        let Some(path) = path else { continue };
+        match exposure(&path) {
+            Ok(Exposure::Private) => {}
+            Ok(Exposure::Readable(how)) => warnings.push(format!(
+                "another user can read {what} {}: {how}",
+                path.display()
+            )),
+            Ok(Exposure::Writable(how)) => {
+                return Err(Error::Config(format!(
+                    "another user can change {what} {}: {how}; make it yours alone",
+                    path.display()
+                )));
+            }
+            // The archive of a first start does not exist yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(format!("checking {}", path.display()), error)),
+        }
+    }
+    Ok(warnings)
 }
 
 /// The schedule entries that have a stage to run. An entry that lists only `embed` has none yet, and
@@ -1116,6 +1153,7 @@ mod tests {
                 control::address_from(dir.path().join("c.sock").to_str().unwrap())
             };
             let config = Config {
+                file: None,
                 data_dir: dir.path().join("data"),
                 db: dir.path().join("data").join("archive.db"),
                 sources,

@@ -12,6 +12,8 @@ use crate::{Error, Result, platform};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// The file the configuration was read from; None when it was parsed from text.
+    pub file: Option<PathBuf>,
     pub data_dir: PathBuf,
     pub db: PathBuf,
     pub sources: Vec<SourceConfig>,
@@ -241,7 +243,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| Error::Io(format!("reading the configuration {}", path.display()), e))?;
-        Config::parse(&text, &|name| std::env::var(name).ok())
+        let mut config = Config::parse(&text, &|name| std::env::var(name).ok())?;
+        config.file = Some(path.to_path_buf());
+        Ok(config)
     }
 
     /// `env` looks up an environment variable: for `${VAR}` in paths and for the PATH lookup of plugins.
@@ -323,6 +327,7 @@ impl Config {
             schedules.push(schedule(entry, &schedules)?);
         }
         Ok(Config {
+            file: None,
             data_dir,
             db,
             sources,

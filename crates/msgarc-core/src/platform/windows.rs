@@ -366,3 +366,9 @@ mod tests {
         );
     }
 }
+
+pub fn exposure(path: &Path) -> std::io::Result<super::Exposure> {
+    std::fs::metadata(path).map(|_| super::Exposure::Private)
+}
+
+pub fn restrict_new_files() {}
