@@ -271,11 +271,22 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
     }
 }
 
-/// Runs the daemon until a `stop` request or, on Unix, SIGTERM or SIGINT. Returns when the job in
-/// progress has stopped at its last commit.
+/// Runs the daemon at the address of `MSGARC_CONTROL` or the default one, until a `stop` request or,
+/// on Unix, SIGTERM or SIGINT. Returns when the job in progress has stopped at its last commit.
 pub fn run(config: Config, clock: Arc<dyn Clock + Send + Sync>) -> Result<()> {
+    run_at(config, clock, control::address(), true)
+}
+
+/// `run` at `address`. Without `signals` only a `stop` request ends it, so that a daemon inside a
+/// test process leaves the process's signal handling alone.
+pub fn run_at(
+    config: Config,
+    clock: Arc<dyn Clock + Send + Sync>,
+    address: control::Address,
+    signals: bool,
+) -> Result<()> {
     let log = Arc::new(Log::open(&config)?);
-    let result = serve_until_stopped(config, clock, log.clone());
+    let result = serve_until_stopped(config, clock, log.clone(), address, signals);
     if let Err(error) = &result {
         // `msgarc start` shows this line when the detached daemon exits before it answers.
         log.line(&format!("daemon failed: {error}"));
@@ -287,8 +298,9 @@ fn serve_until_stopped(
     config: Config,
     clock: Arc<dyn Clock + Send + Sync>,
     log: Arc<Log>,
+    address: control::Address,
+    signals: bool,
 ) -> Result<()> {
-    let address = control::address();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -392,7 +404,7 @@ fn serve_until_stopped(
         tokio::select! {
             () = server => {}
             () = stop.notified() => log.line("stop requested"),
-            () = signalled() => log.line("stop signal received"),
+            () = signalled(signals) => log.line("stop signal received"),
         }
         scheduler.abort();
 
@@ -436,7 +448,10 @@ fn timestamp(ms: i64) -> jiff::Timestamp {
 }
 
 #[cfg(unix)]
-async fn signalled() {
+async fn signalled(enabled: bool) {
+    if !enabled {
+        return std::future::pending().await;
+    }
     use tokio::signal::unix::{SignalKind, signal};
     match (
         signal(SignalKind::terminate()),
@@ -453,7 +468,10 @@ async fn signalled() {
 }
 
 #[cfg(windows)]
-async fn signalled() {
+async fn signalled(enabled: bool) {
+    if !enabled {
+        return std::future::pending().await;
+    }
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -530,9 +548,16 @@ async fn schedule_loop(
             .try_into()
             .unwrap_or(Duration::ZERO)
             .min(MAX_SLEEP);
+        let jumped = async {
+            match clock.changed() {
+                Some(changed) => changed.notified().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             () = tokio::time::sleep(sleep + Duration::from_millis(5)) => {}
             () = shared.job_ended.notified() => {}
+            () = jumped => {}
         }
     }
 }
@@ -719,4 +744,297 @@ async fn status(
         last: last.into_iter().map(LastLine::from_run).collect(),
         next,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use jiff::Timestamp;
+    use jiff::civil::{Date, Time};
+    use jiff::tz::TimeZone;
+    use rusqlite::{Connection, OpenFlags};
+
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::config::{ScheduleConfig, SourceConfig};
+    use crate::control::{Request, send_at};
+
+    static DAEMONS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A daemon in a thread of this test, with an archive of its own and a clock that only moves when
+    /// the test sets it.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        config: Config,
+        clock: Arc<ManualClock>,
+        address: control::Address,
+        thread: Option<std::thread::JoinHandle<Result<()>>>,
+    }
+
+    /// `HH:MM:SS` on `date` in the system time zone, the one the scheduler reads `at` in.
+    fn local(date: Date, hour: i8, minute: i8, second: i8) -> Timestamp {
+        TimeZone::system()
+            .to_timestamp(date.at(hour, minute, second, 0))
+            .unwrap()
+    }
+
+    fn today() -> Date {
+        Timestamp::now()
+            .to_zoned_datetime(TimeZone::system())
+            .date()
+    }
+
+    fn day(date: Date, offset: i32) -> Date {
+        date.checked_add(jiff::Span::new().days(offset)).unwrap()
+    }
+
+    fn entry(name: &str, stages: Vec<Stage>) -> ScheduleConfig {
+        ScheduleConfig {
+            name: name.to_string(),
+            at: vec![Time::constant(12, 0, 0, 0)],
+            stages,
+            retry_after: Duration::from_secs(30 * 60),
+        }
+    }
+
+    impl Fixture {
+        fn new(
+            schedules: Vec<ScheduleConfig>,
+            sources: Vec<SourceConfig>,
+            now: Timestamp,
+        ) -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let n = DAEMONS.fetch_add(1, Ordering::SeqCst);
+            let address = if cfg!(windows) {
+                control::address_from(&format!("msgarc-core-test-{}-{n}", std::process::id()))
+            } else {
+                control::address_from(dir.path().join("c.sock").to_str().unwrap())
+            };
+            let config = Config {
+                data_dir: dir.path().join("data"),
+                db: dir.path().join("data").join("archive.db"),
+                sources,
+                schedules,
+            };
+            Fixture {
+                _dir: dir,
+                config,
+                clock: Arc::new(ManualClock::at(now)),
+                address,
+                thread: None,
+            }
+        }
+
+        /// A source whose plugin does not exist, so that every ingest fails.
+        fn failing_source(&self) -> SourceConfig {
+            SourceConfig {
+                name: "broken".to_string(),
+                plugin: PathBuf::from(self.config.data_dir.parent().unwrap())
+                    .join("no-such-plugin"),
+                args: vec![],
+                labels: vec![],
+                enabled: true,
+                idle_timeout: Duration::from_secs(60),
+                state_dir: None,
+                env: vec![],
+                config: serde_json::json!({}),
+            }
+        }
+
+        fn start(&mut self) {
+            let (config, clock, address) = (
+                self.config.clone(),
+                self.clock.clone(),
+                self.address.clone(),
+            );
+            self.thread = Some(std::thread::spawn(move || {
+                run_at(config, clock, address, false)
+            }));
+            // The daemon answers only once it has registered its schedule entries.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !crate::control::reachable_at(&self.address) {
+                assert!(
+                    !self.thread.as_ref().unwrap().is_finished(),
+                    "the daemon exited"
+                );
+                assert!(Instant::now() < deadline, "the daemon did not answer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn stop(&mut self) {
+            send_at(self.address.clone(), &Request::Stop, &mut |_| {}).unwrap();
+            self.thread.take().unwrap().join().unwrap().unwrap();
+        }
+
+        fn db(&self) -> Connection {
+            let db = Connection::open_with_flags(&self.config.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db
+        }
+
+        fn count(&self, sql: &str) -> i64 {
+            self.db().query_row(sql, [], |row| row.get(0)).unwrap()
+        }
+
+        /// Waits until `sql` counts `expected`. Jobs run on the daemon's own thread, so the test can
+        /// only observe their end.
+        fn wait_for(&self, sql: &str, expected: i64) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while self.count(sql) != expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {sql} = {expected}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn done_due_at(&self, name: &str) -> Option<i64> {
+            self.db()
+                .query_row(
+                    "SELECT done_due_at FROM schedule_state WHERE entry = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if self.thread.is_some() {
+                let _ = send_at(self.address.clone(), &Request::Stop, &mut |_| {});
+                let _ = self.thread.take().unwrap().join();
+            }
+        }
+    }
+
+    const INDEX_RUNS: &str = "SELECT count(*) FROM job_runs WHERE stage = 'index'";
+
+    #[test]
+    fn r11_a_scheduled_time_runs_its_entry_once() {
+        let date = today();
+        let mut daemon = Fixture::new(
+            vec![entry("nightly", vec![Stage::Index])],
+            vec![],
+            local(date, 10, 0, 0),
+        );
+        daemon.start();
+        // A new entry is done up to its latest time, yesterday at 12:00, and waits for the next one.
+        assert_eq!(
+            daemon.done_due_at("nightly"),
+            Some(local(day(date, -1), 12, 0, 0).as_millisecond())
+        );
+        assert_eq!(daemon.count(INDEX_RUNS), 0);
+
+        daemon.clock.set(local(date, 12, 0, 1));
+        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'", 1);
+        assert_eq!(
+            daemon.done_due_at("nightly"),
+            Some(local(date, 12, 0, 0).as_millisecond())
+        );
+
+        // The next run comes with the next day's time; nothing ran for today's time a second time.
+        daemon.clock.set(local(date, 18, 0, 0));
+        daemon.clock.set(local(day(date, 1), 12, 0, 1));
+        // A row appears when a job starts; its status is set when it ends.
+        daemon.wait_for(
+            "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
+            2,
+        );
+        daemon.stop();
+        assert_eq!(daemon.count(INDEX_RUNS), 2);
+        assert_eq!(
+            daemon.done_due_at("nightly"),
+            Some(local(day(date, 1), 12, 0, 0).as_millisecond())
+        );
+    }
+
+    #[test]
+    fn r16_times_missed_while_the_daemon_was_down_run_once_at_the_next_start() {
+        let date = today();
+        let mut daemon = Fixture::new(
+            vec![entry("nightly", vec![Stage::Index])],
+            vec![],
+            local(date, 10, 0, 0),
+        );
+        daemon.start();
+        daemon.stop();
+
+        // Down for three scheduled times.
+        daemon.clock.set(local(day(date, 3), 12, 0, 1));
+        daemon.start();
+        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'catchup' AND status = 'ok'", 1);
+        daemon.stop();
+        assert_eq!(daemon.count(INDEX_RUNS), 1, "caught up once");
+        assert_eq!(
+            daemon.done_due_at("nightly"),
+            Some(local(day(date, 3), 12, 0, 0).as_millisecond())
+        );
+    }
+
+    #[test]
+    fn a_failed_scheduled_run_is_tried_again_after_the_retry_wait_and_stays_undone() {
+        let date = today();
+        let mut daemon = Fixture::new(
+            vec![entry("nightly", vec![Stage::Ingest])],
+            vec![],
+            local(date, 10, 0, 0),
+        );
+        daemon.config.sources = vec![daemon.failing_source()];
+        daemon.start();
+        let failed = "SELECT count(*) FROM job_runs WHERE stage = 'ingest' AND trigger = 'schedule' AND status = 'failed'";
+
+        daemon.clock.set(local(date, 12, 0, 1));
+        daemon.wait_for(failed, 1);
+        let undone = Some(local(day(date, -1), 12, 0, 0).as_millisecond());
+        assert_eq!(
+            daemon.done_due_at("nightly"),
+            undone,
+            "a failed run does not mark the time as done"
+        );
+
+        // The scheduler rules decide when within the wait nothing runs (scheduler tests); here the
+        // retry after the wait.
+        daemon.clock.set(local(date, 12, 30, 2));
+        daemon.wait_for(failed, 2);
+        daemon.stop();
+        assert_eq!(daemon.done_due_at("nightly"), undone);
+    }
+
+    #[test]
+    fn an_entry_without_a_stage_to_run_is_not_scheduled() {
+        // `stages = ['embed']` parses to no stage until the embed stage exists.
+        let date = today();
+        let mut daemon = Fixture::new(
+            vec![entry("vectors", vec![])],
+            vec![],
+            local(date, 10, 0, 0),
+        );
+        daemon.start();
+        let mut next = None;
+        send_at(daemon.address.clone(), &Request::Status, &mut |answer| {
+            if let Answer::Ok {
+                data: Data::Status(status),
+                ..
+            } = answer
+            {
+                next = Some(status.next);
+            }
+        })
+        .unwrap();
+        daemon.stop();
+        assert_eq!(next, Some(vec![]), "status shows no next time for it");
+        assert_eq!(
+            daemon.count("SELECT count(*) FROM schedule_state"),
+            0,
+            "it is not registered"
+        );
+    }
 }
