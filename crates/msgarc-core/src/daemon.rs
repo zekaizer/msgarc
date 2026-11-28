@@ -98,7 +98,8 @@ struct Shared {
 impl Shared {
     /// Queues a job, or attaches its waiters to an identical one that is queued or running (the stages
     /// are idempotent, so the result is the same).
-    fn submit(&self, pending: Pending) -> std::result::Result<(), Pending> {
+    /// Returns whether the job joined one that was already queued or running.
+    fn submit(&self, pending: Pending) -> std::result::Result<bool, Pending> {
         let mut queue = self.queue.lock().expect("the queue lock is not poisoned");
         if queue.stopping {
             return Err(pending);
@@ -110,7 +111,7 @@ impl Shared {
         {
             running.pending.waiters.extend(pending.waiters);
             running.pending.entries.extend(pending.entries);
-            return Ok(());
+            return Ok(true);
         }
         if let Some(queued) = queue
             .waiting
@@ -119,11 +120,11 @@ impl Shared {
         {
             queued.waiters.extend(pending.waiters);
             queued.entries.extend(pending.entries);
-            return Ok(());
+            return Ok(true);
         }
         queue.waiting.push_back(pending);
         self.wake.notify_all();
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -393,6 +394,7 @@ fn serve_until_stopped(
                             config.clone(),
                             clock.clone(),
                             stop.clone(),
+                            log.clone(),
                         ));
                         // Forget the connections that are done, so that the set does not grow.
                         while connections.try_join_next().is_some() {}
@@ -572,6 +574,7 @@ async fn serve(
     config: Arc<Config>,
     clock: Arc<dyn Clock + Send + Sync>,
     stop: Arc<Notify>,
+    log: Arc<Log>,
 ) {
     // A client that connects and sends nothing does not hold its connection open.
     let Ok(Ok(line)) = tokio::time::timeout(REQUEST_TIMEOUT, connection.read_request()).await
@@ -657,7 +660,11 @@ async fn serve(
                 entries: vec![],
                 waiters: if wait { vec![sender] } else { vec![] },
             };
-            if shared.submit(pending).is_err() {
+            let submitted = shared.submit(pending);
+            if matches!(submitted, Ok(true)) {
+                log.line("run request joined an identical job that is queued or running");
+            }
+            if submitted.is_err() {
                 let _ = answer(
                     &mut connection,
                     Answer::error("stopping", "the daemon is stopping"),
