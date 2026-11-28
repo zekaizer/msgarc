@@ -620,7 +620,9 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                     return Ok(ExitCode::FAILURE);
                 }
             };
-            let needed = config.chunk.max_chars + msgarc_core::pipeline::embed::HEADER_ALLOWANCE;
+            let needed = config.chunk.max_chars
+                + msgarc_core::pipeline::embed::HEADER_ALLOWANCE
+                + settings.doc_prefix.chars().count();
             out!("model_id: {}", found.model_id);
             out!("dimension: {}", found.dim);
             out!("input read to its end: {} characters", found.input_chars);

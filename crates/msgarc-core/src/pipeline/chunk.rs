@@ -13,7 +13,7 @@ use crate::config::ChunkConfig;
 use crate::store::Store;
 
 /// Changing the chunk rules requires a new value; every container is then chunked again.
-pub const CHUNKER_VERSION: i64 = 1;
+pub const CHUNKER_VERSION: i64 = 2;
 
 /// One item as chunking sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +52,17 @@ fn header(source: &str, container: &str, ts_ms: i64, tz: &TimeZone) -> String {
                 .to_string()
         })
         .unwrap_or_default();
-    format!("[{source} / {container} / {date}]")
+    // Names are cut, so that a header stays well inside `HEADER_ALLOWANCE`.
+    format!(
+        "[{} / {} / {date}]",
+        first(source, 40),
+        first(container, 100)
+    )
+}
+
+/// The first `n` characters of `text`.
+fn first(text: &str, n: usize) -> String {
+    text.chars().take(n).collect()
 }
 
 fn line_text(line: &Line) -> String {
@@ -140,11 +150,13 @@ pub fn plan(
         let chars = text.chars().count();
         if chars > max {
             flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
+            // The sender and the title before each piece are cut, so that a piece keeps most of `max`.
+            let sender = first(&line.sender, 40);
             let lead = match &line.title {
-                Some(title) => format!("{}: [{title}] ", line.sender),
-                None => format!("{}: ", line.sender),
+                Some(title) => format!("{sender}: [{}] ", first(title, max / 4)),
+                None => format!("{sender}: "),
             };
-            let room = max.saturating_sub(lead.chars().count()).max(max / 2);
+            let room = max.saturating_sub(lead.chars().count()).max(1);
             for piece in split_long(&line.text, room) {
                 open.push((line, format!("{lead}{piece}")));
                 flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
@@ -469,6 +481,29 @@ mod tests {
             [100, 100, 50],
             "no boundary: a hard cut"
         );
+    }
+
+    #[test]
+    fn no_chunk_is_longer_than_max_chars_and_the_header_allowance() {
+        let mut mail = line(1, 0, &"본문 ".repeat(800));
+        mail.title = Some("제목".repeat(1000));
+        mail.sender = "보낸이".repeat(100);
+        let mut short = line(2, 1, "짧다");
+        short.title = Some("t".repeat(150));
+        let container = "스레드".repeat(200);
+        let source = "s".repeat(300);
+        for max in [100, 300, 1200] {
+            for plan in plan(
+                &source,
+                &container,
+                &[mail.clone(), short.clone()],
+                &settings(30, max),
+                &KST,
+            ) {
+                let chars = plan.text.chars().count();
+                assert!(chars <= max + 200, "max {max}: {chars}");
+            }
+        }
     }
 
     fn mail_line() -> Line {

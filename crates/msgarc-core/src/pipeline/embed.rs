@@ -184,7 +184,8 @@ fn run(
             chars
         }
     };
-    let needed = config.chunk.max_chars + HEADER_ALLOWANCE;
+    // The document prefix goes in front of every chunk.
+    let needed = config.chunk.max_chars + HEADER_ALLOWANCE + settings.doc_prefix.chars().count();
     if needed > readable {
         return Err(Error::Embed(format!(
             "chunk.max_chars {} and {HEADER_ALLOWANCE} characters of header need {needed}, but the endpoint reads {readable}; lower chunk.max_chars",
