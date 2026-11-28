@@ -271,10 +271,11 @@ impl std::fmt::Display for ClientError {
 
 /// Sends `request` and passes every answer line to `on_answer`, the final one last.
 pub fn send(request: &Request, on_answer: &mut dyn FnMut(Answer)) -> Result<(), ClientError> {
-    send_to(control::address(), request, on_answer)
+    send_at(control::address(), request, on_answer)
 }
 
-fn send_to(
+/// `send` to `address`.
+pub fn send_at(
     address: Address,
     request: &Request,
     on_answer: &mut dyn FnMut(Answer),
@@ -314,7 +315,7 @@ pub fn reachable() -> bool {
 /// only once it is ready, so this waits while it starts and fails when it exits instead.
 pub fn reachable_at(address: &Address) -> bool {
     let mut ready = false;
-    let sent = send_to(address.clone(), &Request::Status, &mut |answer| {
+    let sent = send_at(address.clone(), &Request::Status, &mut |answer| {
         ready = matches!(
             answer,
             Answer::Ok {

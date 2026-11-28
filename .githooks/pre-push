@@ -35,6 +35,9 @@ if [[ -n "$main_sha" ]]; then
         echo "pre-push: check out the main commit being pushed with a clean working tree (no modified or untracked files); the full test run must cover exactly that commit." >&2
         exit 1
     fi
+    # The working tree is the pushed commit, so this checks what CI will check.
+    echo "pre-push: checking the format before pushing main" >&2
+    cargo fmt --all --check </dev/null
     echo "pre-push: running the full test suite before pushing main" >&2
     cargo test --workspace --locked </dev/null
 fi

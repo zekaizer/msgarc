@@ -76,6 +76,20 @@ impl World {
         self.stop_daemon();
     }
 
+    /// Plugin configuration that makes the jsonl plugin wait after `records` records until `release`
+    /// is called. The test decides when the plugin goes on, so it never guesses a pause.
+    pub fn hold_after(&self, records: u64) -> String {
+        format!(
+            "hold_after_records = {records}\nhold_until = {}",
+            literal(&self.dir.path().join("release"))
+        )
+    }
+
+    /// Lets a plugin that `hold_after` keeps waiting go on.
+    pub fn release(&self) {
+        std::fs::write(self.dir.path().join("release"), "").unwrap();
+    }
+
     /// The control address of this world: a socket path on Unix, a pipe name on Windows.
     pub fn control(&self) -> String {
         if cfg!(windows) {
@@ -116,14 +130,18 @@ impl World {
 
     /// Starts `msgarc daemon` in the foreground unless one runs, and waits until it answers.
     pub fn ensure_daemon(&self) {
-        if let Some(child) = self.daemon.borrow_mut().as_mut()
-            && child.try_wait().unwrap().is_none()
-        {
-            return;
-        }
-        // A daemon that `msgarc start` started is not a child of this test.
+        // A daemon that answers runs, whether this test started it or `msgarc start` did.
         if self.msgarc(&["status"]).code == Some(0) {
             return;
+        }
+        // One that does not answer but still exists is shutting down after `msgarc stop`: it holds
+        // the address and the archive until it has exited.
+        if let Some(mut child) = self.daemon.borrow_mut().take() {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "the stopped daemon did not exit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         let mut command = self.command(&["daemon"]);
         for (name, value) in self.daemon_env.borrow().iter() {
@@ -190,6 +208,18 @@ impl World {
 
     pub fn daemon_pid(&self) -> Option<u32> {
         self.daemon.borrow().as_ref().map(Child::id)
+    }
+
+    /// Waits until the daemon log holds `text`: the daemon's own statement that a step happened.
+    pub fn wait_until_logged(&self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.daemon_log().contains(text) {
+            assert!(
+                Instant::now() < deadline,
+                "the daemon never logged {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub fn daemon_log(&self) -> String {
@@ -462,15 +492,6 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
-/// The local time of day `seconds` from now, as `HH:MM:SS` for a schedule entry.
-pub fn local_time_in(seconds: i64) -> String {
-    let then = jiff::Timestamp::now()
-        .checked_add(jiff::SignedDuration::from_secs(seconds))
-        .unwrap()
-        .to_zoned_datetime(jiff::tz::TimeZone::system());
-    then.strftime("%H:%M:%S").to_string()
-}
-
 /// The pid that `msgarc status` reports.
 pub fn status_pid(status: &str) -> u32 {
     let line = status
@@ -480,4 +501,28 @@ pub fn status_pid(status: &str) -> u32 {
     line.trim_start_matches("daemon: running, pid ")
         .parse()
         .unwrap()
+}
+
+/// A command that runs in the background while the test goes on, and whose output is read later.
+pub struct Started(Child);
+
+pub trait OutputLater {
+    fn output_later(&mut self) -> Started;
+}
+
+impl OutputLater for Command {
+    fn output_later(&mut self) -> Started {
+        Started(
+            self.stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Started {
+    pub fn finish(self) -> Run {
+        Run::from(self.0.wait_with_output().unwrap())
+    }
 }

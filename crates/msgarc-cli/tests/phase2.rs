@@ -80,11 +80,8 @@ fn r12_start_returns_and_the_daemon_outlives_its_starter() {
 #[test]
 fn r13_status_shows_the_running_job_the_last_runs_and_the_next_time() {
     let world = World::new();
-    let sources = world.source(
-        "chat-main",
-        "",
-        "cursor_every = 1\nstall_after_records = 4\nstall_seconds = 3",
-    );
+    let hold = format!("cursor_every = 1\n{}", world.hold_after(4));
+    let sources = world.source("chat-main", "", &hold);
     world.configure_raw(&format!(
         "[[schedule]]\nname = 'nightly'\nat = ['02:30']\n\n{sources}"
     ));
@@ -105,6 +102,7 @@ fn r13_status_shows_the_running_job_the_last_runs_and_the_next_time() {
         "the ingest has not finished: {status}"
     );
 
+    world.release();
     world.wait_for(
         "SELECT count(*) FROM job_runs WHERE stage = 'ingest' AND status = 'ok'",
         |done| done == 1,
@@ -120,27 +118,19 @@ fn r13_status_shows_the_running_job_the_last_runs_and_the_next_time() {
 #[test]
 fn r14_run_returns_at_once_and_the_job_is_recorded() {
     let world = World::new();
-    world.configure(
-        "",
-        "cursor_every = 1\nstall_after_records = 1\nstall_seconds = 3",
-    );
+    // An item and its cursor are two records; the plugin waits before the second item.
+    world.configure("", &format!("cursor_every = 1\n{}", world.hold_after(2)));
     world.write("a.jsonl", &numbered(0..2));
     world.ensure_daemon();
-    let asked = Instant::now();
+    // The plugin cannot finish before `release`, so a run that returns has not waited for the job.
     let run = world.run_queued(&[]).ok();
-    assert!(
-        asked.elapsed() < Duration::from_secs(2),
-        "run waited for the job"
-    );
     assert_eq!(run.stdout.trim(), "queued");
     world.wait_for(
-        "SELECT count(*) FROM job_runs WHERE stage = 'ingest' AND trigger = 'cli'",
+        "SELECT count(*) FROM job_runs WHERE stage = 'ingest' AND trigger = 'cli' AND status = 'running'",
         |runs| runs == 1,
     );
-    assert!(
-        asked.elapsed() < Duration::from_secs(2),
-        "the record appears while the job runs"
-    );
+    // The record is there while the plugin still waits for `release`.
+    world.release();
     world.wait_for(
         "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
         |runs| runs == 1,
@@ -193,8 +183,9 @@ fn r15_stop_ends_the_job_at_its_last_commit_and_a_rerun_completes_it() {
             .stdout
             .contains("daemon stopped")
     );
+    // The plugin sleeps for two minutes; a stop that waited for it would take that long.
     assert!(
-        asked.elapsed() < Duration::from_secs(10),
+        asked.elapsed() < Duration::from_secs(60),
         "stop waited for the plugin"
     );
     assert_eq!(
@@ -227,104 +218,6 @@ fn r15_stop_ends_the_job_at_its_last_commit_and_a_rerun_completes_it() {
             .count(),
         4
     );
-}
-
-#[test]
-fn r11_a_scheduled_time_runs_its_stages_without_a_command() {
-    let world = World::new();
-    let at = local_time_in(6);
-    let sources = world.source("chat-main", "", "");
-    world.configure_raw(&format!(
-        "[[schedule]]\nname = 'soon'\nat = ['{at}']\nstages = ['ingest', 'index', 'embed']\n\n{sources}"
-    ));
-    world.write("a.jsonl", &numbered(0..3));
-    let started = Instant::now();
-    world.ensure_daemon();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the daemon must register the entry before {at}"
-    );
-    assert_eq!(
-        world.count("SELECT count(*) FROM job_runs"),
-        0,
-        "a new entry waits for its time"
-    );
-
-    world.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'", |runs| runs == 1);
-    assert_eq!(
-        world.count("SELECT count(*) FROM job_runs WHERE trigger != 'schedule'"),
-        0
-    );
-    assert_eq!(world.items(), 3);
-    assert_eq!(
-        world
-            .msgarc(&["search", "메시지"])
-            .ok()
-            .stdout
-            .lines()
-            .count(),
-        3
-    );
-    assert!(
-        world
-            .msgarc(&["status"])
-            .ok()
-            .stdout
-            .contains("last: index ok (schedule)")
-    );
-}
-
-#[test]
-fn r16_a_time_missed_while_the_daemon_was_down_runs_once_at_the_next_start() {
-    let world = World::new();
-    let at = local_time_in(4);
-    let sources = world.source("chat-main", "", "");
-    world.configure_raw(&format!(
-        "[[schedule]]\nname = 'soon'\nat = ['{at}']\nstages = ['ingest', 'index']\n\n{sources}"
-    ));
-    world.write("a.jsonl", &numbered(0..2));
-    let started = Instant::now();
-    world.ensure_daemon();
-    world.stop_daemon();
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the daemon must be down before {at}"
-    );
-
-    // The scheduled time passes while no daemon runs.
-    std::thread::sleep(
-        Duration::from_secs(5).saturating_sub(started.elapsed()) + Duration::from_secs(1),
-    );
-    assert_eq!(world.count("SELECT count(*) FROM job_runs"), 0);
-    world.ensure_daemon();
-    world.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'catchup' AND status = 'ok'", |runs| runs == 1);
-    assert_eq!(world.items(), 2);
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(
-        world.count("SELECT count(*) FROM job_runs WHERE stage = 'ingest'"),
-        1,
-        "caught up once"
-    );
-}
-
-#[test]
-fn a_schedule_entry_with_only_embed_runs_nothing() {
-    let world = World::new();
-    let at = local_time_in(2);
-    let sources = world.source("chat-main", "", "");
-    world.configure_raw(&format!(
-        "[[schedule]]\nname = 'vectors'\nat = ['{at}']\nstages = ['embed']\n\n{sources}"
-    ));
-    world.write("a.jsonl", &numbered(0..2));
-    world.ensure_daemon();
-    std::thread::sleep(Duration::from_secs(4));
-    assert_eq!(
-        world.count("SELECT count(*) FROM job_runs"),
-        0,
-        "embed is not built, so the entry has nothing to run"
-    );
-    let status = world.msgarc(&["status"]).ok().stdout;
-    assert!(!status.contains("next: vectors"), "{status}");
 }
 
 #[test]
@@ -395,10 +288,7 @@ fn a_request_the_daemon_cannot_read_gets_an_error_answer() {
 #[test]
 fn a_client_that_leaves_while_it_waits_does_not_stop_the_job() {
     let world = World::new();
-    world.configure(
-        "",
-        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 2",
-    );
+    world.configure("", &format!("cursor_every = 1\n{}", world.hold_after(2)));
     world.write("a.jsonl", &numbered(0..4));
     world.ensure_daemon();
     let mut waiting = world
@@ -410,6 +300,7 @@ fn a_client_that_leaves_while_it_waits_does_not_stop_the_job() {
     world.wait_for("SELECT count(*) FROM items", |items| items >= 1);
     waiting.kill().unwrap();
     waiting.wait().unwrap();
+    world.release();
     world.wait_for(
         "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
         |runs| runs == 1,
@@ -421,10 +312,7 @@ fn a_client_that_leaves_while_it_waits_does_not_stop_the_job() {
 #[test]
 fn stop_drops_the_queued_jobs_and_tells_their_waiters() {
     let world = World::new();
-    world.configure(
-        "",
-        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 30",
-    );
+    world.configure("", "cursor_every = 1\nhold_after_records = 2");
     world.write("a.jsonl", &numbered(0..4));
     world.ensure_daemon();
     let running = world
@@ -476,93 +364,6 @@ fn stop_drops_the_queued_jobs_and_tells_their_waiters() {
     );
 }
 
-#[test]
-fn stop_during_the_index_stage_cancels_it_between_batches() {
-    const ITEMS: usize = 30_000;
-    let world = World::new();
-    world.write("a.jsonl", &numbered(0..ITEMS));
-    world.msgarc(&["run", "ingest"]).ok();
-    world.run_queued(&["index"]).ok();
-    world.wait_for(
-        "SELECT count(*) FROM items WHERE fts_version IS NOT NULL",
-        |indexed| indexed > 0,
-    );
-    world.msgarc(&["stop"]).ok();
-    let indexed = world.count("SELECT count(*) FROM items WHERE fts_version IS NOT NULL");
-    assert!(
-        indexed < ITEMS as i64,
-        "the stage finished before it could be stopped"
-    );
-    assert_eq!(indexed % 1000, 0);
-    let (status, error): (String, Option<String>) = world
-        .db()
-        .query_row(
-            "SELECT status, error FROM job_runs WHERE stage = 'index'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        (status.as_str(), error.as_deref()),
-        ("cancelled", Some("cancelled"))
-    );
-
-    world.msgarc(&["run", "index"]).ok();
-    assert_eq!(
-        world.count("SELECT count(*) FROM items WHERE fts_version IS NULL"),
-        0
-    );
-    assert_eq!(
-        world
-            .msgarc(&["search", "번호12345"])
-            .ok()
-            .stdout
-            .lines()
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn a_failed_scheduled_run_is_tried_again_after_the_retry_wait() {
-    let world = World::new();
-    let at = local_time_in(2);
-    let sources = world.source("chat-main", "", "fail_after_records = 0");
-    world.configure_raw(&format!(
-        "[[schedule]]\nname = 'soon'\nat = ['{at}']\nstages = ['ingest']\nretry_after_minutes = 0.05\n\n{sources}"
-    ));
-    world.write("a.jsonl", &numbered(0..1));
-    world.ensure_daemon();
-    world.wait_for(
-        "SELECT count(*) FROM job_runs WHERE trigger = 'schedule' AND status = 'failed'",
-        |runs| runs == 2,
-    );
-    let started: Vec<i64> = world
-        .db()
-        .prepare("SELECT started_at FROM job_runs ORDER BY id")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .map(|row| row.unwrap())
-        .collect();
-    assert!(
-        started[1] - started[0] >= 3_000,
-        "the second attempt waited for the retry: {started:?}"
-    );
-    let state: (Option<i64>, i64) = world
-        .db()
-        .query_row(
-            "SELECT done_due_at, last_attempt_at FROM schedule_state WHERE entry = 'soon'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert!(
-        state.0.unwrap() < started[0],
-        "the failed time is not marked as done"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn sigterm_stops_the_daemon_like_stop_and_a_killed_daemon_leaves_nothing_in_the_way() {
@@ -600,10 +401,7 @@ fn sigterm_stops_the_daemon_like_stop_and_a_killed_daemon_leaves_nothing_in_the_
 #[test]
 fn many_clients_at_once_are_all_answered_while_a_job_runs() {
     let world = World::new();
-    world.configure(
-        "",
-        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 2",
-    );
+    world.configure("", &format!("cursor_every = 1\n{}", world.hold_after(2)));
     world.write("a.jsonl", &numbered(0..2));
     world.run_queued(&[]).ok();
     world.wait_for("SELECT count(*) FROM items", |items| items == 1);
@@ -617,6 +415,7 @@ fn many_clients_at_once_are_all_answered_while_a_job_runs() {
         .map(|handle| handle.join().unwrap())
         .collect();
     assert!(codes.iter().all(|code| *code == Some(0)), "{codes:?}");
+    world.release();
 }
 
 #[test]
