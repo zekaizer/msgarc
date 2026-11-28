@@ -143,3 +143,127 @@ pub fn working_dir_too_long(path: &Path) -> bool {
 
     path.as_os_str().encode_wide().count() > 258
 }
+
+pub struct Detached {
+    process: windows_sys::Win32::Foundation::HANDLE,
+    id: u32,
+}
+
+// SAFETY: a process handle may be used from any thread.
+unsafe impl Send for Detached {}
+
+/// Quotes one argument the way the C runtime splits a command line.
+fn quote(argument: &str) -> String {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
+        return argument.to_string();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0;
+    for c in argument.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+pub fn spawn_detached(program: &Path, args: &[&str]) -> std::io::Result<Detached> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let program_text = program
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("the program path is not Unicode"))?;
+    let line: Vec<String> = std::iter::once(program_text)
+        .chain(args.iter().copied())
+        .map(quote)
+        .collect();
+    let application: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    // Breaking away keeps the daemon alive when the starter's job ends, such as an SSH session.
+    // A job that forbids it refuses the flag; the daemon then lives as long as that job.
+    for flags in [
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+    ] {
+        let mut command_line: Vec<u16> = line.join(" ").encode_utf16().chain([0]).collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: every pointer is valid for the call. Handles are not inherited (FALSE), so the daemon
+        // holds nothing of the starter, whose pipes can close when it exits.
+        let created = unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                flags,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            )
+        };
+        if created != 0 {
+            // SAFETY: the thread handle is not needed and is closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(info.hThread) };
+            return Ok(Detached {
+                process: info.hProcess,
+                id: info.dwProcessId,
+            });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_ACCESS_DENIED)
+            || flags & CREATE_BREAKAWAY_FROM_JOB == 0
+        {
+            return Err(error);
+        }
+    }
+    unreachable!("the second attempt returns")
+}
+
+impl Detached {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn exit_code(&mut self) -> Option<Option<i32>> {
+        use windows_sys::Win32::Foundation::STILL_ACTIVE;
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+
+        let mut code = 0u32;
+        // SAFETY: the process handle is valid until drop.
+        if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0
+            || code == STILL_ACTIVE as u32
+        {
+            return None;
+        }
+        Some(Some(code as i32))
+    }
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateProcessW and is closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.process) };
+    }
+}

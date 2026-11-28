@@ -25,13 +25,15 @@ pub struct RunOptions {
 pub struct RunReport {
     /// One entry per source that was ingested, in configuration order.
     pub ingest: Vec<(String, IngestReport)>,
-    /// How many items the index stage handled. None when the stage did not run.
+    /// How many items the index stage handled. None when the stage did not run to its end.
     pub indexed: Option<i64>,
+    /// The job was asked to stop before it finished.
+    pub cancelled: bool,
 }
 
 impl RunReport {
     pub fn failed(&self) -> bool {
-        self.ingest.iter().any(|(_, report)| report.error.is_some())
+        self.cancelled || self.ingest.iter().any(|(_, report)| report.error.is_some())
     }
 }
 
@@ -44,9 +46,9 @@ pub fn open_store(config: &Config) -> Result<Store> {
     Store::open(&config.db)
 }
 
-/// Takes the lock file next to the archive. The operating system releases it when the process ends,
-/// so a killed run leaves no stale lock behind.
-fn lock_archive(config: &Config) -> Result<std::fs::File> {
+/// Takes the lock file next to the archive, which the daemon holds for as long as it runs. The
+/// operating system releases it when the process ends, so a killed daemon leaves no stale lock behind.
+pub fn lock_archive(config: &Config) -> Result<std::fs::File> {
     let mut path = config.db.clone().into_os_string();
     path.push(".lock");
     let path = std::path::PathBuf::from(path);
@@ -69,9 +71,60 @@ fn lock_archive(config: &Config) -> Result<std::fs::File> {
     }
 }
 
-/// Runs the stages in this process. A source whose ingest fails does not stop the other sources or
-/// the index stage; the failure is in the report and in `job_runs`.
-pub fn run(config: &Config, clock: &dyn Clock, options: &RunOptions) -> Result<RunReport> {
+/// How a stage is run: who asked, whether to stop, and where to report progress.
+pub struct Job<'a> {
+    /// `cli`, `schedule` or `catchup`, as recorded in `job_runs.trigger`.
+    pub trigger: &'a str,
+    /// Set to stop the job. Stages check it between records and between batches.
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+    pub progress: &'a (dyn Fn(Progress) + Sync),
+}
+
+/// What a running stage has done so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Ingest { source: String, items: i64 },
+    Index { done: i64, total: i64 },
+}
+
+static NEVER_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Job<'static> {
+    /// A job that a person started from the command line, never cancelled and reporting nothing.
+    pub fn cli() -> Job<'static> {
+        Job {
+            trigger: "cli",
+            cancel: &NEVER_CANCELLED,
+            progress: &|_| {},
+        }
+    }
+}
+
+impl Job<'_> {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Fails with `Error::Cancelled` once the job is asked to stop.
+    pub fn check(&self) -> Result<()> {
+        if self.cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Runs the stages on `store`. A source whose ingest fails does not stop the other sources or the
+/// index stage; the failure is in the report and in `job_runs`. A cancelled job stops after the source
+/// or batch in progress and skips what is left.
+pub fn run_stages(
+    store: &Store,
+    config: &Config,
+    clock: &dyn Clock,
+    options: &RunOptions,
+    job: &Job<'_>,
+) -> Result<RunReport> {
     let wants = |stage: Stage| options.stages.is_empty() || options.stages.contains(&stage);
     if let Some(name) = &options.source {
         match config.sources.iter().find(|source| &source.name == name) {
@@ -82,11 +135,6 @@ pub fn run(config: &Config, clock: &dyn Clock, options: &RunOptions) -> Result<R
             Some(_) => {}
         }
     }
-    let _lock = lock_archive(config)?;
-    let store = open_store(config)?;
-    // The lock makes this the only process working on the archive, so a run still marked as running was killed.
-    store.fail_interrupted_jobs(clock.now_ms())?;
-
     let mut report = RunReport::default();
     if wants(Stage::Ingest) {
         let selected = config.sources.iter().filter(|source| {
@@ -97,14 +145,23 @@ pub fn run(config: &Config, clock: &dyn Clock, options: &RunOptions) -> Result<R
                     .is_none_or(|name| name == &source.name)
         });
         for source in selected {
-            let plugin = ProcessPlugin::for_source(config, source)?;
+            if job.cancelled() {
+                report.cancelled = true;
+                return Ok(report);
+            }
+            let plugin = ProcessPlugin::for_source(config, source)?.cancelled_by(job.cancel);
             let outcome =
-                ingest::ingest_source(&store, clock, &source.name, &plugin, options.ingest)?;
+                ingest::ingest_source(store, clock, &source.name, &plugin, options.ingest, job)?;
             report.ingest.push((source.name.clone(), outcome));
         }
     }
-    if wants(Stage::Index) {
-        report.indexed = Some(index::index(&store, clock)?);
+    if wants(Stage::Index) && !job.cancelled() {
+        match index::index(store, clock, job) {
+            Ok(indexed) => report.indexed = Some(indexed),
+            Err(Error::Cancelled) => {}
+            Err(error) => return Err(error),
+        }
     }
+    report.cancelled = job.cancelled();
     Ok(report)
 }

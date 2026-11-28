@@ -96,3 +96,40 @@ impl ProcessGroup {
 pub fn working_dir_too_long(_path: &Path) -> bool {
     false
 }
+
+pub struct Detached(std::process::Child);
+
+pub fn spawn_detached(program: &Path, args: &[&str]) -> std::io::Result<Detached> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .current_dir("/");
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| {
+            // A new session: closing the terminal of the starter sends it no SIGHUP.
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    command.spawn().map(Detached)
+}
+
+impl Detached {
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    pub fn exit_code(&mut self) -> Option<Option<i32>> {
+        self.0.try_wait().ok().flatten().map(|status| status.code())
+    }
+}

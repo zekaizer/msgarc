@@ -3,6 +3,10 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
+mod control_unix;
+#[cfg(windows)]
+mod control_windows;
+#[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix as imp;
@@ -10,6 +14,133 @@ use unix as imp;
 mod windows;
 #[cfg(windows)]
 use windows as imp;
+
+pub mod control {
+    //! The local channel between the CLI and the daemon (`docs/design/daemon.md`, "Control channel").
+    //! One request line goes in, one or more answer lines come out.
+
+    use std::io;
+
+    #[cfg(unix)]
+    use super::control_unix as imp;
+    #[cfg(windows)]
+    use super::control_windows as imp;
+
+    /// A request longer than this is cut off and fails to parse.
+    pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+    /// The environment variable that names another address: a socket path on Unix, a pipe name on
+    /// Windows. For tests, and for a second daemon with another archive.
+    pub const ADDRESS_VARIABLE: &str = "MSGARC_CONTROL";
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Address(imp::Address);
+
+    impl std::fmt::Display for Address {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    /// The address from `MSGARC_CONTROL`, or the platform default for the current user.
+    pub fn address() -> Address {
+        match std::env::var(ADDRESS_VARIABLE) {
+            Ok(text) if !text.is_empty() => Address(imp::parse_address(&text)),
+            _ => Address(imp::default_address()),
+        }
+    }
+
+    #[derive(Debug)]
+    pub enum ListenError {
+        /// Another daemon serves this address.
+        AlreadyRunning,
+        Other(String),
+    }
+
+    pub struct Listener(imp::Listener);
+
+    pub async fn listen(address: &Address) -> Result<Listener, ListenError> {
+        imp::listen(&address.0).await.map(Listener)
+    }
+
+    impl Listener {
+        pub async fn accept(&mut self) -> io::Result<Connection> {
+            self.0.accept().await.map(Connection)
+        }
+
+        pub fn close(self) {
+            self.0.close();
+        }
+    }
+
+    pub struct Connection(imp::Connection);
+
+    impl Connection {
+        /// The request line, without its line ending.
+        pub async fn read_request(&mut self) -> io::Result<String> {
+            self.0.read_request().await
+        }
+
+        /// Whether the client runs as the user of the daemon. Known after `read_request`.
+        pub fn peer_is_same_user(&self) -> bool {
+            self.0.peer_is_same_user()
+        }
+
+        pub async fn send(&mut self, line: &str) -> io::Result<()> {
+            self.0.send(line).await
+        }
+
+        pub async fn finish(self) {
+            self.0.finish().await;
+        }
+    }
+
+    #[derive(Debug)]
+    pub enum ConnectError {
+        /// Nothing listens at the address (IC3).
+        NotRunning,
+        /// Something listens, but it runs as another user; nothing was sent to it.
+        OtherOwner,
+        Io(io::Error),
+    }
+
+    pub struct Client(imp::Client);
+
+    /// Connects and checks that the daemon runs as the current user.
+    pub fn connect(address: &Address) -> Result<Client, ConnectError> {
+        imp::connect(&address.0).map(Client)
+    }
+
+    impl Client {
+        pub fn send(&mut self, line: &str) -> io::Result<()> {
+            self.0.send(line)
+        }
+
+        /// The next answer line. None when the daemon closed the connection.
+        pub fn read_line(&mut self) -> io::Result<Option<String>> {
+            self.0.read_line()
+        }
+    }
+}
+
+/// A process started to outlive its starter: no console, no inherited handles, its own session or
+/// process group, outside the starter's job object where that is allowed.
+pub struct Detached(imp::Detached);
+
+pub fn spawn_detached(program: &Path, args: &[&str]) -> std::io::Result<Detached> {
+    imp::spawn_detached(program, args).map(Detached)
+}
+
+impl Detached {
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    /// None while it runs; its exit code once it ended (None inside when a signal ended it).
+    pub fn exit_code(&mut self) -> Option<Option<i32>> {
+        self.0.exit_code()
+    }
+}
 
 /// Whether the path is on a network filesystem, where SQLite cannot use shared-memory WAL.
 pub fn is_network_path(path: &Path) -> bool {

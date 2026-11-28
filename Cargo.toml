@@ -18,3 +18,4 @@ blake3 = "1.8.8"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 jiff = "1.0.3"
 tempfile = "3.27.0"
+tokio = { version = "1.54", features = ["rt", "macros", "net", "io-util", "time", "sync", "signal"] }

@@ -1,5 +1,6 @@
 //! The ingest stage: one run of one source's plugin into `items` (`docs/design/plugins.md`).
 
+use super::{Job, Progress};
 use crate::clock::Clock;
 use crate::config::is_label_name;
 use crate::plugin::{Describe, Item, Plugin, PluginError, Record, Value};
@@ -30,12 +31,13 @@ pub fn ingest_source(
     name: &str,
     plugin: &dyn Plugin,
     options: IngestOptions,
+    job: &Job<'_>,
 ) -> Result<IngestReport> {
     let known = store.source(name)?;
-    let job = store.start_job(
+    let id = store.start_job(
         Stage::Ingest,
         known.as_ref().map(|source| source.id),
-        "cli",
+        job.trigger,
         clock.now_ms(),
     )?;
     let mut committed = 0;
@@ -46,16 +48,16 @@ pub fn ingest_source(
         known,
         plugin,
         options,
-        job,
+        (id, job),
         &mut committed,
     );
-    let error = outcome.err().map(|error| error.to_string());
-    let status = if error.is_none() {
-        JobStatus::Ok
-    } else {
-        JobStatus::Failed
+    let status = match &outcome {
+        Ok(()) => JobStatus::Ok,
+        Err(Error::Cancelled) => JobStatus::Cancelled,
+        Err(_) => JobStatus::Failed,
     };
-    store.finish_job(job, status, committed, error.as_deref(), clock.now_ms())?;
+    let error = outcome.err().map(|error| error.to_string());
+    store.finish_job(id, status, committed, error.as_deref(), clock.now_ms())?;
     Ok(IngestReport {
         items: committed,
         error,
@@ -74,9 +76,10 @@ fn run(
     known: Option<SourceRow>,
     plugin: &dyn Plugin,
     options: IngestOptions,
-    job: i64,
+    (id, job): (i64, &Job<'_>),
     committed: &mut i64,
 ) -> Result<()> {
+    job.check()?;
     let describe = plugin.describe()?;
     check_describe(&describe)?;
     let source = match known {
@@ -90,7 +93,7 @@ fn run(
         None => {
             let source =
                 store.create_source(name, &describe.kind, &describe.name, clock.now_ms())?;
-            store.set_job_source(job, source.id)?;
+            store.set_job_source(id, source.id)?;
             source
         }
     };
@@ -114,13 +117,20 @@ fn run(
     // One transaction spans the records between two commit points; dropping it discards them.
     let mut tx = Some(store.begin()?);
     let mut pending = 0;
+    let mut received = 0;
     plugin.fetch(cursor.as_ref(), &mut |record| {
+        job.check()?;
         let open = tx.as_ref().expect("a transaction is open between records");
         match record {
             Record::Item(item) => {
                 let item = new_item(open, *item)?;
                 open.upsert_item(source.id, &item, clock.now_ms(), options.reset_labels)?;
                 pending += 1;
+                received += 1;
+                (job.progress)(Progress::Ingest {
+                    source: name.to_string(),
+                    items: received,
+                });
             }
             Record::Delete { id } => {
                 open.delete_item(source.id, &id, clock.now_ms())?;
@@ -209,6 +219,7 @@ mod tests {
 
     use super::*;
     use crate::Error;
+    use crate::pipeline::Job;
     use crate::plugin::{Describe, PluginError, Record, Value};
 
     struct FixedClock(i64);
@@ -293,6 +304,7 @@ mod tests {
             "chat-main",
             plugin,
             IngestOptions::default(),
+            &Job::cli(),
         )
         .unwrap()
     }
@@ -538,7 +550,15 @@ mod tests {
             full: true,
             ..IngestOptions::default()
         };
-        ingest_source(&store, &FixedClock(2_000), "chat-main", &again, full).unwrap();
+        ingest_source(
+            &store,
+            &FixedClock(2_000),
+            "chat-main",
+            &again,
+            full,
+            &Job::cli(),
+        )
+        .unwrap();
         assert_eq!(again.cursors_seen.borrow()[0], None);
         assert_eq!(
             texts(&store),
@@ -548,7 +568,15 @@ mod tests {
         assert_eq!(count(&store, "SELECT count(*) FROM items"), 2);
 
         let interrupted = Fake::failing(vec![item("1", "하나"), cursor(1), item("2", "둘 수정")]);
-        ingest_source(&store, &FixedClock(3_000), "chat-main", &interrupted, full).unwrap();
+        ingest_source(
+            &store,
+            &FixedClock(3_000),
+            "chat-main",
+            &interrupted,
+            full,
+            &Job::cli(),
+        )
+        .unwrap();
         assert_eq!(
             store
                 .source("chat-main")
@@ -694,7 +722,15 @@ mod tests {
             reset_labels: true,
             ..IngestOptions::default()
         };
-        ingest_source(&store, &FixedClock(1), "chat-main", &dropped, reset).unwrap();
+        ingest_source(
+            &store,
+            &FixedClock(1),
+            "chat-main",
+            &dropped,
+            reset,
+            &Job::cli(),
+        )
+        .unwrap();
         assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, 0);
         assert_eq!(
             count(
@@ -756,7 +792,15 @@ mod tests {
             full: true,
             ..IngestOptions::default()
         };
-        ingest_source(&store, &FixedClock(2), "chat-main", &plugin, full).unwrap();
+        ingest_source(
+            &store,
+            &FixedClock(2),
+            "chat-main",
+            &plugin,
+            full,
+            &Job::cli(),
+        )
+        .unwrap();
         assert_eq!(texts(&store), ["하나", "둘"], "--full is the way out");
     }
 

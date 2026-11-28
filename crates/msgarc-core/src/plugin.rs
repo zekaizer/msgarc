@@ -71,7 +71,7 @@ pub trait Plugin {
 }
 
 /// A plugin that is an executable, started once per call.
-pub struct ProcessPlugin {
+pub struct ProcessPlugin<'a> {
     source: String,
     program: PathBuf,
     args: Vec<String>,
@@ -83,11 +83,13 @@ pub struct ProcessPlugin {
     extra_env: Vec<String>,
     /// Receives the plugin's stderr and its `log` records.
     log_file: PathBuf,
+    /// When set, the plugin is ended and the call fails with `Error::Cancelled`.
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
-impl ProcessPlugin {
+impl<'a> ProcessPlugin<'a> {
     /// Prepares the folders the plugin of `source` needs. Starts nothing.
-    pub fn for_source(config: &Config, source: &SourceConfig) -> Result<ProcessPlugin> {
+    pub fn for_source(config: &Config, source: &SourceConfig) -> Result<ProcessPlugin<'static>> {
         let create = |dir: &std::path::Path| {
             std::fs::create_dir_all(dir)
                 .map_err(|e| Error::Io(format!("creating {}", dir.display()), e))
@@ -126,7 +128,17 @@ impl ProcessPlugin {
             idle_timeout: source.idle_timeout,
             extra_env: source.env.clone(),
             log_file: logs.join(format!("plugin-{}.log", source.name)),
+            cancel: None,
         })
+    }
+
+    /// Makes every call watch `flag`: once it is set, the plugin is ended and the call fails with
+    /// `Error::Cancelled`, also while the plugin writes nothing.
+    pub fn cancelled_by(self, flag: &'a std::sync::atomic::AtomicBool) -> ProcessPlugin<'a> {
+        ProcessPlugin {
+            cancel: Some(flag),
+            ..self
+        }
     }
 
     fn open_log(&self) -> std::io::Result<std::fs::File> {
@@ -200,9 +212,22 @@ impl ProcessPlugin {
         });
 
         let mut number = 0;
+        let mut last_output = Instant::now();
         let read = loop {
-            match receiver.recv_timeout(self.idle_timeout) {
+            if self
+                .cancel
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                break Err(Error::Cancelled);
+            }
+            let idle_left = self.idle_timeout.saturating_sub(last_output.elapsed());
+            if idle_left.is_zero() {
+                break Err(Error::Plugin(PluginError::Idle(self.idle_timeout)));
+            }
+            // Wake regularly to see the cancel flag, which a plugin that writes nothing would hide.
+            match receiver.recv_timeout(idle_left.min(CANCEL_POLL)) {
                 Ok(Ok(Some(line))) => {
+                    last_output = Instant::now();
                     number += 1;
                     if let Err(error) = on_line(number, &line) {
                         break Err(error);
@@ -215,9 +240,7 @@ impl ProcessPlugin {
                         reason,
                     }));
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    break Err(Error::Plugin(PluginError::Idle(self.idle_timeout)));
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         };
         let status = match read {
@@ -237,6 +260,9 @@ impl ProcessPlugin {
         }
     }
 }
+
+/// How often a call that waits for the plugin looks at the cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// Waits for the child to exit. None when it is still running at the deadline; no deadline waits
 /// for as long as it takes.
@@ -296,7 +322,7 @@ fn read_line(
         .map_err(|_| "the line is not valid UTF-8".to_string())
 }
 
-impl Plugin for ProcessPlugin {
+impl Plugin for ProcessPlugin<'_> {
     fn describe(&self) -> Result<Describe> {
         let mut answer = None;
         self.exchange(Op::Describe, None, &mut |number, line| {

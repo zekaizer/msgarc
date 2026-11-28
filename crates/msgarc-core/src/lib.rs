@@ -2,6 +2,8 @@
 
 pub mod clock;
 pub mod config;
+pub mod control;
+pub mod daemon;
 mod error;
 pub mod pipeline;
 pub mod platform;
