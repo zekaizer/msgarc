@@ -1,0 +1,146 @@
+name: Release
+
+# Builds msgarc for the two supported platforms when a GitHub release is published and attaches the
+# archives to it. Asset names carry no version, so `releases/latest/download/<asset>` always resolves.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: tag and version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag must match the workspace version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[].version] | unique | .[]')"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::release tag v$tag does not match the workspace version $version"
+            exit 1
+          fi
+
+      - name: Alpha releases are pre-releases
+        # docs/dev/versioning.md: every 0.0.z release is published as a pre-release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "${GITHUB_REF_NAME#v}" in
+            0.0.*) gh release edit "$GITHUB_REF_NAME" --prerelease ;;
+          esac
+
+  linux:
+    name: linux static (${{ github.ref_name }})
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.TARGET }}
+
+      - name: Install the musl C compiler
+        # The bundled SQLite is C code and is compiled for the target.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Verify the executables are static and run
+        # musl targets link as static-pie; `file` says "static-pie linked" and `ldd` says
+        # "statically linked". Any `=>` in the ldd output means a shared library got in.
+        run: |
+          for name in msgarc msgarc-plugin-jsonl; do
+            bin="target/$TARGET/release/$name"
+            file "$bin"
+            file "$bin" | grep -Eq 'static(-pie)? linked'
+            if ldd "$bin" 2>&1 | grep -q '=>'; then
+              echo "::error::$name depends on shared libraries"
+              exit 1
+            fi
+          done
+          "target/$TARGET/release/msgarc" --version
+          "target/$TARGET/release/msgarc" plugin protocol | head -1
+
+      - name: Package
+        run: |
+          name="msgarc-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/msgarc" "target/$TARGET/release/msgarc-plugin-jsonl" \
+            README.md LICENSE crates/msgarc-protocol/PROTOCOL.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          ls -l dist
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --clobber
+
+  windows:
+    name: windows (${{ github.ref_name }})
+    needs: version
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.TARGET }}
+
+      - name: Build
+        # The C runtime is linked statically, so the executables do not need the Visual C++
+        # redistributable.
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target $env:TARGET
+
+      - name: Verify the executables run
+        shell: pwsh
+        run: |
+          $bin = "target/$env:TARGET/release"
+          & "$bin/msgarc.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$bin/msgarc.exe" plugin protocol | Select-Object -First 1
+          $imports = & dumpbin /dependents "$bin/msgarc.exe" 2>$null
+          if ($imports -match 'VCRUNTIME|MSVCP') { Write-Error "msgarc.exe needs the Visual C++ runtime"; exit 1 }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "msgarc-$env:TARGET"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item "target/$env:TARGET/release/msgarc.exe", "target/$env:TARGET/release/msgarc-plugin-jsonl.exe", README.md, LICENSE, crates/msgarc-protocol/PROTOCOL.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$name.zip").Hash.ToLower()
+          Set-Content -NoNewline -Path "dist/$name.zip.sha256" -Value "$hash  $name.zip`n"
+          Get-ChildItem dist
+
+      - name: Attach to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$env:GITHUB_REF_NAME" (Get-ChildItem dist -File).FullName --clobber

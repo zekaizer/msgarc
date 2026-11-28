@@ -25,6 +25,10 @@ cargo test --workspace
 
 The hook only covers pushes from a clone that has `core.hooksPath` set (see [public-repo.md](public-repo.md#setup-once-per-clone)). A merge performed on the remote does not pass through it.
 
+## On GitHub
+
+`.github/workflows/ci.yml` runs on every push to `main` and on every pull request, on Linux and on Windows: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, all with the dev profile. It also covers what the local hook cannot: a merge or an edit made on GitHub.
+
 ## Where tests go
 
 - `crates/msgarc-core`: unit and integration tests with fakes injected through traits (clock, embedder, plugin). They spawn no process.

@@ -47,7 +47,9 @@ What the hooks cannot catch:
 
 - A real message that contains no denylist term. They cannot tell a real Korean message from a synthetic one; the synthetic-data rule above is the only guard.
 - A term written in a different Unicode normalization form (for example decomposed Hangul copied from a macOS file name) or in a non-UTF-8 encoding of non-ASCII text.
-- Anything created through the GitHub web interface: web edits, merges performed on GitHub, issue and pull request text.
+- Issue and pull request text, which is not part of any commit.
+
+Commits made through the GitHub web interface, such as web edits and merges, skip the local hooks. The `private data` job of `.github/workflows/ci.yml` runs `check-private` on every commit of the branch on each push to `main` and each pull request. The denylist is private, so that job runs with an empty one: it catches forbidden paths, private key headers, token prefixes and e-mail addresses, but not the private terms.
 
 ## Setup, once per clone
 
