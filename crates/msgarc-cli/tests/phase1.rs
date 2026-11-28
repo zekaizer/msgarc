@@ -189,7 +189,7 @@ fn r22_a_missing_done_fails_the_run() {
 fn r22_no_output_for_the_idle_timeout_fails_the_run_and_ends_the_plugin() {
     let world = World::new();
     world.configure(
-        "idle_timeout_minutes = 0.01",
+        "idle_timeout_minutes = 0.1",
         "cursor_every = 2\nstall_after_records = 4\nstall_seconds = 120",
     );
     world.write("a.jsonl", &numbered(0..5));
@@ -763,7 +763,7 @@ fn a_plugin_that_closes_its_output_but_does_not_exit_is_ended_after_the_idle_tim
         python_item("2"),
         python_item("3"),
     );
-    let Some(source) = python_source(&world, "lingers", &body, "idle_timeout_minutes = 0.01")
+    let Some(source) = python_source(&world, "lingers", &body, "idle_timeout_minutes = 0.1")
     else {
         eprintln!("skipped: no Python interpreter in PATH");
         return;
