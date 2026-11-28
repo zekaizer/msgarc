@@ -223,7 +223,10 @@ impl Queries {
             Ok(resolved) => resolved,
             Err(error) => {
                 // A name that no scope has may hold any character; quoted, it stays on its line.
-                audit(&format!("{scope:?}"), &format!("error={}", error.code));
+                audit(
+                    &scope.map_or("?".to_string(), |name| format!("{name:?}")),
+                    &format!("error={}", error.code),
+                );
                 return Err(error);
             }
         };

@@ -892,6 +892,10 @@ fn r27_requests_refused_for_their_arguments_headers_or_size_are_logged_too() {
     let (error, _) = tool_result(&mcp.send(call(1, "search", json!({"query": 5}), Some(NEW))));
     assert!(error);
     mcp.close();
+    let mut unknown = McpProcess::start(&world, &["--scope", "nope"]);
+    let (error, _) = tool_result(&unknown.send(call(1, "sources", json!({}), Some(NEW))));
+    assert!(error);
+    unknown.close();
     let list = request(1, "tools/list", json!({}), Some(NEW));
     assert_eq!(
         mcp_post(
@@ -939,6 +943,14 @@ fn r27_requests_refused_for_their_arguments_headers_or_size_are_logged_too() {
     };
     assert!(
         has(&["via=stdio", "tool=search", "error=bad_argument"]),
+        "{log}"
+    );
+    assert!(
+        has(&[
+            "via=stdio",
+            "scope=\"nope\" tool=sources",
+            "error=unknown_scope"
+        ]),
         "{log}"
     );
     assert!(has(&["via=http", "refused", "403"]), "{log}");
