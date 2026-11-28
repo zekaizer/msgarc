@@ -61,7 +61,7 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 ## Plugin execution
 
 - When the host reads the configuration, it resolves `plugin` to an absolute path and pins it. The PATH lookup happens only once, at this point. The pinned path appears in `msgarc plugin list` and in the logs.
-- On Linux, if another user can change the executable or the folder that holds it, by the rule of [File permissions](#file-permissions), the host does not start it and the ingest of that source fails with the reason. The executable is judged after symbolic links are followed; the folder is the one the configuration names.
+- On Linux, if another user can change the executable or the folder that holds it, by the rule of [File permissions](#file-permissions), the host does not start it and the ingest of that source fails with the reason. The executable is judged after symbolic links are followed. The folders are the one the configuration names and, when the executable is a link, the one that holds its final target. Folders further up are not checked.
 - The host passes a selected set of environment variables to the plugin. The default list is `PATH`, the home directory, the temporary directory, the locale and `PYTHONUTF8`. Additional variables are named in `env` in the source configuration.
 - Values emitted by a plugin enter SQL only as bound parameters.
 - Labels are only ever added automatically. If a plugin reduces its declaration, labels already attached remain. To reduce them, use `msgarc run ingest --source <name> --reset-labels`. This prevents an accident where a declaration is dropped during a plugin update and hidden items become exposed.

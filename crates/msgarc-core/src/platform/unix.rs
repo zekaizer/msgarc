@@ -360,6 +360,15 @@ fn group_record(gid: u32) -> Option<(String, Vec<String>)> {
     }
 }
 
+pub fn link_target(path: &Path) -> Option<PathBuf> {
+    let is_link = std::fs::symlink_metadata(path)
+        .ok()?
+        .file_type()
+        .is_symlink();
+    // On Unix the resolved path is a plain path; it is only shown in an error.
+    is_link.then(|| std::fs::canonicalize(path).ok()).flatten()
+}
+
 pub fn restrict_new_files() {
     // SAFETY: umask cannot fail.
     unsafe {

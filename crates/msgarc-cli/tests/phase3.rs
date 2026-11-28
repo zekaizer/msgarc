@@ -944,3 +944,35 @@ fn r27_requests_refused_for_their_arguments_headers_or_size_are_logged_too() {
     assert!(has(&["via=http", "refused", "403"]), "{log}");
     assert!(has(&["via=http", "refused", "413"]), "{log}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_plugin_linked_from_a_folder_others_can_change_is_not_run() {
+    let world = World::new();
+    let (bin, shared) = (
+        world.dir.path().join("bin"),
+        world.dir.path().join("shared"),
+    );
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    chmod(&bin, 0o755);
+    let target = shared.join("plugin");
+    std::fs::copy(env!("CARGO_BIN_EXE_msgarc-plugin-jsonl"), &target).unwrap();
+    let link = bin.join("plugin");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    world.configure_raw(&format!(
+        "[[source]]\nname = 'chat-main'\nplugin = {}\n[source.config]\npath = {}\n",
+        literal(&link),
+        literal(&world.input())
+    ));
+    world.write("a.jsonl", &[item("1", "하나")]);
+    chmod(&shared, 0o777);
+    let run = world.msgarc(&["run", "ingest"]).failed();
+    assert!(
+        run.stdout.contains("another user"),
+        "the folder of the target counts: {}",
+        run.stdout
+    );
+    chmod(&shared, 0o755);
+    world.msgarc(&["run", "ingest"]).ok();
+}

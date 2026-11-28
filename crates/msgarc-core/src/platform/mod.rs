@@ -219,6 +219,12 @@ pub fn exposure(path: &Path) -> std::io::Result<Exposure> {
     imp::exposure(path)
 }
 
+/// The path a symbolic link at `path` leads to, when it is one; None on Windows, where `exposure`
+/// judges no path.
+pub fn link_target(path: &Path) -> Option<PathBuf> {
+    imp::link_target(path)
+}
+
 /// Makes the files and folders this process creates from now on private to the user (umask 077 on
 /// Unix). Plugins inherit it.
 pub fn restrict_new_files() {

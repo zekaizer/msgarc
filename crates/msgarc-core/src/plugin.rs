@@ -90,12 +90,16 @@ pub struct ProcessPlugin<'a> {
 impl<'a> ProcessPlugin<'a> {
     /// Prepares the folders the plugin of `source` needs. Starts nothing.
     /// Refuses an executable that another user could replace: it would run with this user's rights.
+    /// The executable is judged after links are followed, and so are the folder named in the
+    /// configuration and, for a link, the folder of its target.
     fn check_program(&self) -> Result<()> {
-        let folder = self
-            .program
-            .parent()
+        let target = platform::link_target(&self.program);
+        let folders = [Some(self.program.as_path()), target.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.parent())
             .filter(|folder| !folder.as_os_str().is_empty());
-        for path in std::iter::once(self.program.as_path()).chain(folder) {
+        for path in std::iter::once(self.program.as_path()).chain(folders) {
             // A missing executable fails to start with its own error.
             if let Ok(platform::Exposure::Writable(how)) = platform::exposure(path) {
                 return Err(Error::Plugin(PluginError::Start(std::io::Error::new(
