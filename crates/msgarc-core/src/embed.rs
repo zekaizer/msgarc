@@ -93,9 +93,18 @@ impl Embedder {
         }
     }
 
-    /// The HTTP client of the configuration.
+    /// The HTTP client of the configuration, spaced to `requests_per_minute` when that is set.
     pub fn from_config(config: &EmbedConfig) -> crate::Result<Embedder> {
-        Ok(Embedder::new(Box::new(HttpEndpoint::new(config)?), config))
+        let http: Box<dyn Endpoint> = Box::new(HttpEndpoint::new(config)?);
+        let endpoint = match config.requests_per_minute {
+            0 => http,
+            limit => Box::new(Paced {
+                inner: http,
+                pacer: std::sync::Mutex::new(Pacer::new(limit)),
+                start: std::time::Instant::now(),
+            }),
+        };
+        Ok(Embedder::new(endpoint, config))
     }
 
     #[cfg(test)]
@@ -292,6 +301,49 @@ pub fn measure_input_chars(
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Spaces the starts of requests so that no 60-second window holds more than `per_minute` (NFR5).
+#[derive(Debug)]
+pub struct Pacer {
+    interval_ms: u64,
+    next_ms: u64,
+}
+
+impl Pacer {
+    pub fn new(per_minute: u32) -> Pacer {
+        Pacer {
+            interval_ms: 60_000_u64.div_ceil(u64::from(per_minute.max(1))),
+            next_ms: 0,
+        }
+    }
+
+    /// How long a request that wants to start at `now_ms` waits; the slot is then taken.
+    pub fn reserve(&mut self, now_ms: u64) -> u64 {
+        let start = self.next_ms.max(now_ms);
+        self.next_ms = start + self.interval_ms;
+        start - now_ms
+    }
+}
+
+/// An endpoint whose requests wait for their slot of a `Pacer`.
+struct Paced {
+    inner: Box<dyn Endpoint>,
+    pacer: std::sync::Mutex<Pacer>,
+    start: std::time::Instant,
+}
+
+impl Endpoint for Paced {
+    fn post(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let now = self.start.elapsed().as_millis() as u64;
+        let wait = self
+            .pacer
+            .lock()
+            .expect("the pacer lock is not poisoned")
+            .reserve(now);
+        std::thread::sleep(Duration::from_millis(wait));
+        self.inner.post(inputs, timeout)
+    }
 }
 
 /// The OpenAI-compatible embeddings API over HTTP.
@@ -699,6 +751,35 @@ pub(crate) mod tests {
         assert!(
             distinct.len() * 10 >= words.len() * 9,
             "words rarely repeat"
+        );
+    }
+
+    #[test]
+    fn nfr5_no_minute_holds_more_requests_than_the_limit() {
+        let mut pacer = Pacer::new(4);
+        // Twelve requests that all want to go at once, then a late one.
+        let starts: Vec<u64> = (0..12).map(|_| pacer.reserve(0)).collect();
+        assert_eq!(&starts[..5], [0, 15_000, 30_000, 45_000, 60_000]);
+        for (i, start) in starts.iter().enumerate() {
+            let in_window = starts
+                .iter()
+                .filter(|other| **other >= *start && **other < start + 60_000)
+                .count();
+            assert!(
+                in_window <= 4,
+                "request {i}: {in_window} in the minute after it"
+            );
+        }
+        assert_eq!(
+            pacer.reserve(1_000_000),
+            0,
+            "a request after a pause does not wait"
+        );
+        assert_eq!(pacer.reserve(1_000_000), 15_000);
+        assert_eq!(
+            Pacer::new(7).interval_ms,
+            8_572,
+            "rounded up, never too fast"
         );
     }
 
