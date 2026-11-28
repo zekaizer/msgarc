@@ -363,6 +363,7 @@ fn serve_until_stopped(
     };
 
     let stop = Arc::new(Notify::new());
+    let mut connections = tokio::task::JoinSet::new();
     runtime.block_on(async {
         let scheduler = tokio::spawn(schedule_loop(
             shared.clone(),
@@ -374,13 +375,15 @@ fn serve_until_stopped(
             loop {
                 match listener.accept().await {
                     Ok(connection) => {
-                        tokio::spawn(serve(
+                        connections.spawn(serve(
                             connection,
                             shared.clone(),
                             config.clone(),
                             clock.clone(),
                             stop.clone(),
                         ));
+                        // Forget the connections that are done, so that the set does not grow.
+                        while connections.try_join_next().is_some() {}
                     }
                     Err(error) => log.line(&format!("accepting a control connection: {error}")),
                 }
@@ -392,23 +395,28 @@ fn serve_until_stopped(
             () = signalled() => log.line("stop signal received"),
         }
         scheduler.abort();
-    });
 
-    // Stop at the last commit: the runner sees the flag between records and between batches.
-    {
-        let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
-        queue.stopping = true;
-        shared.cancel.store(true, Ordering::Relaxed);
-        for pending in queue.waiting.drain(..) {
-            for waiter in pending.waiters {
-                let _ = waiter.send(Event::Done(Err(
-                    "the daemon stopped before the job started".to_string(),
-                )));
+        // Stop at the last commit: the runner sees the flag between records and between batches.
+        {
+            let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
+            queue.stopping = true;
+            shared.cancel.store(true, Ordering::Relaxed);
+            for pending in queue.waiting.drain(..) {
+                for waiter in pending.waiters {
+                    let _ = waiter.send(Event::Done(Err(
+                        "the daemon stopped before the job started".to_string(),
+                    )));
+                }
             }
+            shared.wake.notify_all();
         }
-        shared.wake.notify_all();
-    }
-    let _ = runner.join();
+        // The runtime keeps running meanwhile, so that waiting clients get the end of their job.
+        let _ = tokio::task::spawn_blocking(move || runner.join()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+    });
     listener.close();
     log.line("daemon stopped");
     Ok(())

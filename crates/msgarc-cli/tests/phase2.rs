@@ -328,7 +328,7 @@ fn a_client_that_sends_nothing_is_disconnected_and_others_are_served() {
     let world = World::new();
     world.ensure_daemon();
     let address = control::address_from(&world.control());
-    let mut silent = control::connect(&address).ok().expect("the daemon answers");
+    let mut silent = control::connect(&address).expect("the daemon answers");
     world.msgarc(&["status"]).ok();
     let asked = Instant::now();
     assert_eq!(
@@ -357,4 +357,62 @@ fn a_control_path_that_is_too_long_is_reported_as_such() {
             "{args:?}: {stderr}"
         );
     }
+}
+
+#[test]
+fn stop_drops_the_queued_jobs_and_tells_their_waiters() {
+    let world = World::new();
+    world.configure(
+        "",
+        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 30",
+    );
+    world.write("a.jsonl", &numbered(0..4));
+    world.ensure_daemon();
+    let running = world
+        .command(&["run", "ingest", "--wait"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    world.wait_for("SELECT count(*) FROM items", |items| items == 1);
+    let queued = world
+        .command(&["run", "index", "--wait"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !world
+        .msgarc(&["status"])
+        .ok()
+        .stdout
+        .contains("queued: 1 jobs")
+    {
+        assert!(Instant::now() < deadline, "the second job was not queued");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    world.msgarc(&["stop"]).ok();
+    let output = queued.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("stopped before the job started"),
+        "{stderr}"
+    );
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs WHERE stage = 'index'"),
+        0
+    );
+    assert_eq!(world.last_ingest().0, "cancelled");
+    let output = running.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a cancelled job is not a success: {stdout}"
+    );
+    assert!(
+        stdout.contains("cancelled"),
+        "the waiter of the running job learns that it was stopped: {stdout}"
+    );
 }
