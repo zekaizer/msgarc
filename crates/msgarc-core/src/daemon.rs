@@ -576,17 +576,7 @@ fn serve_until_stopped(
     let now = timestamp(clock.now_ms());
     let tz = jiff::tz::TimeZone::system();
     let mut schedule = HashMap::new();
-    for entry in config
-        .schedules
-        .iter()
-        .filter(|entry| entry.stages.is_empty())
-    {
-        log.line(&format!(
-            "schedule {:?} lists only stages that are not built yet; it is ignored",
-            entry.name
-        ));
-    }
-    for entry in active(&config) {
+    for entry in config.schedules.iter() {
         let state = match store.schedule_state(&entry.name)? {
             Some(state) => state,
             None => {
@@ -786,15 +776,6 @@ fn check_permissions(config: &Config) -> Result<Vec<String>> {
     Ok(warnings)
 }
 
-/// The schedule entries that have a stage to run. An entry that lists only `embed` has none yet, and
-/// an empty stage list would mean every stage.
-fn active(config: &Config) -> impl Iterator<Item = &crate::config::ScheduleConfig> {
-    config
-        .schedules
-        .iter()
-        .filter(|entry| !entry.stages.is_empty())
-}
-
 fn timestamp(ms: i64) -> jiff::Timestamp {
     jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH)
 }
@@ -843,7 +824,7 @@ async fn schedule_loop(
         let mut wake = now
             .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
             .unwrap_or(now);
-        for entry in active(&config) {
+        for entry in config.schedules.iter() {
             let state = shared
                 .schedule
                 .lock()
@@ -1109,7 +1090,9 @@ async fn status(
         .schedule
         .lock()
         .expect("the schedule lock is not poisoned");
-    let next = active(config)
+    let next = config
+        .schedules
+        .iter()
         .filter_map(|entry| {
             let at = scheduler::next_wake(
                 schedule.get(&entry.name).copied(),
@@ -1221,6 +1204,8 @@ mod tests {
                 schedules,
                 mcp: Default::default(),
                 audit: Default::default(),
+                embed: None,
+                chunk: Default::default(),
             };
             Fixture {
                 _dir: dir,
@@ -1431,35 +1416,5 @@ mod tests {
         daemon.wait_for(failed, 2);
         daemon.stop();
         assert_eq!(daemon.done_due_at("nightly"), undone);
-    }
-
-    #[test]
-    fn an_entry_without_a_stage_to_run_is_not_scheduled() {
-        // `stages = ['embed']` parses to no stage until the embed stage exists.
-        let date = today();
-        let mut daemon = Fixture::new(
-            vec![entry("vectors", vec![])],
-            vec![],
-            local(date, 10, 0, 0),
-        );
-        daemon.start();
-        let mut next = None;
-        send_at(daemon.address.clone(), &Request::Status, &mut |answer| {
-            if let Answer::Ok {
-                data: Data::Status(status),
-                ..
-            } = answer
-            {
-                next = Some(status.next);
-            }
-        })
-        .unwrap();
-        daemon.stop();
-        assert_eq!(next, Some(vec![]), "status shows no next time for it");
-        assert_eq!(
-            daemon.count("SELECT count(*) FROM schedule_state"),
-            0,
-            "it is not registered"
-        );
     }
 }

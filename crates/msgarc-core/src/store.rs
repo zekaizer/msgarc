@@ -63,6 +63,7 @@ pub enum Upsert {
 pub enum Stage {
     Ingest,
     Index,
+    Embed,
 }
 
 impl Stage {
@@ -70,6 +71,7 @@ impl Stage {
         match self {
             Stage::Ingest => "ingest",
             Stage::Index => "index",
+            Stage::Embed => "embed",
         }
     }
 }
