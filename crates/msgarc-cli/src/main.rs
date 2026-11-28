@@ -67,6 +67,13 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         limit: u32,
     },
+    /// Serve MCP on standard input and output, for an MCP client that starts it. Tool calls go to the
+    /// daemon.
+    Mcp {
+        /// The scope of the tools; `mcp.stdio.default_scope` when absent.
+        #[arg(long, value_name = "NAME")]
+        scope: Option<String>,
+    },
     /// Inspect the configured source plugins.
     Plugin {
         #[command(subcommand)]
@@ -446,6 +453,10 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 Ok(())
             })?;
             Ok(sent.unwrap_or(code))
+        }
+        Command::Mcp { scope } => {
+            msgarc_core::mcp::serve_stdio(platform::control::address(), scope)?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Plugin {
             command: PluginCommand::List,
