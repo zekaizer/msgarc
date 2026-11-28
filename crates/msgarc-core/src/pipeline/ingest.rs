@@ -162,7 +162,7 @@ fn check_describe(describe: &Describe) -> Result<()> {
     }
     match describe.labels.iter().find(|label| !is_label_name(label)) {
         Some(label) => Err(Error::Plugin(PluginError::Describe(format!(
-            "{label:?} is not a label name"
+            "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _)"
         )))),
         None => Ok(()),
     }
@@ -187,7 +187,7 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
     })?;
     if let Some(label) = item.labels.iter().find(|label| !is_label_name(label)) {
         return Err(invalid(format!(
-            "item {:?}: {label:?} is not a label name",
+            "item {:?}: {label:?} is not a label name (at most 32 lowercase letters, digits, - and _)",
             item.id
         )));
     }
@@ -748,6 +748,7 @@ mod tests {
             ("name", json!("")),
             ("kind", json!("")),
             ("labels", json!(["BAD"])),
+            ("labels", json!(["a".repeat(33)])),
         ] {
             let mut plugin = Fake::new(vec![item("1", "하나")]);
             let mut describe = serde_json::to_value(&plugin.describe).unwrap();
@@ -766,7 +767,7 @@ mod tests {
                 &store,
                 "SELECT count(*) FROM job_runs WHERE status = 'failed' AND source_id IS NULL"
             ),
-            3
+            4
         );
     }
 

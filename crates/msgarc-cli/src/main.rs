@@ -479,7 +479,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         } => {
             if !msgarc_core::config::is_label_name(&scope) {
                 eprintln!(
-                    "error: {scope:?} is not a scope name (lowercase letters, digits, - and _)"
+                    "error: {scope:?} is not a scope name (at most 32 lowercase letters, digits, - and _)"
                 );
                 return Ok(ExitCode::from(2));
             }

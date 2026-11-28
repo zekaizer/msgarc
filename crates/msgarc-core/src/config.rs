@@ -221,9 +221,10 @@ fn is_source_name(name: &str) -> bool {
         && !name.ends_with('.')
 }
 
-/// Label names use lowercase ASCII letters, digits, `-` and `_`.
+/// Label and scope names use lowercase ASCII letters, digits, `-` and `_`, at most 32 of them.
 pub fn is_label_name(name: &str) -> bool {
     !name.is_empty()
+        && name.len() <= 32
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
@@ -289,7 +290,7 @@ impl Config {
             }
             if let Some(label) = source.labels.iter().find(|label| !is_label_name(label)) {
                 return Err(fail(format!(
-                    "{label:?} is not a label name (lowercase letters, digits, - and _)"
+                    "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _)"
                 )));
             }
             let idle_timeout = Duration::try_from_secs_f64(source.idle_timeout_minutes * 60.0)
@@ -341,7 +342,7 @@ fn mcp(raw: RawMcp) -> Result<McpConfig> {
         let fail = |problem: String| Error::Config(format!("mcp.scope {name:?}: {problem}"));
         if !is_label_name(&name) {
             return Err(fail(
-                "a scope name uses lowercase letters, digits, - and _".to_string(),
+                "a scope name uses at most 32 lowercase letters, digits, - and _".to_string(),
             ));
         }
         if scopes.iter().any(|other| other.name == name) {
@@ -353,7 +354,7 @@ fn mcp(raw: RawMcp) -> Result<McpConfig> {
             .find(|label| *label != "*" && !is_label_name(label))
         {
             return Err(fail(format!(
-                "{label:?} is not a label name (lowercase letters, digits, - and _) or *"
+                "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _) or *"
             )));
         }
         let token_sha256 = match &scope.token_sha256 {
@@ -967,5 +968,7 @@ nested = {{ on = true, names = ['a'] }}
         for bad in ["", "Corp", "a b", "한글", "a.b", "*"] {
             assert!(!is_label_name(bad), "{bad}");
         }
+        assert!(is_label_name(&"a".repeat(32)));
+        assert!(!is_label_name(&"a".repeat(33)), "at most 32 characters");
     }
 }
