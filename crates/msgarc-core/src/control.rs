@@ -20,6 +20,9 @@ pub enum Request {
         full: bool,
         #[serde(default)]
         reset_labels: bool,
+        /// Delete the vectors of the current embedding model and build them again.
+        #[serde(default)]
+        reembed: bool,
         /// Stream progress and answer when the job ended, instead of when it was queued.
         #[serde(default)]
         wait: bool,
@@ -64,6 +67,7 @@ impl Via {
 pub enum StageName {
     Ingest,
     Index,
+    Embed,
 }
 
 impl From<StageName> for Stage {
@@ -71,6 +75,7 @@ impl From<StageName> for Stage {
         match stage {
             StageName::Ingest => Stage::Ingest,
             StageName::Index => Stage::Index,
+            StageName::Embed => Stage::Embed,
         }
     }
 }
@@ -225,8 +230,23 @@ pub struct Report {
     /// Items the index stage handled; absent when the stage did not run to its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed: Option<i64>,
+    /// The embed stage, when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed: Option<EmbedLine>,
     #[serde(default)]
     pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedLine {
+    pub embedded: i64,
+    pub skipped: i64,
+    pub remaining: i64,
+    /// It stopped at `max_runtime_minutes`; the next run goes on.
+    #[serde(default)]
+    pub limited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,7 +259,9 @@ pub struct SourceLine {
 
 impl Report {
     pub fn failed(&self) -> bool {
-        self.cancelled || self.ingest.iter().any(|line| line.error.is_some())
+        self.cancelled
+            || self.ingest.iter().any(|line| line.error.is_some())
+            || self.embed.as_ref().is_some_and(|line| line.error.is_some())
     }
 }
 
@@ -256,6 +278,19 @@ impl From<&crate::pipeline::RunReport> for Report {
                 })
                 .collect(),
             indexed: report.indexed,
+            embed: report.embed.as_ref().map(|outcome| match outcome {
+                Ok(done) => EmbedLine {
+                    embedded: done.embedded,
+                    skipped: done.skipped,
+                    remaining: done.remaining,
+                    limited: done.limited,
+                    error: None,
+                },
+                Err(error) => EmbedLine {
+                    error: Some(error.clone()),
+                    ..EmbedLine::default()
+                },
+            }),
             cancelled: report.cancelled,
         }
     }
@@ -399,6 +434,7 @@ mod tests {
                 source: None,
                 full: false,
                 reset_labels: false,
+                reembed: false,
                 wait: true
             }
         );
@@ -415,6 +451,11 @@ mod tests {
                 report: Report {
                     ingest: vec![],
                     indexed: Some(3),
+                    embed: Some(EmbedLine {
+                        embedded: 4,
+                        remaining: 1,
+                        ..EmbedLine::default()
+                    }),
                     cancelled: false,
                 },
             }),

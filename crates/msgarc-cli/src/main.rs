@@ -56,6 +56,9 @@ enum Command {
         /// Replace the labels that plugins attached with what this ingest declares.
         #[arg(long)]
         reset_labels: bool,
+        /// Delete the vectors of the current embedding model and embed everything again.
+        #[arg(long)]
+        reembed: bool,
         /// Wait for the job to end, show its progress and its result, and exit with 1 if it failed.
         #[arg(long)]
         wait: bool,
@@ -120,6 +123,7 @@ enum PluginCommand {
 enum StageName {
     Ingest,
     Index,
+    Embed,
 }
 
 const NOT_RUNNING: u8 = 3;
@@ -164,6 +168,30 @@ fn print_report(report: &Report) -> Result<(), Error> {
     }
     if let Some(indexed) = report.indexed {
         out!("index: {indexed} items");
+    }
+    if let Some(embed) = &report.embed {
+        match &embed.error {
+            Some(error) => out!("embed: failed, {} chunks embedded: {error}", embed.embedded),
+            None => out!(
+                "embed: {} chunks{}{}{}",
+                embed.embedded,
+                if embed.skipped > 0 {
+                    format!(", {} refused by the endpoint", embed.skipped)
+                } else {
+                    String::new()
+                },
+                if embed.remaining > 0 {
+                    format!(", {} remaining", embed.remaining)
+                } else {
+                    String::new()
+                },
+                if embed.limited {
+                    ", stopped at max_runtime_minutes"
+                } else {
+                    ""
+                }
+            ),
+        }
     }
     if report.cancelled {
         out!("cancelled: the daemon stopped the job at its last commit");
@@ -385,6 +413,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             source,
             full,
             reset_labels,
+            reembed,
             wait,
         } => {
             let stages = stages
@@ -392,6 +421,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 .map(|stage| match stage {
                     StageName::Ingest => control::StageName::Ingest,
                     StageName::Index => control::StageName::Index,
+                    StageName::Embed => control::StageName::Embed,
                 })
                 .collect();
             let request = Request::Run {
@@ -399,6 +429,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 source,
                 full,
                 reset_labels,
+                reembed,
                 wait,
             };
             let mut failed = false;

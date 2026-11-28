@@ -275,7 +275,7 @@ fn a_request_the_daemon_cannot_read_gets_an_error_answer() {
         "",
         "not json",
         r#"{"op": "delete_everything"}"#,
-        r#"{"op": "run", "stages": ["embed"]}"#,
+        r#"{"op": "run", "stages": ["vectors"]}"#,
         "[1, 2]",
     ] {
         let answer: serde_json::Value = serde_json::from_str(&raw_request(&world, line)).unwrap();

@@ -99,7 +99,7 @@ impl Embedder {
     }
 
     #[cfg(test)]
-    fn with_retry_base(mut self, base: Duration) -> Embedder {
+    pub(crate) fn with_retry_base(mut self, base: Duration) -> Embedder {
         self.retry_base = base;
         self
     }
@@ -215,6 +215,83 @@ impl Embedder {
             })
             .collect()
     }
+}
+
+/// Text of `chars` characters made of distinct Korean words, the same every time. Random words take
+/// more tokens than conversation does, so a length measured with them errs on the safe side.
+pub fn probe_text(chars: usize) -> String {
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut text = String::with_capacity(chars * 3);
+    let mut count = 0;
+    while count < chars {
+        if count > 0 {
+            text.push(' ');
+            count += 1;
+        }
+        for _ in 0..2 + next() % 2 {
+            if count == chars {
+                break;
+            }
+            let syllable = 0xAC00 + (next() % 11172) as u32;
+            text.push(char::from_u32(syllable).expect("a Hangul syllable"));
+            count += 1;
+        }
+    }
+    text
+}
+
+/// The length cut off at the end of a probe to see whether the endpoint still reads it.
+const PROBE_TAIL: usize = 32;
+
+/// The input length in characters, up to `upper`, that the endpoint reads to its end; past it the
+/// endpoint either cuts the input silently or refuses it (R32). When an input of n characters gives
+/// another vector than its first n - 32, at least n - 32 are read: the value is that lower bound, at
+/// most twice `PROBE_TAIL` below the real one.
+pub fn measure_input_chars(
+    embedder: &Embedder,
+    upper: usize,
+    timeout: Duration,
+) -> Result<usize, EmbedError> {
+    let text: Vec<char> = probe_text(upper).chars().collect();
+    let prefix = |n: usize| text[..n].iter().collect::<String>();
+    // An error before the first answer is the endpoint's, not the length's.
+    let mut answered = false;
+    let mut reads = |n: usize| -> Result<bool, EmbedError> {
+        match embedder.embed_raw(&[prefix(n), prefix(n - PROBE_TAIL)], timeout) {
+            Ok(vectors) => {
+                answered = true;
+                Ok(cosine(&vectors[0], &vectors[1]) < 0.9999)
+            }
+            Err(error) if !answered => Err(error),
+            Err(_) => Ok(false),
+        }
+    };
+    let (mut good, mut bad) = (2 * PROBE_TAIL, upper);
+    if !reads(good)? {
+        return Ok(0);
+    }
+    if reads(bad)? {
+        return Ok(bad - PROBE_TAIL);
+    }
+    while bad - good > PROBE_TAIL {
+        let middle = good + (bad - good) / 2;
+        if reads(middle)? {
+            good = middle;
+        } else {
+            bad = middle;
+        }
+    }
+    Ok(good - PROBE_TAIL)
+}
+
+pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// The OpenAI-compatible embeddings API over HTTP.
@@ -554,6 +631,74 @@ pub(crate) mod tests {
         assert!(
             matches!(embedder.embed_docs(&["a"]), Err(EmbedError::Invalid(_))),
             "dim above the model's"
+        );
+    }
+
+    /// Vectors from the first `limit` characters only, like a server that cuts long input; or, with
+    /// `reject`, an error for anything longer.
+    pub(crate) struct Truncating {
+        pub limit: usize,
+        pub reject: bool,
+        pub calls: Mutex<usize>,
+    }
+
+    pub(crate) fn hashed(text: &str) -> Vec<f32> {
+        let hash = blake3::hash(text.as_bytes());
+        hash.as_bytes()
+            .iter()
+            .map(|byte| *byte as f32 - 127.5)
+            .collect()
+    }
+
+    impl Endpoint for Truncating {
+        fn post(&self, inputs: &[String], _timeout: Duration) -> Result<Vec<Vec<f32>>, EmbedError> {
+            *self.calls.lock().unwrap() += 1;
+            inputs
+                .iter()
+                .map(|input| {
+                    if self.reject && input.chars().count() > self.limit {
+                        return Err(EmbedError::Unreachable("500: input is too large".into()));
+                    }
+                    Ok(hashed(&input.chars().take(self.limit).collect::<String>()))
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn r32_the_input_length_is_found_for_a_server_that_cuts_and_one_that_refuses() {
+        for reject in [false, true] {
+            let endpoint = Truncating {
+                limit: 766,
+                reject,
+                calls: Mutex::new(0),
+            };
+            let embedder = Embedder::new(Box::new(endpoint), &config("http://127.0.0.1:1/v1"));
+            let found = measure_input_chars(&embedder, 16_384, Duration::from_secs(1)).unwrap();
+            assert!(
+                (766 - 2 * PROBE_TAIL..=766).contains(&found),
+                "reject={reject}: {found}"
+            );
+        }
+        let all = Truncating {
+            limit: usize::MAX,
+            reject: false,
+            calls: Mutex::new(0),
+        };
+        let embedder = Embedder::new(Box::new(all), &config("http://127.0.0.1:1/v1"));
+        assert_eq!(
+            measure_input_chars(&embedder, 4096, Duration::from_secs(1)).unwrap(),
+            4096 - PROBE_TAIL,
+            "reads all it was given"
+        );
+        let text = probe_text(500);
+        assert_eq!(text.chars().count(), 500);
+        assert_eq!(text, probe_text(500), "the same every time");
+        let words: Vec<&str> = text.split(' ').collect();
+        let distinct: std::collections::HashSet<&&str> = words.iter().collect();
+        assert!(
+            distinct.len() * 10 >= words.len() * 9,
+            "words rarely repeat"
         );
     }
 

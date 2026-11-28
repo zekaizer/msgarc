@@ -64,11 +64,7 @@ pub enum Allow {
 
 impl Allow {
     pub fn of(scope: &ScopeConfig) -> Allow {
-        if scope.allow_labels.iter().any(|label| label == "*") {
-            Allow::All
-        } else {
-            Allow::Labels(scope.allow_labels.clone())
-        }
+        Allow::of_labels(&scope.allow_labels)
     }
 
     fn allows(&self, label: &str) -> bool {
@@ -429,6 +425,77 @@ impl Visible {
     }
 }
 
+/// What `allow` may see of the archive now: the mask of blocked label bits, which holds every bit
+/// that names no allowed label, and the sources that no source label of the plugin or the
+/// configuration hides.
+fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::Result<Visible> {
+    let conn = store.conn();
+    // Every bit that names no allowed label is blocked, so a label created after this read is too.
+    let mut deny = 0;
+    if allow != &Allow::All {
+        let mut allowed = 0i64;
+        let mut statement = conn.prepare_cached("SELECT id, name FROM labels")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (bit, name) = row?;
+            if allow.allows(&name) {
+                allowed |= 1 << bit;
+            }
+        }
+        deny = !allowed;
+    }
+    let mut statement =
+        conn.prepare_cached("SELECT id, name, kind, label_mask FROM sources ORDER BY name")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut sources = Vec::new();
+    for row in rows {
+        let (id, name, kind, mask) = row?;
+        // Labels of the configuration are not stored; they apply to every item of the source.
+        let configured = configured
+            .iter()
+            .find(|source| source.name == name)
+            .is_some_and(|source| source.labels.iter().any(|label| !allow.allows(label)));
+        if mask & deny == 0 && !configured {
+            sources.push(SourceInfo { id, name, kind });
+        }
+    }
+    Ok(Visible { deny, sources })
+}
+
+/// The mask of blocked label bits and the ids of the sources `allow` may see; for the embed stage,
+/// which sends only what `embed.allow_labels` allows (R29).
+pub(crate) fn allowed(
+    store: &Store,
+    configured: &[SourceConfig],
+    allow: &Allow,
+) -> crate::Result<(i64, Vec<i64>)> {
+    let visible = visible(store, configured, allow)?;
+    Ok((
+        visible.deny,
+        visible.sources.iter().map(|source| source.id).collect(),
+    ))
+}
+
+/// Allows the labels of a list in which `*` allows every label, like a scope's `allow_labels`.
+impl Allow {
+    pub fn of_labels(labels: &[String]) -> Allow {
+        if labels.iter().any(|label| label == "*") {
+            Allow::All
+        } else {
+            Allow::Labels(labels.to_vec())
+        }
+    }
+}
+
 fn json_ids(ids: impl Iterator<Item = i64>) -> String {
     serde_json::to_string(&ids.collect::<Vec<_>>()).expect("integers serialize")
 }
@@ -600,47 +667,7 @@ impl Archive<'_> {
     }
 
     fn visible(&self, allow: &Allow) -> QueryResult<Visible> {
-        let conn = self.store.conn();
-        // Every bit that names no allowed label is blocked, so a label created after this read is too.
-        let mut deny = 0;
-        if allow != &Allow::All {
-            let mut allowed = 0i64;
-            let mut statement = conn.prepare_cached("SELECT id, name FROM labels")?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (bit, name) = row?;
-                if allow.allows(&name) {
-                    allowed |= 1 << bit;
-                }
-            }
-            deny = !allowed;
-        }
-        let mut statement =
-            conn.prepare_cached("SELECT id, name, kind, label_mask FROM sources ORDER BY name")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-        let mut sources = Vec::new();
-        for row in rows {
-            let (id, name, kind, mask) = row?;
-            // Labels of the configuration are not stored; they apply to every item of the source.
-            let configured = self
-                .sources
-                .iter()
-                .find(|source| source.name == name)
-                .is_some_and(|source| source.labels.iter().any(|label| !allow.allows(label)));
-            if mask & deny == 0 && !configured {
-                sources.push(SourceInfo { id, name, kind });
-            }
-        }
-        Ok(Visible { deny, sources })
+        Ok(visible(self.store, self.sources, allow)?)
     }
 
     /// RFC 3339 with the offset of the time zone.

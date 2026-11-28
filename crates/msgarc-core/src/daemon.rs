@@ -390,6 +390,12 @@ fn progress_line(progress: &Progress) -> ProgressLine {
             done: *done,
             total: Some(*total),
         },
+        Progress::Embed { done, total } => ProgressLine {
+            stage: "embed".into(),
+            source: None,
+            done: *done,
+            total: Some(*total),
+        },
     }
 }
 
@@ -850,6 +856,7 @@ async fn schedule_loop(
                     stages: entry.stages.clone(),
                     source: None,
                     ingest: IngestOptions::default(),
+                    embed: Default::default(),
                 };
                 let pending = Pending {
                     options,
@@ -979,6 +986,7 @@ async fn serve(
             source,
             full,
             reset_labels,
+            reembed,
             wait,
         } => {
             if let Some(name) = &source {
@@ -1013,6 +1021,7 @@ async fn serve(
                 stages,
                 source,
                 ingest: IngestOptions { full, reset_labels },
+                embed: pipeline::embed::EmbedOptions { reembed },
             };
             let (sender, mut receiver) = mpsc::unbounded_channel();
             let pending = Pending {

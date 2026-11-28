@@ -532,13 +532,13 @@ fn usage_and_configuration_errors_have_their_exit_codes() {
     );
     assert_eq!(
         world
-            .command(&["run", "embed"])
+            .command(&["run", "vectors"])
             .output()
             .unwrap()
             .status
             .code(),
         Some(2),
-        "a stage that does not exist yet is a usage error"
+        "a stage that does not exist is a usage error"
     );
     assert_eq!(world.msgarc(&[]).code, Some(2));
     world.configure_raw("[[source]]\nname = 'x'\n");

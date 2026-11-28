@@ -511,8 +511,11 @@ fn embed_config(raw: RawEmbed, expand: &dyn Fn(&str) -> Result<String>) -> Resul
     if !(1..=2048).contains(&raw.batch_size) {
         return Err(fail("batch_size must be between 1 and 2048"));
     }
-    if !(1..=8).contains(&raw.concurrency) {
-        return Err(fail("concurrency must be between 1 and 8"));
+    // Parallel requests are not built; one request at a time keeps NFR5 simple to hold.
+    if raw.concurrency != 1 {
+        return Err(fail(
+            "concurrency must be 1; parallel requests are not built",
+        ));
     }
     if let Some(label) = raw
         .allow_labels
@@ -1196,7 +1199,7 @@ nested = {{ on = true, names = ['a'] }}
     #[test]
     fn embed_and_chunk_sections_with_every_key() {
         let text = format!(
-            "{BASE}[chunk]\nsession_gap_minutes = 45\nmax_chars = 900\n[embed]\nenabled = true\nbase_url = 'https://embed.example.com/v1'\nmodel = 'qwen3-embedding-0.6b'\napi_key_file = '{root}/keys/embed'\nca_file = '{root}/keys/ca.pem'\nquery_prefix = 'Instruct: find\\nQuery: '\ndoc_prefix = ''\ndim = 512\nbatch_size = 8\nconcurrency = 2\nrequests_per_minute = 30\nmax_runtime_minutes = 90\ntimeout_seconds = 20\nquery_timeout_ms = 1500\nindex_idle_minutes = 5\nallow_labels = ['corp']\n",
+            "{BASE}[chunk]\nsession_gap_minutes = 45\nmax_chars = 900\n[embed]\nenabled = true\nbase_url = 'https://embed.example.com/v1'\nmodel = 'qwen3-embedding-0.6b'\napi_key_file = '{root}/keys/embed'\nca_file = '{root}/keys/ca.pem'\nquery_prefix = 'Instruct: find\\nQuery: '\ndoc_prefix = ''\ndim = 512\nbatch_size = 8\nconcurrency = 1\nrequests_per_minute = 30\nmax_runtime_minutes = 90\ntimeout_seconds = 20\nquery_timeout_ms = 1500\nindex_idle_minutes = 5\nallow_labels = ['corp']\n",
             root = root!()
         );
         let config = parse(&text).unwrap();
@@ -1216,7 +1219,7 @@ nested = {{ on = true, names = ['a'] }}
                 embed.concurrency,
                 embed.requests_per_minute
             ),
-            (512, 8, 2, 30)
+            (512, 8, 1, 30)
         );
         assert_eq!(embed.max_runtime, Some(Duration::from_secs(90 * 60)));
         assert_eq!(embed.timeout, Duration::from_secs(20));
@@ -1286,7 +1289,7 @@ nested = {{ on = true, names = ['a'] }}
             (format!("{BASE}[embed]\nbase_url = 'http://x'\n"), "model"),
             (embed("batch_size = 0"), "batch_size"),
             (embed("concurrency = 0"), "concurrency"),
-            (embed("concurrency = 99"), "concurrency"),
+            (embed("concurrency = 2"), "concurrency"),
             (embed("timeout_seconds = 0"), "timeout_seconds"),
             (embed("query_timeout_ms = 0"), "query_timeout_ms"),
             (embed("max_runtime_minutes = -1"), "max_runtime_minutes"),
