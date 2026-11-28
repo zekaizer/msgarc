@@ -85,7 +85,7 @@ The numbers are Proposed values.
 | One line of plugin output | 8MB | Ingest fails |
 | Label name | 32 characters | Ingest fails |
 | Search query | 1,000 characters, 32 words | Tool error |
-| Item body in an MCP response | 4,000 characters | Truncated and marked `truncated` |
+| Item body, title and sender, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated` |
 | Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |
 | HTTP request body | 1MB | Rejected with 413 |
 | One control channel request line | 1MB | The connection is closed |

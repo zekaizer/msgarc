@@ -251,7 +251,7 @@ pub struct Line {
     /// The item matched the search terms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hit: bool,
-    /// The text was cut at `MAX_TEXT_CHARS` characters.
+    /// The text, the title or the sender was cut at `MAX_TEXT_CHARS` characters.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -479,6 +479,14 @@ impl ItemRow {
     }
 }
 
+/// `text` cut at `MAX_TEXT_CHARS` characters, and whether it was.
+fn cut(text: &str) -> (String, bool) {
+    match text.char_indices().nth(MAX_TEXT_CHARS) {
+        Some((end, _)) => (text[..end].to_string(), true),
+        None => (text.to_string(), false),
+    }
+}
+
 /// `value`, or `default` when absent, kept within `min..=max`.
 fn bounded(value: Option<u32>, default: u32, min: u32, max: u32) -> usize {
     value.unwrap_or(default).clamp(min, max) as usize
@@ -684,19 +692,17 @@ impl Archive<'_> {
     }
 
     fn line(&self, row: &ItemRow, hit: bool) -> Line {
-        let truncated = row.text.chars().count() > MAX_TEXT_CHARS;
+        let (text, cut_text) = cut(&row.text);
+        let (sender, cut_sender) = cut(row.sender.as_deref().unwrap_or(""));
+        let title = row.title.as_deref().map(cut);
         Line {
             item_id: row.id,
             ts: self.ts(row.ts_ms),
-            sender: row.sender.clone().unwrap_or_default(),
-            title: row.title.clone(),
-            text: if truncated {
-                row.text.chars().take(MAX_TEXT_CHARS).collect()
-            } else {
-                row.text.clone()
-            },
+            sender,
+            truncated: cut_text || cut_sender || title.as_ref().is_some_and(|(_, cut)| *cut),
+            title: title.map(|(title, _)| title),
+            text,
             hit,
-            truncated,
         }
     }
 
@@ -713,12 +719,15 @@ impl Archive<'_> {
 
     /// The name of a container, which the caller knows to exist.
     fn container_ref(&self, id: i64) -> QueryResult<ContainerRef> {
-        let name = self
+        let name: Option<String> = self
             .store
             .conn()
             .prepare_cached("SELECT name FROM containers WHERE id = ?1")?
             .query_row([id], |row| row.get(0))?;
-        Ok(ContainerRef { id, name })
+        Ok(ContainerRef {
+            id,
+            name: name.as_deref().map(|name| cut(name).0),
+        })
     }
 
     /// Up to `count` visible items next to `row` in its container, nearest first.
@@ -960,7 +969,13 @@ impl Archive<'_> {
         let missing = || QueryError::NotFound(format!("there is no container with id {id}"));
         let (name, source_id) = found.ok_or_else(missing)?;
         let source = visible.get(source_id).ok_or_else(missing)?;
-        Ok((ContainerRef { id, name }, source))
+        Ok((
+            ContainerRef {
+                id,
+                name: name.as_deref().map(|name| cut(name).0),
+            },
+            source,
+        ))
     }
 
     pub fn range(&self, allow: &Allow, args: &RangeArgs) -> QueryResult<RangeResult> {
@@ -1108,7 +1123,7 @@ impl Archive<'_> {
             lasts.push(last);
             containers.push(ContainerSummary {
                 id: row.get(0)?,
-                name,
+                name: name.as_deref().map(|name| cut(name).0),
                 source: source.name.clone(),
                 kind: source.kind.clone(),
                 items: row.get(3)?,
@@ -2143,6 +2158,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(context.items.len(), 201);
+    }
+
+    #[test]
+    fn long_titles_senders_and_container_names_are_cut_too() {
+        let mut f = Fixture::new();
+        let long = "가".repeat(300_000);
+        let mut huge = item("h", ("c", &long), "27T09:00", &long, "회의");
+        huge.title = Some(long.clone());
+        f.source("mail", "email", vec![huge], &[]);
+        let a = f.archive();
+        let range = a
+            .range(
+                &Allow::All,
+                &RangeArgs {
+                    container_id: f.container("c"),
+                    from: None,
+                    to: None,
+                    limit: None,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        assert!(serde_json::to_string(&range).unwrap().chars().count() <= MAX_RESPONSE_CHARS);
+        let line = &range.items[0];
+        assert!(line.truncated);
+        assert_eq!(line.title.as_ref().unwrap().chars().count(), MAX_TEXT_CHARS);
+        assert_eq!(line.sender.chars().count(), MAX_TEXT_CHARS);
+        assert_eq!(
+            range.container.name.as_ref().unwrap().chars().count(),
+            MAX_TEXT_CHARS
+        );
+        let found = a.search(&Allow::All, &search_args("회의")).unwrap();
+        assert_eq!(found.hits.len(), 1, "the hit fits once its fields are cut");
+        let containers = a
+            .containers(
+                &Allow::All,
+                &ContainersArgs {
+                    source: None,
+                    kind: None,
+                    query: None,
+                    limit: None,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            containers.containers[0]
+                .name
+                .as_ref()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_TEXT_CHARS
+        );
     }
 
     #[test]
