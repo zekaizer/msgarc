@@ -13,9 +13,10 @@ const PREFIXES: [&str; 6] = ["re:", "fwd:", "fw:", "회신:", "답장:", "전달
 /// Lines from which the rest of a body is an earlier mail that Outlook-style clients quote.
 const QUOTE_HEADERS: [&str; 2] = ["-----original message-----", "-----원본 메시지-----"];
 
-/// The item of `raw`, a whole message as the server holds it, found in `mailbox`. `internal` is the
-/// server's INTERNALDATE in RFC 3339, the time when the mail has no valid `Date`. The second value
-/// is true when the body was cut at `MAX_TEXT_CHARS`.
+/// The item of `raw`, a whole message as the server holds it, found in `mailbox`. The time is the
+/// mail's `Date`, else `internal` (the IMAP server's INTERNALDATE in RFC 3339), else the date of
+/// the newest `Received` header; without any of them there is no item. The second value is true
+/// when the body was cut at `MAX_TEXT_CHARS`.
 pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<Value>, bool)> {
     let message = MessageParser::default().parse(raw)?;
     let id = message
@@ -38,7 +39,16 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
         .date()
         .filter(|date| date.is_valid())
         .map(|date| date.to_rfc3339())
-        .or_else(|| internal.map(str::to_string))?;
+        .or_else(|| internal.map(str::to_string))
+        .or_else(|| {
+            // The topmost header is the newest hop: the receiving server's time.
+            message
+                .all_received()
+                .next()
+                .and_then(|received| received.date())
+                .filter(|date| date.is_valid())
+                .map(|date| date.to_rfc3339())
+        })?;
     let subject = message.subject().map(str::to_string);
     let mut text = strip_quotes(&message.body_text(0).unwrap_or_default());
     let cut = text.chars().count() > MAX_TEXT_CHARS;
@@ -203,5 +213,8 @@ mod tests {
         let (found, _) = item(raw, "INBOX", Some("2026-11-28T09:00:00+09:00")).unwrap();
         assert_eq!(found.ts, "2026-11-28T09:00:00+09:00");
         assert!(item(raw, "INBOX", None).is_none(), "no time at all");
+        let received = b"Message-ID: <rc@example.com>\r\nReceived: from b by c; Fri, 27 Nov 2026 08:00:00 +0900\r\nReceived: from a by b; Fri, 27 Nov 2026 07:59:00 +0900\r\nFrom: a@example.com\r\n\r\nbody\r\n";
+        let (found, _) = item(received, "INBOX", None).unwrap();
+        assert_eq!(found.ts, "2026-11-27T08:00:00+09:00", "the newest Received");
     }
 }
