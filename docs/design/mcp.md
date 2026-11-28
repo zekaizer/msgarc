@@ -157,7 +157,7 @@ The return value is the [Result format](search.md#result-format).
 
 For each container it returns the id, name, source, kind, item count and time span, ordered by most recent activity. The container list is a separate tool rather than part of `sources` because of the count. A mail thread is a container, so there can be tens of thousands.
 
-Ordering uses `containers.last_ts_ms`. Measured with 200,000 items and 20,000 containers, the query that aggregates `items` every time had a median of 238 ms, and the query that uses the index on this column took 14 ms. The aggregate query scans all items, so it slows down in proportion to the item count. Measurement conditions: SQLite 3.53.1, file DB, warm cache, 7 runs from Python.
+Ordering uses the latest visible item of each container, computed per call. `containers.last_ts_ms` would be faster: with 200,000 items and 20,000 containers, the query that uses its index took 14 ms and the aggregate over visible items 122 ms (median of 7, SQLite 3.46.1 from Python, file DB, warm cache). But that column also counts hidden and deleted items, and an order or a `next_cursor` built from it shows when they happened. The aggregate scans the visible items, so it slows down in proportion to their count.
 
 **Common rules.**
 

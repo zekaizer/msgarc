@@ -1071,11 +1071,14 @@ impl Archive<'_> {
             .transpose()?;
         let limit = bounded(args.limit, 50, 1, 200);
         let wanted = args.query.as_deref().map(crate::text::normalize);
+        // Order, counts and spans come from the visible items alone: `containers.last_ts_ms` also
+        // counts hidden and deleted items, and an order or a cursor made from it would show them.
         let sql = format!(
-            "SELECT c.id, c.name, c.source_id, coalesce(c.last_ts_ms, 0) AS last FROM containers c
-             WHERE c.source_id IN (SELECT value FROM json_each(?3))
-               AND (?4 IS NULL OR (coalesce(c.last_ts_ms, 0), c.id) < (?4, ?5))
-               AND EXISTS (SELECT 1 FROM items i WHERE i.container_id = c.id AND {VISIBLE})
+            "SELECT c.id, c.name, c.source_id, count(*), min(i.ts_ms), max(i.ts_ms) AS last
+             FROM items i JOIN containers c ON c.id = i.container_id
+             WHERE {VISIBLE} AND i.source_id IN (SELECT value FROM json_each(?3))
+             GROUP BY c.id
+             HAVING ?4 IS NULL OR (max(i.ts_ms), c.id) < (?4, ?5)
              ORDER BY last DESC, c.id DESC"
         );
         let selected = visible.select(args.source.as_ref(), args.kind.as_ref());
@@ -1087,8 +1090,10 @@ impl Archive<'_> {
             after.map(|a| a[0]),
             after.map(|a| a[1])
         ])?;
-        let mut picked: Vec<(i64, Option<String>, i64, i64)> = Vec::new();
-        while picked.len() <= limit {
+        // The latest visible time of each container, for the cursor.
+        let mut lasts = Vec::new();
+        let mut containers = Vec::new();
+        while containers.len() <= limit {
             let Some(row) = rows.next()? else { break };
             let name: Option<String> = row.get(1)?;
             if let Some(wanted) = &wanted
@@ -1096,35 +1101,23 @@ impl Archive<'_> {
             {
                 continue;
             }
-            picked.push((row.get(0)?, name, row.get(2)?, row.get(3)?));
-        }
-        let more = picked.len() > limit;
-        picked.truncate(limit);
-        let span_sql = format!(
-            "SELECT count(*), min(i.ts_ms), max(i.ts_ms) FROM items i WHERE i.container_id = ?3 AND {VISIBLE}"
-        );
-        let mut containers = Vec::new();
-        for (id, name, source_id, _) in &picked {
-            let (items, first, last): (i64, i64, i64) = self
-                .store
-                .conn()
-                .prepare_cached(&span_sql)?
-                .query_row(params![visible.all(), visible.deny, id], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })?;
             let source = visible
-                .get(*source_id)
+                .get(row.get(2)?)
                 .expect("selected among the visible sources");
+            let (first, last): (i64, i64) = (row.get(4)?, row.get(5)?);
+            lasts.push(last);
             containers.push(ContainerSummary {
-                id: *id,
-                name: name.clone(),
+                id: row.get(0)?,
+                name,
                 source: source.name.clone(),
                 kind: source.kind.clone(),
-                items,
+                items: row.get(3)?,
                 ts_start: self.ts(first),
                 ts_end: self.ts(last),
             });
         }
+        let more = containers.len() > limit;
+        containers.truncate(limit);
         let mut result = ContainersResult {
             containers: Vec::new(),
             next_cursor: None,
@@ -1136,8 +1129,7 @@ impl Archive<'_> {
         result.truncated = keep < containers.len();
         containers.truncate(keep);
         if more || result.truncated {
-            let (id, _, _, last) = &picked[keep - 1];
-            result.next_cursor = Some(format!("c:{last}:{id}"));
+            result.next_cursor = Some(format!("c:{}:{}", lasts[keep - 1], containers[keep - 1].id));
         }
         result.containers = containers;
         Ok(result)
@@ -1781,6 +1773,51 @@ mod tests {
                 .len(),
             1,
             "the name matches regardless of case"
+        );
+    }
+
+    #[test]
+    fn containers_are_ordered_and_paged_by_what_the_scope_sees() {
+        let mut f = archive();
+        f.source(
+            "late",
+            "chat",
+            vec![
+                item("l1", ("late", "늦은방"), "27T08:30", "x", "보이는 것"),
+                item("l2", ("late", "늦은방"), "28T23:00", "x", "숨은 것"),
+            ],
+            &[("l2", "corp")],
+        );
+        let hidden = [
+            ms("2026-11-28T23:00:00+09:00"),
+            ms("2026-11-27T09:25:00+09:00"),
+            ms("2026-11-27T09:12:00+09:00"),
+        ];
+        let mut cursor = None;
+        let mut names = vec![];
+        loop {
+            let args = ContainersArgs {
+                source: None,
+                kind: None,
+                query: None,
+                limit: Some(1),
+                cursor,
+            };
+            let result = f.archive().containers(&none(), &args).unwrap();
+            names.extend(result.containers.iter().map(|c| c.name.clone().unwrap()));
+            cursor = result.next_cursor;
+            let Some(cursor) = &cursor else { break };
+            for ts in hidden {
+                assert!(
+                    !cursor.contains(&ts.to_string()),
+                    "{cursor} holds the time of a hidden or deleted item"
+                );
+            }
+        }
+        assert_eq!(
+            names,
+            ["Re: 회의", "가족방", "업무방", "늦은방"],
+            "by the latest visible item"
         );
     }
 
