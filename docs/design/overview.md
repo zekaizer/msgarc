@@ -303,7 +303,7 @@ Phase 1 can be verified with the jsonl plugin alone, but real data arrives only 
 | D14 | Which source's bodies are sent to which endpoint | Owner decision. Can be restricted with `embed.allow_labels` |
 | Index accuracy | The accuracy of the int8 scan and f32 re-scoring was checked with proxy vectors only | Measure again with real-model vectors in Phase 4 |
 | R32, NFR5 | Proposed requirements for embedding | Approve the Proposed items (R32, NFR5) in the [requirements](../requirements.md) |
-| U3 | Search evaluation query set | Write 20-30 queries from real conversations |
+| U3 | Search evaluation query set | Write 20-30 queries from real conversations. A synthetic corpus with 44 questions and its harness are in [eval/](../../eval/README.md); they measure the MCP tools but do not stand in for real conversations |
 | D1, D2 | Messenger kind; whether edits and deletions can be reflected | Implementation phase |
 | D3 | Embedding model | With shared serving, the serving side decides. If local serving allows a choice, choose by the Phase 4 evaluation |
 | D11 | Attachment scope | The current design stores metadata only. If storing originals becomes necessary, add file storage named by content hash |
