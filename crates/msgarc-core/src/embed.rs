@@ -363,9 +363,11 @@ pub fn check(
         size *= 2;
     }
 
-    let text: Vec<char> = probe_text(max_chars * 4 + 4).chars().collect();
+    // Each text starts one character later, so that no two are the same.
+    let count = batch_size.max(1) * 2;
+    let text: Vec<char> = probe_text(max_chars + count).chars().collect();
     let chunk = |i: usize| text[i..i + max_chars].iter().collect::<String>();
-    let texts: Vec<String> = (0..batch_size.max(1) * 2).map(chunk).collect();
+    let texts: Vec<String> = (0..count).map(chunk).collect();
     let started = std::time::Instant::now();
     for batch in texts.chunks(batch_size.max(1)) {
         embedder.embed_raw(batch, timeout)?;
@@ -950,6 +952,20 @@ pub(crate) mod tests {
             (found.reproducibility - 1.0).abs() < 1e-6,
             "the fake gives the same vector in any batch"
         );
+    }
+
+    #[test]
+    fn check_takes_a_batch_size_far_above_the_chunk_length() {
+        let embedder = Embedder::new(
+            Box::new(Truncating {
+                limit: usize::MAX,
+                reject: false,
+                calls: Mutex::new(0),
+            }),
+            &config("http://127.0.0.1:1/v1"),
+        );
+        let found = check(&embedder, 1024, 100, 2048, Duration::from_secs(1)).unwrap();
+        assert!(found.chunks_per_second > 0.0);
     }
 
     #[test]
