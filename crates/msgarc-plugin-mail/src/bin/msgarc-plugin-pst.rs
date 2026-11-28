@@ -1,0 +1,735 @@
+//! The PST source plugin (R20, ADR 0006): reads archived Outlook mail from PST files in place and
+//! writes it as items of protocol v1. `msgarc-plugin-pst --stats FILE...` counts what the files
+//! hold without showing any of it. The keys of `[source.config]` and the cursor are described in
+//! `docs/design/plugins.md`, "Mail plugins".
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use encoding_rs::Encoding;
+use msgarc_plugin_mail::{CURSOR_EVERY, log, mail, request, write};
+use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record};
+use outlook_pst::ltp::prop_context::PropertyValue;
+use outlook_pst::ltp::table_context::TableContext;
+use outlook_pst::messaging::folder::Folder;
+use outlook_pst::messaging::message::Message;
+use outlook_pst::messaging::store::Store;
+use outlook_pst::ndb::node_id::NodeId;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const CURSOR_VERSION: u32 = 1;
+
+/// The part of a file whose hash tells whether the file changed.
+const HEAD_BYTES: u64 = 64 * 1024;
+
+/// FILETIME counts 100 ns from 1601-01-01; this many seconds lie between that and 1970-01-01.
+const FILETIME_TO_UNIX: i64 = 11_644_473_600;
+
+/// MAPI property tags (MS-OXPROPS).
+mod tag {
+    pub const MESSAGE_CLASS: u16 = 0x001A;
+    pub const SUBJECT: u16 = 0x0037;
+    pub const CLIENT_SUBMIT_TIME: u16 = 0x0039;
+    pub const SENT_REPRESENTING_NAME: u16 = 0x0042;
+    pub const SENT_REPRESENTING_EMAIL: u16 = 0x0065;
+    pub const TRANSPORT_MESSAGE_HEADERS: u16 = 0x007D;
+    pub const RECIPIENT_TYPE: u16 = 0x0C15;
+    pub const SENDER_NAME: u16 = 0x0C1A;
+    pub const SENDER_ADDRESS_TYPE: u16 = 0x0C1E;
+    pub const SENDER_EMAIL: u16 = 0x0C1F;
+    pub const MESSAGE_DELIVERY_TIME: u16 = 0x0E06;
+    pub const ATTACH_SIZE: u16 = 0x0E20;
+    pub const BODY: u16 = 0x1000;
+    pub const RTF_COMPRESSED: u16 = 0x1009;
+    pub const HTML: u16 = 0x1013;
+    pub const INTERNET_MESSAGE_ID: u16 = 0x1035;
+    pub const INTERNET_REFERENCES: u16 = 0x1039;
+    pub const IN_REPLY_TO: u16 = 0x1042;
+    pub const ADDRESS_TYPE: u16 = 0x3002;
+    pub const EMAIL_ADDRESS: u16 = 0x3003;
+    pub const CREATION_TIME: u16 = 0x3007;
+    pub const CONTAINER_CLASS: u16 = 0x3613;
+    pub const ATTACH_FILENAME: u16 = 0x3704;
+    pub const ATTACH_LONG_FILENAME: u16 = 0x3707;
+    pub const ATTACH_MIME_TAG: u16 = 0x370E;
+    pub const SMTP_ADDRESS: u16 = 0x39FE;
+    pub const INTERNET_CPID: u16 = 0x3FDE;
+    pub const MESSAGE_CODEPAGE: u16 = 0x3FFD;
+    pub const SENDER_SMTP_ADDRESS: u16 = 0x5D01;
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    paths: Vec<String>,
+    #[serde(default)]
+    include_deleted: bool,
+    #[serde(default)]
+    labels: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    v: u32,
+    files: BTreeMap<String, Position>,
+}
+
+/// How far a file was read: the next row to read, by the folder's number in reading order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    size: u64,
+    head: String,
+    folder: usize,
+    row: usize,
+    done: bool,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = if args.first().map(String::as_str) == Some("--stats") {
+        stats(&args[1..])
+    } else {
+        run()
+    };
+    if let Err(message) = result {
+        eprintln!("msgarc-plugin-pst: {message}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let request = request()?;
+    let config: Config = serde_json::from_value(request.config)
+        .map_err(|e| format!("[source.config] is not valid: {e}"))?;
+    let mut out = std::io::stdout().lock();
+    match request.op {
+        Op::Describe => {
+            let describe = Describe {
+                protocol: PROTOCOL_VERSION,
+                name: "pst".to_string(),
+                kind: "email".to_string(),
+                labels: config.labels,
+                capabilities: Capabilities {
+                    incremental: true,
+                    deletes: false,
+                },
+            };
+            write(&mut out, &describe)
+        }
+        Op::Fetch => {
+            let mut cursor = match request.cursor {
+                None | Some(Value::Null) => Cursor::default(),
+                Some(value) => serde_json::from_value::<Cursor>(value)
+                    .ok()
+                    .filter(|cursor| cursor.v == CURSOR_VERSION)
+                    .ok_or(
+                        "the cursor is not one this plugin wrote; run a full re-ingest (--full)",
+                    )?,
+            };
+            cursor.v = CURSOR_VERSION;
+            for file in files(&config.paths)? {
+                fetch_file(&file, &config, &mut cursor, &mut out)?;
+            }
+            write(&mut out, &Record::<Value>::Done)
+        }
+    }
+}
+
+/// The PST files of `paths`: each file as it is, and the `*.pst` files of each folder in name order.
+fn files(paths: &[String]) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for path in paths {
+        let path = PathBuf::from(path);
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.is_dir() {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|p| {
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pst"))
+                        && p.is_file()
+                })
+                .collect();
+            found.sort();
+            files.extend(found);
+        } else {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// The size of `file` and a hash of its head: together they tell whether the file changed.
+fn identity(file: &Path) -> Result<(u64, String), String> {
+    let mut handle = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let size = handle
+        .metadata()
+        .map_err(|e| format!("{}: {e}", file.display()))?
+        .len();
+    let mut head = Vec::new();
+    (&mut handle)
+        .take(HEAD_BYTES)
+        .read_to_end(&mut head)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((size, blake3::hash(&head).to_hex()[..32].to_string()))
+}
+
+/// A mail folder of a store and its path below the top of the file.
+struct MailFolder {
+    path: String,
+    folder: Rc<dyn Folder>,
+    deleted: bool,
+}
+
+fn open(file: &Path) -> Result<Rc<dyn Store>, String> {
+    outlook_pst::open_store(file)
+        .map_err(|e| format!("{}: not a readable PST file: {e}", file.display()))
+}
+
+/// The mail folders of `store` in reading order: depth first, in the order the file lists them.
+fn folders(store: &Rc<dyn Store>) -> Result<Vec<MailFolder>, String> {
+    let properties = store.properties();
+    let root = properties
+        .ipm_sub_tree_entry_id()
+        .map_err(|e| format!("the file has no top folder: {e}"))?;
+    let wastebasket = properties
+        .ipm_wastebasket_entry_id()
+        .ok()
+        .map(|entry| entry.node_id());
+    let mut out = Vec::new();
+    let top = store
+        .open_folder(&root)
+        .map_err(|e| format!("opening the top folder: {e}"))?;
+    walk(store, &top, "", false, wastebasket, &mut out)?;
+    Ok(out)
+}
+
+fn walk(
+    store: &Rc<dyn Store>,
+    folder: &Rc<dyn Folder>,
+    path: &str,
+    deleted: bool,
+    wastebasket: Option<NodeId>,
+    out: &mut Vec<MailFolder>,
+) -> Result<(), String> {
+    let class = folder
+        .properties()
+        .get(tag::CONTAINER_CLASS)
+        .and_then(|value| text(value, 0));
+    let mail = class.as_deref().is_none_or(|class| {
+        let class = class.to_ascii_lowercase();
+        class.starts_with("ipf.note") || class.starts_with("ipf.imap")
+    });
+    if mail && folder.contents_table().is_some() {
+        out.push(MailFolder {
+            path: path.to_string(),
+            folder: folder.clone(),
+            deleted,
+        });
+    }
+    let Some(hierarchy) = folder.hierarchy_table() else {
+        return Ok(());
+    };
+    for row in hierarchy.rows_matrix() {
+        let node = NodeId::from(u32::from(row.id()));
+        let entry = store
+            .properties()
+            .make_entry_id(node)
+            .map_err(|e| format!("a folder entry: {e}"))?;
+        let child = store
+            .open_folder(&entry)
+            .map_err(|e| format!("opening a folder: {e}"))?;
+        let name = child.properties().display_name().unwrap_or_default();
+        let child_path = if path.is_empty() {
+            name
+        } else {
+            format!("{path}/{name}")
+        };
+        let child_deleted = deleted || wastebasket == Some(node);
+        walk(store, &child, &child_path, child_deleted, wastebasket, out)?;
+    }
+    Ok(())
+}
+
+fn fetch_file(
+    file: &Path,
+    config: &Config,
+    cursor: &mut Cursor,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let key = file.to_string_lossy().into_owned();
+    // A file that cannot be read is passed over and tried again next run, so that one broken
+    // archive does not stop the others.
+    let (size, head) = match identity(file) {
+        Ok(identity) => identity,
+        Err(e) => return log(out, "warn", &format!("skipped: {e}")),
+    };
+    let start = match cursor.files.get(&key) {
+        Some(at) if at.size == size && at.head == head => {
+            if at.done {
+                return Ok(());
+            }
+            (at.folder, at.row)
+        }
+        _ => (0, 0),
+    };
+    let (store, folders) = match open(file).and_then(|store| Ok((store.clone(), folders(&store)?)))
+    {
+        Ok(opened) => opened,
+        Err(e) => return log(out, "warn", &format!("skipped {}: {e}", file.display())),
+    };
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut since = 0;
+    for (f, folder) in folders.iter().enumerate() {
+        if folder.deleted && !config.include_deleted {
+            continue;
+        }
+        let Some(contents) = folder.folder.contents_table() else {
+            continue;
+        };
+        for (r, row) in contents.rows_matrix().enumerate() {
+            if (f, r) < start {
+                continue;
+            }
+            let node = NodeId::from(u32::from(row.id()));
+            let opened = store
+                .properties()
+                .make_entry_id(node)
+                .and_then(|entry| store.open_message(&entry, None));
+            match opened {
+                Ok(message) if !is_mail(&message) => {}
+                Ok(message) => match item(&message, &folder.path, &name) {
+                    None => log(
+                        out,
+                        "warn",
+                        &format!("a message in {name} has no time; skipped"),
+                    )?,
+                    Some((item, cut, rtf_only)) => {
+                        if cut {
+                            log(out, "warn", &format!("a body in {name} was cut"))?;
+                        }
+                        if rtf_only {
+                            log(
+                                out,
+                                "warn",
+                                &format!(
+                                    "a message in {name} has only an RTF body; its text is empty"
+                                ),
+                            )?;
+                        }
+                        write(out, &Record::Item(Box::new(item)))?;
+                    }
+                },
+                Err(e) => log(
+                    out,
+                    "warn",
+                    &format!("a message in {name} is not readable: {e}"),
+                )?,
+            }
+            since += 1;
+            if since % CURSOR_EVERY == 0 {
+                cursor.files.insert(
+                    key.clone(),
+                    Position {
+                        size,
+                        head: head.clone(),
+                        folder: f,
+                        row: r + 1,
+                        done: false,
+                    },
+                );
+                write(out, &json!({"type": "cursor", "value": cursor}))?;
+            }
+        }
+    }
+    cursor.files.insert(
+        key,
+        Position {
+            size,
+            head,
+            folder: 0,
+            row: 0,
+            done: true,
+        },
+    );
+    write(out, &json!({"type": "cursor", "value": cursor}))
+}
+
+/// Whether `message` is mail or a meeting message, the classes this plugin reads.
+fn is_mail(message: &Rc<dyn Message>) -> bool {
+    let class = message
+        .properties()
+        .get(tag::MESSAGE_CLASS)
+        .and_then(|value| text(value, 0))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    class.starts_with("ipm.note") || class.starts_with("ipm.schedule.meeting")
+}
+
+/// The item of a mail message, whether its body was cut, and whether it had only an RTF body. No
+/// item for a message without any time.
+fn item(
+    message: &Rc<dyn Message>,
+    mailbox: &str,
+    file: &str,
+) -> Option<(msgarc_protocol::Item<Value>, bool, bool)> {
+    let properties = message.properties();
+    let code_page = code_page(message);
+    let get = |id: u16| properties.get(id).and_then(|value| text(value, code_page));
+    let ts = [
+        tag::CLIENT_SUBMIT_TIME,
+        tag::MESSAGE_DELIVERY_TIME,
+        tag::CREATION_TIME,
+    ]
+    .into_iter()
+    .find_map(|id| match properties.get(id) {
+        Some(PropertyValue::Time(filetime)) => time(*filetime),
+        _ => None,
+    })?;
+    let (body, rtf_only) = body(message, code_page);
+    let subject = get(tag::SUBJECT).map(|subject| normalized_subject(&subject));
+    let sender_address = sender_address(message, code_page);
+    let sender_name = get(tag::SENDER_NAME).or_else(|| get(tag::SENT_REPRESENTING_NAME));
+    let (to, cc) = recipients(message, code_page);
+    let headers = get(tag::TRANSPORT_MESSAGE_HEADERS).map(String::into_bytes);
+    let parts = mail::Parts {
+        message_id: get(tag::INTERNET_MESSAGE_ID).map(|id| bare(&id)),
+        in_reply_to: get(tag::IN_REPLY_TO).map(|id| bare(&id)),
+        references_root: get(tag::INTERNET_REFERENCES)
+            .and_then(|refs| refs.split_whitespace().next().map(bare)),
+        fallback: [
+            ts.clone(),
+            sender_address.clone().unwrap_or_default().to_lowercase(),
+            subject.clone().unwrap_or_default(),
+            body.clone(),
+        ],
+        sender_name,
+        sender_address,
+        ts,
+        subject,
+        body,
+        attachments: attachments(message, code_page),
+        to,
+        cc,
+        headers,
+        extra: serde_json::Map::from_iter([
+            ("mailbox".to_string(), json!(mailbox)),
+            ("pst".to_string(), json!(file)),
+        ]),
+    };
+    let (item, cut) = mail::assemble(parts);
+    Some((item, cut, rtf_only))
+}
+
+/// A message id without its angle brackets.
+fn bare(id: &str) -> String {
+    id.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_string()
+}
+
+/// PR_SUBJECT may begin with a marker character and the length of its prefix (MS-OXCMSG 2.2.1.46).
+fn normalized_subject(subject: &str) -> String {
+    match subject.strip_prefix('\u{1}') {
+        Some(rest) => rest.chars().skip(1).collect(),
+        None => subject.to_string(),
+    }
+}
+
+/// The code page of a message's 8-bit strings and HTML body.
+fn code_page(message: &Rc<dyn Message>) -> u32 {
+    [tag::INTERNET_CPID, tag::MESSAGE_CODEPAGE]
+        .into_iter()
+        .find_map(|id| match message.properties().get(id) {
+            Some(PropertyValue::Integer32(cp)) => u32::try_from(*cp).ok(),
+            _ => None,
+        })
+        .unwrap_or(1252)
+}
+
+fn encoding(code_page: u32) -> &'static Encoding {
+    let label = match code_page {
+        65001 => "utf-8",
+        949 | 51949 => "euc-kr",
+        932 => "shift_jis",
+        50220..=50222 => "iso-2022-jp",
+        51932 => "euc-jp",
+        936 => "gbk",
+        54936 => "gb18030",
+        950 => "big5",
+        1200 => "utf-16le",
+        1201 => "utf-16be",
+        20866 => "koi8-r",
+        21866 => "koi8-u",
+        874 | 1250..=1258 => {
+            return Encoding::for_label(format!("windows-{code_page}").as_bytes())
+                .unwrap_or(encoding_rs::WINDOWS_1252);
+        }
+        28591..=28606 => {
+            return Encoding::for_label(format!("iso-8859-{}", code_page - 28590).as_bytes())
+                .unwrap_or(encoding_rs::WINDOWS_1252);
+        }
+        _ => "windows-1252",
+    };
+    Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::WINDOWS_1252)
+}
+
+/// A string property; 8-bit strings and binary values in `code_page`.
+fn text(value: &PropertyValue, code_page: u32) -> Option<String> {
+    let text = match value {
+        PropertyValue::Unicode(value) => String::from_utf16_lossy(value.buffer()),
+        PropertyValue::String8(value) => encoding(code_page).decode(value.buffer()).0.into_owned(),
+        PropertyValue::Binary(value) => encoding(code_page).decode(value.buffer()).0.into_owned(),
+        _ => return None,
+    };
+    Some(text.trim_end_matches('\0').to_string())
+}
+
+/// A FILETIME in RFC 3339, when the host reads it.
+fn time(filetime: i64) -> Option<String> {
+    let seconds = filetime.div_euclid(10_000_000) - FILETIME_TO_UNIX;
+    let nanos = (filetime.rem_euclid(10_000_000) * 100) as i32;
+    jiff::Timestamp::new(seconds, nanos)
+        .ok()
+        .map(|ts| ts.to_string())
+}
+
+/// The plain body, else the text of the HTML body; and whether only an RTF body was there.
+fn body(message: &Rc<dyn Message>, code_page: u32) -> (String, bool) {
+    let properties = message.properties();
+    if let Some(body) = properties.get(tag::BODY).and_then(|v| text(v, code_page)) {
+        return (body, false);
+    }
+    if let Some(html) = properties.get(tag::HTML).and_then(|v| text(v, code_page)) {
+        return (mail_parser::decoders::html::html_to_text(&html), false);
+    }
+    (String::new(), properties.get(tag::RTF_COMPRESSED).is_some())
+}
+
+fn sender_address(message: &Rc<dyn Message>, code_page: u32) -> Option<String> {
+    let properties = message.properties();
+    let get = |id: u16| properties.get(id).and_then(|value| text(value, code_page));
+    let smtp = get(tag::SENDER_ADDRESS_TYPE).is_some_and(|t| t.eq_ignore_ascii_case("SMTP"));
+    if smtp {
+        get(tag::SENDER_EMAIL)
+    } else {
+        // An Exchange sender: the SMTP address Outlook stored beside the X.500 one, if any.
+        get(tag::SENDER_SMTP_ADDRESS)
+            .or_else(|| get(tag::SENT_REPRESENTING_EMAIL).filter(|address| address.contains('@')))
+    }
+    .filter(|address| !address.is_empty())
+}
+
+/// The rows of a table as property maps.
+fn rows(table: &Rc<dyn TableContext>, code_page: u32) -> Vec<BTreeMap<u16, String>> {
+    let context = table.context();
+    table
+        .rows_matrix()
+        .filter_map(|row| {
+            let values = row.columns(context).ok()?;
+            Some(
+                context
+                    .columns()
+                    .iter()
+                    .zip(values)
+                    .filter_map(|(column, value)| {
+                        let value = table
+                            .read_column(value.as_ref()?, column.prop_type())
+                            .ok()?;
+                        let text = match &value {
+                            PropertyValue::Integer32(n) => n.to_string(),
+                            other => text(other, code_page)?,
+                        };
+                        Some((column.prop_id(), text))
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The SMTP addresses of the To and Cc recipients.
+fn recipients(message: &Rc<dyn Message>, code_page: u32) -> (Vec<String>, Vec<String>) {
+    let (mut to, mut cc) = (Vec::new(), Vec::new());
+    let Some(table) = message.recipient_table() else {
+        return (to, cc);
+    };
+    for row in rows(table, code_page) {
+        let address = row.get(&tag::SMTP_ADDRESS).cloned().or_else(|| {
+            row.get(&tag::ADDRESS_TYPE)
+                .filter(|t| t.eq_ignore_ascii_case("SMTP"))
+                .and(row.get(&tag::EMAIL_ADDRESS).cloned())
+        });
+        let Some(address) = address.filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        match row.get(&tag::RECIPIENT_TYPE).map(String::as_str) {
+            Some("1") => to.push(address),
+            Some("2") => cc.push(address),
+            _ => {}
+        }
+    }
+    (to, cc)
+}
+
+fn attachments(
+    message: &Rc<dyn Message>,
+    code_page: u32,
+) -> Vec<(String, Option<String>, Option<u64>)> {
+    let Some(table) = message.attachment_table() else {
+        return Vec::new();
+    };
+    rows(table, code_page)
+        .into_iter()
+        .map(|row| {
+            let name = row
+                .get(&tag::ATTACH_LONG_FILENAME)
+                .or_else(|| row.get(&tag::ATTACH_FILENAME))
+                .cloned()
+                .unwrap_or_else(|| "attachment".to_string());
+            let mime = row.get(&tag::ATTACH_MIME_TAG).cloned();
+            let size = row.get(&tag::ATTACH_SIZE).and_then(|s| s.parse().ok());
+            (name, mime, size)
+        })
+        .collect()
+}
+
+/// Counts what `paths` hold, without a subject, a name or a body.
+fn stats(paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("usage: msgarc-plugin-pst --stats FILE_OR_FOLDER...".to_string());
+    }
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut years: Option<(i16, i16)> = None;
+    let files = files(paths)?;
+    for file in &files {
+        let Ok((store, folders)) =
+            open(file).and_then(|store| Ok((store.clone(), folders(&store)?)))
+        else {
+            *counts.entry("files not readable").or_default() += 1;
+            continue;
+        };
+        for folder in folders {
+            *counts.entry("folders").or_default() += 1;
+            let Some(contents) = folder.folder.contents_table() else {
+                continue;
+            };
+            for row in contents.rows_matrix() {
+                let node = NodeId::from(u32::from(row.id()));
+                let opened = store
+                    .properties()
+                    .make_entry_id(node)
+                    .and_then(|entry| store.open_message(&entry, None));
+                let Ok(message) = opened else {
+                    *counts.entry("messages not readable").or_default() += 1;
+                    continue;
+                };
+                if !is_mail(&message) {
+                    *counts.entry("other items (not mail)").or_default() += 1;
+                    continue;
+                }
+                let mut count = |key| *counts.entry(key).or_default() += 1;
+                count("messages");
+                if folder.deleted {
+                    count("in Deleted Items");
+                }
+                let properties = message.properties();
+                let code_page = code_page(&message);
+                let has = |id: u16| {
+                    properties
+                        .get(id)
+                        .and_then(|value| text(value, code_page))
+                        .is_some_and(|text| !text.trim().is_empty())
+                };
+                if has(tag::INTERNET_MESSAGE_ID) {
+                    count("with Message-ID");
+                }
+                if has(tag::IN_REPLY_TO) {
+                    count("with In-Reply-To");
+                }
+                if has(tag::INTERNET_REFERENCES) {
+                    count("with References");
+                }
+                if has(tag::TRANSPORT_MESSAGE_HEADERS) {
+                    count("with internet headers");
+                }
+                if message
+                    .attachment_table()
+                    .is_some_and(|table| table.rows_matrix().next().is_some())
+                {
+                    count("with attachments");
+                }
+                count(if has(tag::BODY) {
+                    "body plain text"
+                } else if has(tag::HTML) {
+                    "body HTML only"
+                } else if properties.get(tag::RTF_COMPRESSED).is_some() {
+                    "body RTF only"
+                } else {
+                    "body none"
+                });
+                let kind = properties
+                    .get(tag::SENDER_ADDRESS_TYPE)
+                    .and_then(|value| text(value, code_page))
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                count(match kind.as_str() {
+                    "SMTP" => "sender SMTP",
+                    "EX" if has(tag::SENDER_SMTP_ADDRESS) => "sender Exchange with SMTP address",
+                    "EX" => "sender Exchange",
+                    _ => "sender unknown",
+                });
+                if let Some(year) = [tag::CLIENT_SUBMIT_TIME, tag::MESSAGE_DELIVERY_TIME]
+                    .into_iter()
+                    .find_map(|id| match properties.get(id) {
+                        Some(PropertyValue::Time(t)) => time(*t),
+                        _ => None,
+                    })
+                    .and_then(|ts| ts.get(..4)?.parse::<i16>().ok())
+                {
+                    years = Some(years.map_or((year, year), |(a, b)| (a.min(year), b.max(year))));
+                }
+            }
+        }
+    }
+    let mut out = std::io::stdout().lock();
+    let mut line = |text: String| writeln!(out, "{text}").map_err(|e| format!("writing: {e}"));
+    line(format!("files: {}", files.len()))?;
+    for key in [
+        "files not readable",
+        "folders",
+        "messages",
+        "messages not readable",
+        "other items (not mail)",
+        "in Deleted Items",
+        "with Message-ID",
+        "with In-Reply-To",
+        "with References",
+        "with internet headers",
+        "with attachments",
+        "body plain text",
+        "body HTML only",
+        "body RTF only",
+        "body none",
+        "sender SMTP",
+        "sender Exchange",
+        "sender Exchange with SMTP address",
+        "sender unknown",
+    ] {
+        line(format!("{key}: {}", counts.get(key).copied().unwrap_or(0)))?;
+    }
+    if let Some((from, to)) = years {
+        line(format!("years: {from}-{to}"))?;
+    }
+    Ok(())
+}

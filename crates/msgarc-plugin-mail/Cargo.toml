@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+# Decodes the ANSI strings and HTML bodies of PST files by their code page.
+encoding_rs = "0.8.44"
 # The host parses `ts` with jiff; a time it would refuse is not written.
 jiff.workspace = true
 # An alpha release, pinned so that an upgrade is a deliberate change (ADR 0004).
@@ -16,7 +18,14 @@ imap = { version = "=3.0.0-alpha.15", default-features = false }
 imap-proto = "=0.16.7"
 mail-parser = { version = "1.0.2", features = ["full_encoding"] }
 msgarc-protocol.workspace = true
+# Microsoft's reader of the MS-PST format, pinned (ADR 0006).
+outlook-pst = "=1.2.0"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 webpki-roots = "1.0.12"
+
+[dev-dependencies]
+# Writes the synthetic PST files of the tests (ADR 0006); never part of a release binary.
+pstsmith = "=0.1.0"
+tempfile.workspace = true

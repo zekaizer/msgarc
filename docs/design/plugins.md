@@ -135,7 +135,7 @@ For tests, `fail_after_records`, `hold_after_records` with `hold_until`, `omit_d
 
 ## Mail plugins
 
-Two plugins read a mail account (R20): `msgarc-plugin-imap` over IMAP ([ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)) and `msgarc-plugin-pop3` over POP3 ([ADR 0005](../adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)). They are the two binaries of the crate `msgarc-plugin-mail` and are released next to `msgarc`. Both answer `describe` with `kind: "email"`, `incremental: true` and `deletes: false`, and turn a mail into an item by the same rules.
+Three plugins read mail (R20): `msgarc-plugin-imap` over IMAP ([ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)), `msgarc-plugin-pop3` over POP3 ([ADR 0005](../adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)), and `msgarc-plugin-pst` from Outlook PST archives ([ADR 0006](../adr/0006-pst-plugin-on-outlook-pst-with-pstsmith-fixtures.md)). They are the binaries of the crate `msgarc-plugin-mail` and are released next to `msgarc`. All answer `describe` with `kind: "email"`, `incremental: true` and `deletes: false`, and turn a mail into an item by the same rules.
 
 Prefer IMAP when the account offers it: POP3 reaches the maildrop only, so the user's own replies stay outside the archive.
 
@@ -190,6 +190,38 @@ The keys are those of the table above without `mailboxes`.
 - The maildrop is one mailbox: `extra.mailbox` is `INBOX`.
 - The cursor is `{"v": 1, "recent": ["<uidl>", ...]}`: the last 50 `UIDL` values written, newest last. A run lists `UIDL`, takes the newest of them that the server still has, and reads the messages after it. When none of them is left, it reads the maildrop from the start, and the host drops what it already has. A cursor follows every 100 mails and the end of the run.
 
+### PST
+
+```toml
+[[source]]
+name   = "mail-archive"
+plugin = "msgarc-plugin-pst"
+
+[source.config]
+paths  = ['C:\Users\me\Documents\Outlook Files\archive-2024.pst', 'D:\mail-archives']
+labels = ["corp"]
+```
+
+`msgarc-plugin-pst` reads Outlook PST files in place ([ADR 0006](../adr/0006-pst-plugin-on-outlook-pst-with-pstsmith-fixtures.md)). It needs neither Outlook nor a network. It is meant for archives, files that no longer change; a PST that Outlook has open may be locked, so read a copy of it.
+
+| `[source.config]` key | Default | Meaning |
+|---|---|---|
+| `paths` | required | PST files, and folders whose `*.pst` files are read, in name order |
+| `include_deleted` | `false` | Whether the store's Deleted Items folder is read |
+| `labels` | `[]` | The labels that `describe` answers |
+
+- One source should hold every archive of one account. The same mail in two files has one `id`, so the host stores it once; the copy read first is kept. Two sources do not share ids, and a mail in both is stored twice.
+- A copy that has the same `Message-ID` but another body replaces the stored one, as any changed item does.
+- Mail and meeting messages are read (`IPM.Note…`, `IPM.Schedule.Meeting…`); contacts, appointments, tasks and notes are not.
+- `extra.mailbox` is the folder path below the top of the file, such as `Inbox/Projects`, and `extra.pst` the file name.
+- The cursor is `{"v": 1, "files": {"<path>": {"size": S, "head": H, "folder": F, "row": R, "done": D}}}`: for each file its size, a hash of its first 64 KiB, and how far the run got, as the number of the folder in reading order and the row in it. A file whose size or head changed is read again from the start; a file that is done is skipped. A cursor follows every 100 messages and the end of every file.
+- A message whose body is only compressed RTF gets an empty `text`, with a `log` record.
+- An attachment is listed with its name and the size Outlook records for it, which includes some overhead; its MIME type is left out. Reading either exactly would read the attachment's data.
+- A file that is not a readable PST is passed over with a `log` record and tried again on the next run, so that one broken archive does not stop the others. A path that does not exist fails the run.
+- Times are written in UTC.
+
+`msgarc-plugin-pst --stats FILE_OR_FOLDER...` reads the files and prints counts only, never a subject, a name or a body: files it could not read, folders, messages, messages it could not open, items that are not mail, messages in Deleted Items, and how many have a `Message-ID`, reply headers, internet headers, attachments, a plain, HTML or only an RTF body, and an SMTP or an Exchange sender address, with the range of years. Run it on a real archive before the first ingest.
+
 ### The mapping of a mail to an item
 
 | Item field | From the mail |
@@ -203,7 +235,7 @@ The keys are those of the table above without `mailboxes`.
 | `title` | `Subject` |
 | `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, and shorter when the item's line would still reach 8 MB, with a `log` record |
 | `attachments` | Name, MIME type and size of every attachment |
-| `extra` | `message_id`, `to`, `cc` (addresses) and `mailbox` |
+| `extra` | `message_id`, `to`, `cc` (addresses), `mailbox`, and `headers`: the whole header block as sent, encoded words and all, with LF line ends, cut at 100,000 characters. For PST it is the copy of the internet headers that Outlook keeps, when the message has one |
 
 - Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The mail quoted is usually in the archive as an item of its own.
 - Mail deleted on the server stays in the archive: neither plugin writes `delete` records.

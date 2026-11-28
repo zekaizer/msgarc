@@ -1,0 +1,282 @@
+//! R20: the PST plugin as the host sees it, run as a process on synthetic PST files.
+
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+
+fn item<'a>(run: &'a Run, id: &str) -> &'a Value {
+    run.items()
+        .into_iter()
+        .find(|item| item["id"] == id)
+        .unwrap_or_else(|| panic!("no item {id}: {:?}", run.ids()))
+}
+
+fn config(paths: &[&std::path::Path]) -> Value {
+    json!({"paths": paths})
+}
+
+fn same_time(ts: &Value, expected: &str) -> bool {
+    let ts: jiff::Timestamp = ts.as_str().unwrap().parse().unwrap();
+    ts == expected.parse::<jiff::Timestamp>().unwrap()
+}
+
+#[test]
+fn describe_names_an_incremental_email_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&[dir.path()]);
+    config["labels"] = json!(["corp"]);
+    let run = pst("describe", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.records,
+        [
+            json!({"protocol": 1, "name": "pst", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false}})
+        ]
+    );
+}
+
+#[test]
+fn r20_an_archive_is_read_into_threads_with_the_shared_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(
+        &file,
+        &[
+            ("Inbox", &[FIRST, SECOND_REPLY, LEGACY, HTML]),
+            ("Sent Items", &[REPLY]),
+        ],
+    );
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.records.last().unwrap(), &json!({"type": "done"}));
+    let mut ids = run.ids();
+    ids.sort();
+    assert_eq!(ids.len(), 5, "{ids:?}");
+    assert!(ids.contains(&"t1@example.com") && ids.contains(&"t2@example.com"));
+
+    let first = item(&run, "t1@example.com");
+    assert_eq!(
+        first["container"],
+        json!({"id": "t1@example.com", "name": "주간 회의 일정"})
+    );
+    assert_eq!(
+        first["sender"],
+        json!({"id": "hong@example.com", "name": "홍길동"})
+    );
+    assert!(
+        same_time(&first["ts"], "2026-11-26T10:00:00+09:00"),
+        "{}",
+        first["ts"]
+    );
+    assert_eq!(first["title"], "주간 회의 일정");
+    assert_eq!(first["text"], "이번 주 회의는 목요일 3시입니다.");
+    assert_eq!(first["extra"]["mailbox"], "Inbox");
+    assert_eq!(first["extra"]["pst"], "archive.pst");
+    assert!(
+        first["extra"]["headers"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("Message-ID: <t1@example.com>\nFrom:")),
+        "{}",
+        first["extra"]
+    );
+
+    let reply = item(&run, "t2@example.com");
+    assert_eq!(reply["container"]["id"], "t1@example.com");
+    assert_eq!(reply["reply_to"], "t1@example.com");
+    assert_eq!(reply["text"], "참석하겠습니다.");
+    assert_eq!(reply["extra"]["mailbox"], "Sent Items");
+    assert_eq!(reply["extra"]["to"], json!(["hong@example.com"]));
+    assert_eq!(reply["extra"]["cc"], json!(["kim@example.com"]));
+
+    let second = item(&run, "t3@example.com");
+    assert_eq!(second["container"]["id"], "t1@example.com");
+    assert_eq!(second["container"]["name"], "주간 회의 일정");
+    assert_eq!(second["text"], "감사합니다.");
+
+    assert_eq!(item(&run, "k1@example.com")["title"], "분기 공지");
+
+    let html = run
+        .items()
+        .into_iter()
+        .find(|i| i["title"] == "점심 투표")
+        .unwrap();
+    assert!(html["id"].as_str().unwrap().starts_with("sha:"));
+    assert!(
+        html["text"].as_str().unwrap().contains("점심 메뉴 투표"),
+        "{}",
+        html["text"]
+    );
+    assert_eq!(html["attachments"][0]["name"], "menu.pdf");
+}
+
+#[test]
+fn r20_a_mail_in_two_files_of_a_folder_keeps_one_id() {
+    let dir = tempfile::tempdir().unwrap();
+    pst_file(&dir.path().join("a.pst"), &[("Inbox", &[FIRST, HTML])]);
+    pst_file(
+        &dir.path().join("b.pst"),
+        &[("Inbox", &[HTML]), ("Sent Items", &[REPLY])],
+    );
+    std::fs::write(dir.path().join("notes.txt"), "not a PST").unwrap();
+    let run = pst("fetch", &config(&[dir.path()]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let files: Vec<&str> = run
+        .items()
+        .iter()
+        .map(|i| i["extra"]["pst"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["a.pst", "a.pst", "b.pst", "b.pst"], "name order");
+    let html: Vec<&Value> = run
+        .items()
+        .into_iter()
+        .filter(|i| i["title"] == "점심 투표")
+        .collect();
+    assert_eq!(html.len(), 2);
+    assert_eq!(
+        html[0]["id"], html[1]["id"],
+        "no Message-ID, the same synthetic id in both files"
+    );
+}
+
+#[test]
+fn r20_a_file_that_did_not_change_is_not_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.pst"), dir.path().join("b.pst"));
+    pst_file(&a, &[("Inbox", &[FIRST])]);
+    pst_file(&b, &[("Inbox", &[LEGACY])]);
+    let first = pst("fetch", &config(&[dir.path()]), &Value::Null);
+    assert!(first.success, "{}", first.stderr);
+    let cursor = first.last_cursor();
+    assert_eq!(cursor["v"], 1);
+    assert_eq!(cursor["files"].as_object().unwrap().len(), 2);
+
+    let nothing = pst("fetch", &config(&[dir.path()]), &cursor);
+    assert!(nothing.success, "{}", nothing.stderr);
+    assert!(nothing.ids().is_empty(), "{:?}", nothing.ids());
+
+    pst_file(&b, &[("Inbox", &[LEGACY, SECOND_REPLY])]);
+    let changed = pst("fetch", &config(&[dir.path()]), &cursor);
+    assert!(changed.success, "{}", changed.stderr);
+    assert_eq!(
+        changed.ids(),
+        ["k1@example.com", "t3@example.com"],
+        "the changed file from its start, the other one skipped"
+    );
+}
+
+#[test]
+fn a_cursor_follows_every_hundred_messages_and_a_run_goes_on_from_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("big.pst");
+    let mails: Vec<String> = (0..250)
+        .map(|i| FIRST.replace("t1@example.com", &format!("n{i}@example.com")))
+        .collect();
+    let mails: Vec<&str> = mails.iter().map(String::as_str).collect();
+    pst_file(&file, &[("Inbox", &mails)]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let mut seen = 0;
+    let mut cursors = Vec::new();
+    for record in &run.records {
+        match record["type"].as_str() {
+            Some("item") => seen += 1,
+            Some("cursor") => cursors.push((seen, record["value"].clone())),
+            _ => {}
+        }
+    }
+    let at: Vec<usize> = cursors.iter().map(|(n, _)| *n).collect();
+    assert_eq!(at, [100, 200, 250]);
+    let after_100 = cursors[0].1.clone();
+    let rest = pst("fetch", &config(&[&file]), &after_100);
+    assert!(rest.success, "{}", rest.stderr);
+    assert_eq!(rest.ids().len(), 150, "from the cursor, not from the start");
+    assert_eq!(rest.ids()[0], run.ids()[100]);
+}
+
+#[test]
+fn deleted_items_are_left_out_unless_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(&file, &[("Inbox", &[FIRST]), ("Deleted Items", &[LEGACY])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert_eq!(run.ids(), ["t1@example.com"]);
+    let mut config = config(&[&file]);
+    config["include_deleted"] = json!(true);
+    let all = pst("fetch", &config, &Value::Null);
+    assert_eq!(all.items().len(), 2);
+}
+
+#[test]
+fn stats_count_without_showing_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(
+        &file,
+        &[
+            ("Inbox", &[FIRST, SECOND_REPLY, LEGACY, HTML]),
+            ("Sent Items", &[REPLY]),
+        ],
+    );
+    std::fs::write(dir.path().join("broken.pst"), b"not a PST file at all").unwrap();
+    let (ok, out, err) = pst_command(&[std::path::Path::new("--stats"), dir.path()]);
+    assert!(ok, "{err}");
+    for line in [
+        "files: 2",
+        "files not readable: 1",
+        "messages: 5",
+        "messages not readable: 0",
+        "with Message-ID: 4",
+        "with In-Reply-To: 2",
+        "with References: 2",
+        "body plain text: 4",
+        "body HTML only: 1",
+        "body RTF only: 0",
+        "sender SMTP: 5",
+        "sender Exchange: 0",
+        "with internet headers: 5",
+    ] {
+        assert!(out.lines().any(|l| l.trim() == line), "{line}: {out}");
+    }
+    for private in ["주간", "홍길동", "example.com", "점심", "Inbox"] {
+        assert!(!out.contains(private), "{private} shown: {out}");
+    }
+}
+
+#[test]
+fn a_missing_path_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = pst(
+        "fetch",
+        &config(&[&dir.path().join("nowhere.pst")]),
+        &Value::Null,
+    );
+    assert!(!run.success);
+    assert!(run.stderr.contains("nowhere.pst"), "{}", run.stderr);
+}
+
+#[test]
+fn a_file_that_is_not_a_pst_is_logged_and_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    pst_file(&dir.path().join("a.pst"), &[("Inbox", &[FIRST])]);
+    std::fs::write(dir.path().join("b.pst"), b"not a PST file at all").unwrap();
+    pst_file(&dir.path().join("c.pst"), &[("Inbox", &[LEGACY])]);
+    let run = pst("fetch", &config(&[dir.path()]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t1@example.com", "k1@example.com"]);
+    assert!(
+        run.records
+            .iter()
+            .any(|r| r["type"] == "log" && r["msg"].as_str().unwrap().contains("b.pst")),
+        "{:?}",
+        run.records
+    );
+    assert!(
+        !run.last_cursor()["files"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| k.ends_with("b.pst")),
+        "tried again on the next run"
+    );
+}
