@@ -173,6 +173,12 @@ fn r30_a_daemon_that_starts_on_a_changed_model_reports_it_before_its_first_seman
     );
     let status = world.msgarc(&["status"]).ok().stdout;
     assert!(status.contains("changed"), "{status}");
+    world.msgarc(&["run", "embed", "--reembed"]).ok();
+    assert_eq!(
+        mcp_search(&world, json!({"query": "병원 진료"}))["semantic"],
+        "ok",
+        "the same daemon checks again after the vectors were rebuilt"
+    );
 }
 
 #[test]

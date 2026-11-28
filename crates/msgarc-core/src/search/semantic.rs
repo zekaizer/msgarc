@@ -63,6 +63,12 @@ impl SemanticService {
         false
     }
 
+    /// Makes the next semantic search check the model again: the embed stage may have rebuilt the
+    /// vectors or found the model back.
+    pub fn forget_check(&self) {
+        *self.checked.lock().expect("the check lock is not poisoned") = None;
+    }
+
     /// What the check after startup found, without checking: for `status`.
     pub fn known_problem(&self) -> Option<String> {
         self.checked

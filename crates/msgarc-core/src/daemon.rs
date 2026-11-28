@@ -607,8 +607,9 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
         }
         let embedded = options.stages.is_empty() || options.stages.contains(&Stage::Embed);
         if let Some(semantic) = shared.semantic.as_ref().filter(|_| embedded) {
-            // The next semantic search loads the vectors as they are now.
+            // The next semantic search loads the vectors as they are now and checks the model again.
             semantic.drop_index();
+            semantic.forget_check();
         }
         for waiter in finished.waiters {
             let _ = waiter.send(Event::Done(result.clone()));

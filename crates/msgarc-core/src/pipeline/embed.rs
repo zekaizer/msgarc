@@ -153,6 +153,11 @@ fn run(
                 tx.commit()?;
                 return Err(Error::Embed(reason));
             }
+            // The model behind the name is the stored one again.
+            store.conn().execute(
+                "DELETE FROM meta WHERE key = ?1",
+                [meta_key("changed", &model_id)],
+            )?;
         }
         None => {
             let tx = store.begin()?;
@@ -749,6 +754,23 @@ mod tests {
             world.run(EmbedOptions::default()).unwrap().embedded,
             5,
             "150 + 200 fits in about 450"
+        );
+    }
+
+    #[test]
+    fn a_change_mark_goes_when_the_model_is_the_old_one_again() {
+        let world = World::new();
+        five(&world);
+        world.run(EmbedOptions::default()).unwrap();
+        let model = world.store.meta("embed.model_id").unwrap().unwrap();
+        let tx = world.store.begin().unwrap();
+        tx.set_meta(&meta_key("changed", &model), "changed earlier")
+            .unwrap();
+        tx.commit().unwrap();
+        world.run(EmbedOptions::default()).unwrap();
+        assert_eq!(
+            world.store.meta(&meta_key("changed", &model)).unwrap(),
+            None
         );
     }
 
