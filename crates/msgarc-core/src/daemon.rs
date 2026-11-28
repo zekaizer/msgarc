@@ -238,6 +238,7 @@ impl Queries {
                     store,
                     sources: &sources.sources,
                     tz: jiff::tz::TimeZone::system(),
+                    semantic: None,
                 };
                 archive.call(&allow, tool, args)
             })

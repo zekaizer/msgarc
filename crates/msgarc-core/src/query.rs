@@ -361,6 +361,31 @@ pub struct Archive<'a> {
     pub store: &'a Store,
     pub sources: &'a [SourceConfig],
     pub tz: TimeZone,
+    /// Semantic search, when embedding is on.
+    pub semantic: Option<&'a dyn SemanticSource>,
+}
+
+/// What the semantic half of a search needs: the vector of the query and the index of the model.
+pub trait SemanticSource {
+    /// The query's vector and the vector index, or why semantic search cannot run now: the endpoint
+    /// did not answer within the query timeout, or the model changed.
+    fn prepare(
+        &self,
+        store: &Store,
+        query: &str,
+    ) -> std::result::Result<(Vec<f32>, std::sync::Arc<search::vector::VectorIndex>), String>;
+}
+
+/// Each ranking contributes `1 / (RRF_K + rank)` to a unit's fused score.
+const RRF_K: f64 = 60.0;
+/// Items and chunks each ranking contributes to the fusion.
+const CANDIDATES: usize = 100;
+
+/// What one search hit is made of: a chunk, or a single item that is in no usable chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Unit {
+    Chunk(i64),
+    Item(i64),
 }
 
 /// The filter of a keyword search, in the form its SQL takes.
@@ -744,6 +769,43 @@ impl Archive<'_> {
             .ok_or_else(|| QueryError::NotFound(format!("there is no item with id {id}")))
     }
 
+    /// The chunk an item belongs to, the first part of a split item, when no item of it is hidden or
+    /// deleted.
+    fn chunk_of(&self, item: i64, deny: i64) -> QueryResult<Option<i64>> {
+        Ok(self
+            .store
+            .conn()
+            .prepare_cached(
+                "SELECT k.id FROM chunk_items ci JOIN chunks k ON k.id = ci.chunk_id
+                 WHERE ci.item_id = ?1 AND NOT EXISTS (
+                     SELECT 1 FROM chunk_items o JOIN items i ON i.id = o.item_id
+                     WHERE o.chunk_id = k.id AND (i.deleted_at IS NOT NULL OR (i.label_mask & ?2) != 0))
+                 ORDER BY k.part_no, k.id LIMIT 1",
+            )?
+            .query_row(params![item, deny], |row| row.get(0))
+            .optional()?)
+    }
+
+    fn text_hash(&self, chunk: i64) -> QueryResult<Vec<u8>> {
+        Ok(self
+            .store
+            .conn()
+            .prepare_cached("SELECT text_hash FROM chunks WHERE id = ?1")?
+            .query_row([chunk], |row| row.get(0))?)
+    }
+
+    /// The visible items of a chunk, in container order.
+    fn chunk_rows(&self, visible: &Visible, chunk: i64) -> QueryResult<Vec<ItemRow>> {
+        let sql = format!(
+            "SELECT {ITEM} FROM chunk_items ci JOIN items i ON i.id = ci.item_id
+             WHERE ci.chunk_id = ?3 AND {VISIBLE} ORDER BY i.ts_ms, i.seq, i.id"
+        );
+        let mut statement = self.store.conn().prepare_cached(&sql)?;
+        let rows =
+            statement.query_map(params![visible.all(), visible.deny, chunk], ItemRow::read)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The name of a container, which the caller knows to exist.
     fn container_ref(&self, id: i64) -> QueryResult<ContainerRef> {
         let name: Option<String> = self
@@ -840,21 +902,119 @@ impl Archive<'_> {
             sender: args.sender.as_deref().map(crate::text::normalize),
         };
         let limit = bounded(args.limit, 10, 1, 50);
-        let found = search::keyword_search(self.store, &args.query, args.mode, &filter, limit)?;
+
+        // The semantic ranking, when embedding is on and the request wants it.
+        let mut semantic = Semantic::Disabled;
+        let mut by_meaning: Vec<i64> = Vec::new();
+        if let Some(source) = self.semantic.filter(|_| args.semantic) {
+            match source.prepare(self.store, &args.query) {
+                Ok((vector, index)) => {
+                    semantic = Semantic::Ok;
+                    let sources: Vec<i64> =
+                        serde_json::from_str(&filter.sources).expect("ids serialize");
+                    let containers = args.container_id.as_ref().map(OneOrMany::to_vec);
+                    let chunk_filter = search::vector::ChunkFilter {
+                        sources: &sources,
+                        containers: containers.as_deref(),
+                        from,
+                        to,
+                        deny: visible.deny,
+                        sender: filter.sender.as_deref(),
+                    };
+                    by_meaning = index
+                        .search(self.store, &vector, &chunk_filter, CANDIDATES)?
+                        .into_iter()
+                        .map(|(chunk, _)| chunk)
+                        .collect();
+                }
+                Err(_) => semantic = Semantic::Unavailable,
+            }
+        }
+        let fusing = semantic == Semantic::Ok;
+        let found = search::keyword_search(
+            self.store,
+            &args.query,
+            args.mode,
+            &filter,
+            if fusing { CANDIDATES } else { limit },
+        )?;
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
+
+        // Fusion units, each with its best keyword rank and its semantic rank.
+        let mut units: Vec<Unit> = Vec::new();
+        let mut keyword_rank: std::collections::HashMap<Unit, usize> = Default::default();
+        for (rank, hit) in found.iter().enumerate() {
+            let unit = if fusing {
+                self.chunk_of(hit.id, visible.deny)?
+                    .map_or(Unit::Item(hit.id), Unit::Chunk)
+            } else {
+                Unit::Item(hit.id)
+            };
+            if let std::collections::hash_map::Entry::Vacant(slot) = keyword_rank.entry(unit) {
+                slot.insert(rank);
+                units.push(unit);
+            }
+        }
+        let semantic_rank: std::collections::HashMap<Unit, usize> = by_meaning
+            .iter()
+            .enumerate()
+            .map(|(rank, chunk)| (Unit::Chunk(*chunk), rank))
+            .collect();
+        for chunk in &by_meaning {
+            if !keyword_rank.contains_key(&Unit::Chunk(*chunk)) {
+                units.push(Unit::Chunk(*chunk));
+            }
+        }
+        let score = |unit: &Unit| {
+            let part =
+                |rank: Option<&usize>| rank.map_or(0.0, |rank| 1.0 / (RRF_K + *rank as f64 + 1.0));
+            part(keyword_rank.get(unit)) + part(semantic_rank.get(unit))
+        };
+        // Stable: a tie keeps the keyword order, then the semantic order.
+        units.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        let mut seen_texts = HashSet::new();
         let mut hits = Vec::new();
-        for hit in found {
-            let row = self.item(&visible, hit.id)?;
-            let rows = self.window(&visible, &row, 2, 2)?;
-            let (source, kind) = self.source_of(&visible, &row);
+        for unit in units {
+            if hits.len() == limit {
+                break;
+            }
+            let rows = match unit {
+                Unit::Item(id) => {
+                    let row = self.item(&visible, id)?;
+                    self.window(&visible, &row, 2, 2)?
+                }
+                Unit::Chunk(chunk) => {
+                    // Units with the same text are one.
+                    if !seen_texts.insert(self.text_hash(chunk)?) {
+                        continue;
+                    }
+                    self.chunk_rows(&visible, chunk)?
+                }
+            };
+            let Some(first) = rows.first() else { continue };
+            let anchor = match unit {
+                Unit::Item(id) => rows.iter().find(|row| row.id == id).unwrap_or(first),
+                Unit::Chunk(_) => found
+                    .iter()
+                    .find_map(|hit| rows.iter().find(|row| row.id == hit.id))
+                    .unwrap_or(first),
+            };
+            let mut how = Vec::new();
+            if keyword_rank.contains_key(&unit) {
+                how.push(Matched::Keyword);
+            }
+            if semantic_rank.contains_key(&unit) {
+                how.push(Matched::Semantic);
+            }
+            let (source, kind) = self.source_of(&visible, anchor);
             hits.push(SearchHit {
-                anchor_item_id: row.id,
-                matched: vec![Matched::Keyword],
+                anchor_item_id: anchor.id,
+                matched: how,
                 source,
                 kind,
-                container: self.container_ref(row.container_id)?,
-                ts_start: self.ts(rows.first().map_or(row.ts_ms, |first| first.ts_ms)),
-                ts_end: self.ts(rows.last().map_or(row.ts_ms, |last| last.ts_ms)),
+                container: self.container_ref(anchor.container_id)?,
+                ts_start: self.ts(first.ts_ms),
+                ts_end: self.ts(rows.last().map_or(first.ts_ms, |last| last.ts_ms)),
                 lines: rows
                     .iter()
                     .map(|line| self.line(line, matched.contains(&line.id)))
@@ -862,7 +1022,7 @@ impl Archive<'_> {
             });
         }
         let mut result = SearchResult {
-            semantic: Semantic::Disabled,
+            semantic,
             hits: Vec::new(),
             truncated: false,
         };
@@ -1274,6 +1434,7 @@ mod tests {
                 store: &self.store,
                 sources: &self.configured,
                 tz: KST,
+                semantic: None,
             }
         }
 
@@ -2307,5 +2468,358 @@ mod tests {
             .unwrap();
         assert!(result.truncated);
         assert!(serde_json::to_string(&result).unwrap().chars().count() <= MAX_RESPONSE_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::clock::Clock;
+    use crate::config::{ChunkConfig, Config};
+    use crate::embed::{EmbedError, Embedder, Endpoint};
+    use crate::pipeline::embed::{EmbedOptions, embed};
+    use crate::pipeline::index::index;
+    use crate::search::vector::VectorIndex;
+    use crate::store::NewItem;
+
+    const KST: TimeZone = TimeZone::fixed(jiff::tz::offset(9));
+    const DAY: i64 = 1_795_705_200_000;
+    const HOUR: i64 = 3_600_000;
+
+    const TOPICS: [&[&str]; 4] = [
+        &["병원", "정형외과", "진료", "치과", "검진"],
+        &["저녁", "점심", "식당", "밥"],
+        &["회의", "미팅", "안건"],
+        &["여행", "비행기", "숙소"],
+    ];
+
+    /// A vector per topic word found, plus a little noise from the text so that no two texts tie.
+    fn topical(text: &str) -> Vec<f32> {
+        let mut vector = vec![0.0f32; 12];
+        for (topic, words) in TOPICS.iter().enumerate() {
+            if words.iter().any(|word| text.contains(word)) {
+                vector[topic] += 1.0;
+            }
+        }
+        for (i, byte) in blake3::hash(text.as_bytes()).as_bytes()[..8]
+            .iter()
+            .enumerate()
+        {
+            vector[4 + i] = f32::from(*byte) / 2550.0;
+        }
+        vector
+    }
+
+    struct Topics;
+
+    impl Endpoint for Topics {
+        fn post(
+            &self,
+            inputs: &[String],
+            _timeout: Duration,
+        ) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+            Ok(inputs.iter().map(|input| topical(input)).collect())
+        }
+    }
+
+    struct Source {
+        embedder: Embedder,
+        down: bool,
+    }
+
+    impl SemanticSource for Source {
+        fn prepare(
+            &self,
+            store: &Store,
+            query: &str,
+        ) -> std::result::Result<(Vec<f32>, Arc<VectorIndex>), String> {
+            if self.down {
+                return Err("the endpoint did not answer".to_string());
+            }
+            let model = store
+                .meta("embed.model_id")
+                .map_err(|e| e.to_string())?
+                .ok_or("no vectors yet")?;
+            let index = VectorIndex::load(store, &model).map_err(|e| e.to_string())?;
+            Ok((
+                self.embedder
+                    .embed_query(query)
+                    .map_err(|e| e.to_string())?,
+                Arc::new(index),
+            ))
+        }
+    }
+
+    struct Fixed;
+
+    impl Clock for Fixed {
+        fn now_ms(&self) -> i64 {
+            DAY
+        }
+    }
+
+    struct World {
+        store: Store,
+        config: Config,
+        source: Source,
+    }
+
+    /// Items an hour apart, so that each is a chunk of its own, except `with_next`, which is a minute
+    /// before the following item.
+    fn world(items: &[(&str, &str, bool, bool)]) -> World {
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "fake", 0)
+            .unwrap()
+            .id;
+        let tx = store.begin().unwrap();
+        let corp = tx.label_mask(&["corp".to_string()]).unwrap();
+        let mut ts = DAY;
+        for (id, text, labeled, with_next) in items {
+            tx.upsert_item(
+                source,
+                &NewItem {
+                    src_item_id: id.to_string(),
+                    container_id: "room".into(),
+                    container_name: Some("가족방".into()),
+                    sender_id: None,
+                    sender_name: "홍길동".into(),
+                    ts_ms: ts,
+                    seq: None,
+                    title: None,
+                    text: text.to_string(),
+                    reply_to: None,
+                    attachments: None,
+                    extra: None,
+                    label_mask: if *labeled { corp } else { 0 },
+                },
+                0,
+                false,
+            )
+            .unwrap();
+            ts += if *with_next { 60_000 } else { HOUR };
+        }
+        tx.commit().unwrap();
+        let settings = crate::embed::tests::config("http://127.0.0.1:1/v1");
+        let config = Config {
+            file: None,
+            data_dir: "/d".into(),
+            db: "/d/a.db".into(),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: Some(EmbedConfig {
+                allow_labels: vec!["*".into()],
+                ..settings.clone()
+            }),
+            chunk: ChunkConfig {
+                session_gap: Duration::from_secs(1800),
+                max_chars: 1200,
+            },
+        };
+        index(&store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+        let embedder = Embedder::new(Box::new(Topics), &settings);
+        embed(
+            &store,
+            &config,
+            &embedder,
+            &Fixed,
+            &KST,
+            EmbedOptions::default(),
+            &crate::pipeline::Job::cli(),
+        )
+        .unwrap();
+        World {
+            store,
+            config,
+            source: Source {
+                embedder: Embedder::new(Box::new(Topics), &settings),
+                down: false,
+            },
+        }
+    }
+
+    use crate::config::EmbedConfig;
+
+    impl World {
+        fn search(&self, allow: &Allow, args: serde_json::Value) -> SearchResult {
+            let archive = Archive {
+                store: &self.store,
+                sources: &self.config.sources,
+                tz: KST,
+                semantic: Some(&self.source),
+            };
+            archive
+                .search(allow, &serde_json::from_value(args).unwrap())
+                .unwrap()
+        }
+
+        fn text(&self, id: i64) -> String {
+            self.store
+                .conn()
+                .query_row("SELECT text FROM items WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        }
+    }
+
+    fn plain(id: &str, text: &str) -> (String, String, bool, bool) {
+        (id.to_string(), text.to_string(), false, false)
+    }
+
+    fn of(items: &[(String, String, bool, bool)]) -> Vec<(&str, &str, bool, bool)> {
+        items
+            .iter()
+            .map(|(a, b, c, d)| (a.as_str(), b.as_str(), *c, *d))
+            .collect()
+    }
+
+    #[test]
+    fn r5_a_question_in_other_words_is_found_by_meaning() {
+        let items = [
+            plain("a", "아빠 정형외과 예약 화요일 4시로 바꿨어"),
+            plain("b", "주말에 저녁 같이 먹자"),
+            plain("c", "여행 숙소 예약했어"),
+        ];
+        let w = world(&of(&items));
+        let result = w.search(&Allow::All, json!({"query": "병원 진료"}));
+        assert_eq!(result.semantic, Semantic::Ok);
+        assert_eq!(
+            w.text(result.hits[0].anchor_item_id),
+            "아빠 정형외과 예약 화요일 4시로 바꿨어"
+        );
+        assert_eq!(
+            result.hits[0].matched,
+            [Matched::Semantic],
+            "no word of the query is in it"
+        );
+        let keyword_only = w.search(
+            &Allow::All,
+            json!({"query": "병원 진료", "semantic": false}),
+        );
+        assert_eq!(
+            (keyword_only.semantic, keyword_only.hits.len()),
+            (Semantic::Disabled, 0)
+        );
+    }
+
+    #[test]
+    fn a_hit_of_both_rankings_comes_first() {
+        let items = [
+            plain("a", "다음 미팅 일정 잡자"),
+            plain("b", "회의 안건 정리해서 공유할게"),
+            plain("c", "회의실 청소 담당 정하자"),
+            plain("d", "점심 뭐 먹지"),
+        ];
+        let w = world(&of(&items));
+        let result = w.search(&Allow::All, json!({"query": "회의 안건"}));
+        assert_eq!(
+            w.text(result.hits[0].anchor_item_id),
+            "회의 안건 정리해서 공유할게"
+        );
+        assert_eq!(
+            result.hits[0].matched,
+            [Matched::Keyword, Matched::Semantic]
+        );
+        let found: Vec<String> = result
+            .hits
+            .iter()
+            .map(|hit| w.text(hit.anchor_item_id))
+            .collect();
+        assert!(
+            found.contains(&"다음 미팅 일정 잡자".to_string()),
+            "found by meaning: {found:?}"
+        );
+    }
+
+    #[test]
+    fn a_chunk_is_one_hit_with_its_items_as_lines() {
+        let items = [
+            (
+                "a".to_string(),
+                "내일 회의 몇 시야".to_string(),
+                false,
+                true,
+            ),
+            ("b".to_string(), "3시".to_string(), false, true),
+            ("c".to_string(), "회의실은 2층".to_string(), false, false),
+            plain("d", "점심 메뉴"),
+        ];
+        let w = world(&of(&items));
+        let result = w.search(&Allow::All, json!({"query": "회의"}));
+        let first = &result.hits[0];
+        let lines: Vec<String> = first
+            .lines
+            .iter()
+            .map(|line| w.text(line.item_id))
+            .collect();
+        assert_eq!(lines, ["내일 회의 몇 시야", "3시", "회의실은 2층"]);
+        assert_eq!(
+            first.lines.iter().map(|line| line.hit).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert_eq!(
+            result
+                .hits
+                .iter()
+                .filter(|hit| hit.lines.len() == 3)
+                .count(),
+            1,
+            "two keyword items, one unit"
+        );
+    }
+
+    #[test]
+    fn r26_a_chunk_with_a_hidden_item_is_left_out_of_semantic_search() {
+        let items = [
+            (
+                "a".to_string(),
+                "사내 병원 검진 일정".to_string(),
+                true,
+                true,
+            ),
+            ("b".to_string(), "정형외과 예약함".to_string(), false, false),
+            plain("c", "저녁 뭐 먹지"),
+        ];
+        let w = world(&of(&items));
+        let restricted = w.search(&Allow::Labels(vec![]), json!({"query": "진료"}));
+        assert!(
+            restricted.hits.iter().all(|hit| hit
+                .lines
+                .iter()
+                .all(|line| !w.text(line.item_id).contains("사내"))),
+            "{restricted:?}"
+        );
+        assert!(
+            restricted
+                .hits
+                .iter()
+                .all(|hit| w.text(hit.anchor_item_id) != "정형외과 예약함"),
+            "its chunk holds a hidden item"
+        );
+        let everything = w.search(&Allow::All, json!({"query": "진료"}));
+        assert!(everything.hits.iter().any(|hit| {
+            hit.lines
+                .iter()
+                .any(|line| w.text(line.item_id).contains("사내"))
+        }));
+    }
+
+    #[test]
+    fn an_endpoint_that_does_not_answer_leaves_the_keyword_hits() {
+        let items = [plain("a", "주간회의 자료"), plain("b", "정형외과 예약")];
+        let mut w = world(&of(&items));
+        w.source.down = true;
+        let result = w.search(&Allow::All, json!({"query": "회의"}));
+        assert_eq!(result.semantic, Semantic::Unavailable);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].matched, [Matched::Keyword]);
     }
 }
