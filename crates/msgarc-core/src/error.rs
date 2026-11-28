@@ -13,6 +13,8 @@ pub enum Error {
     Plugin(crate::plugin::PluginError),
     /// The archive cannot hold more than 63 distinct labels.
     TooManyLabels,
+    /// Another process holds the lock of the archive at this path.
+    InUse(std::path::PathBuf),
 }
 
 impl fmt::Display for Error {
@@ -23,6 +25,9 @@ impl fmt::Display for Error {
             Error::Db(source) => write!(f, "database: {source}"),
             Error::Plugin(error) => write!(f, "{error}"),
             Error::TooManyLabels => write!(f, "more than 63 labels"),
+            Error::InUse(path) => {
+                write!(f, "another msgarc process is working on {}", path.display())
+            }
         }
     }
 }
@@ -32,7 +37,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io(_, source) => Some(source),
             Error::Db(source) => Some(source),
-            Error::Config(_) | Error::Plugin(_) | Error::TooManyLabels => None,
+            Error::Config(_) | Error::Plugin(_) | Error::TooManyLabels | Error::InUse(_) => None,
         }
     }
 }

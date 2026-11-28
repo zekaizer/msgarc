@@ -44,6 +44,31 @@ pub fn open_store(config: &Config) -> Result<Store> {
     Store::open(&config.db)
 }
 
+/// Takes the lock file next to the archive. The operating system releases it when the process ends,
+/// so a killed run leaves no stale lock behind.
+fn lock_archive(config: &Config) -> Result<std::fs::File> {
+    let mut path = config.db.clone().into_os_string();
+    path.push(".lock");
+    let path = std::path::PathBuf::from(path);
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)
+            .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| Error::Io(format!("opening {}", path.display()), e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::InUse(config.db.clone())),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(Error::Io(format!("locking {}", path.display()), e))
+        }
+    }
+}
+
 /// Runs the stages in this process. A source whose ingest fails does not stop the other sources or
 /// the index stage; the failure is in the report and in `job_runs`.
 pub fn run(config: &Config, clock: &dyn Clock, options: &RunOptions) -> Result<RunReport> {
@@ -57,8 +82,9 @@ pub fn run(config: &Config, clock: &dyn Clock, options: &RunOptions) -> Result<R
             Some(_) => {}
         }
     }
+    let _lock = lock_archive(config)?;
     let store = open_store(config)?;
-    // Only one process works on an archive at a time, so a run still marked as running was killed.
+    // The lock makes this the only process working on the archive, so a run still marked as running was killed.
     store.fail_interrupted_jobs(clock.now_ms())?;
 
     let mut report = RunReport::default();

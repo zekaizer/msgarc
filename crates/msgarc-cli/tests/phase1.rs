@@ -1227,3 +1227,39 @@ fn an_archive_that_is_not_a_database_is_refused_and_left_alone() {
         garbage
     );
 }
+
+#[test]
+fn a_second_run_is_refused_while_one_is_working_on_the_archive() {
+    let world = World::new();
+    world.configure(
+        "",
+        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 4",
+    );
+    world.write("a.jsonl", &numbered(0..4));
+    let mut first = world.spawn(&["run"]);
+    world.wait_for("SELECT count(*) FROM items", |items| items == 1);
+
+    let second = world.msgarc(&["run"]).failed();
+    assert!(
+        second.stderr.contains("another msgarc process"),
+        "{}",
+        second.stderr
+    );
+    let searching = world.msgarc(&["search", "메시지"]).ok();
+    assert_eq!(
+        searching.stdout, "",
+        "search reads while the run writes; nothing is indexed yet"
+    );
+
+    assert!(
+        first.wait().unwrap().success(),
+        "the first run is not disturbed"
+    );
+    assert_eq!(world.items(), 4);
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs WHERE status != 'ok'"),
+        0,
+        "no run was marked as interrupted"
+    );
+    world.msgarc(&["run"]).ok();
+}

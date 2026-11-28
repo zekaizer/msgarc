@@ -64,5 +64,7 @@ The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes
 | R17, NFR4 (storage and keyword search only) | `r17_...` |
 | R21 | `r21_...`, with a Python script as the plugin |
 | Plugin isolation (environment only) | `plugin_isolation_...` |
+| R22, process faults | `a_plugin_that_cannot_be_started_...`, `..._closes_its_output_...`, `..._ended_by_a_signal_...` (Unix), `a_describe_answer_...` |
+| One writer per archive | `a_second_run_is_refused_...` |
 
 The evaluation harness (U3) takes a file that holds queries and the lists of correct item ids, and reports recall@10 and MRR. It is used for choosing a model and for tuning chunk settings.
