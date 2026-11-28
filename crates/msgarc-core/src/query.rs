@@ -553,6 +553,19 @@ impl Archive<'_> {
         tool: Tool,
         args: serde_json::Value,
     ) -> QueryResult<(serde_json::Value, usize)> {
+        // One read transaction: every statement of the call sees the same snapshot of the archive.
+        let snapshot = self.store.conn().unchecked_transaction()?;
+        let answer = self.dispatch(allow, tool, args);
+        snapshot.finish()?;
+        answer
+    }
+
+    fn dispatch(
+        &self,
+        allow: &Allow,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> QueryResult<(serde_json::Value, usize)> {
         match tool {
             Tool::Search => {
                 let result = self.search(allow, &arguments(args)?)?;
@@ -580,18 +593,21 @@ impl Archive<'_> {
 
     fn visible(&self, allow: &Allow) -> QueryResult<Visible> {
         let conn = self.store.conn();
+        // Every bit that names no allowed label is blocked, so a label created after this read is too.
         let mut deny = 0;
         if allow != &Allow::All {
+            let mut allowed = 0i64;
             let mut statement = conn.prepare_cached("SELECT id, name FROM labels")?;
             let rows = statement.query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in rows {
                 let (bit, name) = row?;
-                if !allow.allows(&name) {
-                    deny |= 1 << bit;
+                if allow.allows(&name) {
+                    allowed |= 1 << bit;
                 }
             }
+            deny = !allowed;
         }
         let mut statement =
             conn.prepare_cached("SELECT id, name, kind, label_mask FROM sources ORDER BY name")?;
@@ -1927,6 +1943,23 @@ mod tests {
         );
         assert!(!found(&f, &labels(&["corp"]), &search_args("회의")).contains(&"n1".to_string()));
         assert!(found(&f, &Allow::All, &search_args("회의")).contains(&"n1".to_string()));
+    }
+
+    #[test]
+    fn a_label_bit_the_scope_has_not_seen_named_is_blocked() {
+        // A label that an ingest commits while a request runs has a bit the request did not read.
+        let mut f = Fixture::new();
+        let mut unnamed = item("u", FAMILY, "27T09:00", "x", "회의 새 라벨");
+        unnamed.label_mask = 1 << 40;
+        f.source(
+            "chat",
+            "chat",
+            vec![unnamed, item("p", FAMILY, "27T09:01", "x", "회의")],
+            &[],
+        );
+        assert_eq!(found(&f, &labels(&["corp"]), &search_args("회의")), ["p"]);
+        assert_eq!(found(&f, &none(), &search_args("회의")), ["p"]);
+        assert_eq!(found(&f, &Allow::All, &search_args("회의")), ["p", "u"]);
     }
 
     #[test]
