@@ -2,10 +2,13 @@
 
 ## Startup and single instance
 
-- `msgarc start` launches `msgarc daemon` as a detached process, waits until it can connect to the control channel, and then returns (R12). On Linux under systemd, systemd runs `msgarc daemon` directly.
-- On Win11, `msgarc start` is for a local logon session. Inside an OpenSSH session the detached daemon is killed when the session ends ([Phase 0](phase0-results.md#windows-starting-over-ssh)). A daemon on a remote Win11 machine is started by autostart at logon.
-- One daemon runs per user. On Win11 the named pipe is created as first-instance-only. On Linux the daemon takes a lock file and then opens the socket. If a daemon already exists, the new one exits with "already running".
-- Startup order: read the configuration → open the DB and run migrations → mark `job_runs` rows left in `running` as `failed` (interrupted) → control server → MCP HTTP → scheduler.
+- `msgarc start` launches `msgarc daemon` as a detached process, waits until it can connect to the control channel, and then returns (R12). If the daemon exits before it answers, `start` shows the reason that the daemon wrote to its log. On Linux under systemd, systemd runs `msgarc daemon` directly.
+- The detached process inherits no handle of the starter, so a starter whose output is a pipe returns at once. On Linux it runs in a session of its own, so closing the starter's terminal sends it no SIGHUP. On Win11 it is created with `CreateProcessW` without handle inheritance, without a console, and outside the starter's job object where the job allows it.
+- On Win11, `msgarc start` also works inside an OpenSSH session: `ssh` returns, and the daemon outlives the session (measured in Phase 2; [Phase 0](phase0-results.md#windows-starting-over-ssh) had found the opposite with handle inheritance). A daemon started there runs in session 0, outside the user's desktop.
+- One daemon runs per control address. On Win11 the named pipe is created as first-instance-only. On Linux the daemon takes the lock file `control.sock.lock` and then opens the socket. If a daemon already exists, the new one exits with "already running".
+- One daemon works on an archive. After the control address, the daemon takes the lock file `<db>.lock`, so a second daemon with another address but the same archive exits as well.
+- The environment variable `MSGARC_CONTROL` names another control address: a socket path on Linux, a pipe name on Win11. The tests use it, and it allows a second daemon with its own configuration and archive. While it is set, `msgarc start` does not go through systemd.
+- Startup order: read the configuration → take the control address → take the archive lock → open the DB and run migrations → mark `job_runs` rows left in `running` as `failed` (interrupted) → register new schedule entries → control server → MCP HTTP → scheduler.
 - If HTTP is enabled and no scope has a token, the daemon refuses to start (R19). A configuration that binds to loopback and sets `anonymous_loopback_scope` is the exception.
 
 ## Configuration changes
@@ -20,10 +23,10 @@
 
 - The stages are `ingest` (sequential per source), `index` (FTS) and `embed` (re-chunking + embedding). They always run in this order. If embedding is disabled, `embed` is skipped.
 - Stages do not depend on each other's output. `index` does not need to know about chunks, and `embed` does its own re-chunking, so running it alone converges to the same state.
-- Only one job runs at a time. If a request for the same stage arrives while it is running, the requests are merged. Stages are idempotent, so the result is the same.
+- Only one job runs at a time. A request whose stages, source and flags equal those of a queued or running job joins that job and gets its result. Stages are idempotent, so the result is the same.
 - Each stage finds its own unprocessed rows, so re-running is the recovery wherever a run was interrupted (R10).
 - Every run is recorded in `job_runs`. This is the verification evidence for R11 and R14.
-- On a stop request, the job runner sets a cancel flag, commits the current batch, and stops. Plugins are terminated (R15).
+- On a stop request, the job runner sets a cancel flag. The ingest stage sees it between records and also while a plugin writes nothing; it ends the plugin and discards what came after the last cursor, which arrives again in the next run. The index stage sees it between batches. The run is recorded as `cancelled`, and the stages not yet started are skipped (R15). Queued jobs are dropped.
 
 ## Scheduler (R11, R16, NFR1)
 
@@ -32,6 +35,9 @@
 - On failure, only `last_attempt_at` is updated and the entry is retried after `retry_after_minutes`. When the next `due` arrives, the scheduler moves on to that one.
 - The loop wakes at intervals of at most 60 seconds and re-reads the wall clock. After the PC resumes from sleep or the clock changes, a missed schedule is picked up right away.
 - Schedules missed while the daemon was down are caught up at the next startup by the same rule. However many were missed, the entry runs once.
+- `at` takes `HH:MM` or `HH:MM:SS` in local time. A time that a clock change skips runs once, right after the gap; a repeated time runs at its first occurrence.
+- The attempt is recorded before the work and the completed time after a successful run, both in `schedule_state`. A run counts as failed when any source failed, so a retry runs the whole entry again.
+- `embed` in `stages` is accepted and left out until the embed stage exists (R23).
 - The daemon does not wake the PC. If the PC is asleep at the scheduled time, the entry runs after it wakes. Whether this breaks the verification of NFR1 depends on U5 (overnight power state). If needed, a wake timer in Task Scheduler is set up separately.
 - When a schedule entry is first registered, `done_due_at` is set to the current `due`. The entry does not run right after registration; it runs from the next scheduled time. To run immediately, use `msgarc run`.
 - D7: the default configuration puts all three stages in one schedule entry. To run ingest and index more often, add `[[schedule]]` entries.
@@ -58,6 +64,8 @@
 
 - An error response is `{"ok": false, "error": {"code": "...", "message": "..."}}`.
 - If the CLI fails to connect to the control channel, it prints "daemon is not running" and exits with exit code 3 (IC3).
+- `status` opens a read connection of its own, so it answers while a job holds the write connection. With the DB on a network path, where only one connection is possible, `status` fails while a job runs.
+- `search` and the other query operations stay in the CLI process until Phase 3, which moves them behind the control channel together with MCP.
 
 ## Autostart (D6)
 
@@ -94,4 +102,5 @@ WantedBy=default.target
 
 ## Logs
 
-- Logs are written with `tracing` to daily-rotated files. Item bodies are not logged; only counts and identifiers are.
+- The daemon appends timestamped lines to `<data folder>/logs/daemon.log`: start, stop, each job with its trigger and counts, and errors. Item bodies are not logged; only counts and identifiers are.
+- The file is not rotated yet. `tracing` with daily files is the plan once MCP adds request logging (Phase 3).
