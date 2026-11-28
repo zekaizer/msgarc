@@ -212,9 +212,19 @@ fn run(
             let Some((source, container, lines)) = chunk_lines(store, *chunk_id)? else {
                 continue;
             };
-            if let Some(text) = chunk_text(&source, &container, &lines, &config.chunk, tz, hash) {
-                texts.push(text);
-                chunks.push(*hash);
+            match chunk_text(&source, &container, &lines, &config.chunk, tz, hash) {
+                Some(text) => {
+                    texts.push(text);
+                    chunks.push(*hash);
+                }
+                // Its items no longer give this chunk: chunk its container again on the next run.
+                None => {
+                    store.conn().execute(
+                        "UPDATE containers SET dirty_from_ms = min(coalesce(dirty_from_ms, k.ts_start), k.ts_start)
+                         FROM chunks k WHERE k.id = ?1 AND containers.id = k.container_id",
+                        [chunk_id],
+                    )?;
+                }
             }
         }
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
@@ -247,7 +257,7 @@ fn run(
             }
         }
         tx.commit()?;
-        report.remaining -= batch.len() as i64;
+        report.remaining -= chunks.len() as i64;
         remaining = rest;
         (job.progress)(Progress::Embed {
             done: report.embedded + report.skipped,
@@ -814,6 +824,59 @@ mod tests {
         assert_eq!(report.remaining, 2, "the two are tried again next time");
         let again = world.run(EmbedOptions::default()).unwrap();
         assert_eq!((again.embedded, again.skipped), (0, 2));
+    }
+
+    #[test]
+    fn a_renamed_container_or_another_time_zone_leaves_no_chunk_behind() {
+        // Chunked, not embedded yet; then the export names the room otherwise.
+        let renamed = World::new();
+        five(&renamed);
+        chunk::rechunk(&renamed.store, &renamed.config.chunk, &KST, &|| false).unwrap();
+        let tx = renamed.store.begin().unwrap();
+        tx.upsert_item(
+            renamed.source,
+            &NewItem {
+                src_item_id: "h1".into(),
+                container_id: "room".into(),
+                container_name: Some("새 이름".into()),
+                sender_id: None,
+                sender_name: "홍길동".into(),
+                ts_ms: DAY + HOUR,
+                seq: None,
+                title: None,
+                text: "하나".into(),
+                reply_to: None,
+                attachments: None,
+                extra: None,
+                label_mask: 0,
+            },
+            0,
+            false,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let report = renamed.run(EmbedOptions::default()).unwrap();
+        assert_eq!((report.embedded, report.remaining), (5, 0), "{report:?}");
+
+        // Chunked with one zone, embedded with another: the headers' dates differ.
+        let zoned = World::new();
+        five(&zoned);
+        chunk::rechunk(&zoned.store, &zoned.config.chunk, &KST, &|| false).unwrap();
+        let embedder = Embedder::new(
+            Box::new(Fake(zoned.behaviour.clone())),
+            zoned.config.embed.as_ref().unwrap(),
+        );
+        let report = embed(
+            &zoned.store,
+            &zoned.config,
+            &embedder,
+            &FakeClock(zoned.behaviour.clone()),
+            &TimeZone::UTC,
+            EmbedOptions::default(),
+            &Job::cli(),
+        )
+        .unwrap();
+        assert_eq!((report.embedded, report.remaining), (5, 0), "{report:?}");
     }
 
     #[test]

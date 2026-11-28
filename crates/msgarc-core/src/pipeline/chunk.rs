@@ -178,10 +178,15 @@ pub fn chunk_text(
         .map(|plan| plan.text)
 }
 
-/// The fingerprint of the chunk settings kept in `meta`; a change chunks everything again.
-pub fn fingerprint(config: &ChunkConfig) -> String {
+/// The fingerprint of the chunk settings kept in `meta`; a change chunks everything again. The time
+/// zone is part of it, because the headers carry local dates.
+pub fn fingerprint(config: &ChunkConfig, tz: &TimeZone) -> String {
+    let zone = tz
+        .iana_name()
+        .map(str::to_string)
+        .unwrap_or_else(|| tz.to_offset(jiff::Timestamp::UNIX_EPOCH).to_string());
     format!(
-        "{CHUNKER_VERSION}:{}:{}",
+        "{CHUNKER_VERSION}:{}:{}:{zone}",
         config.session_gap.as_millis(),
         config.max_chars
     )
@@ -232,7 +237,7 @@ pub fn rechunk(
     tz: &TimeZone,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<usize> {
-    let fingerprint = fingerprint(config);
+    let fingerprint = fingerprint(config, tz);
     if store.meta("chunk_fingerprint")?.as_deref() != Some(fingerprint.as_str()) {
         let tx = store.begin()?;
         // Before every item: the whole container is chunked again.
