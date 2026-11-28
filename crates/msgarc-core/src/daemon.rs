@@ -765,6 +765,12 @@ mod tests {
 
     static DAEMONS: AtomicUsize = AtomicUsize::new(0);
 
+    /// The daemon tests run one at a time. A daemon that stops and starts again in this process takes
+    /// its lock files again, and a process that another test forks in that moment holds copies of the
+    /// old descriptors until it execs, so the new daemon finds the lock taken. A daemon in its own
+    /// process, as `msgarc daemon` runs, never takes its locks twice.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A daemon in a thread of this test, with an archive of its own and a clock that only moves when
     /// the test sets it.
     struct Fixture {
@@ -773,6 +779,8 @@ mod tests {
         clock: Arc<ManualClock>,
         address: control::Address,
         thread: Option<std::thread::JoinHandle<Result<()>>>,
+        // Declared last, so that it is released after the daemon has stopped.
+        _turn: std::sync::MutexGuard<'static, ()>,
     }
 
     /// `HH:MM:SS` on `date` in the system time zone, the one the scheduler reads `at` in.
@@ -807,6 +815,9 @@ mod tests {
             sources: Vec<SourceConfig>,
             now: Timestamp,
         ) -> Fixture {
+            let turn = ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let dir = tempfile::tempdir().unwrap();
             let n = DAEMONS.fetch_add(1, Ordering::SeqCst);
             let address = if cfg!(windows) {
@@ -826,6 +837,7 @@ mod tests {
                 clock: Arc::new(ManualClock::at(now)),
                 address,
                 thread: None,
+                _turn: turn,
             }
         }
 
@@ -857,10 +869,10 @@ mod tests {
             // The daemon answers only once it has registered its schedule entries.
             let deadline = Instant::now() + Duration::from_secs(60);
             while !crate::control::reachable_at(&self.address) {
-                assert!(
-                    !self.thread.as_ref().unwrap().is_finished(),
-                    "the daemon exited"
-                );
+                if self.thread.as_ref().unwrap().is_finished() {
+                    let outcome = self.thread.take().unwrap().join().unwrap();
+                    panic!("the daemon exited: {outcome:?}");
+                }
                 assert!(Instant::now() < deadline, "the daemon did not answer");
                 std::thread::sleep(Duration::from_millis(5));
             }
