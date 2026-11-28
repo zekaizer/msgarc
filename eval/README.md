@@ -5,8 +5,10 @@
 ```bash
 python3 -I eval/mcp_eval.py validate
 python3 -I eval/mcp_eval.py retrieval
-python3 -I eval/mcp_eval.py agent [--model sonnet] [--only fam-q01 dev-q07] [--budget 1.0]
+python3 -I eval/mcp_eval.py agent [--model sonnet] [--only fam-q01 dev-q07] [--sample 8] [--budget 1.0]
 ```
+
+`--corpus DIR` runs another corpus: a folder with `sources.json` (each source's `kind` and `labels`), one folder of `*.jsonl` item files per source, and `queries/`. `--sample N` takes N questions of each type, the same ones on every run.
 
 Every run builds the dev binaries, starts a daemon of its own under `/tmp/msgarc-eval-<run>/` with the corpus ingested, evaluates through `msgarc mcp` (stdio, protocol 2026-07-28), stops the daemon and removes the instance. Results stay in `target/eval/<run>/`: `retrieval.json` or `agent.json`, `report.md`, and the daemon's `audit.log`.
 
@@ -27,7 +29,7 @@ The `search` arguments are fixed, so retrieval measures the tool, not an agent's
 
 **agent** asks Claude Code each question with only the five msgarc tools allowed, in the question's scope, and a JSON schema for the answer (`found`, `answer`, `item_ids`).
 
-- Correct: `found` and every `must_include` group in the answer. A `hidden` question is correct when `found` is false.
+- Correct: `found` and every `must_include` group in the answer. A question that gives a free-text `answer` instead is graded by another Claude Code call (`--judge-model`, `haiku` by default) against that answer. A `hidden` or `absent` question is correct when `found` is false.
 - Citation recall: the share of the relevant items among the cited `item_ids`.
 - Tool calls: the audit lines that the question added. Cost and turns come from Claude Code's JSON output.
 - Hidden items cited in scope `cloud`. Must be 0.
@@ -71,3 +73,50 @@ Agent, Claude Code with `--model sonnet`, one full run:
 | all | 44 | 43/44 | 0.945 | 2.4 |
 
 The run cost USD 4.44, about 7 to 14 seconds per question. No `cloud` answer cited a hidden item, and every `hidden` question was answered as not found, after five calls on average. The agent made up for the weak first searches by searching again with other words and by reading `context` or `range` around the hits. The one wrong answer (`mail-q05`) gave the right amount in a form the answer key did not list, and hedged because the chat and the mail of the corpus named different contract amounts. The corpus and the key were fixed afterwards, and that question and `dev-q09`, whose chat line changed, were answered correctly on a second run.
+
+## LoCoMo
+
+[LoCoMo](https://github.com/snap-research/locomo) (Maharana et al., 2024) is a public benchmark of long conversations: 10 conversations between two speakers over up to 35 sessions, 5,882 turns, and 1,986 questions whose evidence is a list of turns. It is in English and its conversations were generated with LLMs, so it tests neither the Korean indexing nor real chat. It does give an outside set of questions with marked evidence, which the synthetic corpus cannot. Its license is CC BY-NC 4.0: keep the data and the converted corpus under `.local/`, never in the repository.
+
+```bash
+mkdir -p .local/eval/locomo/raw
+curl -sSfL -o .local/eval/locomo/raw/locomo10.json https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json
+python3 -I eval/convert_locomo.py .local/eval/locomo/raw/locomo10.json .local/eval/locomo/corpus
+python3 -I eval/mcp_eval.py retrieval --corpus .local/eval/locomo/corpus
+python3 -I eval/mcp_eval.py agent --corpus .local/eval/locomo/corpus --sample 8
+```
+
+`convert_locomo.py` makes each conversation a container and each turn an item, with the session's wall-clock time taken as local time plus one minute per turn. Questions keep their category: `single-hop`, `multi-hop`, `temporal`, `open-domain`, and `absent` for the adversarial ones, which the conversation does not answer. Eight questions whose evidence names no existing turn are left out. The `search` of every question is the question itself with `mode: any`, so retrieval measures the tool on unedited questions.
+
+2026-11-28, build `d1f93ce`, data file with SHA-256 `79fa87e9…ff4`.
+
+Retrieval over all 1,532 answerable questions:
+
+| Type | Questions | recall@10 (anchors) | recall@10 (lines) | MRR |
+|---|---|---|---|---|
+| single-hop | 841 | 0.475 | 0.792 | 0.320 |
+| temporal | 320 | 0.467 | 0.668 | 0.312 |
+| open-domain | 89 | 0.132 | 0.220 | 0.102 |
+| multi-hop | 282 | 0.103 | 0.248 | 0.122 |
+| all | 1,532 | 0.385 | 0.633 | 0.269 |
+
+The median answer was 12,997 characters and the median latency 13 ms. With the whole question as an `any` query, common words match nearly every turn, and BM25 alone picks the ten; the lines around the hits recover a quarter more of the evidence.
+
+Agent, Claude Code with `--model sonnet`, 8 questions of each type:
+
+| Type | Questions | Correct | Citation recall | Tool calls (mean) |
+|---|---|---|---|---|
+| single-hop | 8 | 8/8 | 1.000 | 1.2 |
+| temporal | 8 | 7/8 | 1.000 | 1.4 |
+| absent | 8 | 7/8 | - | 2.1 |
+| open-domain | 8 | 6/8 | 0.812 | 1.9 |
+| multi-hop | 8 | 5/8 | 0.771 | 1.9 |
+| all | 40 | 33/40 | 0.896 | 1.7 |
+
+The run cost USD 4.32, the judge included. A first run, with the turns timed in UTC, scored 34 of 40. The tools then showed every session after 15:00 on the next day in UTC+9, and a temporal answer lost its date that way. The converter now takes the times as local time.
+
+The wrong answers fall into three groups:
+
+- Three `multi-hop` answers stopped after the first search and listed only part of the gold items.
+- Two `open-domain` answers need knowledge the conversation does not hold: that the theme of the film is by John Williams, and that Lake Tahoe is in California. The prompt forbids answering from anything but the archive, so this category is measured against that rule.
+- One `absent` answer rejected the false premise of the question and still said what the conversation does contain. One `temporal` answer found the right date but would not call the "fashion internship" of the turn the "design internship" of the question.
