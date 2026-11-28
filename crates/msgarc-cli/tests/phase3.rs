@@ -664,3 +664,89 @@ fn a_new_token_is_shown_once_and_the_configuration_holds_only_its_hash() {
         "the configuration does not hold the token"
     );
 }
+
+fn audit_log(world: &World) -> String {
+    std::fs::read_to_string(world.data().join("logs").join("audit.log")).unwrap_or_default()
+}
+
+#[test]
+fn r27_every_lookup_and_refusal_leaves_one_line_without_bodies_or_queries() {
+    let world = archive(&http_scopes("127.0.0.1:0", ""));
+    let address = http_address(&world);
+    world.msgarc(&["search", "주간회의"]).ok();
+    let mut mcp = McpProcess::start(&world, &["--scope", "internal"]);
+    let found = tool_json(&mcp.send(call(1, "search", json!({"query": "주간회의"}), Some(NEW))));
+    let anchor = found["hits"][0]["anchor_item_id"].clone();
+    tool_json(&mcp.send(call(2, "context", json!({"item_id": anchor}), Some(NEW))));
+    let (error, _) =
+        tool_result(&mcp.send(call(3, "context", json!({"item_id": 999_999}), Some(NEW))));
+    assert!(error);
+    mcp.close();
+    assert_eq!(hits_over_http(&address, Some(CLOUD_TOKEN), "주간회의"), 1);
+    let list = request(1, "tools/list", json!({}), Some(NEW));
+    assert_eq!(mcp_post(&address, None, &list, &[]).status, 401);
+    assert_eq!(mcp_post(&address, Some("wrong"), &list, &[]).status, 401);
+    world.msgarc(&["run", "ingest", "--reset-labels"]).ok();
+
+    let log = audit_log(&world);
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 8, "{log}");
+    let has = |parts: &[&str]| {
+        lines
+            .iter()
+            .any(|line| parts.iter().all(|part| line.contains(part)))
+    };
+    assert!(
+        has(&[
+            "via=cli",
+            "scope=(unrestricted)",
+            "tool=search",
+            "results=1"
+        ]),
+        "{log}"
+    );
+    assert!(
+        has(&["via=stdio", "scope=internal", "tool=search", "results=1"]),
+        "{log}"
+    );
+    assert!(
+        has(&["via=stdio", "scope=internal", "tool=context", "results="]),
+        "{log}"
+    );
+    assert!(
+        has(&[
+            "via=stdio",
+            "scope=internal",
+            "tool=context",
+            "error=not_found"
+        ]),
+        "{log}"
+    );
+    assert!(
+        has(&["via=http", "scope=cloud", "tool=search", "results=1"]),
+        "{log}"
+    );
+    assert!(
+        has(&["via=http", "refused", "no token", "127.0.0.1"]),
+        "{log}"
+    );
+    assert!(has(&["via=http", "refused", "unknown token"]), "{log}");
+    assert!(has(&["reset_labels", "source=*"]), "{log}");
+    assert!(
+        !log.contains("주간회의"),
+        "neither bodies nor queries: {log}"
+    );
+    assert!(!log.contains("wrong"), "nor tokens: {log}");
+}
+
+#[test]
+fn r27_queries_are_logged_only_when_the_configuration_asks() {
+    let world = archive("[audit]\nlog_queries = true\n");
+    world.msgarc(&["search", "주간회의"]).ok();
+    let log = audit_log(&world);
+    assert!(log.contains("query=\"주간회의\""), "{log}");
+    assert!(
+        !log.contains("자료 공유합니다"),
+        "bodies are never logged: {log}"
+    );
+}

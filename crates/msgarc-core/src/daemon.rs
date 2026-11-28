@@ -33,15 +33,20 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Progress lines go out at most this often to a client that waits.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
-/// Appends timestamped lines to `<data folder>/logs/daemon.log`. Item bodies never go here.
+/// Appends timestamped lines to a file in `<data folder>/logs/`. Item bodies never go there.
 pub struct Log(Mutex<std::fs::File>);
 
 impl Log {
+    /// `daemon.log`.
     pub fn open(config: &Config) -> Result<Log> {
+        Log::open_file(config, "daemon.log")
+    }
+
+    pub fn open_file(config: &Config, name: &str) -> Result<Log> {
         let folder = config.data_dir.join("logs");
         std::fs::create_dir_all(&folder)
             .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
-        let path = folder.join("daemon.log");
+        let path = folder.join(name);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -114,6 +119,8 @@ struct Queries {
     config: Arc<Config>,
     readers: Arc<Readers>,
     log: Arc<Log>,
+    /// `audit.log` (R27): one line per query and per refused HTTP request, without item bodies.
+    audit: Arc<Log>,
 }
 
 impl Queries {
@@ -138,10 +145,10 @@ impl Queries {
         };
         match (scope, via) {
             (Some(name), _) => named(name),
-            (None, Via::Cli) => Ok(("*".to_string(), Allow::All)),
+            (None, Via::Cli) => Ok(("(unrestricted)".to_string(), Allow::All)),
             (None, _) => match &self.config.mcp.stdio_default_scope {
                 Some(name) => named(name),
-                None => Ok(("-".to_string(), Allow::Labels(Vec::new()))),
+                None => Ok(("(default)".to_string(), Allow::Labels(Vec::new()))),
             },
         }
     }
@@ -153,7 +160,29 @@ impl Queries {
         tool: Tool,
         args: serde_json::Value,
     ) -> std::result::Result<serde_json::Value, ErrorBody> {
-        let (_name, allow) = self.resolve(via, scope)?;
+        // The query text is personal data; it is logged only when the configuration asks.
+        let query = match (&args, tool) {
+            (serde_json::Value::Object(args), Tool::Search) if self.config.audit.log_queries => {
+                args.get("query").map(|query| format!(" query={query}"))
+            }
+            _ => None,
+        }
+        .unwrap_or_default();
+        let audit = |name: &str, outcome: &str| {
+            self.audit.line(&format!(
+                "via={} scope={name} tool={} {outcome}{query}",
+                via.as_str(),
+                tool.as_str()
+            ));
+        };
+        let (name, allow) = match self.resolve(via, scope) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // A name that no scope has may hold any character; quoted, it stays on its line.
+                audit(&format!("{scope:?}"), &format!("error={}", error.code));
+                return Err(error);
+            }
+        };
         let sources = self.config.clone();
         let outcome = self
             .readers
@@ -166,33 +195,32 @@ impl Queries {
                 archive.call(&allow, tool, args)
             })
             .await;
-        let failed = |message: String| ErrorBody {
-            code: "failed".to_string(),
+        let error = |code: &str, message: String| ErrorBody {
+            code: code.to_string(),
             message,
         };
-        match outcome {
-            Ok(Ok((result, _count))) => Ok(result),
-            Ok(Err(error)) => {
-                let code = match &error {
-                    QueryError::BadArgument(_) => "bad_argument",
-                    QueryError::NotFound(_) => "not_found",
-                    QueryError::Archive(detail) => {
-                        self.log
-                            .line(&format!("query {} failed: {detail}", tool.as_str()));
-                        "failed"
-                    }
-                };
-                Err(ErrorBody {
-                    code: code.to_string(),
-                    message: error.to_string(),
-                })
+        let result = match outcome {
+            Ok(Ok((result, count))) => {
+                audit(&name, &format!("results={count}"));
+                return Ok(result);
             }
-            Err(error) => {
+            Ok(Err(QueryError::BadArgument(message))) => error("bad_argument", message),
+            Ok(Err(QueryError::NotFound(message))) => error("not_found", message),
+            Ok(Err(failure @ QueryError::Archive(_))) => {
+                if let QueryError::Archive(detail) = &failure {
+                    self.log
+                        .line(&format!("query {} failed: {detail}", tool.as_str()));
+                }
+                error("failed", failure.to_string())
+            }
+            Err(detail) => {
                 self.log
-                    .line(&format!("query {} failed: {error}", tool.as_str()));
-                Err(failed(QueryError::Archive(error).to_string()))
+                    .line(&format!("query {} failed: {detail}", tool.as_str()));
+                error("failed", QueryError::Archive(detail).to_string())
             }
-        }
+        };
+        audit(&name, &format!("error={}", result.code));
+        Err(result)
     }
 }
 
@@ -211,8 +239,8 @@ impl crate::mcp::Backend for Queries {
     }
 
     fn refused(&self, reason: &str, peer: std::net::SocketAddr) {
-        self.log
-            .line(&format!("mcp http request refused: {reason}, from {peer}"));
+        self.audit
+            .line(&format!("via=http refused=\"{reason}\" peer={peer}"));
     }
 }
 
@@ -569,6 +597,7 @@ fn serve_until_stopped(
         config: config.clone(),
         readers: Arc::new(Readers::new(config.db.clone())),
         log: log.clone(),
+        audit: Arc::new(Log::open_file(&config, "audit.log")?),
     });
     let stop = Arc::new(Notify::new());
     let http_stop = Arc::new(Notify::new());
@@ -890,6 +919,13 @@ async fn serve(
                     connection.finish().await;
                     return;
                 }
+            }
+            if reset_labels {
+                // Labels that a run resets can make hidden items visible.
+                queries.audit.line(&format!(
+                    "via=cli run reset_labels source={}",
+                    source.as_deref().unwrap_or("*")
+                ));
             }
             let mut stages: Vec<Stage> = stages.into_iter().map(Stage::from).collect();
             stages.sort_by_key(|stage| *stage as u8);
