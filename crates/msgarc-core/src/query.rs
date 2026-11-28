@@ -376,6 +376,103 @@ pub trait SemanticSource {
     ) -> std::result::Result<(Vec<f32>, std::sync::Arc<search::vector::VectorIndex>), String>;
 }
 
+/// Which rankings a search uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ranking {
+    Keyword,
+    Semantic,
+    Hybrid,
+}
+
+/// One question of an evaluation set, in the format of `eval/corpus/queries/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalQuery {
+    pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    pub search: SearchArgs,
+    /// The items that hold the answer.
+    #[serde(default)]
+    pub relevant: Vec<ItemRef>,
+    /// The scope to search in; the CLI's view when absent.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemRef {
+    pub source: String,
+    pub id: String,
+}
+
+/// How one ranking did on one question.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalScore {
+    pub ranking: Ranking,
+    /// The share of the relevant items among the lines of the hits.
+    pub recall_lines: f64,
+    /// The share of the relevant items among the anchors of the hits.
+    pub recall_anchors: f64,
+    /// The reciprocal rank of the first hit whose lines hold a relevant item.
+    pub reciprocal_rank: f64,
+    pub semantic: Semantic,
+}
+
+impl Archive<'_> {
+    /// The scores of the three rankings on `query`, or None when it has no relevant item that the
+    /// archive holds.
+    pub fn evaluate(
+        &self,
+        allow: &Allow,
+        query: &EvalQuery,
+    ) -> QueryResult<Option<Vec<EvalScore>>> {
+        let mut relevant = HashSet::new();
+        for item in &query.relevant {
+            let id: Option<i64> = self
+                .store
+                .conn()
+                .prepare_cached(
+                    "SELECT i.id FROM items i JOIN sources s ON s.id = i.source_id WHERE s.name = ?1 AND i.src_item_id = ?2",
+                )?
+                .query_row(params![item.source, item.id], |row| row.get(0))
+                .optional()?;
+            relevant.extend(id);
+        }
+        if relevant.is_empty() {
+            return Ok(None);
+        }
+        let mut args = query.search.clone();
+        args.limit = Some(10);
+        let mut scores = Vec::new();
+        for ranking in [Ranking::Keyword, Ranking::Semantic, Ranking::Hybrid] {
+            let result = self.search_as(allow, &args, ranking)?;
+            let lines: HashSet<i64> = result
+                .hits
+                .iter()
+                .flat_map(|hit| hit.lines.iter().map(|line| line.item_id))
+                .collect();
+            let anchors: HashSet<i64> = result.hits.iter().map(|hit| hit.anchor_item_id).collect();
+            let first = result.hits.iter().position(|hit| {
+                hit.lines
+                    .iter()
+                    .any(|line| relevant.contains(&line.item_id))
+            });
+            let share = |found: &HashSet<i64>| {
+                relevant.intersection(found).count() as f64 / relevant.len() as f64
+            };
+            scores.push(EvalScore {
+                ranking,
+                recall_lines: share(&lines),
+                recall_anchors: share(&anchors),
+                reciprocal_rank: first.map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0)),
+                semantic: result.semantic,
+            });
+        }
+        Ok(Some(scores))
+    }
+}
+
 /// Each ranking contributes `1 / (RRF_K + rank)` to a unit's fused score.
 const RRF_K: f64 = 60.0;
 /// Items and chunks each ranking contributes to the fusion.
@@ -878,6 +975,16 @@ impl Archive<'_> {
     }
 
     pub fn search(&self, allow: &Allow, args: &SearchArgs) -> QueryResult<SearchResult> {
+        self.search_as(allow, args, Ranking::Hybrid)
+    }
+
+    /// `search` with one ranking or both, for the evaluation.
+    pub fn search_as(
+        &self,
+        allow: &Allow,
+        args: &SearchArgs,
+        ranking: Ranking,
+    ) -> QueryResult<SearchResult> {
         if args.query.chars().count() > MAX_QUERY_CHARS {
             return Err(QueryError::BadArgument(format!(
                 "the query is longer than {MAX_QUERY_CHARS} characters"
@@ -906,7 +1013,10 @@ impl Archive<'_> {
         // The semantic ranking, when embedding is on and the request wants it.
         let mut semantic = Semantic::Disabled;
         let mut by_meaning: Vec<i64> = Vec::new();
-        if let Some(source) = self.semantic.filter(|_| args.semantic) {
+        if let Some(source) = self
+            .semantic
+            .filter(|_| args.semantic && ranking != Ranking::Keyword)
+        {
             match source.prepare(self.store, &args.query) {
                 Ok((vector, index)) => {
                     semantic = Semantic::Ok;
@@ -931,13 +1041,17 @@ impl Archive<'_> {
             }
         }
         let fusing = semantic == Semantic::Ok;
-        let found = search::keyword_search(
-            self.store,
-            &args.query,
-            args.mode,
-            &filter,
-            if fusing { CANDIDATES } else { limit },
-        )?;
+        let found = if ranking == Ranking::Semantic {
+            Vec::new()
+        } else {
+            search::keyword_search(
+                self.store,
+                &args.query,
+                args.mode,
+                &filter,
+                if fusing { CANDIDATES } else { limit },
+            )?
+        };
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
 
         // Fusion units, each with its best keyword rank and its semantic rank.

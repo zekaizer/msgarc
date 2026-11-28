@@ -227,3 +227,51 @@ fn embed_check_reports_the_endpoint() {
     assert!(check.contains("batch limit: 256 or more"), "{check}");
     assert!(check.contains("ok: chunks of 1400 characters"), "{check}");
 }
+
+#[test]
+fn eval_scores_the_three_rankings_and_the_index() {
+    let fake = FakeEmbedder::start();
+    let world = World::new();
+    configured(&world, "", &fake.section(""));
+    world.write("a.jsonl", &hourly(&TEXTS));
+    world.msgarc(&["run"]).ok();
+    let questions = [
+        json!({"id": "q1", "type": "paraphrase", "search": {"query": "병원 진료"}, "relevant": [{"source": "chat-main", "id": "m0"}]}),
+        json!({"id": "q2", "type": "keyword", "search": {"query": "회의 안건"}, "relevant": [{"source": "chat-main", "id": "m3"}]}),
+        json!({"id": "q3", "type": "keyword", "search": {"query": "없는 것"}, "relevant": [{"source": "chat-main", "id": "nope"}]}),
+    ];
+    let file = world.dir.path().join("questions.jsonl");
+    std::fs::write(
+        &file,
+        questions
+            .iter()
+            .map(|q| format!("{q}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let report = world
+        .msgarc(&["eval", "--queries", file.to_str().unwrap()])
+        .ok()
+        .stdout;
+    let row = |kind: &str, ranking: &str| -> Vec<String> {
+        report
+            .lines()
+            .find(|line| line.starts_with(kind) && line.split_whitespace().nth(1) == Some(ranking))
+            .unwrap_or_else(|| panic!("{kind} {ranking}: {report}"))
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(row("paraphrase", "keyword")[3], "0.000", "{report}");
+    assert_eq!(row("paraphrase", "semantic")[3], "1.000", "{report}");
+    assert_eq!(row("paraphrase", "hybrid")[5], "1.000", "{report}");
+    assert_eq!(row("keyword", "keyword")[3], "1.000", "{report}");
+    assert!(
+        report.contains("1 questions without a relevant item"),
+        "{report}"
+    );
+    assert!(
+        report.contains("holds 1.000 of the exact top 10"),
+        "{report}"
+    );
+}

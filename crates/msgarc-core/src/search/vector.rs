@@ -202,6 +202,52 @@ impl VectorIndex {
     }
 }
 
+/// The share of the exact top ten that the index's top ten holds for `query`: texts ranked by an f32
+/// scan of every vector of the model, against the int8 scan with f32 rescoring, without filters.
+pub fn agreement(store: &Store, index: &VectorIndex, query: &[f32]) -> Result<f64> {
+    const TOP: usize = 10;
+    let conn = store.conn();
+    let mut statement = conn.prepare_cached(
+        "SELECT v.text_hash, v.vec FROM vecs v WHERE v.model_id = ?1
+         AND EXISTS (SELECT 1 FROM chunks k WHERE k.text_hash = v.text_hash)",
+    )?;
+    let mut exact: Vec<(f32, Vec<u8>)> = statement
+        .query_map([&index.model_id], |row| {
+            let hash: Vec<u8> = row.get(0)?;
+            let vector = vector_of(&row.get::<_, Vec<u8>>(1)?);
+            Ok((vector.iter().zip(query).map(|(v, q)| v * q).sum(), hash))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let expected: std::collections::HashSet<Vec<u8>> =
+        exact.into_iter().take(TOP).map(|(_, hash)| hash).collect();
+    if expected.is_empty() {
+        return Ok(1.0);
+    }
+    let sources: Vec<i64> = conn
+        .prepare_cached("SELECT id FROM sources")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let filter = ChunkFilter {
+        sources: &sources,
+        containers: None,
+        from: None,
+        to: None,
+        deny: 0,
+        sender: None,
+    };
+    let mut hash_of = conn.prepare_cached("SELECT text_hash FROM chunks WHERE id = ?1")?;
+    let mut found = std::collections::HashSet::new();
+    // Chunks of the same text are one; ask for more to get ten texts.
+    for (chunk, _) in index.search(store, query, &filter, TOP * 4)? {
+        let hash: Vec<u8> = hash_of.query_row([chunk], |row| row.get(0))?;
+        if found.len() < TOP {
+            found.insert(hash);
+        }
+    }
+    Ok(expected.intersection(&found).count() as f64 / expected.len() as f64)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -309,6 +355,14 @@ pub(crate) mod tests {
             assert_eq!(ids, expected, "query {q}");
             assert!((found[0].1 - exact[0].1).abs() < 1e-5, "scores are f32");
         }
+    }
+
+    #[test]
+    fn agreement_compares_the_index_with_an_exact_scan() {
+        let (store, _) = archive(500, 64, false);
+        let index = VectorIndex::load(&store, "m").unwrap();
+        let share = agreement(&store, &index, &random_unit(99, 64)).unwrap();
+        assert_eq!(share, 1.0);
     }
 
     #[test]

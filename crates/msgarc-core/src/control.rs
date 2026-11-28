@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::platform::control::{self, Address, ConnectError};
 use crate::store::{LastRun, Stage};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Status,
@@ -28,6 +28,11 @@ pub enum Request {
         wait: bool,
     },
     Stop,
+    /// Scores the keyword, semantic and hybrid rankings on an evaluation set, and the vector index
+    /// against an exact scan.
+    Eval {
+        queries: Vec<crate::query::EvalQuery>,
+    },
     /// One of the read operations behind the MCP tools.
     Query {
         tool: crate::query::Tool,

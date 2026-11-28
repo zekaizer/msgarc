@@ -82,6 +82,13 @@ enum Command {
         #[command(subcommand)]
         command: EmbedCommand,
     },
+    /// Score keyword, semantic and hybrid search side by side on an evaluation set: recall@10 over
+    /// the lines and the anchors of the hits, and MRR.
+    Eval {
+        /// JSON Lines of questions, as in eval/corpus/queries/; may be given several times.
+        #[arg(long, value_name = "FILE", required = true)]
+        queries: Vec<std::path::PathBuf>,
+    },
     /// Create HTTP tokens.
     Token {
         #[command(subcommand)]
@@ -550,6 +557,42 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             out!("Authorization: Bearer <token>");
             Ok(ExitCode::SUCCESS)
         }
+        Command::Eval { queries } => {
+            let mut list = Vec::new();
+            for path in &queries {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| Error::Io(format!("reading {}", path.display()), e))?;
+                for (number, line) in text
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| !line.trim().is_empty())
+                {
+                    match serde_json::from_str::<query::EvalQuery>(line) {
+                        Ok(question) => list.push(question),
+                        Err(error) => {
+                            eprintln!("error: {}:{}: {error}", path.display(), number + 1);
+                            return Ok(ExitCode::from(2));
+                        }
+                    }
+                }
+            }
+            let mut code = ExitCode::SUCCESS;
+            let sent = call(&Request::Eval { queries: list }, &mut |answer| {
+                match answer {
+                    Answer::Ok {
+                        data: Data::Result { result },
+                        ..
+                    } => print_eval(&result)?,
+                    Answer::Error { error, .. } => {
+                        eprintln!("error: {}", error.message);
+                        code = ExitCode::FAILURE;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            Ok(sent.unwrap_or(code))
+        }
         Command::Embed {
             command: EmbedCommand::Check,
         } => {
@@ -672,6 +715,85 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// A table per ranking and question type: recall@10 over lines and anchors, and MRR.
+fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
+    let questions = result["questions"].as_array().cloned().unwrap_or_default();
+    let mut types: Vec<String> = questions
+        .iter()
+        .map(|q| q["type"].as_str().unwrap_or("-").to_string())
+        .collect();
+    types.sort();
+    types.dedup();
+    types.push("all".to_string());
+    out!(
+        "{:<12} {:<9} {:>9} {:>14} {:>16} {:>7}",
+        "type",
+        "ranking",
+        "questions",
+        "recall@10 lines",
+        "recall@10 anchors",
+        "MRR"
+    );
+    for kind in &types {
+        let group: Vec<&serde_json::Value> = questions
+            .iter()
+            .filter(|q| kind == "all" || q["type"].as_str().unwrap_or("-") == kind)
+            .collect();
+        for ranking in ["keyword", "semantic", "hybrid"] {
+            let scores: Vec<&serde_json::Value> = group
+                .iter()
+                .filter_map(|q| {
+                    q["scores"]
+                        .as_array()?
+                        .iter()
+                        .find(|s| s["ranking"] == ranking)
+                })
+                .collect();
+            let mean = |key: &str| {
+                scores.iter().filter_map(|s| s[key].as_f64()).sum::<f64>()
+                    / scores.len().max(1) as f64
+            };
+            out!(
+                "{kind:<12} {ranking:<9} {:>9} {:>14.3} {:>16.3} {:>7.3}",
+                scores.len(),
+                mean("recall_lines"),
+                mean("recall_anchors"),
+                mean("reciprocal_rank")
+            );
+        }
+    }
+    let unavailable = questions
+        .iter()
+        .filter(|q| {
+            q["scores"].as_array().is_some_and(|scores| {
+                scores
+                    .iter()
+                    .any(|s| s["ranking"] == "semantic" && s["semantic"] != "ok")
+            })
+        })
+        .count();
+    if unavailable > 0 {
+        out!("semantic search was not available for {unavailable} questions");
+    }
+    if let Some(skipped) = result["skipped"]
+        .as_array()
+        .filter(|skipped| !skipped.is_empty())
+    {
+        out!(
+            "{} questions without a relevant item in the archive were left out",
+            skipped.len()
+        );
+    }
+    if let Some(agreement) = result["index"]["agreement"].as_f64() {
+        out!(
+            "vector index: the int8 scan with f32 rescoring holds {:.3} of the exact top 10, over {} query vectors",
+            agreement,
+            result["index"]["queries"]
+        );
+    }
+    Ok(())
 }
 
 /// One line per hit: the item that matched, with its time, container and sender.

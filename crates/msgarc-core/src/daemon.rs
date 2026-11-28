@@ -278,6 +278,83 @@ impl Queries {
     }
 }
 
+impl Queries {
+    /// The three rankings on every question of `list`, in its scope, and the index's agreement with an
+    /// exact scan on the questions' query vectors.
+    async fn evaluate(
+        &self,
+        list: Vec<crate::query::EvalQuery>,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        let mut scoped = Vec::new();
+        for query in list {
+            let (_, allow) = self.resolve(Via::Cli, query.scope.as_deref())?;
+            scoped.push((query, allow));
+        }
+        let config = self.config.clone();
+        let semantic = self.semantic.clone();
+        let count = scoped.len();
+        let outcome = self
+            .readers
+            .with(
+                move |store| -> std::result::Result<serde_json::Value, String> {
+                    let archive = Archive {
+                        store,
+                        sources: &config.sources,
+                        tz: jiff::tz::TimeZone::system(),
+                        semantic: semantic
+                            .as_deref()
+                            .map(|s| s as &dyn crate::query::SemanticSource),
+                    };
+                    let mut questions = Vec::new();
+                    let mut skipped = Vec::new();
+                    let mut agreements = Vec::new();
+                    for (query, allow) in &scoped {
+                        match archive.evaluate(allow, query).map_err(|e| e.to_string())? {
+                            Some(scores) => questions.push(serde_json::json!({
+                                "id": query.id, "type": query.kind, "scores": scores,
+                            })),
+                            None => skipped.push(query.id.clone()),
+                        }
+                        if let Some(service) = &semantic
+                            && let Ok((vector, index)) = crate::query::SemanticSource::prepare(
+                                service.as_ref(),
+                                store,
+                                &query.search.query,
+                            )
+                        {
+                            agreements.push(
+                                crate::search::vector::agreement(store, &index, &vector)
+                                    .map_err(|e| e.to_string())?,
+                            );
+                        }
+                    }
+                    let agreement = (!agreements.is_empty())
+                        .then(|| agreements.iter().sum::<f64>() / agreements.len() as f64);
+                    Ok(serde_json::json!({
+                        "questions": questions,
+                        "skipped": skipped,
+                        "index": {"queries": agreements.len(), "agreement": agreement},
+                    }))
+                },
+            )
+            .await;
+        let failed = |message: String| ErrorBody {
+            code: "failed".to_string(),
+            message,
+        };
+        match outcome {
+            Ok(Ok(result)) => {
+                self.audit.line(&format!(
+                    "via=cli scope=(per question) tool=eval results={count}"
+                ));
+                Ok(result)
+            }
+            Ok(Err(message)) => Err(failed(message)),
+            Err(error) => Err(failed(error.to_string())),
+        }
+    }
+}
+
 impl crate::mcp::Backend for Queries {
     fn call(
         &self,
@@ -1007,6 +1084,16 @@ async fn serve(
                         error,
                     },
                 }
+            };
+            let _ = answer(&mut connection, reply).await;
+        }
+        Request::Eval { queries: list } => {
+            let reply = match queries.evaluate(list).await {
+                Ok(result) => Answer::ok(Data::Result { result }),
+                Err(error) => Answer::Error {
+                    ok: crate::control::monostate::False,
+                    error,
+                },
             };
             let _ = answer(&mut connection, reply).await;
         }
