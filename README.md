@@ -12,10 +12,10 @@
   <img alt="Platforms: Windows 11 and Linux" src="https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux-lightgrey">
 </p>
 
-msgarc keeps a continuous backup of your messenger conversations (email later) on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
+msgarc keeps a continuous backup of your mail and messenger conversations on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
 
 > [!NOTE]
-> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`), serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log, and with `[embed]` adds semantic search through an embedding endpoint. Phase 5, the first real messenger plugin, is next.
+> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`), serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log, and with `[embed]` adds semantic search through an embedding endpoint. `msgarc-plugin-imap` reads a mail account over IMAP; a messenger plugin comes later.
 
 ## Why
 
@@ -27,7 +27,7 @@ msgarc keeps a continuous backup of your messenger conversations (email later) o
 
 ```mermaid
 flowchart LR
-    SRC["Messenger exports<br>(email later)"] --> PLG["Source plugins"]
+    SRC["Mail (IMAP)<br>messenger exports"] --> PLG["Source plugins"]
     PLG -->|JSON Lines| DAEMON
     subgraph DAEMON["msgarc daemon"]
         direction TB
@@ -69,7 +69,7 @@ flowchart LR
 | 2 | Daemon, control channel, scheduler, `start` / `stop` / `status` / `run`, autostart |
 | 3 | MCP over HTTP and stdio, keyword search and context tools, authentication, scopes and labels, audit log |
 | 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
-| 5 | The first real messenger plugin |
+| 5 | The first real source plugin: mail over IMAP. A messenger plugin follows |
 
 Phases 0 to 4 are done ([Phase 0 results](docs/design/phase0-results.md)). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
 
