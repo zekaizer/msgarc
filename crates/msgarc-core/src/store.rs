@@ -392,6 +392,10 @@ impl Tx<'_> {
         Ok(self.tx.commit()?)
     }
 
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.tx
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
