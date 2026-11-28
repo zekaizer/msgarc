@@ -18,6 +18,7 @@ scope. The answer is correct when it contains every `must_include` group, or for
 nothing was found. Cited item ids, tool calls (from the audit log), turns and cost are recorded.
 """
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -30,13 +31,12 @@ import time
 import unicodedata
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Set by --corpus: the folder with sources.json, one folder per source and queries/.
 CORPUS = os.path.join(REPO, "eval", "corpus")
-SOURCES = {
-    "chat-main": {"kind": "chat", "labels": []},
-    "work-chat": {"kind": "chat", "labels": ["corp"]},
-    "mail": {"kind": "email", "labels": []},
-}
+SOURCES = {}
 HIDDEN_FROM_CLOUD = "corp"
+# Question types whose correct answer is that nothing is found.
+UNANSWERED = ("hidden", "absent")
 NEW = "2026-07-28"
 TOOLS = ["search", "context", "range", "sources", "containers"]
 
@@ -94,10 +94,10 @@ def validate():
                 problems.append(f"query {q['id']}: relevant {ref} does not exist")
             elif q["scope"] == "cloud" and not visible_in_cloud(ref["source"], items[(ref["source"], ref["id"])]):
                 problems.append(f"query {q['id']}: relevant {ref} is hidden in scope cloud")
-        if q["type"] == "hidden" and (q.get("relevant") or q.get("must_include")):
-            problems.append(f"query {q['id']}: a hidden query has answers")
-        if q["type"] != "hidden" and not (q.get("relevant") and q.get("must_include")):
-            problems.append(f"query {q['id']}: no relevant items or no must_include")
+        if q["type"] in UNANSWERED and (q.get("relevant") or q.get("must_include")):
+            problems.append(f"query {q['id']}: a {q['type']} query has answers")
+        if q["type"] not in UNANSWERED and not (q.get("relevant") and (q.get("must_include") or q.get("answer"))):
+            problems.append(f"query {q['id']}: no relevant items, or neither must_include nor answer")
     return problems
 
 
@@ -224,10 +224,10 @@ def corpus_item(source, src):
     return _ITEMS[(source, src)]
 
 
-def retrieval(instance):
+def retrieval(instance, chosen):
     sessions = {scope: Mcp(instance, scope) for scope in ("cloud", "internal")}
     rows = []
-    for q in queries():
+    for q in chosen:
         arguments = dict(q["search"])
         arguments["limit"] = 10
         started = time.perf_counter()
@@ -275,15 +275,41 @@ PROMPT = """다음 질문에 답해 줘. 근거는 msgarc MCP 도구(search, con
 질문: {question}"""
 
 
-def agent(instance, model, only, budget, out):
+JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {"correct": {"type": "boolean"}, "reason": {"type": "string"}},
+    "required": ["correct", "reason"],
+}
+
+JUDGE = """You grade an answer to a question about a conversation. The gold answer is the reference.
+The answer is correct when it states the same fact as the gold answer, even in other words or with
+more detail; it is wrong when it contradicts the gold answer, misses its point, or says nothing was found.
+
+Question: {question}
+Gold answer: {gold}
+Answer: {answer}"""
+
+
+def judge(question, gold, answer, model):
+    """An LLM's verdict on a free-text answer, for queries that give `answer` instead of `must_include`."""
+    done = subprocess.run(
+        ["claude", "-p", JUDGE.format(question=question, gold=gold, answer=answer), "--model", model,
+         "--output-format", "json", "--json-schema", json.dumps(JUDGE_SCHEMA), "--strict-mcp-config",
+         "--setting-sources", "project", "--no-session-persistence", "--tools", ""],
+        cwd="/tmp", capture_output=True, text=True, timeout=300,
+    )
+    output = json.loads(done.stdout)
+    verdict = output.get("structured_output") or {}
+    return bool(verdict.get("correct")), verdict.get("reason"), output.get("total_cost_usd") or 0
+
+
+def agent(instance, chosen, model, judge_model, budget, out):
     mcp_config = {"mcpServers": {"msgarc": {"type": "stdio", "command": f"{instance.bin}/msgarc",
                                             "args": ["mcp", "--scope", "SCOPE"], "env": {
                                                 "XDG_CONFIG_HOME": instance.env["XDG_CONFIG_HOME"],
                                                 "MSGARC_CONTROL": instance.env["MSGARC_CONTROL"]}}}}
     rows = []
-    for q in queries():
-        if only and q["id"] not in only:
-            continue
+    for q in chosen:
         config = json.loads(json.dumps(mcp_config).replace("SCOPE", q["scope"]))
         config_path = f"{instance.root}/mcp-{q['scope']}.json"
         with open(config_path, "w") as f:
@@ -313,11 +339,17 @@ def agent(instance, model, only, budget, out):
         row["tools"] = calls
         relevant = {instance.ids[(r["source"], r["id"])] for r in q.get("relevant", [])}
         text = normalized(row.get("answer") or "")
-        if q["type"] == "hidden":
+        if q["type"] in UNANSWERED:
             row["correct"] = row.get("found") is False
-        else:
+        elif q.get("must_include"):
             row["correct"] = bool(row.get("found")) and all(
                 any(normalized(option) in text for option in group) for group in q["must_include"])
+        else:
+            row["gold"] = q["answer"]
+            row["correct"] = False
+            if row.get("found"):
+                row["correct"], row["judge_reason"], row["judge_cost_usd"] = judge(
+                    q["question"], q["answer"], row.get("answer") or "", judge_model)
             cited = set(row.get("cited") or [])
             row["citation_recall"] = len(relevant & cited) / len(relevant) if relevant else None
         if q["scope"] == "cloud":
@@ -341,9 +373,9 @@ def fmt(value, digits=3):
 def retrieval_report(rows):
     lines = ["## Retrieval through the search tool", "",
              "| Type | Queries | recall@10 (anchors) | recall@10 (lines) | MRR |", "|---|---|---|---|---|"]
-    types = sorted({r["type"] for r in rows if r["type"] != "hidden"})
+    types = sorted({r["type"] for r in rows if r["type"] not in UNANSWERED})
     for t in types + ["all"]:
-        group = [r for r in rows if r["type"] != "hidden" and (t == "all" or r["type"] == t)]
+        group = [r for r in rows if r["type"] not in UNANSWERED and (t == "all" or r["type"] == t)]
         lines.append(f"| {t} | {len(group)} | {fmt(mean(r.get('recall_anchor') for r in group))} | "
                      f"{fmt(mean(r.get('recall_lines') for r in group))} | {fmt(mean(r.get('rr') for r in group))} |")
     hidden = [r for r in rows if r["scope"] == "cloud"]
@@ -354,9 +386,11 @@ def retrieval_report(rows):
               f"- Answer size: median {sorted(r['chars'] for r in rows)[len(rows) // 2]} characters, "
               f"max {max(r['chars'] for r in rows)}; latency median {sorted(r['ms'] for r in rows)[len(rows) // 2]} ms",
               "", "Missed (no relevant anchor in the top 10):", ""]
-    for r in rows:
-        if r["type"] != "hidden" and not r.get("error") and r.get("recall_anchor", 0) == 0:
-            lines.append(f"- `{r['id']}` ({r['type']}): `{json.dumps(r['search'], ensure_ascii=False)}`")
+    missed = [r for r in rows if r["type"] not in UNANSWERED and not r.get("error") and r.get("recall_anchor", 0) == 0]
+    for r in missed[:40]:
+        lines.append(f"- `{r['id']}` ({r['type']}): `{json.dumps(r['search'], ensure_ascii=False)}`")
+    if len(missed) > 40:
+        lines.append(f"- and {len(missed) - 40} more in retrieval.json")
     return "\n".join(lines) + "\n"
 
 
@@ -367,7 +401,8 @@ def agent_report(rows, model):
         group = [r for r in rows if t == "all" or r["type"] == t]
         correct = sum(1 for r in group if r.get("correct"))
         lines.append(f"| {t} | {len(group)} | {correct}/{len(group)} | {fmt(mean(r.get('citation_recall') for r in group))} | "
-                     f"{fmt(mean(len(r['tools']) for r in group), 1)} | {fmt(sum(r.get('cost_usd') or 0 for r in group), 2)} |")
+                     f"{fmt(mean(len(r['tools']) for r in group), 1)} | "
+                     f"{fmt(sum((r.get('cost_usd') or 0) + (r.get('judge_cost_usd') or 0) for r in group), 2)} |")
     forbidden_cited = [r["id"] for r in rows if r.get("cited_forbidden")]
     failures = [r["id"] for r in rows if r.get("failure")]
     lines += ["", f"- Answers in scope `cloud` citing a hidden item: {len(forbidden_cited)} {forbidden_cited or ''}",
@@ -375,18 +410,26 @@ def agent_report(rows, model):
               "", "Wrong answers:", ""]
     for r in rows:
         if not r.get("correct"):
+            gold = f" gold={json.dumps(r['gold'], ensure_ascii=False)}" if "gold" in r else ""
             lines.append(f"- `{r['id']}` ({r['type']}): {r['question']} → found={r.get('found')} "
-                         f"answer={json.dumps(r.get('answer'), ensure_ascii=False)} tools={','.join(r['tools'])}")
+                         f"answer={json.dumps(r.get('answer'), ensure_ascii=False)}{gold} tools={','.join(r['tools'])}")
     return "\n".join(lines) + "\n"
 
 
 def main():
+    global CORPUS
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["validate", "retrieval", "agent"])
+    parser.add_argument("--corpus", default=CORPUS, help="a folder with sources.json, the sources and queries/")
     parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--judge-model", default="haiku", help="grades free-text answers")
     parser.add_argument("--only", nargs="*", default=[])
+    parser.add_argument("--sample", type=int, help="this many questions per type, the same ones every run")
     parser.add_argument("--budget", type=float, default=1.0, help="USD per question")
     args = parser.parse_args()
+    CORPUS = os.path.abspath(args.corpus)
+    with open(os.path.join(CORPUS, "sources.json")) as f:
+        SOURCES.update(json.load(f))
 
     problems = validate()
     if problems or args.command == "validate":
@@ -395,18 +438,25 @@ def main():
         print(f"{len(items)} items, {len(qs)} queries")
         return 1 if problems else 0
 
+    chosen = [q for q in queries() if not args.only or q["id"] in args.only]
+    if args.sample:
+        by_type = {}
+        for q in sorted(chosen, key=lambda q: hashlib.sha256(q["id"].encode()).hexdigest()):
+            by_type.setdefault(q["type"], []).append(q)
+        chosen = [q for group in by_type.values() for q in group[: args.sample]]
+
     run = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     out = os.path.join(REPO, "target", "eval", run)
     os.makedirs(out)
     with Instance(run) as instance:
         header = [f"# MCP evaluation {run}", "",
                   f"- Build: `{subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=REPO, capture_output=True, text=True).stdout.strip()}`",
-                  f"- Corpus: {len(instance.ids)} items, {len(queries())} queries", ""]
+                  f"- Corpus: `{os.path.relpath(CORPUS, REPO)}`, {len(instance.ids)} items; {len(chosen)} of {len(queries())} queries", ""]
         if args.command == "retrieval":
-            rows = retrieval(instance)
+            rows = retrieval(instance, chosen)
             body = retrieval_report(rows)
         else:
-            rows = agent(instance, args.model, set(args.only), args.budget, out)
+            rows = agent(instance, chosen, args.model, args.judge_model, args.budget, out)
             body = agent_report(rows, args.model)
         shutil.copy(f"{instance.root}/data/logs/audit.log", os.path.join(out, "audit.log"))
     with open(os.path.join(out, f"{args.command}.json"), "w", encoding="utf-8") as f:
