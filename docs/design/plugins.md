@@ -177,7 +177,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 `msgarc-plugin-jsonl` is built along with the host. It reads the `*.jsonl` files in a given folder and emits their lines as they are. The integration tests use it as their input. It also works as a production plugin for a source whose export files only need to be converted to JSONL.
 
 - An input line is a record of protocol v1 (`item` or `delete`). The plugin passes the bytes on unchanged and adds the `cursor` and `done` records. A broken line, a line that is not UTF-8 and a line over the size limit therefore reach the host exactly as they are in the file. The tests produce these cases by writing such lines.
-- The plugin reads files in name order and expects them to grow only at the end. A last line without a line ending is emitted, but the cursor stays in front of it, so the next run reads it again.
+- The plugin reads files in name order and expects them to grow only at the end. A last line without a line ending may still be being written. The plugin emits it only when it is already a complete JSON value, and the cursor stays in front of it either way, so the next run reads it again.
 - The cursor holds the name of the current file, its size, a hash of its first 4096 bytes (of the whole file while it is shorter), and the line number. If the file is gone, shorter, or its head differs, the plugin starts from the beginning again. The plugin skips a file added later whose name sorts before the cursor file, so give new files later names.
 
 | `[source.config]` key | Default | Meaning |

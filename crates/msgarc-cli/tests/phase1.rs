@@ -1324,6 +1324,44 @@ fn jsonl_an_empty_folder_is_an_empty_run_and_a_missing_one_a_failure() {
 }
 
 #[test]
+fn jsonl_a_last_line_that_is_still_being_written_waits_for_the_next_run() {
+    let world = World::new();
+    let complete = item("2", "둘");
+    let half = &complete[..complete.len() / 2];
+    std::fs::write(
+        world.input().join("a.jsonl"),
+        format!("{}\n{half}", item("1", "하나")),
+    )
+    .unwrap();
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.dump().len(),
+        1,
+        "the half line is neither stored nor a failure"
+    );
+
+    std::fs::write(
+        world.input().join("a.jsonl"),
+        format!("{}\n{complete}", item("1", "하나")),
+    )
+    .unwrap();
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.items(),
+        2,
+        "a complete last line without a line ending is read"
+    );
+
+    world.append("a.jsonl", &[String::new(), item("3", "셋")]);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.items(),
+        3,
+        "and read once: the cursor stood in front of it"
+    );
+}
+
+#[test]
 fn jsonl_labels_reach_the_archive() {
     let world = World::new();
     world.configure("", "labels = ['corp']");
