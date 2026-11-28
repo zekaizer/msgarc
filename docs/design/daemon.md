@@ -26,7 +26,7 @@
 - Only one job runs at a time. A request whose stages, source and flags equal those of a queued or running job joins that job and gets its result. Stages are idempotent, so the result is the same.
 - Each stage finds its own unprocessed rows, so re-running is the recovery wherever a run was interrupted (R10).
 - Every run is recorded in `job_runs`. This is the verification evidence for R11 and R14.
-- On a stop request, the job runner sets a cancel flag. The ingest stage sees it between records and also while a plugin writes nothing; it ends the plugin and discards what came after the last cursor, which arrives again in the next run. The index stage sees it between batches. The run is recorded as `cancelled`, and the stages not yet started are skipped (R15). Queued jobs are dropped.
+- On a stop request, the job runner sets a cancel flag. The ingest stage sees it between records and also while a plugin writes nothing; it ends the plugin and discards what came after the last cursor, which arrives again in the next run. The index stage sees it between batches. The run is recorded as `cancelled`, and the stages not yet started are skipped (R15). Queued jobs are dropped, and a client that waits for one gets the error "the daemon stopped before the job started". A client that waits for the running job gets its report, marked as cancelled. The daemon exits after the runner has stopped and the open connections have sent their answers, or after three seconds.
 
 ## Scheduler (R11, R16, NFR1)
 
@@ -37,7 +37,7 @@
 - Schedules missed while the daemon was down are caught up at the next startup by the same rule. However many were missed, the entry runs once.
 - `at` takes `HH:MM` or `HH:MM:SS` in local time. A time that a clock change skips runs once, right after the gap; a repeated time runs at its first occurrence.
 - The attempt is recorded before the work and the completed time after a successful run, both in `schedule_state`. A run counts as failed when any source failed, so a retry runs the whole entry again.
-- `embed` in `stages` is accepted and left out until the embed stage exists (R23).
+- `embed` in `stages` is accepted and left out until the embed stage exists (R23). An entry that lists only `embed` is ignored, with a line in the log, and `status` does not show it.
 - The daemon does not wake the PC. If the PC is asleep at the scheduled time, the entry runs after it wakes. Whether this breaks the verification of NFR1 depends on U5 (overnight power state). If needed, a wake timer in Task Scheduler is set up separately.
 - When a schedule entry is first registered, `done_due_at` is set to the current `due`. The entry does not run right after registration; it runs from the next scheduled time. To run immediately, use `msgarc run`.
 - D7: the default configuration puts all three stages in one schedule entry. To run ingest and index more often, add `[[schedule]]` entries.
@@ -45,7 +45,9 @@
 ## Control channel (R13-R15, IC3)
 
 - The transport is a local-only channel. On Win11 it is the named pipe `\\.\pipe\msgarc-<user>` with an ACL that grants access to the current user only. On Linux it is the Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`, created with mode 0600 in a directory of mode 0700. The content carried on both channels is the same.
-- An error on one connection (a client that hangs up, a malformed line) ends that connection only. The daemon keeps serving.
+- An error on one connection (a client that hangs up, a malformed line) ends that connection only. The daemon keeps serving. A line it cannot read is answered with the error code `bad_request`.
+- A client has five seconds after it connects to send its request line; then the daemon closes the connection.
+- A client that leaves while it waits for a job does not stop the job.
 - The HTTP port is not used for control because changing the bind address to the LAN would expose the control functions as well.
 - The daemon and the CLI each check that the other runs as the same user. The method is in [Authentication and channels](security.md#authentication-and-channels).
 - The format is JSON Lines. Each connection sends one request line and receives one or more response lines.
