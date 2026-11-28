@@ -406,9 +406,15 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                                 .as_deref()
                                 .map(|source| format!(" {source}"))
                                 .unwrap_or_default();
+                            // The embed stage counts the chunks it embedded.
+                            let unit = if last.stage == "embed" {
+                                "chunks"
+                            } else {
+                                "items"
+                            };
                             let items = last
                                 .items
-                                .map(|items| format!(", {items} items"))
+                                .map(|items| format!(", {items} {unit}"))
                                 .unwrap_or_default();
                             let error = last
                                 .error

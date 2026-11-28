@@ -113,6 +113,10 @@ fn r5_a_question_in_other_words_is_found_through_mcp() {
         "{status}"
     );
     assert!(!status.contains("unavailable"), "{status}");
+    assert!(
+        status.contains("last: embed ok (cli)") && status.contains(", 4 chunks"),
+        "the embed stage counts chunks: {status}"
+    );
 }
 
 #[test]
