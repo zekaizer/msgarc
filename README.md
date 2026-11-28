@@ -15,7 +15,7 @@
 msgarc keeps a continuous backup of your messenger conversations (email later) on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
 
 > [!NOTE]
-> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, and starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`); `msgarc search` finds items by keyword. MCP and semantic search described below are not built yet.
+> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`) and serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log. Semantic search described below is not built yet.
 
 ## Why
 
@@ -71,7 +71,7 @@ flowchart LR
 | 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
 | 5 | The first real messenger plugin |
 
-Phases 0 to 2 are done ([Phase 0 results](docs/design/phase0-results.md)). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
+Phases 0 to 3 are done ([Phase 0 results](docs/design/phase0-results.md)). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
 
 ## Documentation
 

@@ -243,7 +243,8 @@ Tests that need a real plugin process live in `crates/msgarc-cli/tests/`. `msgar
 | `plugin` | `msgarc-core` | Protocol types (from `msgarc-protocol`), process execution, record validation |
 | `pipeline` | `msgarc-core` | The `ingest`, `index`, and `embed` stages. Chunking runs inside `embed` |
 | `embed` | `msgarc-core` | The `Embedder` trait and its HTTP client implementation, model change detection |
-| `search` | `msgarc-core` | Hybrid search, vector index |
+| `search` | `msgarc-core` | Keyword search. Hybrid search and the vector index join it in Phase 4 |
+| `query` | `msgarc-core` | The five read operations behind the MCP tools and `msgarc search`: arguments, the scope filter, answer shapes and response limits |
 | `daemon` | `msgarc-core` | Runtime, scheduler, job runner, control server |
 | `control` | `msgarc-core` | Control channel client |
 | `mcp` | `msgarc-core` | Tool definitions, HTTP mount, stdio bridge |
@@ -262,7 +263,9 @@ Tests that need a real plugin process live in `crates/msgarc-cli/tests/`. `msgar
 | Configuration and serialization | `toml`, `serde`, `serde_json` |
 | CLI | `clap` (in `msgarc-cli`) |
 | Time | `jiff` |
-| Logging | `tracing`, `tracing-appender` |
+| Logging | Append-only files written by the daemon (`daemon.log`, `audit.log`). `tracing` is a candidate once the files need rotation |
+| Tool argument schemas | `schemars` |
+| HTTP tokens | `sha2`, `getrandom` |
 | Tests | `proptest` |
 
 There are three candidates for ADRs in the repository: the plugin protocol (an external contract), the embedding endpoint contract, and the choice of MCP SDK.
@@ -280,7 +283,9 @@ There are three candidates for ADRs in the repository: the plugin protocol (an e
 
 Phase 0 is complete. The results, and what they changed in this design, are in [Phase 0 results](phase0-results.md).
 
-Phase 2 is complete. `start`, `daemon`, `stop`, `status`, `run` and `autostart enable|disable` work as the table above describes; `run` takes the stages `ingest` and `index` with `--source`, `--full`, `--reset-labels` and `--wait`. `search` still reads the archive in the calling process until Phase 3. The R11-R16 and IC3 tests pass on Linux and on Win11.
+Phase 2 is complete. `start`, `daemon`, `stop`, `status`, `run` and `autostart enable|disable` work as the table above describes; `run` takes the stages `ingest` and `index` with `--source`, `--full`, `--reset-labels` and `--wait`. The R11-R16 and IC3 tests pass on Linux and on Win11.
+
+Phase 3 is complete. The daemon answers the five tools on the control channel, `msgarc mcp [--scope NAME]` serves them on stdio, and with `[mcp.http]` the daemon serves them over Streamable HTTP. `msgarc search` asks the daemon. `msgarc token new --scope NAME` creates HTTP tokens. Scopes, labels, the limits and the audit log work as [mcp.md](mcp.md) and [security.md](security.md) describe. The R6-R8, R18, R19, R23, R24, R26, R27 and IC2 tests pass on Linux and on Win11, and Claude Code 2.1.332 ran a search followed by a context lookup over stdio and HTTP, with the new protocol version and with `MCP_PROTOCOL_NEGOTIATION=legacy`. Semantic search is Phase 4; until then `search` answers `semantic: disabled`.
 
 Phase 1 is complete. It provides these subcommands of the table above: `run` with the stages `ingest` and `index` and the flags `--source`, `--full` and `--reset-labels`, `search QUERY [--limit N]`, `plugin list` and `plugin check`. In Phase 1, `msgarc run` worked in the calling process; Phase 2 moved it into the daemon, which holds the lock file `<db>.lock` while it runs. `msgarc search` takes no lock and reads while the daemon writes. [testing.md](testing.md#implemented-so-far) lists the tests for Phase 1. They pass on Linux and on Win11.
 
@@ -313,7 +318,8 @@ Phase 1 can be verified with the jsonl plugin alone, but real data arrives only 
 | Conflict between R25 and R9 | With the DB on UNC, the `sqlite3` CLI cannot open it while the daemon runs | Decide whether to keep the DB local or accept this restriction |
 | Share on another machine | Exclusive-lock WAL and plugin execution were measured on a share of the same machine only | Repeat `spike-platform sqlite lock` against a share on another machine |
 | Remote execution, network drop | What happens to a remote plugin when the network drops was not produced; only the end of the local `ssh` process was | Measure with a firewall rule, or rely on `ServerAliveInterval` and the no-output timeout |
-| Plugin executable permissions | The host does not yet refuse a plugin executable that another user can write ([Plugin execution](security.md#plugin-execution)). Where each user has a group of their own, another user cannot write a group-writable file, so the rule needs an exact definition before it is coded | Decide with the security hardening of Phase 3 |
+| Log rotation | `daemon.log` and `audit.log` grow without bound | Rotate daily once their size matters |
+| DB on a network path, queries | With the DB on a network path only one connection exists, and it belongs to the job runner; the read connections of the queries fail to open | Share the write connection with the queries between batches, as [Paths](#paths-r25) intends, when the DB is put on a share |
 | `XDG_RUNTIME_DIR` over SSH | Whether `sshd` on Linux sets the variable in a non-interactive session | Run `ssh <linux host> 'echo $XDG_RUNTIME_DIR'`. The fallback works either way |
 | Limits of scopes | Within one account, processes with the same user privileges and the `sqlite3` CLI cannot be blocked | When a boundary is needed, use [Isolated deployment](security.md#isolated-deployment). Decide which deployment to use |
 | R19, R27, R28 | Proposed requirements for security hardening | Approve the Proposed items (R19, R27, R28) in the [requirements](../requirements.md) |

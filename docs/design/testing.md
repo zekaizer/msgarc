@@ -69,5 +69,14 @@ The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes
 | Control channel and daemon edges | `phase2.rs`: bad requests, a silent client, a client that leaves, stop with queued jobs, SIGTERM and a killed daemon (Unix), sixteen clients at once, no item body in the logs |
 | IC3, R12-R15 | `crates/msgarc-cli/tests/phase2.rs`: `ic3_...`, `r12_...` to `r15_...` |
 | R11, R16, retries, entries without a stage | `daemon::tests` in `msgarc-core`: the daemon runs in the test process with a clock the test sets. The rules themselves are in `scheduler::tests` |
+| R6, R7, R24, Ordering, Search filters, Container list, Missing id | `query::tests` in `msgarc-core`: `r6_...`, `r7_...`, `r24_...`, `items_with_the_same_time_...`, `range_reads_...`, `containers_come_...`, `missing_ids_...` |
+| R26 | `query::tests::r26_...` and `a_label_that_a_scope_does_not_name_...` for all five tools; `r26_stdio_...` and the HTTP token tests in `phase3.rs`. Mixed-label chunks wait for Phase 4 |
+| Limits | `query::tests`: `malformed_arguments_...`, `limits_are_clamped_...`, `long_bodies_are_cut_...`; `config::tests::label_names`; `http_refuses_...` in `phase3.rs` for the 1 MB body |
+| R8, IC2 | `phase3.rs`: `r8_ic2_stdio_new_...` and `r8_ic2_stdio_legacy_...`, search then context with each protocol generation; `r19_http_needs_a_token_...` does the same over HTTP with a legacy client. Claude Code ran it once by hand on each transport and in both modes |
+| R18, R19, Authentication | `phase3.rs`: `r18_...` (needs an interface besides loopback; it reports a skip without one), `r19_...`, `a_new_token_...`; `config::tests::r19_...` refuses HTTP without a token |
+| R23 | Every Phase 3 test runs without an embedding endpoint; `search` answers `semantic: disabled` |
+| R27, Audit log | `phase3.rs`: `r27_...` |
+| D5 | `phase3.rs`: `d5_...` |
+| File permissions, Plugin isolation (executable) | `platform::tests::exposure_...` and `a_group_is_private_...`; `phase3.rs`: `the_daemon_refuses_...` and `a_plugin_that_another_user_...` (Unix) |
 
 The evaluation harness (U3) takes a file that holds queries and the lists of correct item ids, and reports recall@10 and MRR. It is used for choosing a model and for tuning chunk settings.

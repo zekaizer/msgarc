@@ -3,7 +3,7 @@
 ## Transports (C5, IC2)
 
 - HTTP: the daemon serves `/mcp` over Streamable HTTP.
-- stdio: `msgarc mcp` receives MCP requests and forwards them to the control channel operations `search`, `context`, `range`, `sources` and `containers`. If the daemon is on another machine, the MCP client runs `ssh <host> msgarc mcp`. Both transports share one tool definition module, so the tool set is the same.
+- stdio: `msgarc mcp` receives MCP requests and forwards each tool call to the control channel operation `query`, with the tool name, the arguments, its scope and the access path `stdio`. If the daemon is on another machine, the MCP client runs `ssh <host> msgarc mcp`. Both transports share one tool definition module, so the tool set is the same.
 - On stdio, if the daemon is not running, a tool call returns the error "daemon is not running, `msgarc start` required" (D5). Standalone operation (opening the DB directly) is not included because it would create a second search path and require a vector index and an embedding client in every process.
 
 ## Protocol version (2026-07-28)
@@ -45,7 +45,9 @@ Four things were verified in [Phase 0](phase0-results.md#1-rmcp-server-over-stdi
 - `mcp.http.bind` takes the address and port. The default address is `127.0.0.1` (D9); the example configuration uses port 7801.
 - Every request must carry an `Authorization: Bearer` token. Loopback is not an exception by default. There is one token per scope, and the configuration holds only the SHA-256 of the token. The reason and the issuing procedure are in [Authentication and channels](security.md#authentication-and-channels).
 - If the bind address is loopback and `mcp.http.anonymous_loopback_scope` is set, requests without a token are accepted into that scope.
-- The `Origin` header is checked on loopback as well, to block requests that come through a browser (DNS rebinding). Requests without `Origin` (ordinary MCP clients) pass. The SDK checks `Origin` only when an allowlist is configured, so msgarc always configures one.
+- The `Origin` header is checked on loopback as well, to block requests that come through a browser (DNS rebinding). A request that carries any `Origin` is answered with 403, a loopback one included: only a browser page sends one. Requests without `Origin` (ordinary MCP clients) pass; Claude Code 2.1.332 sends none. The SDK checks `Origin` only when an allowlist is configured, so msgarc turns the check on with an empty list.
+- A request without a token, or with one whose hash no scope holds, is answered with 401 and `WWW-Authenticate: Bearer`. A wrong token is refused even when anonymous loopback is on.
+- A body declared larger than 1 MB is answered with 413 before it is read; the SDK applies the same limit while it reads a body of unknown length.
 - The SDK also checks the `Host` header and accepts only loopback names by default. When the bind address is not loopback, msgarc passes the bind address and the names in `mcp.http.allowed_hosts` to the SDK; a request with any other `Host` is answered with 403.
 - The transport is plaintext HTTP. If it is opened beyond loopback, the token crosses the network in plaintext. msgarc does not handle TLS. Use it only on a trusted LAN or put it behind a reverse proxy.
 
@@ -87,7 +89,7 @@ The access path determines the scope a request belongs to.
 - `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking.
 - The chunk decision is made at query time through `chunk_items`. Labels are not stored on chunks. Chunks are therefore not rebuilt when labels change.
 - `context`, `range`: hidden items are skipped. A hidden `item_id` gets the same error as a nonexistent id.
-- `sources`, `containers`: hidden sources, and containers with no visible item, are not listed. Counts and time spans are computed from visible items only. The aggregate cache of `sources` is kept separately per scope.
+- `sources`, `containers`: hidden sources, and containers with no visible item, are not listed. Counts and time spans are computed from visible items only.
 
 This condition was verified by running it against the schema. With 3 sources, 30,000 items and 3,000 chunks, the per-scope counts, the dropped chunks and the container listing matched expectations. Deciding 100 candidate chunks took less than 1 ms (SQLite 3.53.1).
 
@@ -141,7 +143,7 @@ The return value is the [Result format](search.md#result-format).
 | `limit` | integer | 50 (max 200) | Number of items returned per call |
 | `cursor` | string | none | The `next_cursor` of the previous response. Passed to continue reading |
 
-**`sources`.** No arguments. For each source it returns the name, kind, item count, container count, and the earliest and latest timestamps. The daemon keeps this aggregate in memory and discards it when an ingest commits.
+**`sources`.** No arguments. For each source it returns the name, kind, item count, container count, and the earliest and latest timestamps. The daemon computes it for each call. Measured with 200,000 items in 20,000 containers, the aggregate query took 76 ms (median of 7, SQLite 3.46.1 from Python, file DB, warm cache). `sources` is called about once per session, so no cache is kept; one that an ingest commit discards is the step if archives grow past that.
 
 **Arguments of `containers`.**
 
@@ -166,6 +168,10 @@ Ordering uses `containers.last_ts_ms`. Measured with 200,000 items and 20,000 co
 - `container_id` and `item_id` are integer ids. Names can change or collide, so they are not used as arguments.
 - A nonexistent `item_id` or `container_id` gets a tool error, not an empty result.
 - Deleted items do not appear in any tool.
+- A `limit`, `before` or `after` above its maximum is lowered to it; a `limit` below 1 is raised to 1.
+- A `thread` lookup follows `reply_to` within the source of the item. A link to an item that is missing, deleted or hidden ends the walk in that direction.
+- `next_cursor` is opaque. A cursor of one tool is refused by the other.
+- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike.
 - Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and labels](#scopes-and-labels-r26).
 
 The tool description of `search` carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result.

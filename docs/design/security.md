@@ -51,8 +51,9 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 
 ## File permissions
 
-- On Linux the daemon runs with umask 077. The config folder and the data folder are 0700 and the files in them are 0600.
-- At startup the daemon checks the permissions of the configuration file, the DB and the data folder. If another user can write to them, it refuses to start. If another user can read them, it warns.
+- On Linux `msgarc daemon` runs with umask 077, so the data folder, the DB, the logs and the plugin state it creates are 0700 and 0600. Plugins inherit the umask. The config folder is the user's to create.
+- At startup the daemon checks the configuration file, the data folder and the DB. If another user can change one of them, it refuses to start and names it. If another user can read one, it writes a warning to `daemon.log`.
+- "Another user can change" a path on Linux when any of these holds: it belongs to neither the user nor root; every user may write it; its group may write it and that group is not the user's private group. The private group is the user's primary group when it has the user's name and no member besides the user. "Another user can read" is judged the same way with the read bits. On Win11 every path counts as private.
 - On Win11 it relies on the default ACLs of `%APPDATA%` and `%LOCALAPPDATA%`.
 - If the DB or the data folder is placed on a network share, the permissions of that share are the access control. The host cannot check the permissions of the share.
 - The DB is not encrypted, because R9 requires that it open with the standard `sqlite3`. Disk loss is covered by the operating system's disk encryption.
@@ -60,7 +61,7 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 ## Plugin execution
 
 - When the host reads the configuration, it resolves `plugin` to an absolute path and pins it. The PATH lookup happens only once, at this point. The pinned path appears in `msgarc plugin list` and in the logs.
-- On Linux, if another user can write to the executable or its directory, the host refuses to run it.
+- On Linux, if another user can change the executable or the folder that holds it, by the rule of [File permissions](#file-permissions), the host does not start it and the ingest of that source fails with the reason. The executable is judged after symbolic links are followed; the folder is the one the configuration names.
 - The host passes a selected set of environment variables to the plugin. The default list is `PATH`, the home directory, the temporary directory, the locale and `PYTHONUTF8`. Additional variables are named in `env` in the source configuration.
 - Values emitted by a plugin enter SQL only as bound parameters.
 - Labels are only ever added automatically. If a plugin reduces its declaration, labels already attached remain. To reduce them, use `msgarc run ingest --source <name> --reset-labels`. This prevents an accident where a declaration is dropped during a plugin update and hidden items become exposed.
@@ -88,13 +89,14 @@ The numbers are Proposed values.
 | Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |
 | HTTP request body | 1MB | Rejected with 413 |
 | One control channel request line | 1MB | The connection is closed |
-| Concurrent queries | Number of read connections | Waits |
+| Concurrent queries | 4, the number of read connections | Waits |
 
 ## Audit log
 
 - For every query request, the daemon writes one line to `<data folder>/logs/audit.log`. It records the time, the access path, the scope, the tool and the result count.
 - Item bodies are not recorded. Search queries are recorded only when `audit.log_queries = true`.
 - Authentication failures and `--reset-labels` runs are recorded as well.
+- A line is `<time> via=<cli|stdio|http> scope=<name> tool=<tool> results=<count>`, or `error=<code>` in place of `results`. The CLI's scope is `(unrestricted)`, and stdio without a configured default scope is `(default)`. A refused request is `via=http refused="<reason>" peer=<address>`; a reset is `via=cli run reset_labels source=<name or *>`. With `log_queries`, a search line ends with `query=<the query as a JSON string>`.
 - If a wide-scope request arrives from an unexpected access path, the configuration or the placement of credentials is wrong. This log is how that is found.
 
 ## Supply chain

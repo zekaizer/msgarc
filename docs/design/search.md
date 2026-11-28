@@ -38,6 +38,8 @@ Weights and a reranker model are not included. If the evaluation query set (U3) 
 ```
 
 - `anchor_item_id` is an item that can be passed as is to the `context` tool (see [Tools](mcp.md#tools)).
+- A line carries `title` when the item has one, `hit: true` when the item itself matched, and `truncated: true` when its text was cut at 4,000 characters. An answer that lost trailing hits to the size limit carries `truncated: true`.
+- Until Phase 4 builds semantic search, `semantic` is `disabled` and `matched` is `["keyword"]`.
 - The response size is limited. When the limit on lines per chunk or on total characters is exceeded, only the lines around the hits are kept. The character limits are in the table under [Limits](security.md#limits); the per-chunk line limit is not defined yet.
 
 ## Degraded behavior

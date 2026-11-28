@@ -160,7 +160,7 @@ WHERE i.deleted_at IS NULL;
 
 - Connections are opened with `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`.
 - `trusted_schema=OFF` and defensive mode are turned on. Read connections also get `query_only=ON`.
-- The daemon holds one write connection (dedicated to the job runner) and a pool of read-only connections (for search). rusqlite is a synchronous API, so calls are wrapped in `spawn_blocking` under tokio.
+- The daemon holds one write connection (dedicated to the job runner) and a pool of four read-only connections with `query_only=ON` (for the query operations). A read connection refuses a schema version other than the one the build knows; the write connection migrates first. rusqlite is a synchronous API, so calls are wrapped in `spawn_blocking` under tokio.
 - If the DB is on a network path, only one connection is kept and it is opened with `locking_mode=EXCLUSIVE`. The reason and the cost are in [Paths](overview.md#paths-r25).
 - Writes are one transaction per batch. Cancellation is checked only between batches, so the loss on a forced termination is the one batch that was in progress (R10).
 
