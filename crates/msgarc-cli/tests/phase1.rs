@@ -1382,3 +1382,16 @@ fn jsonl_labels_reach_the_archive() {
         0
     );
 }
+
+#[test]
+fn the_plugin_contract_is_printed_without_a_configuration() {
+    let world = World::new();
+    std::fs::remove_file(world.dir.path().join("config/msgarc/config.toml")).unwrap();
+    let printed = world.msgarc(&["plugin", "protocol"]).ok().stdout;
+    let source = include_str!("../../msgarc-protocol/PROTOCOL.md");
+    assert_eq!(
+        printed, source,
+        "the binary carries the document of the repository"
+    );
+    assert!(printed.starts_with("# msgarc plugin protocol, version 1"));
+}

@@ -76,6 +76,7 @@ Phases 0 and 1 are done ([Phase 0 results](docs/design/phase0-results.md)). Phas
 ## Documentation
 
 - [Requirements](docs/requirements.md): what msgarc must do, open decisions, risks.
+- [Plugin protocol](crates/msgarc-protocol/PROTOCOL.md): the contract for writing a source plugin. `msgarc plugin protocol` prints it.
 - [Design overview](docs/design/overview.md): architecture, subcommands, configuration, and links to the per-topic design files (storage, plugins, indexing, embedding, search, daemon, MCP, security, testing).
 - Development: [conventions](docs/dev/conventions.md), [test process](docs/dev/test-process.md), [versioning](docs/dev/versioning.md), [public repository rules](docs/dev/public-repo.md).
 

@@ -28,7 +28,7 @@ msgarc ingests from sources it does not know in advance: messenger exports, late
 
 Chosen option: "A separate executable that exchanges JSON Lines over stdin and stdout", because it is the only option that meets all drivers. A crash stays in the child process. Any language can write lines to stdout. `ssh` carries the same byte stream to another machine without a second protocol.
 
-The contract is protocol version 1, specified in [docs/design/plugins.md](../design/plugins.md#protocol-v1):
+The contract is protocol version 1, specified in [crates/msgarc-protocol/PROTOCOL.md](../../crates/msgarc-protocol/PROTOCOL.md), which `msgarc plugin protocol` prints:
 
 - The host starts the plugin once per call, writes one request line (`describe` or `fetch`) to stdin and closes it.
 - The plugin answers `describe` with one line that holds the protocol version, plugin name, source kind, labels and capabilities.

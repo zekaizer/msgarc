@@ -1,0 +1,144 @@
+# msgarc plugin protocol, version 1
+
+A source plugin turns one source, such as the export files of a messenger, into records that msgarc stores and indexes. This document is the whole contract between a plugin and the msgarc host. `msgarc plugin protocol` prints it.
+
+## A plugin is an executable
+
+- The host starts the plugin once for every call and passes the arguments from the configuration (`plugin` and `args` of the `[[source]]` table).
+- The host writes one request line to the plugin's stdin and closes stdin.
+- The plugin writes its answer to stdout, one JSON value per line, and exits with code 0.
+- Diagnostics go to stderr or into `log` records. The host appends both to `<data folder>/logs/plugin-<source name>.log`.
+- A plugin holds no state between calls that the host needs. The host keeps the ingest position (the cursor) and hands it back with the next request.
+
+There are two calls: `describe` asks who the plugin is, and `fetch` asks for the records.
+
+## Lines
+
+- Every line is UTF-8 and holds one JSON object. Lines end with LF or CRLF.
+- A line is at most 8 MB (8,388,608 bytes), not counting its line ending.
+- The host ignores fields it does not know. A record `type` it does not know fails the run.
+- stdout carries records only. Anything else on stdout fails the run.
+- Write stdout as UTF-8 explicitly. Do not rely on the default of the runtime: Python on Windows writes the system code page unless told otherwise. The host sets `PYTHONUTF8=1` for a plugin that it runs locally, but not for one that it reaches through `ssh`.
+
+## The request
+
+```json
+{"protocol": 1, "op": "fetch", "source": "chat-main", "cursor": null, "state_dir": "/home/me/.local/share/msgarc/plugin-state/chat-main", "config": {"path": "/home/me/exports/chat"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `protocol` | Always `1` for this version |
+| `op` | `describe` or `fetch` |
+| `source` | The name of the source in the configuration |
+| `cursor` | The `value` of the last cursor the host committed for this source, unchanged. `null` on the first run and on a full re-ingest |
+| `state_dir` | A folder for this source alone. See [State](#state) |
+| `config` | The `[source.config]` table of the configuration, converted to JSON. The host does not interpret it |
+
+## The answer to `describe`
+
+One line.
+
+```json
+{"protocol": 1, "name": "jsonl", "kind": "chat", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false}}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `protocol` | yes | `1`. The host refuses any other number |
+| `name` | yes | The name of the plugin. It must not be empty |
+| `kind` | yes | The kind of source, such as `chat` or `email`. It must not be empty |
+| `labels` | no | Labels that every item of the source carries. Default `[]` |
+| `capabilities.incremental` | no | Whether `fetch` honors the cursor. Default `false` |
+| `capabilities.deletes` | no | Whether the plugin emits `delete` records. Default `false` |
+
+The host records `name` and `kind` when it first sees the source. If a later `describe` answers another `name` or `kind` for the same source, the host refuses the ingest, so that a cursor written by one plugin is never handed to another. To change the plugin of a source, give the source a new name.
+
+## The answer to `fetch`
+
+One record per line, in any number, with `done` as the last line.
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `item` | see below | One message, mail or other item |
+| `delete` | `id` | The item with this `id` was deleted at the source |
+| `cursor` | `value` | The ingest position up to this line. `value` is any JSON value |
+| `log` | `level`, `msg` | A diagnostic line for the log file |
+| `done` | | The answer is complete |
+
+The fields of `item`:
+
+| Field | Required | Format | Meaning |
+|---|---|---|---|
+| `id` | yes | string, not empty | Identifies the item within the source. The same item always has the same `id` |
+| `container.id` | yes | string, not empty | The chat room or mail thread |
+| `container.name` | no | string | Its display name |
+| `sender.id` | no | string | |
+| `sender.name` | yes | string | |
+| `ts` | yes | RFC 3339 with an offset | When the item was sent, such as `2026-11-27T19:35:00+09:00` |
+| `seq` | no | integer | The order among items of one container with the same `ts`. Set it when the source has only minute resolution |
+| `text` | yes | string | The body. It may be empty, for an item that is only an attachment |
+| `title` | no | string | A mail subject |
+| `reply_to` | no | string | The `id` of the item this one answers |
+| `attachments` | no | array of `{name, mime, size}` | Metadata only; `name` is required, `size` is a number of bytes |
+| `extra` | no | object | Anything else. The host stores it unchanged |
+| `labels` | no | array of strings | Labels of this item, added to those of the source |
+
+A label name is made of lowercase ASCII letters, digits, `-` and `_`.
+
+```json
+{"type": "item", "id": "r1:8812", "container": {"id": "r1", "name": "가족방"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00", "text": "주간회의 자료 공유합니다"}
+{"type": "cursor", "value": {"last_id": 8812}}
+{"type": "done"}
+```
+
+## What the host does with the records
+
+**Commits.** The host stores records in transactions:
+
+- At a `cursor` record, it commits the items and deletes received so far together with the cursor.
+- When the plugin wrote `done`, closed stdout and exited with code 0, it commits what came after the last cursor and keeps the last cursor.
+- On any failure it discards what came after the last commit. What was committed stays.
+
+A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` without an offset, a label name with other characters), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
+
+**The cursor rule.** Before writing cursor C, write every item that a run started from C would not write. Then a run that dies at any line and starts again from the stored cursor loses nothing. Items committed after the last cursor arrive again in the next run; the host recognizes them, so nothing is stored twice. To avoid sending them again, write a cursor right before `done`.
+
+**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title or text changed. Otherwise the stored item stays as it is, and only new labels are added. Sending everything again is therefore safe, only slower.
+
+**Labels are only added.** A label that a plugin stops declaring stays on the items that had it, until the user runs `msgarc run ingest --source NAME --reset-labels`. A plugin cannot make hidden items visible by dropping a label.
+
+**Deletes.** The host deletes only the items that a `delete` record names. An item that a later run no longer writes stays in the archive. A deleted item that arrives again as an `item` comes back.
+
+**Full re-ingest.** `msgarc run ingest --source NAME --full` sends `cursor: null` once. The plugin writes everything from the beginning; the first cursor of that run replaces the stored one.
+
+## State
+
+`state_dir` is a folder for this source alone, for refreshed tokens and caches.
+
+- By default it is `<data folder>/plugin-state/<source name>`. The host creates it and starts the plugin in it.
+- If the configuration names `state_dir`, the host passes that text unchanged and creates nothing, because the folder may be on another machine. The plugin then starts in the data folder.
+- Keep the ingest position in the cursor, never in `state_dir`. The host cannot commit a file together with the items, so a position kept in a file is lost or wrong after a crash. A plugin must be able to continue from the cursor alone, even with an empty `state_dir`.
+
+## Environment
+
+The host starts the plugin with a short list of environment variables: the search path, the home and temporary folders, the locale, what the platform needs to start a process, and `PYTHONUTF8=1`. Further variables are passed only when the `env` list of the source names them. Do not put passwords or tokens in `[source.config]`, which is a plain text file; read them from a variable named in `env` or from the credential store of the operating system.
+
+## Writing a plugin
+
+- Write a cursor after the items it covers. In a large first ingest, write one about every 1,000 items.
+- If the source has no identifiers, build `id` the same way on every run, for example from a hash of container, time, sender and text, plus a number that tells identical items apart.
+- Items of one container with the same `ts` form a batch. If `id` or `seq` counts within a batch, never write a cursor inside a batch, and restart from the beginning of a batch. Otherwise a restart counts from 0 again and gives two different messages the same `id`.
+- Put into the cursor what it points at, such as a file name and a hash of the file's first bytes. If that target changed, start from the beginning.
+- If items arrive late or are edited later, write an overlapping recent range on every run.
+- A source that cannot continue from a position may write everything on every run.
+- When you change the format of the cursor value, keep reading the old format. If you cannot, exit with an error that tells the user to run a full re-ingest.
+- If a write to stdout fails, exit at once. The host has given up on the run; for a plugin started through `ssh`, this is the only sign of it.
+
+## Running on another machine
+
+A plugin can run on another machine when the configured `plugin` is `ssh` and `args` hold the ssh options, the host and the remote command. The protocol does not change. Use `ssh -T`: a terminal alters the bytes. Environment variables set by the host do not reach the remote plugin, so it must set its own output encoding. `--full` and `--reset-labels` work the same way.
+
+## Versions
+
+A change that an existing plugin cannot satisfy gets a new protocol number. New optional fields do not: the host ignores fields it does not know, and a plugin should do the same with the request.

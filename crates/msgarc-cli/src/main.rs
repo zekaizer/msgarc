@@ -57,6 +57,8 @@ enum PluginCommand {
     List,
     /// Call `describe` on the plugin of a source and show its answer.
     Check { name: String },
+    /// Print the contract a plugin has to keep (protocol version 1).
+    Protocol,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -87,8 +89,11 @@ macro_rules! out {
     };
 }
 
+fn load_config() -> Result<Config, Error> {
+    Config::load(&Config::default_path()?)
+}
+
 fn run(command: Command) -> Result<ExitCode, Error> {
-    let config = Config::load(&Config::default_path()?)?;
     match command {
         Command::Run {
             stages,
@@ -108,7 +113,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 source,
                 ingest: IngestOptions { full, reset_labels },
             };
-            let report = pipeline::run(&config, &SystemClock, &options)?;
+            let report = pipeline::run(&load_config()?, &SystemClock, &options)?;
             for (name, ingest) in &report.ingest {
                 match &ingest.error {
                     None => out!("ingest {name}: {} items", ingest.items),
@@ -128,7 +133,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             })
         }
         Command::Search { query, limit } => {
-            let store = pipeline::open_store(&config)?;
+            let store = pipeline::open_store(&load_config()?)?;
             for hit in search::keyword_search(&store, &query, limit)? {
                 let title = hit
                     .title
@@ -147,6 +152,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Plugin {
             command: PluginCommand::List,
         } => {
+            let config = load_config()?;
             for source in &config.sources {
                 let state = if source.enabled {
                     "enabled"
@@ -163,8 +169,20 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Plugin {
+            command: PluginCommand::Protocol,
+        } => {
+            write!(
+                std::io::stdout().lock(),
+                "{}",
+                msgarc_protocol::SPECIFICATION
+            )
+            .map_err(|e| Error::Io("writing to standard output".to_string(), e))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Plugin {
             command: PluginCommand::Check { name },
         } => {
+            let config = load_config()?;
             let source = config
                 .sources
                 .iter()

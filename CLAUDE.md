@@ -23,7 +23,7 @@ A personal message archive your LLM can search and cite. Rust workspace under `c
 |---|---|
 | Overall structure, subcommands, exit codes, `config`, `platform`, paths, phase plan | `docs/design/overview.md` |
 | `store` | `docs/design/storage.md` |
-| `plugin`, `msgarc-protocol`, `msgarc-plugin-jsonl` | `docs/design/plugins.md` |
+| `plugin`, `msgarc-protocol`, `msgarc-plugin-jsonl` | `docs/design/plugins.md`; the contract itself is `crates/msgarc-protocol/PROTOCOL.md` |
 | `text`, index stage | `docs/design/indexing.md` |
 | `embed`, chunking, embed stage | `docs/design/embedding.md` |
 | `search` | `docs/design/search.md` |
