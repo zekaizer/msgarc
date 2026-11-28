@@ -264,12 +264,19 @@ pub fn exposure(path: &Path) -> std::io::Result<super::Exposure> {
     Ok(Exposure::Private)
 }
 
-/// Whether `gid` is the private group of the user running this process.
+/// Whether `gid` is the private group of the user running this process. Its members are those its
+/// group entry lists and those whose primary group it is.
 fn user_owns_group(gid: u32) -> bool {
-    let (Some((user, user_gid)), Some((group, members))) = (user_record(), group_record(gid))
+    let (Some((user, user_gid)), Some((group, mut members))) = (user_record(), group_record(gid))
     else {
         return false;
     };
+    // Users reached only through NSS, such as LDAP, are not in this file; their group entries
+    // usually list them.
+    match std::fs::read_to_string("/etc/passwd") {
+        Ok(passwd) => members.extend(primary_members(&passwd, gid)),
+        Err(_) => return false,
+    }
     private_group(&user, user_gid, gid, &group, &members)
 }
 
@@ -277,6 +284,18 @@ fn user_owns_group(gid: u32) -> bool {
 /// besides the user.
 pub fn private_group(user: &str, user_gid: u32, gid: u32, group: &str, members: &[String]) -> bool {
     gid == user_gid && group == user && members.iter().all(|member| member == user)
+}
+
+/// The users of `passwd` (the text of /etc/passwd) whose primary group is `gid`. They are members of
+/// the group although the group entry does not list them.
+pub fn primary_members(passwd: &str, gid: u32) -> Vec<String> {
+    passwd
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.len() >= 4 && fields[3].parse() == Ok(gid)).then(|| fields[0].to_string())
+        })
+        .collect()
 }
 
 /// Large enough for any passwd or group entry this host will meet; a larger one counts as unknown.
@@ -351,6 +370,14 @@ pub fn restrict_new_files() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn users_whose_primary_group_it_is_are_members() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nme:x:1000:1000::/home/me:/bin/sh\nbob:x:1001:1000::/home/bob:/bin/sh\n# comment\nbroken line\neve:x:1002:1002::/home/eve:/bin/sh\n";
+        assert_eq!(super::primary_members(passwd, 1000), ["me", "bob"]);
+        assert_eq!(super::primary_members(passwd, 1002), ["eve"]);
+        assert!(super::primary_members(passwd, 7).is_empty());
+    }
 
     #[test]
     fn the_unit_runs_the_daemon_of_this_executable() {
