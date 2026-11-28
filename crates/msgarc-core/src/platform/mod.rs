@@ -142,6 +142,45 @@ impl Detached {
     }
 }
 
+/// Starting the daemon when the user logs on (`docs/design/daemon.md`, "Autostart").
+pub mod autostart {
+    use std::path::Path;
+
+    #[cfg(unix)]
+    use super::unix as imp;
+    #[cfg(windows)]
+    use super::windows as imp;
+
+    /// What `enable` did, for the user to read.
+    pub struct Enabled {
+        /// Where the registration is: a unit file or a registry value.
+        pub registered: String,
+        /// Lines of advice, such as how to keep the daemon running without a login.
+        pub notes: Vec<String>,
+    }
+
+    /// Registers `program start` (Windows) or `program daemon` under the service manager (Linux).
+    /// `running` tells whether a daemon already answers; it is not started a second time.
+    pub fn enable(program: &Path, running: bool) -> Result<Enabled, String> {
+        imp::autostart_enable(program, running)
+    }
+
+    /// Removes the registration. Removing one that does not exist is not an error.
+    pub fn disable() -> Result<(), String> {
+        imp::autostart_disable()
+    }
+
+    /// Whether `msgarc start` has to go through the service manager.
+    pub fn manages_start() -> bool {
+        imp::autostart_manages_start()
+    }
+
+    /// Starts the daemon through the service manager. Only when `manages_start` is true.
+    pub fn start() -> Result<(), String> {
+        imp::autostart_start()
+    }
+}
+
 /// Whether the path is on a network filesystem, where SQLite cannot use shared-memory WAL.
 pub fn is_network_path(path: &Path) -> bool {
     imp::is_network_path(path)

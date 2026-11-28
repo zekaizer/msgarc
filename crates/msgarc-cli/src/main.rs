@@ -71,6 +71,17 @@ enum Command {
         #[command(subcommand)]
         command: PluginCommand,
     },
+    /// Start the daemon when you log on: a systemd user service on Linux, the Run key on Windows.
+    Autostart {
+        #[command(subcommand)]
+        command: AutostartCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutostartCommand {
+    Enable,
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -148,16 +159,37 @@ fn startup_failure(config: &Config) -> Option<String> {
     Some(line.split_once("daemon failed: ")?.1.to_string())
 }
 
+fn current_exe() -> Result<std::path::PathBuf, Error> {
+    std::env::current_exe().map_err(|e| Error::Io("finding the msgarc executable".to_string(), e))
+}
+
 fn start(config: &Config) -> Result<ExitCode, Error> {
     if control::reachable() {
         out!("the daemon is already running");
         return Ok(ExitCode::SUCCESS);
     }
-    let program = std::env::current_exe()
-        .map_err(|e| Error::Io("finding the msgarc executable".to_string(), e))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    if platform::autostart::manages_start() {
+        // The registered unit owns the daemon, so that systemd sees it and restarts it after a crash.
+        if let Err(message) = platform::autostart::start() {
+            eprintln!("error: {message}");
+            return Ok(ExitCode::FAILURE);
+        }
+        while !control::reachable() {
+            if Instant::now() > deadline {
+                eprintln!(
+                    "error: the daemon did not answer within 30 seconds; see systemctl --user status msgarc"
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        out!("daemon started by systemd");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let program = current_exe()?;
     let mut daemon = platform::spawn_detached(&program, &["daemon"])
         .map_err(|e| Error::Io(format!("starting {} daemon", program.display()), e))?;
-    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if control::reachable() {
             out!("daemon started (pid {})", daemon.id());
@@ -201,6 +233,37 @@ fn load_config() -> Result<Config, Error> {
 fn run(command: Command) -> Result<ExitCode, Error> {
     match command {
         Command::Start => start(&load_config()?),
+        Command::Autostart {
+            command: AutostartCommand::Enable,
+        } => {
+            // A configuration error found now is better than a daemon that fails at every logon.
+            load_config()?;
+            match platform::autostart::enable(&current_exe()?, control::reachable()) {
+                Ok(enabled) => {
+                    out!("autostart enabled: {}", enabled.registered);
+                    for note in &enabled.notes {
+                        out!("note: {note}");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
+        Command::Autostart {
+            command: AutostartCommand::Disable,
+        } => match platform::autostart::disable() {
+            Ok(()) => {
+                out!("autostart disabled");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                Ok(ExitCode::FAILURE)
+            }
+        },
         Command::Daemon => {
             daemon::run(load_config()?, Arc::new(SystemClock))?;
             Ok(ExitCode::SUCCESS)

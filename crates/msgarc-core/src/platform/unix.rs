@@ -133,3 +133,125 @@ impl Detached {
         self.0.try_wait().ok().flatten().map(|status| status.code())
     }
 }
+
+/// The systemd user unit of the daemon. `Restart=on-failure` leaves a daemon that `msgarc stop` ended
+/// with code 0 stopped.
+pub fn unit_file(program: &Path) -> String {
+    format!(
+        "[Unit]\nDescription=msgarc daemon\n\n[Service]\nExecStart={} daemon\nRestart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
+        systemd_quote(&program.to_string_lossy())
+    )
+}
+
+/// A path as one systemd command line word: quoted, with `\\`, `"` and `%` escaped.
+fn systemd_quote(word: &str) -> String {
+    let escaped = word
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
+}
+
+fn unit_path() -> Option<PathBuf> {
+    let base = env_dir("XDG_CONFIG_HOME").or_else(|| Some(env_dir("HOME")?.join(".config")))?;
+    Some(base.join("systemd").join("user").join("msgarc.service"))
+}
+
+fn systemctl(args: &[&str]) -> Result<(), String> {
+    let output = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .map_err(|e| format!("running systemctl --user {}: {e}", args.join(" ")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "systemctl --user {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+pub fn autostart_enable(
+    program: &Path,
+    running: bool,
+) -> Result<super::autostart::Enabled, String> {
+    let path = unit_path().ok_or("the environment names no home folder")?;
+    let folder = path.parent().expect("the unit path has a folder");
+    std::fs::create_dir_all(folder).map_err(|e| format!("creating {}: {e}", folder.display()))?;
+    std::fs::write(&path, unit_file(program))
+        .map_err(|e| format!("writing {}: {e}", path.display()))?;
+    systemctl(&["daemon-reload"])?;
+    let mut notes = Vec::new();
+    if running {
+        // Starting the unit now would make a second daemon fail and restart every 30 seconds.
+        systemctl(&["enable", "msgarc"])?;
+        notes.push(
+            "the daemon that runs now keeps running; systemd starts the next one at login"
+                .to_string(),
+        );
+    } else {
+        systemctl(&["enable", "--now", "msgarc"])?;
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    let linger = std::process::Command::new("loginctl")
+        .args(["show-user", &user, "--property=Linger", "--value"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "yes")
+        .unwrap_or(false);
+    if !linger {
+        notes.push(format!(
+            "the daemon runs while {user} is logged in; to keep it running without a login: loginctl enable-linger {user}"
+        ));
+    }
+    Ok(super::autostart::Enabled {
+        registered: path.display().to_string(),
+        notes,
+    })
+}
+
+pub fn autostart_disable() -> Result<(), String> {
+    let Some(path) = unit_path() else {
+        return Ok(());
+    };
+    if !path.exists() {
+        return Ok(());
+    }
+    systemctl(&["disable", "--now", "msgarc"])?;
+    std::fs::remove_file(&path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+    systemctl(&["daemon-reload"])
+}
+
+/// A registered unit owns the daemon of the default address. A daemon at another address
+/// (`MSGARC_CONTROL`) is started directly.
+pub fn autostart_manages_start() -> bool {
+    std::env::var_os(super::control::ADDRESS_VARIABLE).is_none()
+        && unit_path().is_some_and(|path| path.exists())
+}
+
+pub fn autostart_start() -> Result<(), String> {
+    systemctl(&["start", "msgarc"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_unit_runs_the_daemon_of_this_executable() {
+        let unit = unit_file(Path::new("/home/me/.local/bin/msgarc"));
+        assert!(
+            unit.contains("ExecStart=\"/home/me/.local/bin/msgarc\" daemon\n"),
+            "{unit}"
+        );
+        assert!(unit.contains("Restart=on-failure\n"));
+        assert!(unit.contains("WantedBy=default.target\n"));
+        let odd = unit_file(Path::new("/opt/my tools/100%/ms\"garc"));
+        assert!(
+            odd.contains("ExecStart=\"/opt/my tools/100%%/ms\\\"garc\" daemon"),
+            "{odd}"
+        );
+    }
+}

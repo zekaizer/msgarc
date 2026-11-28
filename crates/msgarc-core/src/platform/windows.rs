@@ -267,3 +267,102 @@ impl Drop for Detached {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.process) };
     }
 }
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "msgarc";
+
+/// The command line the Run key holds: `msgarc start` at logon (Phase 0: no elevation needed).
+pub fn run_key_command(program: &Path) -> String {
+    format!("{} start", quote(&program.to_string_lossy()))
+}
+
+fn wide_text(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+pub fn autostart_enable(
+    program: &Path,
+    _running: bool,
+) -> Result<super::autostart::Enabled, String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+
+    let data = wide_text(&run_key_command(program));
+    let (key, value) = (wide_text(RUN_KEY), wide_text(RUN_VALUE));
+    // SAFETY: every pointer is valid and NUL-terminated; the size counts the bytes of `data`.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            REG_SZ,
+            data.as_ptr().cast(),
+            (data.len() * 2) as u32,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "writing HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    Ok(super::autostart::Enabled {
+        registered: format!("HKCU\\{RUN_KEY}\\{RUN_VALUE}"),
+        notes: vec![
+            "the daemon starts at the next logon; `msgarc start` starts it now".to_string(),
+        ],
+    })
+}
+
+pub fn autostart_disable() -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let (key, value) = (wide_text(RUN_KEY), wide_text(RUN_VALUE));
+    // SAFETY: both names are NUL-terminated.
+    let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) };
+    if status != 0 && status != ERROR_FILE_NOT_FOUND {
+        return Err(format!(
+            "removing HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    Ok(())
+}
+
+pub fn autostart_manages_start() -> bool {
+    false
+}
+
+pub fn autostart_start() -> Result<(), String> {
+    Err("no service manager starts the daemon on Windows".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_are_quoted_for_the_c_runtime() {
+        assert_eq!(quote("plain"), "plain");
+        assert_eq!(
+            quote(r"C:\Program Files\msgarc\msgarc.exe"),
+            r#""C:\Program Files\msgarc\msgarc.exe""#
+        );
+        assert_eq!(quote(""), r#""""#);
+        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote(r"ends with\ "), r#""ends with\ ""#);
+        assert_eq!(quote(r"dir with space\"), r#""dir with space\\""#);
+    }
+
+    #[test]
+    fn the_run_key_starts_this_executable() {
+        assert_eq!(
+            run_key_command(Path::new(r"C:\Users\me\bin\msgarc.exe")),
+            r"C:\Users\me\bin\msgarc.exe start"
+        );
+        assert_eq!(
+            run_key_command(Path::new(r"C:\Program Files\msgarc\msgarc.exe")),
+            r#""C:\Program Files\msgarc\msgarc.exe" start"#
+        );
+    }
+}
