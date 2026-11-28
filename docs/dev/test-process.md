@@ -34,3 +34,13 @@ The hook only covers pushes from a clone that has `core.hooksPath` set (see [pub
 - `crates/msgarc-core`: unit and integration tests with fakes injected through traits (clock, embedder, plugin). They spawn no process.
 - `crates/msgarc-cli/tests/`: tests that need a real plugin process or the real binary. Cargo sets `CARGO_BIN_EXE_msgarc` and `CARGO_BIN_EXE_msgarc-plugin-jsonl` only for this package.
 - Order is RED then GREEN. A RED test must build and fail on an assertion; add a stub first if the call target does not exist yet.
+
+## Tests do not depend on timing
+
+A test whose outcome depends on how fast something runs passes on one machine and fails on another, or under load. The suite has been bitten by each of these: a plugin that had not written its first line yet, a file read before it was written, a short-lived state that polling missed.
+
+- Let the steps order themselves. A fake peer accepts, reads and closes; a plugin waits for a file the test creates (`hold_until` of `msgarc-plugin-jsonl`); a file is renamed into place once it is whole.
+- Move the clock instead of waiting for it. Schedule behavior is tested in `msgarc-core` with a clock the test sets, which wakes the scheduler.
+- Observe ends, not starts. A `job_runs` row appears when a job starts; wait for its status.
+- When the test can only observe the result, poll for it with a deadline of a minute, never sleep for a fixed time.
+- A timeout is the one thing a test may wait for, when the timeout itself is under test. Give it a margin far from both the time a step takes and the time the step is held.

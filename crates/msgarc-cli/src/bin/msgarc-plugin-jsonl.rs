@@ -20,7 +20,7 @@
 //! stands in, with its size and a hash of its head; if that file is gone, shorter or different, the
 //! plugin starts from the beginning again. A file that sorts before the cursor file is not seen.
 //!
-//! For tests: `fail_after_records`, `stall_after_records` with `stall_seconds`, `omit_done`,
+//! For tests: `fail_after_records`, `hold_after_records` with `hold_until` (a file the plugin waits for), `omit_done`,
 //! `line_after_done` and `describe_protocol` make the plugin misbehave at a chosen point.
 
 use std::collections::HashMap;
@@ -137,13 +137,21 @@ impl Output<'_> {
     }
 }
 
+/// Writes nothing until the file `until` exists, or forever without one. A test decides when the
+/// plugin goes on by creating the file, so no test has to guess how long a pause must be.
+fn hold(until: Option<&Path>) {
+    while until.is_none_or(|path| !path.exists()) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn fetch(request: &Request<Value>, out: &mut Output) -> Result<(), String> {
     let config = &request.config;
     let folder = PathBuf::from(config["path"].as_str().ok_or("config.path is required")?);
     let cursor_every = integer(config, "cursor_every").unwrap_or(1000).max(1);
     let synthetic = config["synthetic_ids"].as_bool().unwrap_or(false);
-    let stall_after = integer(config, "stall_after_records");
-    let stall = std::time::Duration::from_secs_f64(config["stall_seconds"].as_f64().unwrap_or(0.0));
+    let hold_after = integer(config, "hold_after_records");
+    let hold_until = config["hold_until"].as_str().map(PathBuf::from);
 
     let mut files: Vec<String> = std::fs::read_dir(&folder)
         .map_err(|e| format!("reading {}: {e}", folder.display()))?
@@ -236,9 +244,9 @@ fn fetch(request: &Request<Value>, out: &mut Output) -> Result<(), String> {
                 *ordinal += 1;
                 emitted = item.to_string().into_bytes();
             }
-            if stall_after == Some(out.written) {
+            if hold_after == Some(out.written) {
                 out.flush();
-                std::thread::sleep(stall);
+                hold(hold_until.as_deref());
             }
             out.record(&emitted);
             since_cursor += 1;

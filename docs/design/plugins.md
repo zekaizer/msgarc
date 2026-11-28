@@ -131,7 +131,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
 | `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |
 
-For tests, `fail_after_records`, `stall_after_records` with `stall_seconds`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, stall or break the contract at a chosen record.
+For tests, `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
 
 ## Remote execution (SSH)
 

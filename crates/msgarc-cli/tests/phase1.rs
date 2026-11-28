@@ -190,16 +190,12 @@ fn r22_no_output_for_the_idle_timeout_fails_the_run_and_ends_the_plugin() {
     let world = World::new();
     world.configure(
         "idle_timeout_minutes = 0.1",
-        "cursor_every = 2\nstall_after_records = 4\nstall_seconds = 120",
+        "cursor_every = 2\nhold_after_records = 4",
     );
     world.write("a.jsonl", &numbered(0..5));
-    let started = Instant::now();
+    // The plugin waits for ever, so the run ends only if the host ends it after the idle timeout.
+    // That timeout is the behavior under test; it is the one place where the test waits for time.
     assert_run_fails(&world, "no output for", 2);
-    // The host waits for the plugin's output to close; a plugin left stalling would hold it for two minutes.
-    assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "the stalled plugin was not ended"
-    );
 }
 
 #[test]
@@ -278,11 +274,9 @@ fn r10_ingest_killed_in_the_middle_of_a_batch_completes_on_rerun() {
     uninterrupted.msgarc(&["run", "ingest"]).ok();
 
     let world = World::new();
-    // The plugin stops after two cursors and five more items; those five sit in an open transaction.
-    world.configure(
-        "",
-        "cursor_every = 10\nstall_after_records = 27\nstall_seconds = 5",
-    );
+    // The plugin stops after two cursors and five more items, for ever; those five sit in an open
+    // transaction until the daemon is killed.
+    world.configure("", "cursor_every = 10\nhold_after_records = 27");
     world.write("a.jsonl", &numbered(0..40));
     world.run_queued(&["ingest"]).ok();
     world.wait_for("SELECT count(*) FROM items", |items| items == 20);
@@ -304,57 +298,6 @@ fn r10_ingest_killed_in_the_middle_of_a_batch_completes_on_rerun() {
         1,
         "the next daemon records the killed run as failed"
     );
-}
-#[test]
-fn r10_index_killed_in_the_middle_completes_on_rerun() {
-    const ITEMS: usize = 30_000;
-    let queries = ["메시지", "번호12345", "번호2999*", "없는말"];
-    let hits = |world: &World| -> Vec<usize> {
-        queries
-            .iter()
-            .map(|q| {
-                world
-                    .msgarc(&["search", q, "--limit", "100000"])
-                    .ok()
-                    .stdout
-                    .lines()
-                    .count()
-            })
-            .collect()
-    };
-
-    let uninterrupted = World::new();
-    uninterrupted.write("a.jsonl", &numbered(0..ITEMS));
-    uninterrupted.msgarc(&["run"]).ok();
-
-    let world = World::new();
-    world.write("a.jsonl", &numbered(0..ITEMS));
-    world.msgarc(&["run", "ingest"]).ok();
-    world.run_queued(&["index"]).ok();
-    let seen = world.wait_for(
-        "SELECT count(*) FROM items WHERE fts_version IS NOT NULL",
-        |indexed| indexed > 0,
-    );
-    world.kill_daemon();
-    let indexed = world.count("SELECT count(*) FROM items WHERE fts_version IS NOT NULL");
-    assert!(
-        seen < ITEMS as i64 && indexed < ITEMS as i64,
-        "the stage finished before it could be killed"
-    );
-    assert_eq!(indexed % 1000, 0, "only whole batches are committed");
-
-    world.msgarc(&["run", "index"]).ok();
-    assert_eq!(
-        world.count("SELECT count(*) FROM items WHERE fts_version IS NULL"),
-        0
-    );
-    assert_eq!(
-        world.count("SELECT count(*) FROM items_fts_docsize"),
-        ITEMS as i64,
-        "one FTS row per item"
-    );
-    assert_eq!(hits(&world), hits(&uninterrupted));
-    assert_eq!(hits(&world), [ITEMS, 1, 11, 0]);
 }
 #[test]
 fn a_failing_source_does_not_stop_the_other_source_or_the_index_stage() {
@@ -970,10 +913,7 @@ fn an_archive_that_is_not_a_database_is_refused_and_left_alone() {
 #[test]
 fn a_second_daemon_is_refused_and_identical_requests_are_merged() {
     let world = World::new();
-    world.configure(
-        "",
-        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 3",
-    );
+    world.configure("", &format!("cursor_every = 1\n{}", world.hold_after(2)));
     world.write("a.jsonl", &numbered(0..4));
     world.run_queued(&[]).ok();
     world.wait_for("SELECT count(*) FROM items", |items| items == 1);
@@ -999,8 +939,12 @@ fn a_second_daemon_is_refused_and_identical_requests_are_merged() {
         "search reads while the daemon writes; nothing is indexed yet"
     );
 
-    // The same request while the first one runs gets the result of the first one.
-    let merged = world.msgarc(&["run"]).ok();
+    // The same request while the first one runs gets the result of the first one. The plugin goes on
+    // only after the daemon has logged that the request joined.
+    let joining = world.command(&["run", "--wait"]).output_later();
+    world.wait_until_logged("joined an identical job");
+    world.release();
+    let merged = joining.finish().ok();
     assert!(
         merged.stdout.contains("ingest chat-main: 4 items"),
         "{}",

@@ -58,7 +58,7 @@ The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes
 |---|---|
 | R1, R2, R3 | `pipeline::ingest` tests; `r1_r2_...`, `r3_...` in `phase1.rs` |
 | R4, Query injection | `text` table tests, `search` tests including the substring property test; `r4_...` |
-| R10, ingest and index stages | `r10_ingest_killed_...`, `r10_index_killed_...`. The test kills the host process while a batch is open |
+| R10, ingest and index stages | `r10_ingest_killed_...` kills the daemon while a plugin holds an open batch. `search::tests::r10_index_stopped_...` stops the index stage from its own progress report after the first batch; a kill in the middle of a batch leaves the same state, because the batch is one transaction |
 | R22, Plugin format | `pipeline::ingest` tests with a fake plugin; `r22_...` and `plugin_format_...` with the real process |
 | Cursor, Full re-ingest, Source identity, Synthetic id, Deletion | `cursor_...`, `full_reingest_...`, `source_identity_...`, `synthetic_ids_...`, `deletion_...` |
 | R17, NFR4 (storage and keyword search only) | `r17_...` |
@@ -66,7 +66,8 @@ The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes
 | Plugin isolation (environment only) | `plugin_isolation_...` |
 | R22, process faults | `a_plugin_that_cannot_be_started_...`, `..._closes_its_output_...`, `..._ended_by_a_signal_...` (Unix), `a_describe_answer_...` |
 | One writer per archive, merged requests | `a_second_daemon_is_refused_and_identical_requests_are_merged` |
-| Control channel and daemon edges | `phase2.rs`: bad requests, a silent client, a client that leaves, stop with queued jobs, stop during index, retry after a failed scheduled run, SIGTERM and a killed daemon (Unix), sixteen clients at once, no item body in the logs |
-| IC3, R12-R16 | `crates/msgarc-cli/tests/phase2.rs`: `ic3_...`, `r12_...` to `r16_...`. The scheduler rules (R11, R16, retries) also with a fake clock in `scheduler` |
+| Control channel and daemon edges | `phase2.rs`: bad requests, a silent client, a client that leaves, stop with queued jobs, SIGTERM and a killed daemon (Unix), sixteen clients at once, no item body in the logs |
+| IC3, R12-R15 | `crates/msgarc-cli/tests/phase2.rs`: `ic3_...`, `r12_...` to `r15_...` |
+| R11, R16, retries, entries without a stage | `daemon::tests` in `msgarc-core`: the daemon runs in the test process with a clock the test sets. The rules themselves are in `scheduler::tests` |
 
 The evaluation harness (U3) takes a file that holds queries and the lists of correct item ids, and reports recall@10 and MRR. It is used for choosing a model and for tuning chunk settings.
