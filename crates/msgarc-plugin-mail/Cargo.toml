@@ -1,5 +1,5 @@
 [package]
-name = "msgarc-plugin-imap"
+name = "msgarc-plugin-mail"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
