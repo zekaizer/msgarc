@@ -1089,6 +1089,8 @@ impl Archive<'_> {
         // Stable: a tie keeps the keyword order, then the semantic order.
         units.sort_by(|a, b| score(b).total_cmp(&score(a)));
         let mut seen_texts = HashSet::new();
+        // The pieces of a split item are different texts with the same lines.
+        let mut seen_lines: HashSet<Vec<i64>> = HashSet::new();
         let mut hits = Vec::new();
         for unit in units {
             if hits.len() == limit {
@@ -1108,6 +1110,11 @@ impl Archive<'_> {
                 }
             };
             let Some(first) = rows.first() else { continue };
+            if matches!(unit, Unit::Chunk(_))
+                && !seen_lines.insert(rows.iter().map(|row| row.id).collect())
+            {
+                continue;
+            }
             let anchor = match unit {
                 Unit::Item(id) => rows.iter().find(|row| row.id == id).unwrap_or(first),
                 Unit::Chunk(_) => found
@@ -2926,6 +2933,37 @@ mod hybrid_tests {
                 .iter()
                 .any(|line| w.text(line.item_id).contains("사내"))
         }));
+    }
+
+    #[test]
+    fn the_pieces_of_a_long_item_are_one_hit() {
+        let long = (0..40)
+            .map(|i| format!("병원 검진 안내 {i}번째 문단입니다. 금식은 전날 밤부터."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let items = [
+            plain("a", &long),
+            plain("b", "저녁 뭐 먹지"),
+            plain("c", "여행 숙소"),
+        ];
+        let w = world(&of(&items));
+        let pieces: i64 = w
+            .store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM chunk_items WHERE item_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(pieces > 1, "the item is split: {pieces}");
+        let result = w.search(&Allow::All, json!({"query": "진료"}));
+        let repeats = result
+            .hits
+            .iter()
+            .filter(|hit| hit.anchor_item_id == 1)
+            .count();
+        assert_eq!(repeats, 1, "{} hits", result.hits.len());
     }
 
     #[test]
