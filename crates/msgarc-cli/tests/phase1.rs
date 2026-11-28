@@ -274,13 +274,15 @@ fn r10_ingest_killed_in_the_middle_of_a_batch_completes_on_rerun() {
     uninterrupted.msgarc(&["run", "ingest"]).ok();
 
     let world = World::new();
-    // The plugin stops after two cursors and five more items, for ever; those five sit in an open
-    // transaction until the daemon is killed.
-    world.configure("", "cursor_every = 10\nhold_after_records = 27");
+    // The plugin stops after two cursors and five more items; those five sit in an open transaction
+    // until the daemon is killed.
+    world.configure("", &format!("cursor_every = 10\n{}", world.hold_after(27)));
     world.write("a.jsonl", &numbered(0..40));
     world.run_queued(&["ingest"]).ok();
     world.wait_for("SELECT count(*) FROM items", |items| items == 20);
     world.kill_daemon();
+    // Nobody ends the plugin of a killed daemon. Released, it writes into the closed pipe and exits.
+    world.release();
     assert_eq!(
         world.items(),
         20,
