@@ -8,6 +8,7 @@ mod error;
 pub mod pipeline;
 pub mod platform;
 pub mod plugin;
+pub mod query;
 pub mod scheduler;
 pub mod search;
 pub mod store;

@@ -12,7 +12,7 @@ use msgarc_core::clock::SystemClock;
 use msgarc_core::config::Config;
 use msgarc_core::control::{self, Answer, ClientError, Data, Report, Request};
 use msgarc_core::plugin::{Plugin, ProcessPlugin};
-use msgarc_core::{Error, daemon, pipeline, platform, search};
+use msgarc_core::{Error, daemon, pipeline, platform, query};
 
 /// `println!` that returns the error instead of panicking when standard output is closed.
 macro_rules! out {
@@ -63,8 +63,9 @@ enum Command {
     /// Keyword search. Separate words with spaces; every word must match.
     Search {
         query: String,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
+        /// Hits to show, at most 50.
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
     },
     /// Inspect the configured source plugins.
     Plugin {
@@ -413,21 +414,29 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             }))
         }
         Command::Search { query, limit } => {
-            let store = pipeline::open_store(&load_config()?)?;
-            for hit in search::keyword_search(&store, &query, limit)? {
-                let title = hit
-                    .title
-                    .map(|title| format!("[{title}] "))
-                    .unwrap_or_default();
-                out!(
-                    "{} | {} | {} | {title}{}",
-                    local_time(hit.ts_ms),
-                    hit.container.unwrap_or_default(),
-                    hit.sender,
-                    one_line(&hit.text)
-                );
+            let config = load_config()?;
+            let store = pipeline::open_store(&config)?;
+            let archive = query::Archive {
+                store: &store,
+                sources: &config.sources,
+                tz: jiff::tz::TimeZone::system(),
+            };
+            let mut args = query::SearchArgs::new(query);
+            args.limit = Some(limit);
+            match archive.search(&query::Allow::All, &args) {
+                Ok(result) => {
+                    print_hits(&result)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error @ query::QueryError::BadArgument(_)) => {
+                    eprintln!("error: {error}");
+                    Ok(ExitCode::from(2))
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    Ok(ExitCode::FAILURE)
+                }
             }
-            Ok(ExitCode::SUCCESS)
         }
         Command::Plugin {
             command: PluginCommand::List,
@@ -482,14 +491,33 @@ fn run(command: Command) -> Result<ExitCode, Error> {
     }
 }
 
-fn local_time(ts_ms: i64) -> String {
-    match jiff::Timestamp::from_millisecond(ts_ms) {
-        Ok(ts) => ts
-            .to_zoned_datetime(jiff::tz::TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M")
-            .to_string(),
-        Err(_) => ts_ms.to_string(),
+/// One line per hit: the item that matched, with its time, container and sender.
+fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
+    for hit in &result.hits {
+        let Some(line) = hit
+            .lines
+            .iter()
+            .find(|line| line.item_id == hit.anchor_item_id)
+        else {
+            continue;
+        };
+        let title = line
+            .title
+            .as_ref()
+            .map(|title| format!("[{title}] "))
+            .unwrap_or_default();
+        out!(
+            "{} | {} | {} | {title}{}",
+            line.ts,
+            hit.container.name.as_deref().unwrap_or_default(),
+            line.sender,
+            one_line(&line.text)
+        );
     }
+    if result.truncated {
+        out!("(more hits than fit in one answer)");
+    }
+    Ok(())
 }
 
 /// A hit is one output line, whatever line breaks its text holds.

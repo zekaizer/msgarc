@@ -121,21 +121,6 @@ pub struct PendingItem {
     pub deleted: bool,
 }
 
-/// One keyword search hit, with the fields R3 requires.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Hit {
-    pub id: i64,
-    pub source: String,
-    pub kind: String,
-    pub container: Option<String>,
-    pub sender: String,
-    pub ts_ms: i64,
-    pub title: Option<String>,
-    pub text: String,
-    /// BM25; lower is better.
-    pub score: f64,
-}
-
 /// blake3 over the title and the text. The separator keeps `("ab", "c")` and `("a", "bc")` apart.
 pub fn content_hash(title: Option<&str>, text: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -192,6 +177,10 @@ impl Store {
             tx.commit()?;
         }
         Ok(Store { conn })
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     /// Starts a write transaction. Only one can be open at a time; a second `begin` fails.
@@ -259,11 +248,6 @@ impl Store {
             params![id, source_id],
         )?;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn conn(&self) -> &Connection {
-        &self.conn
     }
 
     /// Records the start of a run and returns its id.
@@ -375,45 +359,6 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Runs an FTS5 MATCH expression and returns the best hits that `keep` accepts, best first.
-    pub fn search_fts(
-        &self,
-        match_expr: &str,
-        limit: usize,
-        keep: impl Fn(&Hit) -> bool,
-    ) -> Result<Vec<Hit>> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT i.id, s.name, s.kind, c.name, i.sender_name, i.ts_ms, i.title, i.text,
-                    bm25(items_fts, 2.0, 1.0) AS score
-             FROM items_fts
-             JOIN items i ON i.id = items_fts.rowid
-             JOIN sources s ON s.id = i.source_id
-             JOIN containers c ON c.id = i.container_id
-             WHERE items_fts MATCH ?1 AND i.deleted_at IS NULL
-             ORDER BY score, i.id",
-        )?;
-        let mut rows = statement.query([match_expr])?;
-        let mut hits = Vec::new();
-        while hits.len() < limit {
-            let Some(row) = rows.next()? else { break };
-            let hit = Hit {
-                id: row.get(0)?,
-                source: row.get(1)?,
-                kind: row.get(2)?,
-                container: row.get(3)?,
-                sender: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                ts_ms: row.get(5)?,
-                title: row.get(6)?,
-                text: row.get(7)?,
-                score: row.get(8)?,
-            };
-            if keep(&hit) {
-                hits.push(hit);
-            }
-        }
-        Ok(hits)
     }
 }
 
@@ -1093,41 +1038,19 @@ mod tests {
         tx.commit().unwrap();
         assert!(store.pending_fts(10).unwrap().is_empty());
         fn ids(store: &Store, expr: &str) -> Vec<i64> {
-            store
-                .search_fts(expr, 10, |_| true)
+            let mut statement = store
+                .conn
+                .prepare("SELECT rowid FROM items_fts WHERE items_fts MATCH ?1 ORDER BY rowid")
+                .unwrap();
+            statement
+                .query_map([expr], |row| row.get(0))
                 .unwrap()
-                .iter()
-                .map(|h| h.id)
-                .collect()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
         }
-        assert_eq!(ids(&store, r#""회의""#).len(), 2);
+        assert_eq!(ids(&store, r#""회의""#), [1, 2]);
         assert_eq!(ids(&store, r#""주간 간회 회의""#), [1]);
-        assert_eq!(
-            store.search_fts(r#""회의""#, 1, |_| true).unwrap().len(),
-            1,
-            "limit"
-        );
-        assert_eq!(
-            store
-                .search_fts(r#""회의""#, 10, |hit| hit.id == 2)
-                .unwrap()[0]
-                .id,
-            2,
-            "filter"
-        );
-        let hit = &store.search_fts(r#""의록""#, 10, |_| true).unwrap()[0];
-        assert_eq!(
-            (
-                hit.source.as_str(),
-                hit.kind.as_str(),
-                hit.container.as_deref()
-            ),
-            ("chat-main", "chat", Some("가족방"))
-        );
-        assert_eq!(
-            (hit.sender.as_str(), hit.ts_ms, hit.text.as_str()),
-            ("홍길동", 2, "회의록")
-        );
+        assert_eq!(ids(&store, r#""의록""#), [2]);
 
         let tx = store.begin().unwrap();
         tx.write_fts(1, Some(("", "바뀐 내용")), 1).unwrap();
@@ -1144,23 +1067,6 @@ mod tests {
         tx.commit().unwrap();
         assert!(ids(&store, r#""바뀐""#).is_empty());
         assert_eq!(store.pending_fts(10).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn a_deleted_item_is_not_a_hit_even_before_reindexing() {
-        let (store, source) = store_with_source();
-        let tx = store.begin().unwrap();
-        tx.upsert_item(source, &item("m1", 1, "회의"), 1, false)
-            .unwrap();
-        tx.write_fts(1, Some(("", "회의")), 1).unwrap();
-        tx.delete_item(source, "m1", 5).unwrap();
-        tx.commit().unwrap();
-        assert!(
-            store
-                .search_fts(r#""회의""#, 10, |_| true)
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]

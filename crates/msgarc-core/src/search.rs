@@ -1,31 +1,121 @@
 //! Keyword search over the FTS index (R4).
 
-use crate::Result;
-use crate::store::{Hit, Store};
-use crate::text::{match_expr, normalize, translate_query};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
-/// The items that contain every term of `query`, best match first.
-pub fn keyword_search(store: &Store, query: &str, limit: usize) -> Result<Vec<Hit>> {
+use crate::Result;
+use crate::query::ItemFilter;
+use crate::store::Store;
+use crate::text::{Term, match_expr, normalize, translate_query};
+
+/// How the terms of a query combine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Every term must match.
+    #[default]
+    All,
+    /// At least one term must match.
+    Any,
+}
+
+/// One keyword hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeywordHit {
+    pub id: i64,
+    /// BM25; lower is better.
+    pub score: f64,
+}
+
+/// The visible items that `filter` selects and the terms of `query` match, best match first.
+pub(crate) fn keyword_search(
+    store: &Store,
+    query: &str,
+    mode: Mode,
+    filter: &ItemFilter,
+    limit: usize,
+) -> Result<Vec<KeywordHit>> {
     let terms = translate_query(query);
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    // Terms whose phrase is weaker than the term itself are confirmed against the stored text.
-    let must_contain: Vec<&str> = terms
-        .iter()
-        .flat_map(|term| &term.must_contain)
-        .map(String::as_str)
-        .collect();
-    store.search_fts(&match_expr(&terms), limit, |hit| {
-        if must_contain.is_empty() {
-            return true;
+    let expr = match mode {
+        Mode::All => match_expr(&terms),
+        Mode::Any => or_expr(terms.iter()),
+    };
+    // Terms whose phrase is exact need no check against the text; under `any` one of them may be what
+    // matched, which only the index can tell.
+    let exact = or_expr(terms.iter().filter(|term| term.must_contain.is_empty()));
+    let conn = store.conn();
+    let mut statement = conn.prepare_cached(
+        "SELECT i.id, i.title, i.text, i.sender_name, bm25(items_fts, 2.0, 1.0) AS score
+         FROM items_fts
+         JOIN items i ON i.id = items_fts.rowid
+         WHERE items_fts MATCH ?1
+           AND i.deleted_at IS NULL
+           AND (i.label_mask & ?2) = 0
+           AND i.source_id IN (SELECT value FROM json_each(?3))
+           AND (?4 IS NULL OR i.container_id IN (SELECT value FROM json_each(?4)))
+           AND (?5 IS NULL OR i.ts_ms >= ?5)
+           AND (?6 IS NULL OR i.ts_ms < ?6)
+         ORDER BY score, i.id",
+    )?;
+    let mut rows = statement.query(rusqlite::params![
+        expr,
+        filter.deny,
+        filter.sources,
+        filter.containers,
+        filter.from,
+        filter.to
+    ])?;
+    let mut hits = Vec::new();
+    while hits.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        let id: i64 = row.get(0)?;
+        let title: Option<String> = row.get(1)?;
+        let text: String = row.get(2)?;
+        let sender: Option<String> = row.get(3)?;
+        if let Some(wanted) = &filter.sender
+            && !normalize(sender.as_deref().unwrap_or("")).contains(wanted.as_str())
+        {
+            continue;
         }
-        let text = normalize(&hit.text);
-        let title = normalize(hit.title.as_deref().unwrap_or(""));
-        must_contain
-            .iter()
-            .all(|term| text.contains(term) || title.contains(term))
-    })
+        let text = normalize(&text);
+        let title = normalize(title.as_deref().unwrap_or(""));
+        let holds = |term: &Term| {
+            term.must_contain
+                .iter()
+                .all(|part| text.contains(part.as_str()) || title.contains(part.as_str()))
+        };
+        let kept =
+            match mode {
+                Mode::All => terms.iter().all(holds),
+                Mode::Any => terms
+                    .iter()
+                    .any(|term| !term.must_contain.is_empty() && holds(term))
+                    || (!exact.is_empty()
+                        && conn
+                            .prepare_cached(
+                                "SELECT 1 FROM items_fts WHERE items_fts MATCH ?1 AND rowid = ?2",
+                            )?
+                            .exists(rusqlite::params![exact, id])?),
+            };
+        if kept {
+            hits.push(KeywordHit {
+                id,
+                score: row.get(4)?,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// The FTS5 expression that requires at least one of `terms`; empty for none.
+fn or_expr<'a>(terms: impl Iterator<Item = &'a Term>) -> String {
+    terms
+        .map(|term| term.phrase.as_str())
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 #[cfg(test)]
@@ -81,8 +171,35 @@ mod tests {
         store
     }
 
+    /// Every item of every source, as the CLI sees them.
+    fn found(store: &Store, query: &str, limit: usize) -> Result<Vec<KeywordHit>> {
+        let sources: Vec<i64> = store
+            .conn()
+            .prepare("SELECT id FROM sources")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let filter = ItemFilter {
+            deny: 0,
+            sources: serde_json::to_string(&sources).unwrap(),
+            containers: None,
+            from: None,
+            to: None,
+            sender: None,
+        };
+        keyword_search(store, query, Mode::All, &filter, limit)
+    }
+
+    fn text_of(store: &Store, id: i64) -> (Option<String>, String) {
+        store
+            .conn()
+            .query_row("SELECT title, text FROM items WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+    }
+
     fn ids(store: &Store, query: &str) -> Vec<i64> {
-        let mut ids: Vec<i64> = keyword_search(store, query, 100)
+        let mut ids: Vec<i64> = found(store, query, 100)
             .unwrap()
             .iter()
             .map(|hit| hit.id)
@@ -182,12 +299,16 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
-        let hits = keyword_search(&store, "안건", 10).unwrap();
+        let hits = found(&store, "안건", 10).unwrap();
         assert_eq!(
-            (hits.len(), hits[0].id, hits[0].title.as_deref()),
+            (
+                hits.len(),
+                hits[0].id,
+                text_of(&store, hits[0].id).0.as_deref()
+            ),
             (1, 2, Some("회의 안건"))
         );
-        let both: Vec<i64> = keyword_search(&store, "점심", 10)
+        let both: Vec<i64> = found(&store, "점심", 10)
             .unwrap()
             .iter()
             .map(|hit| hit.id)
@@ -229,8 +350,12 @@ mod tests {
         );
         assert_eq!(ids(&store, "usb"), [4], "fullwidth letters are folded");
         assert_eq!(ids(&store, "사이"), [5], "a NUL character separates words");
-        let hit = &keyword_search(&store, "사이", 1).unwrap()[0];
-        assert_eq!(hit.text, "NUL\u{0}사이 회의", "the stored text keeps it");
+        let hit = &found(&store, "사이", 1).unwrap()[0];
+        assert_eq!(
+            text_of(&store, hit.id).1,
+            "NUL\u{0}사이 회의",
+            "the stored text keeps it"
+        );
     }
 
     #[test]
@@ -258,7 +383,7 @@ mod tests {
             "* *",
             "a\"b",
         ] {
-            assert!(keyword_search(&store, query, 10).is_ok(), "{query}");
+            assert!(found(&store, query, 10).is_ok(), "{query}");
         }
         assert_eq!(ids(&store, "and"), [1]);
         assert_eq!(ids(&store, "not"), [2]);
@@ -277,7 +402,7 @@ mod tests {
             "회의 회의 회의",
             "회의는 길었고 다른 이야기도 아주 많이 했다",
         ]);
-        let hits = keyword_search(&store, "회의", 2).unwrap();
+        let hits = found(&store, "회의", 2).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits[0].score <= hits[1].score);
         assert!(
@@ -363,7 +488,7 @@ mod tests {
         let texts: Vec<String> = (0..2_500).map(|i| format!("항목 번호{i}")).collect();
         let store = indexed(&texts.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(store.pending_fts(1).unwrap().is_empty());
-        assert_eq!(keyword_search(&store, "항목", 5_000).unwrap().len(), 2_500);
+        assert_eq!(found(&store, "항목", 5_000).unwrap().len(), 2_500);
         assert_eq!(ids(&store, "번호2499"), [2_500]);
         let (stage, status, items): (String, String, i64) = store
             .conn()
@@ -487,14 +612,14 @@ mod tests {
         #[test]
         fn any_query_is_valid_fts_syntax(query in "\\PC{0,40}", documents in proptest::collection::vec("\\PC{0,40}", 0..4)) {
             let store = indexed(&documents.iter().map(String::as_str).collect::<Vec<_>>());
-            prop_assert!(keyword_search(&store, &query, 10).is_ok(), "{query:?}");
+            prop_assert!(found(&store, &query, 10).is_ok(), "{query:?}");
         }
 
         /// Queries built from the characters that FTS5 and the translation treat specially.
         #[test]
         fn syntax_characters_in_any_order_are_valid(query in "[\"*():^+\\-{}\\[\\]. a회의ㅋ0]{0,30}") {
             let store = indexed(&["회의 a 0 ㅋㅋ"]);
-            prop_assert!(keyword_search(&store, &query, 10).is_ok(), "{query:?}");
+            prop_assert!(found(&store, &query, 10).is_ok(), "{query:?}");
         }
 
         /// A word of letters or digits is found by itself, whatever script it is in.

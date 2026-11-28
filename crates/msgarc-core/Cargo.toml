@@ -12,6 +12,7 @@ blake3.workspace = true
 jiff.workspace = true
 msgarc-protocol.workspace = true
 rusqlite.workspace = true
+schemars = "1.2.3"
 serde.workspace = true
 serde_json.workspace = true
 toml = "1.2.3"

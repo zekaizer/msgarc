@@ -1,0 +1,2059 @@
+//! The five read operations behind the MCP tools and the CLI (`docs/design/mcp.md`, "Tools"):
+//! `search`, `context`, `range`, `sources` and `containers`. Every one applies the scope filter (R26)
+//! and the response limits of `docs/design/security.md`, "Limits".
+
+use std::collections::HashSet;
+
+use jiff::tz::TimeZone;
+use rusqlite::{OptionalExtension, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{ScopeConfig, SourceConfig};
+use crate::search::{self, Mode};
+use crate::store::Store;
+
+pub const MAX_QUERY_CHARS: usize = 1000;
+pub const MAX_QUERY_WORDS: usize = 32;
+/// An item body longer than this is cut and marked `truncated`.
+pub const MAX_TEXT_CHARS: usize = 4000;
+/// A response longer than this, as JSON, loses trailing entries and is marked `truncated`.
+pub const MAX_RESPONSE_CHARS: usize = 100_000;
+
+#[derive(Debug)]
+pub enum QueryError {
+    /// An argument is malformed or out of range. The text is for the caller.
+    BadArgument(String),
+    /// No visible item or container has this id. A hidden id gets the same answer as a missing one.
+    NotFound(String),
+    /// The archive could not be read. The caller gets a fixed text; the detail is for the daemon log.
+    Archive(crate::Error),
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryError::BadArgument(message) | QueryError::NotFound(message) => {
+                f.write_str(message)
+            }
+            QueryError::Archive(_) => f.write_str("the archive could not be read"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for QueryError {
+    fn from(error: rusqlite::Error) -> Self {
+        QueryError::Archive(crate::Error::Db(error))
+    }
+}
+
+impl From<crate::Error> for QueryError {
+    fn from(error: crate::Error) -> Self {
+        QueryError::Archive(error)
+    }
+}
+
+pub type QueryResult<T> = std::result::Result<T, QueryError>;
+
+/// The labels a request may see: everything for the CLI, the scope's `allow_labels` over MCP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Allow {
+    All,
+    Labels(Vec<String>),
+}
+
+impl Allow {
+    pub fn of(scope: &ScopeConfig) -> Allow {
+        if scope.allow_labels.iter().any(|label| label == "*") {
+            Allow::All
+        } else {
+            Allow::Labels(scope.allow_labels.clone())
+        }
+    }
+
+    fn allows(&self, label: &str) -> bool {
+        match self {
+            Allow::All => true,
+            Allow::Labels(labels) => labels.iter().any(|allowed| allowed == label),
+        }
+    }
+}
+
+/// A single value is accepted where an array is expected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T: Clone> OneOrMany<T> {
+    fn to_vec(&self) -> Vec<T> {
+        match self {
+            OneOrMany::One(value) => vec![value.clone()],
+            OneOrMany::Many(values) => values.clone(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchArgs {
+    /// Search terms separated by whitespace.
+    pub query: String,
+    /// `all`: every term must match. `any`: at least one term must match; list wording variants.
+    #[serde(default)]
+    pub mode: Mode,
+    /// Also search by meaning when embedding is on.
+    #[serde(default = "yes")]
+    pub semantic: bool,
+    /// Source names; an item of any one of them matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<OneOrMany<String>>,
+    /// Source kinds such as `chat` or `email`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<OneOrMany<String>>,
+    /// Container ids returned by `containers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<OneOrMany<i64>>,
+    /// Part of the sender name, case-insensitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    /// `YYYY-MM-DD` (from the start of that day) or an RFC 3339 datetime (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// `YYYY-MM-DD` (to the end of that day) or an RFC 3339 datetime (exclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Hits to return, 10 by default, at most 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl SearchArgs {
+    /// `query` with every other argument at its default.
+    pub fn new(query: impl Into<String>) -> SearchArgs {
+        SearchArgs {
+            query: query.into(),
+            mode: Mode::All,
+            semantic: true,
+            source: None,
+            kind: None,
+            container_id: None,
+            sender: None,
+            from: None,
+            to: None,
+            limit: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextArgs {
+    /// The reference item, such as the `anchor_item_id` of a search hit.
+    pub item_id: i64,
+    /// Items before it in the same container, 10 by default, at most 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u32>,
+    /// Items after it in the same container, 10 by default, at most 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u32>,
+    /// Return the reply ancestors and descendants instead, in time order, at most 200 items.
+    #[serde(default)]
+    pub thread: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RangeArgs {
+    /// The container to read.
+    pub container_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Items per call, 50 by default, at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// The `next_cursor` of the previous answer, to read on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContainersArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<OneOrMany<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<OneOrMany<String>>,
+    /// Part of the container name, case-insensitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Containers per call, 50 by default, at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// The `next_cursor` of the previous answer, to read on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One item in an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line {
+    pub item_id: i64,
+    pub ts: String,
+    pub sender: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub text: String,
+    /// The item matched the search terms.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hit: bool,
+    /// The text was cut at `MAX_TEXT_CHARS` characters.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerRef {
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Semantic {
+    Ok,
+    Unavailable,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Matched {
+    Keyword,
+    Semantic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub semantic: Semantic,
+    pub hits: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub anchor_item_id: i64,
+    pub matched: Vec<Matched>,
+    pub source: String,
+    pub kind: String,
+    pub container: ContainerRef,
+    pub ts_start: String,
+    pub ts_end: String,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextResult {
+    pub item_id: i64,
+    pub source: String,
+    pub kind: String,
+    pub container: ContainerRef,
+    pub items: Vec<Line>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeResult {
+    pub source: String,
+    pub kind: String,
+    pub container: ContainerRef,
+    pub items: Vec<Line>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcesResult {
+    pub sources: Vec<SourceSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSummary {
+    pub name: String,
+    pub kind: String,
+    pub items: i64,
+    pub containers: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_end: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainersResult {
+    pub containers: Vec<ContainerSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerSummary {
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub source: String,
+    pub kind: String,
+    pub items: i64,
+    pub ts_start: String,
+    pub ts_end: String,
+}
+
+/// The archive as the query operations see it: a connection, the configured sources (whose labels
+/// are not stored) and the time zone for dates without an offset and for returned timestamps.
+pub struct Archive<'a> {
+    pub store: &'a Store,
+    pub sources: &'a [SourceConfig],
+    pub tz: TimeZone,
+}
+
+/// The filter of a keyword search, in the form its SQL takes.
+pub(crate) struct ItemFilter {
+    /// Labels the scope blocks, as a mask of `labels.id` bits.
+    pub deny: i64,
+    /// JSON array of the ids of the visible sources the request selects.
+    pub sources: String,
+    /// JSON array of container ids, or None for every container.
+    pub containers: Option<String>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    /// Normalized with `text::normalize`.
+    pub sender: Option<String>,
+}
+
+struct SourceInfo {
+    id: i64,
+    name: String,
+    kind: String,
+}
+
+/// What a scope may see of the archive at the time of one request.
+struct Visible {
+    deny: i64,
+    /// Sources that no source label of the scope's blocked set marks, by name.
+    sources: Vec<SourceInfo>,
+}
+
+impl Visible {
+    fn get(&self, id: i64) -> Option<&SourceInfo> {
+        self.sources.iter().find(|source| source.id == id)
+    }
+
+    /// The sources whose name and kind are among the given ones, where given.
+    fn select(
+        &self,
+        names: Option<&OneOrMany<String>>,
+        kinds: Option<&OneOrMany<String>>,
+    ) -> String {
+        let names = names.map(OneOrMany::to_vec);
+        let kinds = kinds.map(OneOrMany::to_vec);
+        json_ids(
+            self.sources
+                .iter()
+                .filter(|source| {
+                    names
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&source.name))
+                })
+                .filter(|source| {
+                    kinds
+                        .as_ref()
+                        .is_none_or(|kinds| kinds.contains(&source.kind))
+                })
+                .map(|source| source.id),
+        )
+    }
+
+    fn all(&self) -> String {
+        json_ids(self.sources.iter().map(|source| source.id))
+    }
+}
+
+fn json_ids(ids: impl Iterator<Item = i64>) -> String {
+    serde_json::to_string(&ids.collect::<Vec<_>>()).expect("integers serialize")
+}
+
+/// The columns `ItemRow::read` takes, from `items i`.
+const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to";
+
+/// The condition every query adds: not deleted, no blocked label, a visible source. ?1 is the JSON
+/// array of the visible source ids and ?2 the mask of blocked labels.
+const VISIBLE: &str = "i.deleted_at IS NULL AND (i.label_mask & ?2) = 0 AND i.source_id IN (SELECT value FROM json_each(?1))";
+
+/// `seq` of an item that has none, as it sorts: before every number.
+const NO_SEQ: i64 = i64::MIN;
+
+#[derive(Debug, Clone)]
+struct ItemRow {
+    id: i64,
+    source_id: i64,
+    container_id: i64,
+    src_item_id: String,
+    ts_ms: i64,
+    seq: Option<i64>,
+    sender: Option<String>,
+    title: Option<String>,
+    text: String,
+    reply_to: Option<String>,
+}
+
+impl ItemRow {
+    fn read(row: &rusqlite::Row) -> rusqlite::Result<ItemRow> {
+        Ok(ItemRow {
+            id: row.get(0)?,
+            source_id: row.get(1)?,
+            container_id: row.get(2)?,
+            src_item_id: row.get(3)?,
+            ts_ms: row.get(4)?,
+            seq: row.get(5)?,
+            sender: row.get(6)?,
+            title: row.get(7)?,
+            text: row.get(8)?,
+            reply_to: row.get(9)?,
+        })
+    }
+
+    /// The position in the order of a container: `(ts_ms, seq, id)`.
+    fn key(&self) -> (i64, i64, i64) {
+        (self.ts_ms, self.seq.unwrap_or(NO_SEQ), self.id)
+    }
+}
+
+/// `value`, or `default` when absent, kept within `min..=max`.
+fn bounded(value: Option<u32>, default: u32, min: u32, max: u32) -> usize {
+    value.unwrap_or(default).clamp(min, max) as usize
+}
+
+/// How many leading entries fit in `budget` characters of JSON.
+fn fitting<T: Serialize>(entries: &[T], budget: usize) -> usize {
+    let mut used = 0;
+    for (count, entry) in entries.iter().enumerate() {
+        // The separating comma is counted with each entry.
+        used += chars(entry) + 1;
+        if used > budget {
+            return count;
+        }
+    }
+    entries.len()
+}
+
+fn chars<T: Serialize>(value: &T) -> usize {
+    serde_json::to_string(value)
+        .expect("answers serialize")
+        .chars()
+        .count()
+}
+
+/// What remains of `MAX_RESPONSE_CHARS` beside the envelope; the slack covers the `truncated` flag and
+/// a cursor, which the envelope may not hold yet.
+fn budget<T: Serialize>(envelope: &T) -> usize {
+    MAX_RESPONSE_CHARS.saturating_sub(chars(envelope) + 100)
+}
+
+fn bad_cursor() -> QueryError {
+    QueryError::BadArgument("the cursor is not one that this tool returned".to_string())
+}
+
+/// `prefix:a:b:...` with as many integers as `N`.
+fn parse_cursor<const N: usize>(text: &str, prefix: &str) -> QueryResult<[i64; N]> {
+    let rest = text
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .ok_or_else(bad_cursor)?;
+    let numbers: Vec<i64> = rest
+        .split(':')
+        .map(|part| part.parse().map_err(|_| bad_cursor()))
+        .collect::<QueryResult<_>>()?;
+    numbers.try_into().map_err(|_| bad_cursor())
+}
+
+impl Archive<'_> {
+    fn visible(&self, allow: &Allow) -> QueryResult<Visible> {
+        let conn = self.store.conn();
+        let mut deny = 0;
+        if allow != &Allow::All {
+            let mut statement = conn.prepare_cached("SELECT id, name FROM labels")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (bit, name) = row?;
+                if !allow.allows(&name) {
+                    deny |= 1 << bit;
+                }
+            }
+        }
+        let mut statement =
+            conn.prepare_cached("SELECT id, name, kind, label_mask FROM sources ORDER BY name")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut sources = Vec::new();
+        for row in rows {
+            let (id, name, kind, mask) = row?;
+            // Labels of the configuration are not stored; they apply to every item of the source.
+            let configured = self
+                .sources
+                .iter()
+                .find(|source| source.name == name)
+                .is_some_and(|source| source.labels.iter().any(|label| !allow.allows(label)));
+            if mask & deny == 0 && !configured {
+                sources.push(SourceInfo { id, name, kind });
+            }
+        }
+        Ok(Visible { deny, sources })
+    }
+
+    /// RFC 3339 with the offset of the time zone.
+    fn ts(&self, ms: i64) -> String {
+        match jiff::Timestamp::from_millisecond(ms) {
+            Ok(ts) => ts
+                .to_zoned_datetime(self.tz.clone())
+                .strftime("%Y-%m-%dT%H:%M:%S%.f%:z")
+                .to_string(),
+            Err(_) => ms.to_string(),
+        }
+    }
+
+    /// A `from` or `to` argument as epoch milliseconds. A date alone stands for the start of that day,
+    /// or for the end of it when `end` is set.
+    fn bound(&self, text: &str, end: bool) -> QueryResult<i64> {
+        let bad = || {
+            QueryError::BadArgument(format!(
+                "{text:?} is not a date (YYYY-MM-DD) or an RFC 3339 datetime"
+            ))
+        };
+        if let Ok(ts) = text.parse::<jiff::Timestamp>() {
+            return Ok(ts.as_millisecond());
+        }
+        let zoned = if text.contains(['T', 't', ' ']) {
+            let datetime: jiff::civil::DateTime = text.parse().map_err(|_| bad())?;
+            datetime.to_zoned_datetime(self.tz.clone())
+        } else {
+            let date: jiff::civil::Date = text.parse().map_err(|_| bad())?;
+            let date = if end {
+                date.tomorrow().map_err(|_| bad())?
+            } else {
+                date
+            };
+            date.to_zoned_datetime(self.tz.clone())
+        };
+        Ok(zoned.map_err(|_| bad())?.timestamp().as_millisecond())
+    }
+
+    fn bounds(
+        &self,
+        from: Option<&String>,
+        to: Option<&String>,
+    ) -> QueryResult<(Option<i64>, Option<i64>)> {
+        Ok((
+            from.map(|from| self.bound(from, false)).transpose()?,
+            to.map(|to| self.bound(to, true)).transpose()?,
+        ))
+    }
+
+    fn line(&self, row: &ItemRow, hit: bool) -> Line {
+        let truncated = row.text.chars().count() > MAX_TEXT_CHARS;
+        Line {
+            item_id: row.id,
+            ts: self.ts(row.ts_ms),
+            sender: row.sender.clone().unwrap_or_default(),
+            title: row.title.clone(),
+            text: if truncated {
+                row.text.chars().take(MAX_TEXT_CHARS).collect()
+            } else {
+                row.text.clone()
+            },
+            hit,
+            truncated,
+        }
+    }
+
+    /// A visible item by id.
+    fn item(&self, visible: &Visible, id: i64) -> QueryResult<ItemRow> {
+        let sql = format!("SELECT {ITEM} FROM items i WHERE i.id = ?3 AND {VISIBLE}");
+        self.store
+            .conn()
+            .prepare_cached(&sql)?
+            .query_row(params![visible.all(), visible.deny, id], ItemRow::read)
+            .optional()?
+            .ok_or_else(|| QueryError::NotFound(format!("there is no item with id {id}")))
+    }
+
+    /// The name of a container, which the caller knows to exist.
+    fn container_ref(&self, id: i64) -> QueryResult<ContainerRef> {
+        let name = self
+            .store
+            .conn()
+            .prepare_cached("SELECT name FROM containers WHERE id = ?1")?
+            .query_row([id], |row| row.get(0))?;
+        Ok(ContainerRef { id, name })
+    }
+
+    /// Up to `count` visible items next to `row` in its container, nearest first.
+    fn neighbours(
+        &self,
+        visible: &Visible,
+        row: &ItemRow,
+        before: bool,
+        count: usize,
+    ) -> QueryResult<Vec<ItemRow>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (compare, order) = if before { ("<", "DESC") } else { (">", "ASC") };
+        let sql = format!(
+            "SELECT {ITEM} FROM items i
+             WHERE i.container_id = ?3 AND {VISIBLE}
+               AND (i.ts_ms, coalesce(i.seq, {NO_SEQ}), i.id) {compare} (?4, ?5, ?6)
+             ORDER BY i.ts_ms {order}, i.seq {order}, i.id {order}
+             LIMIT ?7"
+        );
+        let (ts, seq, id) = row.key();
+        let mut statement = self.store.conn().prepare_cached(&sql)?;
+        let rows = statement.query_map(
+            params![
+                visible.all(),
+                visible.deny,
+                row.container_id,
+                ts,
+                seq,
+                id,
+                count as i64
+            ],
+            ItemRow::read,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `row` with `around` visible items on each side, in container order.
+    fn window(
+        &self,
+        visible: &Visible,
+        row: &ItemRow,
+        before: usize,
+        after: usize,
+    ) -> QueryResult<Vec<ItemRow>> {
+        let mut rows = self.neighbours(visible, row, true, before)?;
+        rows.reverse();
+        rows.push(row.clone());
+        rows.extend(self.neighbours(visible, row, false, after)?);
+        Ok(rows)
+    }
+
+    fn source_of(&self, visible: &Visible, row: &ItemRow) -> (String, String) {
+        visible
+            .get(row.source_id)
+            .map(|source| (source.name.clone(), source.kind.clone()))
+            .unwrap_or_default()
+    }
+
+    pub fn search(&self, allow: &Allow, args: &SearchArgs) -> QueryResult<SearchResult> {
+        if args.query.chars().count() > MAX_QUERY_CHARS {
+            return Err(QueryError::BadArgument(format!(
+                "the query is longer than {MAX_QUERY_CHARS} characters"
+            )));
+        }
+        if args.query.split_whitespace().count() > MAX_QUERY_WORDS {
+            return Err(QueryError::BadArgument(format!(
+                "the query has more than {MAX_QUERY_WORDS} words"
+            )));
+        }
+        let visible = self.visible(allow)?;
+        let (from, to) = self.bounds(args.from.as_ref(), args.to.as_ref())?;
+        let filter = ItemFilter {
+            deny: visible.deny,
+            sources: visible.select(args.source.as_ref(), args.kind.as_ref()),
+            containers: args
+                .container_id
+                .as_ref()
+                .map(|ids| json_ids(ids.to_vec().into_iter())),
+            from,
+            to,
+            sender: args.sender.as_deref().map(crate::text::normalize),
+        };
+        let limit = bounded(args.limit, 10, 1, 50);
+        let found = search::keyword_search(self.store, &args.query, args.mode, &filter, limit)?;
+        let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
+        let mut hits = Vec::new();
+        for hit in found {
+            let row = self.item(&visible, hit.id)?;
+            let rows = self.window(&visible, &row, 2, 2)?;
+            let (source, kind) = self.source_of(&visible, &row);
+            hits.push(SearchHit {
+                anchor_item_id: row.id,
+                matched: vec![Matched::Keyword],
+                source,
+                kind,
+                container: self.container_ref(row.container_id)?,
+                ts_start: self.ts(rows.first().map_or(row.ts_ms, |first| first.ts_ms)),
+                ts_end: self.ts(rows.last().map_or(row.ts_ms, |last| last.ts_ms)),
+                lines: rows
+                    .iter()
+                    .map(|line| self.line(line, matched.contains(&line.id)))
+                    .collect(),
+            });
+        }
+        let mut result = SearchResult {
+            semantic: Semantic::Disabled,
+            hits: Vec::new(),
+            truncated: false,
+        };
+        let keep = fitting(&hits, budget(&result));
+        result.truncated = keep < hits.len();
+        hits.truncate(keep);
+        result.hits = hits;
+        Ok(result)
+    }
+
+    pub fn context(&self, allow: &Allow, args: &ContextArgs) -> QueryResult<ContextResult> {
+        let visible = self.visible(allow)?;
+        let anchor = self.item(&visible, args.item_id)?;
+        let rows = if args.thread {
+            self.thread(&visible, &anchor)?
+        } else {
+            let before = bounded(args.before, 10, 0, 100);
+            let after = bounded(args.after, 10, 0, 100);
+            self.window(&visible, &anchor, before, after)?
+        };
+        let (source, kind) = self.source_of(&visible, &anchor);
+        let mut result = ContextResult {
+            item_id: anchor.id,
+            source,
+            kind,
+            container: self.container_ref(anchor.container_id)?,
+            items: Vec::new(),
+            truncated: false,
+        };
+        let mut lines: Vec<Line> = rows.iter().map(|row| self.line(row, false)).collect();
+        // Over the limit, the items farthest from the reference item go first.
+        let budget = budget(&result);
+        let sizes: Vec<usize> = lines.iter().map(|line| chars(line) + 1).collect();
+        let at = rows.iter().position(|row| row.id == anchor.id).unwrap_or(0);
+        let (mut low, mut high) = (0, lines.len());
+        let mut used: usize = sizes.iter().sum();
+        while used > budget && high - low > 1 {
+            if at - low > high - 1 - at {
+                used -= sizes[low];
+                low += 1;
+            } else {
+                used -= sizes[high - 1];
+                high -= 1;
+            }
+        }
+        result.truncated = high - low < lines.len();
+        lines.truncate(high);
+        lines.drain(..low);
+        result.items = lines;
+        Ok(result)
+    }
+
+    /// The reply ancestors and descendants of `anchor` and `anchor` itself, in container order. A
+    /// link to an item that is missing, deleted or hidden ends the walk in that direction.
+    fn thread(&self, visible: &Visible, anchor: &ItemRow) -> QueryResult<Vec<ItemRow>> {
+        const MAX: usize = 200;
+        let conn = self.store.conn();
+        let parent_sql = format!(
+            "SELECT {ITEM} FROM items i WHERE i.source_id = ?3 AND i.src_item_id = ?4 AND {VISIBLE}"
+        );
+        let children_sql = format!(
+            "SELECT {ITEM} FROM items i WHERE i.source_id = ?3 AND i.reply_to = ?4 AND {VISIBLE}
+             ORDER BY i.ts_ms, i.seq, i.id LIMIT {MAX}"
+        );
+        let (sources, deny) = (visible.all(), visible.deny);
+        let mut seen = HashSet::from([anchor.id]);
+        let mut rows = vec![anchor.clone()];
+
+        let mut current = anchor.clone();
+        while rows.len() < MAX {
+            let Some(parent) = &current.reply_to else {
+                break;
+            };
+            let parent = conn
+                .prepare_cached(&parent_sql)?
+                .query_row(
+                    params![sources, deny, current.source_id, parent],
+                    ItemRow::read,
+                )
+                .optional()?;
+            match parent {
+                Some(parent) if seen.insert(parent.id) => {
+                    rows.push(parent.clone());
+                    current = parent;
+                }
+                _ => break,
+            }
+        }
+
+        let mut queue = std::collections::VecDeque::from([anchor.clone()]);
+        while let Some(node) = queue.pop_front() {
+            let mut statement = conn.prepare_cached(&children_sql)?;
+            let children = statement
+                .query_map(
+                    params![sources, deny, node.source_id, node.src_item_id],
+                    ItemRow::read,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for child in children {
+                if rows.len() >= MAX {
+                    break;
+                }
+                if seen.insert(child.id) {
+                    rows.push(child.clone());
+                    queue.push_back(child);
+                }
+            }
+        }
+        rows.sort_by_key(ItemRow::key);
+        Ok(rows)
+    }
+
+    /// A container that holds at least one visible item, with its source.
+    fn visible_container<'v>(
+        &self,
+        visible: &'v Visible,
+        id: i64,
+    ) -> QueryResult<(ContainerRef, &'v SourceInfo)> {
+        let sql = format!(
+            "SELECT c.name, c.source_id FROM containers c
+             WHERE c.id = ?3 AND EXISTS (SELECT 1 FROM items i WHERE i.container_id = c.id AND {VISIBLE})"
+        );
+        let found: Option<(Option<String>, i64)> = self
+            .store
+            .conn()
+            .prepare_cached(&sql)?
+            .query_row(params![visible.all(), visible.deny, id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let missing = || QueryError::NotFound(format!("there is no container with id {id}"));
+        let (name, source_id) = found.ok_or_else(missing)?;
+        let source = visible.get(source_id).ok_or_else(missing)?;
+        Ok((ContainerRef { id, name }, source))
+    }
+
+    pub fn range(&self, allow: &Allow, args: &RangeArgs) -> QueryResult<RangeResult> {
+        let visible = self.visible(allow)?;
+        let (container, source) = self.visible_container(&visible, args.container_id)?;
+        let (from, to) = self.bounds(args.from.as_ref(), args.to.as_ref())?;
+        let after = args
+            .cursor
+            .as_deref()
+            .map(|cursor| parse_cursor::<3>(cursor, "r"))
+            .transpose()?;
+        let limit = bounded(args.limit, 50, 1, 200);
+        let sql = format!(
+            "SELECT {ITEM} FROM items i
+             WHERE i.container_id = ?3 AND {VISIBLE}
+               AND (?4 IS NULL OR i.ts_ms >= ?4) AND (?5 IS NULL OR i.ts_ms < ?5)
+               AND (?6 IS NULL OR (i.ts_ms, coalesce(i.seq, {NO_SEQ}), i.id) > (?6, ?7, ?8))
+             ORDER BY i.ts_ms, i.seq, i.id
+             LIMIT ?9"
+        );
+        let mut statement = self.store.conn().prepare_cached(&sql)?;
+        let mut rows = statement
+            .query_map(
+                params![
+                    visible.all(),
+                    visible.deny,
+                    container.id,
+                    from,
+                    to,
+                    after.map(|a| a[0]),
+                    after.map(|a| a[1]),
+                    after.map(|a| a[2]),
+                    limit as i64 + 1
+                ],
+                ItemRow::read,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let mut result = RangeResult {
+            source: source.name.clone(),
+            kind: source.kind.clone(),
+            container,
+            items: Vec::new(),
+            next_cursor: None,
+            truncated: false,
+        };
+        let mut lines: Vec<Line> = rows.iter().map(|row| self.line(row, false)).collect();
+        let keep = fitting(&lines, budget(&result)).max(1).min(lines.len());
+        result.truncated = keep < lines.len();
+        lines.truncate(keep);
+        if more || result.truncated {
+            let (ts, seq, id) = rows[keep - 1].key();
+            result.next_cursor = Some(format!("r:{ts}:{seq}:{id}"));
+        }
+        result.items = lines;
+        Ok(result)
+    }
+
+    pub fn sources(&self, allow: &Allow) -> QueryResult<SourcesResult> {
+        let visible = self.visible(allow)?;
+        let sql = format!(
+            "SELECT i.source_id, count(*), count(DISTINCT i.container_id), min(i.ts_ms), max(i.ts_ms)
+             FROM items i WHERE {VISIBLE} GROUP BY i.source_id"
+        );
+        let mut statement = self.store.conn().prepare_cached(&sql)?;
+        let counts = statement
+            .query_map(params![visible.all(), visible.deny], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    (
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ),
+                ))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        let sources = visible
+            .sources
+            .iter()
+            .map(|source| {
+                let counts = counts.get(&source.id);
+                SourceSummary {
+                    name: source.name.clone(),
+                    kind: source.kind.clone(),
+                    items: counts.map_or(0, |c| c.0),
+                    containers: counts.map_or(0, |c| c.1),
+                    ts_start: counts.map(|c| self.ts(c.2)),
+                    ts_end: counts.map(|c| self.ts(c.3)),
+                }
+            })
+            .collect();
+        Ok(SourcesResult { sources })
+    }
+
+    pub fn containers(
+        &self,
+        allow: &Allow,
+        args: &ContainersArgs,
+    ) -> QueryResult<ContainersResult> {
+        let visible = self.visible(allow)?;
+        let after = args
+            .cursor
+            .as_deref()
+            .map(|cursor| parse_cursor::<2>(cursor, "c"))
+            .transpose()?;
+        let limit = bounded(args.limit, 50, 1, 200);
+        let wanted = args.query.as_deref().map(crate::text::normalize);
+        let sql = format!(
+            "SELECT c.id, c.name, c.source_id, coalesce(c.last_ts_ms, 0) AS last FROM containers c
+             WHERE c.source_id IN (SELECT value FROM json_each(?3))
+               AND (?4 IS NULL OR (coalesce(c.last_ts_ms, 0), c.id) < (?4, ?5))
+               AND EXISTS (SELECT 1 FROM items i WHERE i.container_id = c.id AND {VISIBLE})
+             ORDER BY last DESC, c.id DESC"
+        );
+        let selected = visible.select(args.source.as_ref(), args.kind.as_ref());
+        let mut statement = self.store.conn().prepare_cached(&sql)?;
+        let mut rows = statement.query(params![
+            visible.all(),
+            visible.deny,
+            selected,
+            after.map(|a| a[0]),
+            after.map(|a| a[1])
+        ])?;
+        let mut picked: Vec<(i64, Option<String>, i64, i64)> = Vec::new();
+        while picked.len() <= limit {
+            let Some(row) = rows.next()? else { break };
+            let name: Option<String> = row.get(1)?;
+            if let Some(wanted) = &wanted
+                && !crate::text::normalize(name.as_deref().unwrap_or("")).contains(wanted.as_str())
+            {
+                continue;
+            }
+            picked.push((row.get(0)?, name, row.get(2)?, row.get(3)?));
+        }
+        let more = picked.len() > limit;
+        picked.truncate(limit);
+        let span_sql = format!(
+            "SELECT count(*), min(i.ts_ms), max(i.ts_ms) FROM items i WHERE i.container_id = ?3 AND {VISIBLE}"
+        );
+        let mut containers = Vec::new();
+        for (id, name, source_id, _) in &picked {
+            let (items, first, last): (i64, i64, i64) = self
+                .store
+                .conn()
+                .prepare_cached(&span_sql)?
+                .query_row(params![visible.all(), visible.deny, id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+            let source = visible
+                .get(*source_id)
+                .expect("selected among the visible sources");
+            containers.push(ContainerSummary {
+                id: *id,
+                name: name.clone(),
+                source: source.name.clone(),
+                kind: source.kind.clone(),
+                items,
+                ts_start: self.ts(first),
+                ts_end: self.ts(last),
+            });
+        }
+        let mut result = ContainersResult {
+            containers: Vec::new(),
+            next_cursor: None,
+            truncated: false,
+        };
+        let keep = fitting(&containers, budget(&result))
+            .max(1)
+            .min(containers.len());
+        result.truncated = keep < containers.len();
+        containers.truncate(keep);
+        if more || result.truncated {
+            let (id, _, _, last) = &picked[keep - 1];
+            result.next_cursor = Some(format!("c:{last}:{id}"));
+        }
+        result.containers = containers;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::clock::Clock;
+    use crate::pipeline::index::index;
+    use crate::store::NewItem;
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            7
+        }
+    }
+
+    const KST: TimeZone = TimeZone::fixed(jiff::tz::offset(9));
+
+    fn ms(text: &str) -> i64 {
+        text.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+    }
+
+    /// An item on 2026-11-27 or 2026-11-28 in KST, written as `27T09:05`.
+    fn item(id: &str, container: (&str, &str), at: &str, sender: &str, text: &str) -> NewItem {
+        let (day, time) = at.split_once('T').unwrap();
+        NewItem {
+            src_item_id: id.to_string(),
+            container_id: container.0.to_string(),
+            container_name: Some(container.1.to_string()),
+            sender_id: None,
+            sender_name: sender.to_string(),
+            ts_ms: ms(&format!("2026-11-{day}T{time}:00+09:00")),
+            seq: None,
+            title: None,
+            text: text.to_string(),
+            reply_to: None,
+            attachments: None,
+            extra: None,
+            label_mask: 0,
+        }
+    }
+
+    struct Fixture {
+        store: Store,
+        configured: Vec<SourceConfig>,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            Fixture {
+                store: Store::open_in_memory().unwrap(),
+                configured: vec![],
+            }
+        }
+
+        /// Adds a source with `items`, labeling each item whose id is in `labeled` with its label.
+        fn source(
+            &mut self,
+            name: &str,
+            kind: &str,
+            items: Vec<NewItem>,
+            labeled: &[(&str, &str)],
+        ) -> i64 {
+            let source = self.store.create_source(name, kind, "fake", 0).unwrap().id;
+            let tx = self.store.begin().unwrap();
+            for mut item in items {
+                if let Some((_, label)) = labeled.iter().find(|(id, _)| *id == item.src_item_id) {
+                    item.label_mask = tx.label_mask(&[label.to_string()]).unwrap();
+                }
+                tx.upsert_item(source, &item, 0, false).unwrap();
+            }
+            tx.commit().unwrap();
+            source
+        }
+
+        fn configure(&mut self, name: &str, labels: &[&str]) {
+            self.configured.push(SourceConfig {
+                name: name.to_string(),
+                plugin: "/p".into(),
+                args: vec![],
+                labels: labels.iter().map(|l| l.to_string()).collect(),
+                enabled: true,
+                idle_timeout: std::time::Duration::from_secs(60),
+                state_dir: None,
+                env: vec![],
+                config: json!({}),
+            });
+        }
+
+        fn archive(&self) -> Archive<'_> {
+            index(&self.store, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
+            Archive {
+                store: &self.store,
+                sources: &self.configured,
+                tz: KST,
+            }
+        }
+
+        fn id(&self, src_item_id: &str) -> i64 {
+            self.store
+                .conn()
+                .query_row(
+                    "SELECT id FROM items WHERE src_item_id = ?1",
+                    [src_item_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn container(&self, src_container_id: &str) -> i64 {
+            self.store
+                .conn()
+                .query_row(
+                    "SELECT id FROM containers WHERE src_container_id = ?1",
+                    [src_container_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        /// The source item ids of the item ids, in order.
+        fn names(&self, ids: impl IntoIterator<Item = i64>) -> Vec<String> {
+            ids.into_iter()
+                .map(|id| {
+                    self.store
+                        .conn()
+                        .query_row("SELECT src_item_id FROM items WHERE id = ?1", [id], |row| {
+                            row.get(0)
+                        })
+                        .unwrap()
+                })
+                .collect()
+        }
+    }
+
+    const FAMILY: (&str, &str) = ("family", "가족방");
+    const WORK: (&str, &str) = ("work", "업무방");
+    const THREAD: (&str, &str) = ("thread-1", "Re: 회의");
+
+    /// Two chat containers whose items interleave in time, a mail thread with replies, a source whose
+    /// configuration labels it `hr`, a source whose plugin labels it `corp`, and a deleted item.
+    fn archive() -> Fixture {
+        let mut f = Fixture::new();
+        f.source(
+            "chat-main",
+            "chat",
+            vec![
+                item(
+                    "f1",
+                    FAMILY,
+                    "27T09:00",
+                    "홍길동",
+                    "주간회의 자료 공유합니다",
+                ),
+                item("w1", WORK, "27T09:02", "박부장", "회의 준비"),
+                item("f2", FAMILY, "27T09:05", "김철수", "점심 뭐 먹지"),
+                item("f3", FAMILY, "27T09:10", "홍길동", "회의 끝나고 점심"),
+                item("w2", WORK, "27T09:12", "박부장", "보고서 마감"),
+                item("f4", FAMILY, "27T09:15", "이영희", "저녁 약속"),
+                item("f5", FAMILY, "27T09:20", "김철수", "회의 내일로 미룹시다"),
+                item("f6", FAMILY, "27T09:25", "김철수", "회의 취소"),
+            ],
+            &[("w2", "corp")],
+        );
+        let chat = f.store.source("chat-main").unwrap().unwrap().id;
+        let tx = f.store.begin().unwrap();
+        assert!(tx.delete_item(chat, "f6", 0).unwrap());
+        tx.commit().unwrap();
+
+        let mut m1 = item("m1", THREAD, "28T08:00", "Kim", "안건 정리");
+        m1.title = Some("회의 안건".to_string());
+        let mut m2 = item("m2", THREAD, "28T09:00", "Lee", "확인했습니다");
+        m2.reply_to = Some("m1".to_string());
+        let mut m3 = item("m3", THREAD, "28T10:00", "Kim", "회의실 예약");
+        m3.reply_to = Some("m2".to_string());
+        let mut m4 = item("m4", THREAD, "28T11:00", "Park", "참석합니다");
+        m4.reply_to = Some("m1".to_string());
+        f.source("mail", "email", vec![m1, m2, m3, m4], &[]);
+
+        f.source(
+            "secret",
+            "chat",
+            vec![item(
+                "s1",
+                ("hr", "인사방"),
+                "27T08:00",
+                "인사팀",
+                "회의 인사 평가",
+            )],
+            &[],
+        );
+        f.configure("secret", &["hr"]);
+
+        let vendor = f.source(
+            "vendor",
+            "chat",
+            vec![item(
+                "v1",
+                ("v", "협력사방"),
+                "27T07:00",
+                "협력사",
+                "회의 일정",
+            )],
+            &[],
+        );
+        let tx = f.store.begin().unwrap();
+        let corp = tx.label_mask(&["corp".to_string()]).unwrap();
+        tx.set_source_labels(vendor, corp, false).unwrap();
+        tx.commit().unwrap();
+        f
+    }
+
+    fn none() -> Allow {
+        Allow::Labels(vec![])
+    }
+
+    fn labels(names: &[&str]) -> Allow {
+        Allow::Labels(names.iter().map(|n| n.to_string()).collect())
+    }
+
+    fn search_args(query: &str) -> SearchArgs {
+        serde_json::from_value(json!({ "query": query })).unwrap()
+    }
+
+    fn found(f: &Fixture, allow: &Allow, args: &SearchArgs) -> Vec<String> {
+        let result = f.archive().search(allow, args).unwrap();
+        let mut names = f.names(result.hits.iter().map(|hit| hit.anchor_item_id));
+        names.sort();
+        names
+    }
+
+    fn with(query: &str, extra: serde_json::Value) -> SearchArgs {
+        let mut args = json!({ "query": query });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(args).unwrap()
+    }
+
+    #[test]
+    fn arguments_accept_a_single_value_for_an_array_and_refuse_unknown_keys() {
+        let args = with("회의", json!({"source": "chat-main", "container_id": 3}));
+        assert_eq!(args.source, Some(OneOrMany::One("chat-main".to_string())));
+        assert_eq!(args.container_id, Some(OneOrMany::One(3)));
+        assert_eq!(
+            (args.mode, args.semantic, args.limit),
+            (Mode::All, true, None)
+        );
+        let any: SearchArgs = serde_json::from_value(json!({"query": "a", "mode": "any"})).unwrap();
+        assert_eq!(any.mode, Mode::Any);
+        assert!(
+            serde_json::from_value::<SearchArgs>(json!({"query": "a", "scope": "all"})).is_err()
+        );
+        assert!(serde_json::from_value::<ContextArgs>(json!({"item_id": "7"})).is_err());
+    }
+
+    #[test]
+    fn r6_context_stays_in_the_container_in_time_order_without_deleted_items() {
+        let f = archive();
+        let a = f.archive();
+        let args = |before, after| ContextArgs {
+            item_id: f.id("f3"),
+            before: Some(before),
+            after: Some(after),
+            thread: false,
+        };
+        let result = a.context(&Allow::All, &args(1, 1)).unwrap();
+        assert_eq!(
+            f.names(result.items.iter().map(|l| l.item_id)),
+            ["f2", "f3", "f4"]
+        );
+        assert_eq!(
+            (result.item_id, result.source.as_str(), result.kind.as_str()),
+            (f.id("f3"), "chat-main", "chat")
+        );
+        assert_eq!(
+            result.container,
+            ContainerRef {
+                id: f.container("family"),
+                name: Some("가족방".to_string())
+            }
+        );
+        let result = a.context(&Allow::All, &args(10, 10)).unwrap();
+        assert_eq!(
+            f.names(result.items.iter().map(|l| l.item_id)),
+            ["f1", "f2", "f3", "f4", "f5"],
+            "w1 and w2 interleave in time in another container; f6 is deleted"
+        );
+        let line = &result.items[2];
+        assert_eq!(
+            (
+                line.ts.as_str(),
+                line.sender.as_str(),
+                line.text.as_str(),
+                line.title.as_deref()
+            ),
+            (
+                "2026-11-27T09:10:00+09:00",
+                "홍길동",
+                "회의 끝나고 점심",
+                None
+            )
+        );
+        let default = a
+            .context(
+                &Allow::All,
+                &ContextArgs {
+                    item_id: f.id("f1"),
+                    before: None,
+                    after: None,
+                    thread: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(default.items.len(), 5, "10 before and after by default");
+    }
+
+    #[test]
+    fn items_with_the_same_time_come_in_seq_order_then_in_id_order() {
+        let mut f = Fixture::new();
+        let at = |id: &str, seq: Option<i64>| {
+            let mut item = item(id, FAMILY, "27T09:00", "a", id);
+            item.seq = seq;
+            item
+        };
+        f.source(
+            "chat",
+            "chat",
+            vec![
+                at("c", Some(3)),
+                at("b", Some(2)),
+                at("a", Some(1)),
+                at("y", None),
+                at("x", None),
+            ],
+            &[],
+        );
+        let result = f
+            .archive()
+            .range(
+                &Allow::All,
+                &RangeArgs {
+                    container_id: f.container("family"),
+                    from: None,
+                    to: None,
+                    limit: None,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            f.names(result.items.iter().map(|l| l.item_id)),
+            ["y", "x", "a", "b", "c"]
+        );
+        let middle = ContextArgs {
+            item_id: f.id("a"),
+            before: Some(1),
+            after: Some(1),
+            thread: false,
+        };
+        assert_eq!(
+            f.names(
+                f.archive()
+                    .context(&Allow::All, &middle)
+                    .unwrap()
+                    .items
+                    .iter()
+                    .map(|l| l.item_id)
+            ),
+            ["x", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn r24_a_thread_has_the_ancestors_and_the_descendants_in_time_order() {
+        let f = archive();
+        let thread = |id: &str| {
+            let args = ContextArgs {
+                item_id: f.id(id),
+                before: Some(0),
+                after: Some(0),
+                thread: true,
+            };
+            let result = f.archive().context(&Allow::All, &args).unwrap();
+            f.names(result.items.iter().map(|l| l.item_id))
+        };
+        assert_eq!(
+            thread("m2"),
+            ["m1", "m2", "m3"],
+            "the sibling m4 is neither"
+        );
+        assert_eq!(thread("m1"), ["m1", "m2", "m3", "m4"]);
+        assert_eq!(
+            thread("f1"),
+            ["f1"],
+            "an item without replies is alone, not an error"
+        );
+    }
+
+    #[test]
+    fn a_thread_with_a_reply_loop_ends() {
+        let mut f = Fixture::new();
+        let mut a = item("a", FAMILY, "27T09:00", "x", "a");
+        a.reply_to = Some("b".to_string());
+        let mut b = item("b", FAMILY, "27T09:01", "x", "b");
+        b.reply_to = Some("a".to_string());
+        f.source("chat", "chat", vec![a, b], &[]);
+        let args = ContextArgs {
+            item_id: f.id("a"),
+            before: None,
+            after: None,
+            thread: true,
+        };
+        let result = f.archive().context(&Allow::All, &args).unwrap();
+        assert_eq!(f.names(result.items.iter().map(|l| l.item_id)), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_search_hit_carries_the_items_around_it() {
+        let f = archive();
+        let args = with("회의", json!({"container_id": [f.container("family")]}));
+        let result = f.archive().search(&Allow::All, &args).unwrap();
+        assert_eq!(
+            result.semantic,
+            Semantic::Disabled,
+            "R23: embedding is not built"
+        );
+        assert_eq!(result.hits.len(), 3);
+        let hit = result
+            .hits
+            .iter()
+            .find(|hit| hit.anchor_item_id == f.id("f3"))
+            .unwrap();
+        assert_eq!(hit.matched, [Matched::Keyword]);
+        assert_eq!(
+            (hit.source.as_str(), hit.kind.as_str()),
+            ("chat-main", "chat")
+        );
+        assert_eq!(
+            hit.container,
+            ContainerRef {
+                id: f.container("family"),
+                name: Some("가족방".to_string())
+            }
+        );
+        assert_eq!(
+            f.names(hit.lines.iter().map(|l| l.item_id)),
+            ["f1", "f2", "f3", "f4", "f5"]
+        );
+        assert_eq!(
+            hit.lines.iter().map(|l| l.hit).collect::<Vec<_>>(),
+            [true, false, true, false, true],
+            "every line that matched is marked"
+        );
+        assert_eq!(
+            (hit.ts_start.as_str(), hit.ts_end.as_str()),
+            ("2026-11-27T09:00:00+09:00", "2026-11-27T09:20:00+09:00")
+        );
+    }
+
+    #[test]
+    fn r7_search_filters() {
+        let f = archive();
+        let all = |extra| found(&f, &Allow::All, &with("회의", extra));
+        assert_eq!(
+            all(json!({})),
+            ["f1", "f3", "f5", "m1", "m3", "s1", "v1", "w1"],
+            "f6 is deleted"
+        );
+        assert_eq!(
+            all(json!({"source": ["mail", "secret"]})),
+            ["m1", "m3", "s1"]
+        );
+        assert_eq!(all(json!({"kind": "email"})), ["m1", "m3"]);
+        assert_eq!(
+            all(json!({"kind": ["email", "chat"], "source": "mail"})),
+            ["m1", "m3"]
+        );
+        assert_eq!(
+            all(json!({"container_id": [f.container("family"), f.container("work")]})),
+            ["f1", "f3", "f5", "w1"]
+        );
+        assert_eq!(all(json!({"sender": "홍"})), ["f1", "f3"]);
+        assert_eq!(
+            all(json!({"sender": "KIM"})),
+            ["m1", "m3"],
+            "the sender matches regardless of case"
+        );
+        assert_eq!(all(json!({"from": "2026-11-28"})), ["m1", "m3"]);
+        assert_eq!(
+            all(json!({"to": "2026-11-27"})),
+            ["f1", "f3", "f5", "s1", "v1", "w1"],
+            "a date includes that whole day"
+        );
+        assert_eq!(
+            all(json!({"from": "2026-11-27T09:10:00", "to": "2026-11-27T09:20:00+09:00"})),
+            ["f3"],
+            "from is inclusive, to exclusive; no offset means the local time zone"
+        );
+        assert_eq!(
+            all(json!({"from": "2026-11-27T00:10:00Z", "to": "2026-11-27T00:15:00Z"})),
+            ["f3"]
+        );
+        assert_eq!(all(json!({"source": "nope"})), Vec::<String>::new());
+        let any =
+            |query: &str, mode: &str| found(&f, &Allow::All, &with(query, json!({"mode": mode})));
+        assert_eq!(any("저녁 보고서", "any"), ["f4", "w2"]);
+        assert_eq!(any("저녁 보고서", "all"), Vec::<String>::new());
+        assert_eq!(any("회의 점심", "all"), ["f3"]);
+    }
+
+    #[test]
+    fn any_mode_checks_each_term_against_the_text() {
+        // `나가주` is weaker as a phrase than as a term: `나가 가주` holds the same bigrams.
+        let mut f = Fixture::new();
+        f.source(
+            "chat",
+            "chat",
+            vec![
+                item("a", FAMILY, "27T09:00", "x", "나가 가주"),
+                item("b", FAMILY, "27T09:01", "x", "나가주세요"),
+                item("c", FAMILY, "27T09:02", "x", "저녁"),
+            ],
+            &[],
+        );
+        let any = |query: &str| found(&f, &Allow::All, &with(query, json!({"mode": "any"})));
+        assert_eq!(any("나가주 저녁"), ["b", "c"]);
+        assert_eq!(any("나가주 없음"), ["b"]);
+        assert_eq!(any("저녁 나가"), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn range_reads_a_container_in_pages_without_gaps() {
+        let f = archive();
+        let family = f.container("family");
+        let mut cursor = None;
+        let mut pages = vec![];
+        loop {
+            let args = RangeArgs {
+                container_id: family,
+                from: None,
+                to: None,
+                limit: Some(2),
+                cursor: cursor.clone(),
+            };
+            let result = f.archive().range(&Allow::All, &args).unwrap();
+            assert_eq!(
+                (result.source.as_str(), result.container.name.as_deref()),
+                ("chat-main", Some("가족방"))
+            );
+            pages.push(f.names(result.items.iter().map(|l| l.item_id)));
+            cursor = result.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(pages, [vec!["f1", "f2"], vec!["f3", "f4"], vec!["f5"]]);
+        let args = RangeArgs {
+            container_id: family,
+            from: Some("2026-11-27T09:05:00+09:00".to_string()),
+            to: Some("2026-11-27T09:15:00+09:00".to_string()),
+            limit: None,
+            cursor: None,
+        };
+        let result = f.archive().range(&Allow::All, &args).unwrap();
+        assert_eq!(
+            f.names(result.items.iter().map(|l| l.item_id)),
+            ["f2", "f3"]
+        );
+        assert_eq!(result.next_cursor, None);
+    }
+
+    #[test]
+    fn containers_come_by_recent_activity_in_pages_without_gaps() {
+        let f = archive();
+        let page = |cursor: Option<String>| {
+            let args = ContainersArgs {
+                source: None,
+                kind: None,
+                query: None,
+                limit: Some(2),
+                cursor,
+            };
+            f.archive().containers(&Allow::All, &args).unwrap()
+        };
+        let mut cursor = None;
+        let mut names = vec![];
+        loop {
+            let result = page(cursor);
+            names.extend(result.containers.iter().map(|c| c.name.clone().unwrap()));
+            cursor = result.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            names,
+            ["Re: 회의", "가족방", "업무방", "인사방", "협력사방"]
+        );
+
+        let args = ContainersArgs {
+            source: None,
+            kind: Some(OneOrMany::One("chat".into())),
+            query: Some("가족".into()),
+            limit: None,
+            cursor: None,
+        };
+        let result = f.archive().containers(&Allow::All, &args).unwrap();
+        assert_eq!(
+            result.containers,
+            [ContainerSummary {
+                id: f.container("family"),
+                name: Some("가족방".to_string()),
+                source: "chat-main".to_string(),
+                kind: "chat".to_string(),
+                items: 5,
+                ts_start: "2026-11-27T09:00:00+09:00".to_string(),
+                ts_end: "2026-11-27T09:20:00+09:00".to_string(),
+            }],
+            "the deleted f6 is not counted"
+        );
+        let args = ContainersArgs {
+            source: Some(OneOrMany::One("mail".into())),
+            kind: None,
+            query: Some("re:".into()),
+            limit: None,
+            cursor: None,
+        };
+        assert_eq!(
+            f.archive()
+                .containers(&Allow::All, &args)
+                .unwrap()
+                .containers
+                .len(),
+            1,
+            "the name matches regardless of case"
+        );
+    }
+
+    #[test]
+    fn sources_have_counts_and_time_spans() {
+        let f = archive();
+        let result = f.archive().sources(&Allow::All).unwrap();
+        let mail = result.sources.iter().find(|s| s.name == "mail").unwrap();
+        assert_eq!(
+            mail,
+            &SourceSummary {
+                name: "mail".to_string(),
+                kind: "email".to_string(),
+                items: 4,
+                containers: 1,
+                ts_start: Some("2026-11-28T08:00:00+09:00".to_string()),
+                ts_end: Some("2026-11-28T11:00:00+09:00".to_string()),
+            }
+        );
+        let chat = result
+            .sources
+            .iter()
+            .find(|s| s.name == "chat-main")
+            .unwrap();
+        assert_eq!(
+            (chat.items, chat.containers),
+            (7, 2),
+            "the deleted f6 is not counted"
+        );
+        assert_eq!(result.sources.len(), 4);
+    }
+
+    #[test]
+    fn r26_a_scope_sees_no_item_with_a_label_it_does_not_allow() {
+        let f = archive();
+        let a = f.archive();
+        let restricted = none();
+        assert_eq!(
+            found(&f, &restricted, &search_args("회의")),
+            ["f1", "f3", "f5", "m1", "m3", "w1"],
+            "s1: its source is labeled in the configuration; v1: its source is labeled by the plugin"
+        );
+        assert_eq!(
+            found(&f, &restricted, &search_args("보고서")),
+            Vec::<String>::new(),
+            "w2 is labeled corp"
+        );
+        assert_eq!(
+            found(&f, &labels(&["corp"]), &search_args("보고서")),
+            ["w2"]
+        );
+        assert_eq!(
+            found(&f, &labels(&["corp", "hr"]), &search_args("회의")).len(),
+            8
+        );
+        assert_eq!(found(&f, &Allow::All, &search_args("회의")).len(), 8);
+
+        let lines = a
+            .search(
+                &restricted,
+                &with("회의", json!({"container_id": f.container("work")})),
+            )
+            .unwrap()
+            .hits[0]
+            .lines
+            .iter()
+            .map(|l| l.item_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            f.names(lines),
+            ["w1"],
+            "a hidden item is not a context line either"
+        );
+
+        let context = |id: i64| {
+            a.context(
+                &restricted,
+                &ContextArgs {
+                    item_id: id,
+                    before: Some(5),
+                    after: Some(5),
+                    thread: false,
+                },
+            )
+        };
+        assert_eq!(
+            f.names(context(f.id("w1")).unwrap().items.iter().map(|l| l.item_id)),
+            ["w1"]
+        );
+        let hidden = context(f.id("w2")).unwrap_err().to_string();
+        let missing = context(999_999).unwrap_err().to_string();
+        assert_eq!(
+            hidden.replace(&f.id("w2").to_string(), "N"),
+            missing.replace("999999", "N"),
+            "a hidden id looks missing"
+        );
+
+        let range = |container: &str| {
+            a.range(
+                &restricted,
+                &RangeArgs {
+                    container_id: f.container(container),
+                    from: None,
+                    to: None,
+                    limit: None,
+                    cursor: None,
+                },
+            )
+        };
+        assert_eq!(
+            f.names(range("work").unwrap().items.iter().map(|l| l.item_id)),
+            ["w1"]
+        );
+        assert!(matches!(range("hr"), Err(QueryError::NotFound(_))));
+        assert!(matches!(range("v"), Err(QueryError::NotFound(_))));
+
+        let containers = a
+            .containers(
+                &restricted,
+                &ContainersArgs {
+                    source: None,
+                    kind: None,
+                    query: None,
+                    limit: None,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        let listed: Vec<(String, i64)> = containers
+            .containers
+            .iter()
+            .map(|c| (c.name.clone().unwrap(), c.items))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Re: 회의".to_string(), 4),
+                ("가족방".to_string(), 5),
+                ("업무방".to_string(), 1)
+            ]
+        );
+
+        let sources = a.sources(&restricted).unwrap();
+        let listed: Vec<(&str, i64)> = sources
+            .sources
+            .iter()
+            .map(|s| (s.name.as_str(), s.items))
+            .collect();
+        assert_eq!(listed, [("chat-main", 6), ("mail", 4)]);
+    }
+
+    #[test]
+    fn a_label_that_a_scope_does_not_name_is_blocked_even_when_it_is_new() {
+        let mut f = archive();
+        f.source(
+            "later",
+            "chat",
+            vec![item("n1", ("n", "새방"), "27T09:00", "x", "회의 새 라벨")],
+            &[("n1", "new")],
+        );
+        assert!(!found(&f, &labels(&["corp"]), &search_args("회의")).contains(&"n1".to_string()));
+        assert!(found(&f, &Allow::All, &search_args("회의")).contains(&"n1".to_string()));
+    }
+
+    #[test]
+    fn missing_ids_are_errors_not_empty_answers() {
+        let f = archive();
+        let a = f.archive();
+        let context = a.context(
+            &Allow::All,
+            &ContextArgs {
+                item_id: 999_999,
+                before: None,
+                after: None,
+                thread: false,
+            },
+        );
+        assert!(matches!(context, Err(QueryError::NotFound(m)) if m.contains("999999")));
+        let deleted = a.context(
+            &Allow::All,
+            &ContextArgs {
+                item_id: f.id("f6"),
+                before: None,
+                after: None,
+                thread: true,
+            },
+        );
+        assert!(matches!(deleted, Err(QueryError::NotFound(_))));
+        let range = a.range(
+            &Allow::All,
+            &RangeArgs {
+                container_id: 999_999,
+                from: None,
+                to: None,
+                limit: None,
+                cursor: None,
+            },
+        );
+        assert!(matches!(range, Err(QueryError::NotFound(m)) if m.contains("999999")));
+    }
+
+    #[test]
+    fn malformed_arguments_are_refused() {
+        let f = archive();
+        let a = f.archive();
+        let bad = |result: QueryResult<SearchResult>, expected: &str| match result {
+            Err(QueryError::BadArgument(message)) => {
+                assert!(message.contains(expected), "{message}")
+            }
+            other => panic!("expected a bad argument, got {other:?}"),
+        };
+        bad(
+            a.search(&Allow::All, &search_args(&"가".repeat(MAX_QUERY_CHARS + 1))),
+            "1000",
+        );
+        bad(
+            a.search(
+                &Allow::All,
+                &search_args(&vec!["a"; MAX_QUERY_WORDS + 1].join(" ")),
+            ),
+            "32",
+        );
+        bad(
+            a.search(&Allow::All, &with("회의", json!({"from": "yesterday"}))),
+            "yesterday",
+        );
+        bad(
+            a.search(&Allow::All, &with("회의", json!({"to": "2026-13-01"}))),
+            "2026-13-01",
+        );
+        assert!(
+            a.search(&Allow::All, &search_args(&"가".repeat(MAX_QUERY_CHARS)))
+                .is_ok()
+        );
+        let range = a.range(
+            &Allow::All,
+            &RangeArgs {
+                container_id: f.container("family"),
+                from: None,
+                to: None,
+                limit: None,
+                cursor: Some("garbage".into()),
+            },
+        );
+        assert!(matches!(range, Err(QueryError::BadArgument(_))));
+        let containers = a.containers(
+            &Allow::All,
+            &ContainersArgs {
+                source: None,
+                kind: None,
+                query: None,
+                limit: None,
+                cursor: Some("1:2:3".into()),
+            },
+        );
+        assert!(matches!(containers, Err(QueryError::BadArgument(_))));
+    }
+
+    #[test]
+    fn limits_are_clamped_to_their_maximum() {
+        let mut f = Fixture::new();
+        let items = (0..250)
+            .map(|i| item(&format!("i{i:03}"), FAMILY, "27T09:00", "x", "회의"))
+            .collect();
+        f.source("chat", "chat", items, &[]);
+        let a = f.archive();
+        assert_eq!(
+            a.search(&Allow::All, &with("회의", json!({"limit": 500})))
+                .unwrap()
+                .hits
+                .len(),
+            50
+        );
+        assert_eq!(
+            a.search(&Allow::All, &search_args("회의"))
+                .unwrap()
+                .hits
+                .len(),
+            10
+        );
+        let range = |limit| {
+            a.range(
+                &Allow::All,
+                &RangeArgs {
+                    container_id: f.container("family"),
+                    from: None,
+                    to: None,
+                    limit,
+                    cursor: None,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(range(Some(1000)).items.len(), 200);
+        assert_eq!(range(None).items.len(), 50);
+        assert_eq!(range(Some(0)).items.len(), 1, "at least one item per call");
+        let context = a
+            .context(
+                &Allow::All,
+                &ContextArgs {
+                    item_id: f.id("i125"),
+                    before: Some(1000),
+                    after: Some(1000),
+                    thread: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(context.items.len(), 201);
+    }
+
+    #[test]
+    fn long_bodies_are_cut_and_long_answers_lose_trailing_items_without_gaps() {
+        let mut f = Fixture::new();
+        let long = "가".repeat(MAX_TEXT_CHARS + 500);
+        let items = (0..40)
+            .map(|i| {
+                item(
+                    &format!("i{i:02}"),
+                    FAMILY,
+                    &format!("27T09:{i:02}"),
+                    "x",
+                    &format!("회의 {long}"),
+                )
+            })
+            .collect();
+        f.source("chat", "chat", items, &[]);
+        let a = f.archive();
+        let context = a
+            .context(
+                &Allow::All,
+                &ContextArgs {
+                    item_id: f.id("i00"),
+                    before: Some(0),
+                    after: Some(0),
+                    thread: false,
+                },
+            )
+            .unwrap();
+        let line = &context.items[0];
+        assert!(line.truncated);
+        assert_eq!(line.text.chars().count(), MAX_TEXT_CHARS);
+
+        let mut cursor = None;
+        let mut read = vec![];
+        let mut pages = 0;
+        loop {
+            let args = RangeArgs {
+                container_id: f.container("family"),
+                from: None,
+                to: None,
+                limit: Some(200),
+                cursor,
+            };
+            let result = a.range(&Allow::All, &args).unwrap();
+            let size = serde_json::to_string(&result).unwrap().chars().count();
+            assert!(size <= MAX_RESPONSE_CHARS, "{size}");
+            assert!(result.truncated || result.next_cursor.is_none());
+            read.extend(f.names(result.items.iter().map(|l| l.item_id)));
+            pages += 1;
+            cursor = result.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(pages >= 2);
+        assert_eq!(
+            read,
+            (0..40).map(|i| format!("i{i:02}")).collect::<Vec<_>>(),
+            "no gap and no repeat"
+        );
+
+        let result = a
+            .search(&Allow::All, &with("회의", json!({"limit": 50})))
+            .unwrap();
+        assert!(result.truncated);
+        assert!(serde_json::to_string(&result).unwrap().chars().count() <= MAX_RESPONSE_CHARS);
+    }
+}
