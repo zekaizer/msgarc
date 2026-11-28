@@ -147,6 +147,14 @@ pub struct Client {
 
 pub fn connect(address: &Address) -> Result<Client, ConnectError> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    if address.0.as_os_str().as_bytes().len() > MAX_SOCKET_PATH {
+        return Err(ConnectError::Io(io::Error::other(format!(
+            "the control socket path {} is longer than {MAX_SOCKET_PATH} bytes",
+            address.0.display()
+        ))));
+    }
 
     let stream = match std::os::unix::net::UnixStream::connect(&address.0) {
         Ok(stream) => stream,

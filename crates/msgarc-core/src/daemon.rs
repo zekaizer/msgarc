@@ -24,6 +24,9 @@ use crate::{Error, Result};
 /// noticed soon after the computer wakes from sleep or the clock is set.
 const MAX_SLEEP: Duration = Duration::from_secs(60);
 
+/// A client has this long to send its request line after it connected.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Progress lines go out at most this often to a client that waits.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
@@ -308,7 +311,17 @@ fn serve_until_stopped(
     let now = timestamp(clock.now_ms());
     let tz = jiff::tz::TimeZone::system();
     let mut schedule = HashMap::new();
-    for entry in &config.schedules {
+    for entry in config
+        .schedules
+        .iter()
+        .filter(|entry| entry.stages.is_empty())
+    {
+        log.line(&format!(
+            "schedule {:?} lists only stages that are not built yet; it is ignored",
+            entry.name
+        ));
+    }
+    for entry in active(&config) {
         let state = match store.schedule_state(&entry.name)? {
             Some(state) => state,
             None => {
@@ -401,6 +414,15 @@ fn serve_until_stopped(
     Ok(())
 }
 
+/// The schedule entries that have a stage to run. An entry that lists only `embed` has none yet, and
+/// an empty stage list would mean every stage.
+fn active(config: &Config) -> impl Iterator<Item = &crate::config::ScheduleConfig> {
+    config
+        .schedules
+        .iter()
+        .filter(|entry| !entry.stages.is_empty())
+}
+
 fn timestamp(ms: i64) -> jiff::Timestamp {
     jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH)
 }
@@ -443,7 +465,7 @@ async fn schedule_loop(
         let mut wake = now
             .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
             .unwrap_or(now);
-        for entry in &config.schedules {
+        for entry in active(&config) {
             let state = shared
                 .schedule
                 .lock()
@@ -518,7 +540,10 @@ async fn serve(
     clock: Arc<dyn Clock + Send + Sync>,
     stop: Arc<Notify>,
 ) {
-    let Ok(line) = connection.read_request().await else {
+    // A client that connects and sends nothing does not hold its connection open.
+    let Ok(Ok(line)) = tokio::time::timeout(REQUEST_TIMEOUT, connection.read_request()).await
+    else {
+        connection.finish().await;
         return;
     };
     if !connection.peer_is_same_user() {
@@ -664,9 +689,7 @@ async fn status(
         .schedule
         .lock()
         .expect("the schedule lock is not poisoned");
-    let next = config
-        .schedules
-        .iter()
+    let next = active(config)
         .filter_map(|entry| {
             let at = scheduler::next_wake(
                 schedule.get(&entry.name).copied(),

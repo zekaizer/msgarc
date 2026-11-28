@@ -300,3 +300,61 @@ fn r16_a_time_missed_while_the_daemon_was_down_runs_once_at_the_next_start() {
         "caught up once"
     );
 }
+
+#[test]
+fn a_schedule_entry_with_only_embed_runs_nothing() {
+    let world = World::new();
+    let at = local_time_in(2);
+    let sources = world.source("chat-main", "", "");
+    world.configure_raw(&format!(
+        "[[schedule]]\nname = 'vectors'\nat = ['{at}']\nstages = ['embed']\n\n{sources}"
+    ));
+    world.write("a.jsonl", &numbered(0..2));
+    world.ensure_daemon();
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs"),
+        0,
+        "embed is not built, so the entry has nothing to run"
+    );
+    let status = world.msgarc(&["status"]).ok().stdout;
+    assert!(!status.contains("next: vectors"), "{status}");
+}
+
+#[test]
+fn a_client_that_sends_nothing_is_disconnected_and_others_are_served() {
+    use msgarc_core::platform::control;
+
+    let world = World::new();
+    world.ensure_daemon();
+    let address = control::address_from(&world.control());
+    let mut silent = control::connect(&address).ok().expect("the daemon answers");
+    world.msgarc(&["status"]).ok();
+    let asked = Instant::now();
+    assert_eq!(
+        silent.read_line().unwrap_or(None),
+        None,
+        "the daemon closes a connection without a request"
+    );
+    assert!(asked.elapsed() < Duration::from_secs(15));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_control_path_that_is_too_long_is_reported_as_such() {
+    let world = World::new();
+    let long = world.dir.path().join("x".repeat(120)).join("control.sock");
+    for args in [&["status"][..], &["start"]] {
+        let output = world
+            .command(args)
+            .env("MSGARC_CONTROL", &long)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("longer than 107 bytes"),
+            "{args:?}: {stderr}"
+        );
+    }
+}

@@ -42,6 +42,11 @@ pub mod control {
         }
     }
 
+    /// The address written as `MSGARC_CONTROL` takes it.
+    pub fn address_from(text: &str) -> Address {
+        Address(imp::parse_address(text))
+    }
+
     /// The address from `MSGARC_CONTROL`, or the platform default for the current user.
     pub fn address() -> Address {
         match std::env::var(ADDRESS_VARIABLE) {
