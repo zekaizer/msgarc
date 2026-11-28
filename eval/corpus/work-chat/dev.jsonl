@@ -44,7 +44,7 @@
 {"type": "item", "id": "dev-0044", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "minsu", "name": "최민수"}, "ts": "2026-09-14T17:50:00+09:00", "text": "오늘 알파 킥오프 어땠어요?"}
 {"type": "item", "id": "dev-0045", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-09-14T17:55:00+09:00", "text": "고객사 담당자분 엄청 꼼꼼하신 듯ㅋㅋ 질문만 한 시간"}
 {"type": "item", "id": "dev-0046", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-14T17:56:00+09:00", "text": "ㅋㅋㅋㅋ 맞아요 ㅠㅠ"}
-{"type": "item", "id": "dev-0047", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-15T11:00:00+09:00", "text": "계약 금액 정리해서 공유드려요. 총 1억 8천만원, VAT 별도입니다"}
+{"type": "item", "id": "dev-0047", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-15T11:00:00+09:00", "text": "견적 금액 정리해서 공유드려요. 총 1억 2천만원, VAT 별도고 계약서 초안은 메일로 갈 거예요"}
 {"type": "item", "id": "dev-0048", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-09-15T11:02:00+09:00", "text": "인건비 비중이 높네요"}
 {"type": "item", "id": "dev-0049", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-09-15T11:05:00+09:00", "text": "네 인프라는 별도로 월 320만원 정도 잡혀 있어요"}
 {"type": "item", "id": "dev-0050", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-09-16T10:20:00+09:00", "text": "스테이징 푸시 알림이 10분씩 늦게 와요. 저만 그런가요"}
@@ -188,7 +188,7 @@
 {"type": "item", "id": "dev-0188", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-10-29T14:30:00+09:00", "text": "그럼 5분 주기 동기화로 제안해봅시다"}
 {"type": "item", "id": "dev-0189", "container": {"id": "devteam", "name": "백엔드팀"}, "sender": {"id": "jihoon", "name": "서지훈"}, "ts": "2026-11-03T09:30:00+09:00", "text": "어제 3.2 RC2 올렸어요. 알려진 이슈 목록은 위키"}
 {"type": "item", "id": "dev-0190", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-03T10:30:00+09:00", "text": "그린물류와 협의 결과 공유합니다. 재고 연동 추가로 마감이 11/27에서 12/11 금요일로 2주 밀립니다"}
-{"type": "item", "id": "dev-0191", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-03T10:31:00+09:00", "text": "추가 금액은 2천4백만원이고 VAT 별도예요. 총 계약은 2억 4백만원이 됩니다"}
+{"type": "item", "id": "dev-0191", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "gayoung", "name": "문가영"}, "ts": "2026-11-03T10:31:00+09:00", "text": "추가 금액은 2천4백만원이고 VAT 별도예요. 본계약은 그대로 두고 변경계약으로 따로 갑니다"}
 {"type": "item", "id": "dev-0192", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "dohyun", "name": "김도현"}, "ts": "2026-11-03T10:33:00+09:00", "text": "범위 대비해서는 합리적이네요"}
 {"type": "item", "id": "dev-0193", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "haeun", "name": "정하은"}, "ts": "2026-11-03T10:35:00+09:00", "text": "2주면 빡빡하지만 가능할 것 같아요"}
 {"type": "item", "id": "dev-0194", "container": {"id": "alpha", "name": "프로젝트 알파 TF"}, "sender": {"id": "me", "name": "이준호"}, "ts": "2026-11-03T10:36:00+09:00", "text": "넵 12/11 기준으로 일정 다시 짜겠습니다"}
