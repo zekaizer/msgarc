@@ -89,6 +89,27 @@ pub struct ProcessPlugin<'a> {
 
 impl<'a> ProcessPlugin<'a> {
     /// Prepares the folders the plugin of `source` needs. Starts nothing.
+    /// Refuses an executable that another user could replace: it would run with this user's rights.
+    fn check_program(&self) -> Result<()> {
+        let folder = self
+            .program
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty());
+        for path in std::iter::once(self.program.as_path()).chain(folder) {
+            // A missing executable fails to start with its own error.
+            if let Ok(platform::Exposure::Writable(how)) = platform::exposure(path) {
+                return Err(Error::Plugin(PluginError::Start(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "another user can change {}: {how}; msgarc does not run it",
+                        path.display()
+                    ),
+                ))));
+            }
+        }
+        Ok(())
+    }
+
     pub fn for_source(config: &Config, source: &SourceConfig) -> Result<ProcessPlugin<'static>> {
         let create = |dir: &std::path::Path| {
             std::fs::create_dir_all(dir)
@@ -168,6 +189,7 @@ impl<'a> ProcessPlugin<'a> {
             serde_json::to_vec(&request).expect("a request has only string keys");
         request_line.push(b'\n');
 
+        self.check_program()?;
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)

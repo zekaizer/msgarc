@@ -763,6 +763,39 @@ fn mode_of(path: &std::path::Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(unix)]
+#[test]
+fn a_plugin_that_another_user_can_change_is_not_run() {
+    let world = World::new();
+    let bin = world.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    chmod(&bin, 0o755);
+    let plugin = bin.join("plugin");
+    std::fs::copy(env!("CARGO_BIN_EXE_msgarc-plugin-jsonl"), &plugin).unwrap();
+    world.configure_raw(&format!(
+        "[[source]]\nname = 'chat-main'\nplugin = {}\n[source.config]\npath = {}\n",
+        literal(&plugin),
+        literal(&world.input())
+    ));
+    world.write("a.jsonl", &[item("1", "하나")]);
+
+    chmod(&plugin, 0o757);
+    let run = world.msgarc(&["run", "ingest"]).failed();
+    assert!(run.stdout.contains("another user"), "{}", run.stdout);
+    chmod(&plugin, 0o755);
+    chmod(&bin, 0o777);
+    let run = world.msgarc(&["run", "ingest"]).failed();
+    assert!(
+        run.stdout.contains("another user"),
+        "the folder counts too: {}",
+        run.stdout
+    );
+    assert_eq!(world.items(), 0);
+    chmod(&bin, 0o755);
+    world.msgarc(&["run", "ingest"]).ok();
+    assert_eq!(world.items(), 1);
+}
+
 /// The standard error of `msgarc daemon`, which must refuse to start. One that starts anyway is ended
 /// and fails the test instead of running on.
 #[cfg(unix)]
