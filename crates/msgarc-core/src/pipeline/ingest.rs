@@ -735,6 +735,88 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_cursor_that_is_not_json_fails_the_run_without_calling_fetch() {
+        let store = Store::open_in_memory().unwrap();
+        ingest(&store, &Fake::new(vec![item("1", "하나"), cursor(1)]));
+        let source = store.source("chat-main").unwrap().unwrap().id;
+        let tx = store.begin().unwrap();
+        tx.set_cursor(source, "{broken").unwrap();
+        tx.commit().unwrap();
+
+        let plugin = Fake::new(vec![item("2", "둘")]);
+        let report = ingest(&store, &plugin);
+        assert!(
+            report.error.as_deref().unwrap().contains("stored cursor"),
+            "{report:?}"
+        );
+        assert!(plugin.cursors_seen.borrow().is_empty());
+        assert_eq!(texts(&store), ["하나"]);
+
+        let full = IngestOptions {
+            full: true,
+            ..IngestOptions::default()
+        };
+        ingest_source(&store, &FixedClock(2), "chat-main", &plugin, full).unwrap();
+        assert_eq!(texts(&store), ["하나", "둘"], "--full is the way out");
+    }
+
+    #[test]
+    fn the_sixty_fourth_label_fails_the_run_and_keeps_what_was_committed() {
+        let store = Store::open_in_memory().unwrap();
+        let mut records = Vec::new();
+        for i in 0..63 {
+            let mut labeled = item(&format!("{i}"), "라벨");
+            labeled["labels"] = json!([format!("l{i}")]);
+            records.push(labeled);
+        }
+        records.push(cursor(63));
+        let mut one_more = item("63", "넘침");
+        one_more["labels"] = json!(["l63"]);
+        records.push(one_more);
+        let report = ingest(&store, &Fake::new(records));
+        assert!(
+            report.error.as_deref().unwrap().contains("63 labels"),
+            "{report:?}"
+        );
+        assert_eq!(report.items, 63);
+        assert_eq!(count(&store, "SELECT count(*) FROM items"), 63);
+        assert_eq!(count(&store, "SELECT count(*) FROM labels"), 63);
+    }
+
+    #[test]
+    fn the_same_id_twice_in_one_run_keeps_the_last_version() {
+        let store = Store::open_in_memory().unwrap();
+        ingest(
+            &store,
+            &Fake::new(vec![item("1", "처음"), item("1", "나중")]),
+        );
+        assert_eq!(texts(&store), ["나중"]);
+        assert_eq!(count(&store, "SELECT count(*) FROM items"), 1);
+    }
+
+    #[test]
+    fn a_cursor_before_any_item_and_a_null_cursor_value_are_accepted() {
+        let store = Store::open_in_memory().unwrap();
+        let plugin = Fake::new(vec![
+            json!({"type": "cursor", "value": null}),
+            item("1", "하나"),
+        ]);
+        assert_eq!(ingest(&store, &plugin).error, None);
+        assert_eq!(
+            store
+                .source("chat-main")
+                .unwrap()
+                .unwrap()
+                .cursor
+                .as_deref(),
+            Some("null")
+        );
+        let again = Fake::new(vec![]);
+        ingest(&store, &again);
+        assert_eq!(again.cursors_seen.borrow()[0], Some(Value::Null));
+    }
+
+    #[test]
     fn a_successful_run_is_recorded() {
         let store = Store::open_in_memory().unwrap();
         ingest(

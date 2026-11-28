@@ -150,11 +150,12 @@ impl Config {
                     "{label:?} is not a label name (lowercase letters, digits, - and _)"
                 )));
             }
-            if !(source.idle_timeout_minutes > 0.0 && source.idle_timeout_minutes.is_finite()) {
-                return Err(fail(
-                    "idle_timeout_minutes must be greater than 0".to_string(),
-                ));
-            }
+            let idle_timeout = Duration::try_from_secs_f64(source.idle_timeout_minutes * 60.0)
+                .ok()
+                .filter(|timeout| !timeout.is_zero())
+                .ok_or_else(|| {
+                    fail("idle_timeout_minutes must be a positive number of minutes".to_string())
+                })?;
             let plugin = expand(&source.plugin)?;
             let plugin = match resolve_plugin(&plugin, &data_dir, env) {
                 Some(path) => path,
@@ -167,7 +168,7 @@ impl Config {
                 args: source.args,
                 labels: source.labels,
                 enabled: source.enabled,
-                idle_timeout: Duration::from_secs_f64(source.idle_timeout_minutes * 60.0),
+                idle_timeout,
                 state_dir: source.state_dir,
                 env: source.env,
                 config: to_json(toml::Value::Table(source.config)),
@@ -399,6 +400,22 @@ nested = {{ on = true, names = ['a'] }}
         let timeout =
             format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nidle_timeout_minutes = 0\n");
         assert!(config_error(&timeout).contains("idle_timeout_minutes"));
+    }
+
+    #[test]
+    fn an_idle_timeout_must_be_a_positive_duration_that_fits() {
+        for value in ["-1", "1e300", "nan", "inf", "'ten'"] {
+            let text = format!(
+                "{BASE}[[source]]\nname = 's'\nplugin = '/p'\nidle_timeout_minutes = {value}\n"
+            );
+            assert!(matches!(parse(&text), Err(Error::Config(_))), "{value}");
+        }
+        let week =
+            format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nidle_timeout_minutes = 10080\n");
+        assert_eq!(
+            parse(&week).unwrap().sources[0].idle_timeout,
+            Duration::from_secs(10080 * 60)
+        );
     }
 
     #[test]

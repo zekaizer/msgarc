@@ -221,7 +221,7 @@ impl ProcessPlugin {
             }
         };
         let status = match read {
-            Ok(()) => wait_until(&mut child, Instant::now() + self.idle_timeout)
+            Ok(()) => wait_until(&mut child, Instant::now().checked_add(self.idle_timeout))
                 .ok_or(Error::Plugin(PluginError::Idle(self.idle_timeout))),
             Err(error) => Err(error),
         };
@@ -238,12 +238,15 @@ impl ProcessPlugin {
     }
 }
 
-/// Waits for the child to exit. None when it is still running at the deadline.
-fn wait_until(child: &mut std::process::Child, deadline: Instant) -> Option<ExitStatus> {
+/// Waits for the child to exit. None when it is still running at the deadline; no deadline waits
+/// for as long as it takes.
+fn wait_until(child: &mut std::process::Child, deadline: Option<Instant>) -> Option<ExitStatus> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) if deadline.is_none_or(|deadline| Instant::now() < deadline) => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
             _ => return None,
         }
     }
