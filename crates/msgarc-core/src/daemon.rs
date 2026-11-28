@@ -114,6 +114,41 @@ impl Readers {
     }
 }
 
+/// Refused requests logged per minute at most; a flood of them must not fill the disk.
+const REFUSALS_PER_MINUTE: u32 = 60;
+
+/// Decides which refused requests get an audit line.
+#[derive(Default)]
+struct Throttle {
+    window_start: i64,
+    logged: u32,
+    suppressed: u64,
+}
+
+impl Throttle {
+    /// None when the refusal at `now_ms` is not logged; otherwise how many refusals of the previous
+    /// window were not logged.
+    fn admit(&mut self, now_ms: i64) -> Option<u64> {
+        let elapsed = now_ms - self.window_start;
+        if !(0..60_000).contains(&elapsed) {
+            let dropped = std::mem::take(&mut self.suppressed);
+            *self = Throttle {
+                window_start: now_ms,
+                logged: 1,
+                suppressed: 0,
+            };
+            return Some(dropped);
+        }
+        if self.logged < REFUSALS_PER_MINUTE {
+            self.logged += 1;
+            Some(0)
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+}
+
 /// Answers the query operations for every access path.
 struct Queries {
     config: Arc<Config>,
@@ -121,6 +156,8 @@ struct Queries {
     log: Arc<Log>,
     /// `audit.log` (R27): one line per query and per refused HTTP request, without item bodies.
     audit: Arc<Log>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    refusals: Mutex<Throttle>,
 }
 
 impl Queries {
@@ -239,8 +276,20 @@ impl crate::mcp::Backend for Queries {
     }
 
     fn refused(&self, reason: &str, peer: std::net::SocketAddr) {
-        self.audit
-            .line(&format!("via=http refused=\"{reason}\" peer={peer}"));
+        let admitted = self
+            .refusals
+            .lock()
+            .expect("the throttle lock is not poisoned")
+            .admit(self.clock.now_ms());
+        let Some(dropped) = admitted else { return };
+        let dropped = if dropped > 0 {
+            format!(" unlogged_before={dropped}")
+        } else {
+            String::new()
+        };
+        self.audit.line(&format!(
+            "via=http refused=\"{reason}\" peer={peer}{dropped}"
+        ));
     }
 }
 
@@ -602,6 +651,8 @@ fn serve_until_stopped(
         readers: Arc::new(Readers::new(config.db.clone())),
         log: log.clone(),
         audit: Arc::new(Log::open_file(&config, "audit.log")?),
+        clock: clock.clone(),
+        refusals: Mutex::new(Throttle::default()),
     });
     let stop = Arc::new(Notify::new());
     let http_stop = Arc::new(Notify::new());
@@ -1258,6 +1309,28 @@ mod tests {
     }
 
     const INDEX_RUNS: &str = "SELECT count(*) FROM job_runs WHERE stage = 'index'";
+
+    #[test]
+    fn refusals_are_logged_up_to_a_limit_per_minute_and_the_rest_are_counted() {
+        let mut throttle = Throttle::default();
+        let start = 1_000_000;
+        for n in 0..REFUSALS_PER_MINUTE {
+            assert_eq!(throttle.admit(start + i64::from(n)), Some(0), "{n}");
+        }
+        assert_eq!(throttle.admit(start + 100), None);
+        assert_eq!(throttle.admit(start + 59_999), None);
+        assert_eq!(
+            throttle.admit(start + 60_000),
+            Some(2),
+            "the next window reports what was dropped"
+        );
+        assert_eq!(throttle.admit(start + 60_001), Some(0));
+        assert_eq!(
+            throttle.admit(start - 5_000),
+            Some(0),
+            "a clock set back starts a new window"
+        );
+    }
 
     #[test]
     fn r11_a_scheduled_time_runs_its_entry_once() {
