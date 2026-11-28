@@ -1,2 +1,4 @@
-# Hooks are bash scripts; a CRLF checkout breaks the shebang line.
-.githooks/* text eol=lf
+# Every text file is checked out with LF, on Windows too. The build embeds files as they are on disk
+# (the plugin contract, the schema, the design example a test reads), so their bytes must not depend
+# on the platform. The hooks are bash scripts, which a CRLF checkout breaks as well.
+* text=auto eol=lf
