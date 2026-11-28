@@ -12,8 +12,10 @@ use crate::config::EmbedConfig;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EmbedError {
-    /// No answer: the connection failed, the request timed out, or the server answered 5xx.
+    /// No answer: the connection failed or the request timed out.
     Unreachable(String),
+    /// The server answered 5xx. Retried like no answer; during the length probe, a refusal.
+    Server { status: u16, message: String },
     /// 429; the server asks to wait this long.
     RateLimited(Duration),
     /// The server says the batch or the input is too large.
@@ -29,6 +31,9 @@ impl std::fmt::Display for EmbedError {
         match self {
             EmbedError::Unreachable(why) => {
                 write!(f, "the embedding endpoint did not answer: {why}")
+            }
+            EmbedError::Server { status, message } => {
+                write!(f, "the embedding endpoint failed ({status}): {message}")
             }
             EmbedError::RateLimited(wait) => write!(
                 f,
@@ -123,7 +128,9 @@ impl Embedder {
         loop {
             match self.endpoint.post(&inputs, self.timeout) {
                 Ok(vectors) => return self.finish(vectors, inputs.len()),
-                Err(EmbedError::Unreachable(_)) if failures < RETRIES => {
+                Err(EmbedError::Unreachable(_) | EmbedError::Server { .. })
+                    if failures < RETRIES =>
+                {
                     std::thread::sleep(self.retry_base * 2u32.pow(failures));
                     failures += 1;
                 }
@@ -288,7 +295,11 @@ pub fn measure_input_chars(
                 Ok(cosine(&vectors[0], &vectors[1]) < 0.9999)
             }
             Err(error) if !answered => Err(error),
-            Err(_) => Ok(false),
+            // A long input refused. No answer at all, or a wait, says nothing about the length.
+            Err(
+                EmbedError::Server { .. } | EmbedError::TooLarge(_) | EmbedError::Rejected { .. },
+            ) => Ok(false),
+            Err(error) => Err(error),
         }
     };
     let (mut good, mut bad) = (2 * PROBE_TAIL, upper);
@@ -553,7 +564,12 @@ impl Endpoint for HttpEndpoint {
                     message: message(),
                 });
             }
-            _ => return Err(EmbedError::Unreachable(format!("{status}: {}", message()))),
+            _ => {
+                return Err(EmbedError::Server {
+                    status,
+                    message: message(),
+                });
+            }
         }
         let answer: Answer =
             serde_json::from_str(&text).map_err(|error| EmbedError::Invalid(error.to_string()))?;
@@ -784,7 +800,10 @@ pub(crate) mod tests {
                 .iter()
                 .map(|input| {
                     if self.reject && input.chars().count() > self.limit {
-                        return Err(EmbedError::Unreachable("500: input is too large".into()));
+                        return Err(EmbedError::Server {
+                            status: 500,
+                            message: "input is too large".into(),
+                        });
                     }
                     Ok(hashed(&input.chars().take(self.limit).collect::<String>()))
                 })
@@ -855,6 +874,41 @@ pub(crate) mod tests {
             Pacer::new(7).interval_ms,
             8_572,
             "rounded up, never too fast"
+        );
+    }
+
+    #[test]
+    fn r32_a_passing_failure_during_the_probe_gives_no_length_at_all() {
+        /// Answers, then loses its connection once in the middle of the bisection.
+        struct Flaky(Truncating, Mutex<usize>);
+        impl Endpoint for Flaky {
+            fn post(
+                &self,
+                inputs: &[String],
+                timeout: Duration,
+            ) -> Result<Vec<Vec<f32>>, EmbedError> {
+                let mut calls = self.1.lock().unwrap();
+                *calls += 1;
+                if *calls == 3 {
+                    return Err(EmbedError::Unreachable("connection reset".into()));
+                }
+                drop(calls);
+                self.0.post(inputs, timeout)
+            }
+        }
+        let flaky = Flaky(
+            Truncating {
+                limit: 5000,
+                reject: true,
+                calls: Mutex::new(0),
+            },
+            Mutex::new(0),
+        );
+        let embedder = Embedder::new(Box::new(flaky), &config("http://127.0.0.1:1/v1"));
+        let measured = measure_input_chars(&embedder, 16_384, Duration::from_secs(1));
+        assert!(
+            matches!(measured, Err(EmbedError::Unreachable(_))),
+            "{measured:?}"
         );
     }
 

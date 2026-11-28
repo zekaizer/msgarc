@@ -122,10 +122,11 @@ fn run(
         tx.conn()
             .execute("DELETE FROM vecs WHERE model_id = ?1", [&model_id])?;
         tx.conn().execute(
-            "DELETE FROM meta WHERE key IN (?1, ?2)",
+            "DELETE FROM meta WHERE key IN (?1, ?2, ?3)",
             [
                 meta_key("canaries", &model_id),
                 meta_key("changed", &model_id),
+                meta_key("input_chars", &model_id),
             ],
         )?;
     }
@@ -397,7 +398,10 @@ mod tests {
             }
             // Input-specific failures: a 500 for one text, a zero vector for another.
             if inputs.iter().any(|input| input.contains("BOOM")) {
-                return Err(EmbedError::Unreachable("500: boom".into()));
+                return Err(EmbedError::Server {
+                    status: 500,
+                    message: "boom".into(),
+                });
             }
             if inputs.iter().any(|input| input.contains("ZERO")) {
                 return Ok(inputs.iter().map(|_| vec![0.0; 32]).collect());
@@ -408,7 +412,10 @@ mod tests {
                 .map(|input| {
                     let length = input.chars().count();
                     if b.refuse_long.load(Ordering::SeqCst) && length > limit {
-                        return Err(EmbedError::Unreachable("500: too large".into()));
+                        return Err(EmbedError::Server {
+                            status: 500,
+                            message: "too large".into(),
+                        });
                     }
                     let seen: String = input.chars().take(limit).collect();
                     let seed = if b.swapped.load(Ordering::SeqCst) {
@@ -742,6 +749,25 @@ mod tests {
             world.run(EmbedOptions::default()).unwrap().embedded,
             5,
             "150 + 200 fits in about 450"
+        );
+    }
+
+    #[test]
+    fn reembed_measures_the_input_length_again() {
+        let world = World::new();
+        five(&world);
+        world.run(EmbedOptions::default()).unwrap();
+        let model = world.store.meta("embed.model_id").unwrap().unwrap();
+        let tx = world.store.begin().unwrap();
+        tx.set_meta(&meta_key("input_chars", &model), "10").unwrap();
+        tx.commit().unwrap();
+        assert!(
+            world.run(EmbedOptions::default()).is_err(),
+            "a stored length that is too short"
+        );
+        assert!(
+            world.run(EmbedOptions { reembed: true }).is_ok(),
+            "measured anew"
         );
     }
 
