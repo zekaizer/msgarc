@@ -763,8 +763,7 @@ fn a_plugin_that_closes_its_output_but_does_not_exit_is_ended_after_the_idle_tim
         python_item("2"),
         python_item("3"),
     );
-    let Some(source) = python_source(&world, "lingers", &body, "idle_timeout_minutes = 0.1")
-    else {
+    let Some(source) = python_source(&world, "lingers", &body, "idle_timeout_minutes = 0.1") else {
         eprintln!("skipped: no Python interpreter in PATH");
         return;
     };
