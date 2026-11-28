@@ -1,7 +1,7 @@
 //! The vector index (`docs/design/embedding.md`, "Vector index"): every vector of one model reduced to
 //! int8 in memory to pick candidates, which are checked in the archive and scored again with f32.
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::Result;
 use crate::store::Store;
@@ -38,6 +38,17 @@ pub struct ChunkFilter<'a> {
     pub deny: i64,
     /// Normalized; a chunk needs an item whose sender contains it.
     pub sender: Option<&'a str>,
+}
+
+impl ChunkFilter<'_> {
+    fn admits(&self, entry: &Entry) -> bool {
+        self.sources.contains(&entry.source_id)
+            && self
+                .containers
+                .is_none_or(|containers| containers.contains(&entry.container_id))
+            && self.from.is_none_or(|from| entry.ts_end >= from)
+            && self.to.is_none_or(|to| entry.ts_start < to)
+    }
 }
 
 /// Candidates checked in the archive at a time.
@@ -145,14 +156,7 @@ impl VectorIndex {
         let mut scored: Vec<(f32, &Entry)> = self
             .entries
             .iter()
-            .filter(|entry| filter.sources.contains(&entry.source_id))
-            .filter(|entry| {
-                filter
-                    .containers
-                    .is_none_or(|containers| containers.contains(&entry.container_id))
-            })
-            .filter(|entry| filter.from.is_none_or(|from| entry.ts_end >= from))
-            .filter(|entry| filter.to.is_none_or(|to| entry.ts_start < to))
+            .filter(|entry| filter.admits(entry))
             .map(|entry| (self.int8_score(query, entry.vector), entry))
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.chunk_id.cmp(&b.1.chunk_id)));
@@ -165,8 +169,12 @@ impl VectorIndex {
         let mut senders = conn.prepare_cached(
             "SELECT coalesce(i.sender_name, '') FROM chunk_items ci JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
         )?;
-        let mut exact = conn.prepare_cached(
-            "SELECT v.vec FROM chunks k JOIN vecs v ON v.text_hash = k.text_hash AND v.model_id = ?2 WHERE k.id = ?1",
+        // The index may be older than the archive: the embed stage re-chunks while searches run, and a
+        // chunk id can come back for another chunk. Each candidate is judged as the chunk is now.
+        let mut current = conn.prepare_cached(
+            "SELECT c.source_id, k.container_id, k.ts_start, k.ts_end, v.vec FROM chunks k
+             JOIN containers c ON c.id = k.container_id
+             JOIN vecs v ON v.text_hash = k.text_hash AND v.model_id = ?2 WHERE k.id = ?1",
         )?;
         let mut passed = Vec::new();
         for window in scored.chunks(CANDIDATES) {
@@ -186,8 +194,30 @@ impl VectorIndex {
                         continue;
                     }
                 }
-                let blob: Vec<u8> =
-                    exact.query_row(params![entry.chunk_id, self.model_id], |row| row.get(0))?;
+                let now: Option<(i64, i64, i64, i64, Vec<u8>)> = current
+                    .query_row(params![entry.chunk_id, self.model_id], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })
+                    .optional()?;
+                let Some((source, container, ts_start, ts_end, blob)) = now else {
+                    continue;
+                };
+                let still = Entry {
+                    source_id: source,
+                    container_id: container,
+                    ts_start,
+                    ts_end,
+                    ..**entry
+                };
+                if !filter.admits(&still) {
+                    continue;
+                }
                 let vector = vector_of(&blob);
                 let score: f32 = vector.iter().zip(query).map(|(v, q)| v * q).sum();
                 passed.push((entry.chunk_id, score));
@@ -355,6 +385,58 @@ pub(crate) mod tests {
             assert_eq!(ids, expected, "query {q}");
             assert!((found[0].1 - exact[0].1).abs() < 1e-5, "scores are f32");
         }
+    }
+
+    #[test]
+    fn a_stale_index_checks_each_candidate_against_the_chunk_as_it_is_now() {
+        let (store, _) = archive(50, 32, false);
+        let index = VectorIndex::load(&store, "m").unwrap();
+        let query = random_unit(5, 32);
+        let best = index.search(&store, &query, &everything(&[1]), 1).unwrap()[0].0;
+        // Re-chunking gave the id to a chunk of another container, at another time.
+        let tx = store.begin().unwrap();
+        tx.conn()
+            .execute(
+                "INSERT INTO containers (source_id, src_container_id) VALUES (1, 'other')",
+                [],
+            )
+            .unwrap();
+        tx.conn().execute("UPDATE chunks SET container_id = 2, ts_start = 9000000, ts_end = 9000000 WHERE id = ?1", [best]).unwrap();
+        tx.commit().unwrap();
+        let here = ChunkFilter {
+            containers: Some(&[1]),
+            ..everything(&[1])
+        };
+        let found: Vec<i64> = index
+            .search(&store, &query, &here, 50)
+            .unwrap()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(
+            !found.contains(&best),
+            "the container filter holds for the chunk as it is now"
+        );
+        let early = ChunkFilter {
+            to: Some(100_000),
+            ..everything(&[1])
+        };
+        assert!(
+            !index
+                .search(&store, &query, &early, 50)
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == best)
+        );
+        // --reembed deleted the vectors.
+        store.conn().execute("DELETE FROM vecs", []).unwrap();
+        assert!(
+            index
+                .search(&store, &query, &everything(&[1]), 10)
+                .unwrap()
+                .is_empty(),
+            "no error, no hit"
+        );
     }
 
     #[test]

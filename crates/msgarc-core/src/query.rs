@@ -1031,11 +1031,13 @@ impl Archive<'_> {
                         deny: visible.deny,
                         sender: filter.sender.as_deref(),
                     };
-                    by_meaning = index
-                        .search(self.store, &vector, &chunk_filter, CANDIDATES)?
-                        .into_iter()
-                        .map(|(chunk, _)| chunk)
-                        .collect();
+                    // A failing semantic half leaves the keyword hits.
+                    match index.search(self.store, &vector, &chunk_filter, CANDIDATES) {
+                        Ok(chunks) => {
+                            by_meaning = chunks.into_iter().map(|(chunk, _)| chunk).collect()
+                        }
+                        Err(_) => semantic = Semantic::Unavailable,
+                    }
                 }
                 Err(_) => semantic = Semantic::Unavailable,
             }
