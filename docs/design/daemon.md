@@ -62,6 +62,7 @@
 | `status` | - | R13 |
 | `run` | `stages`, `source`, `full`, `reset_labels`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line |
 | `stop` | - | R15 |
+| `eval` | `queries`: the questions of an evaluation set, in the format of `eval/corpus/queries/` | `msgarc eval`. The keyword, semantic and hybrid rankings of each question in its scope, and the vector index against an exact scan |
 | `query` | `tool` (`search`, `context`, `range`, `sources` or `containers`), `args` as the [MCP tool](mcp.md#tools) takes them, `scope`, `via` (`cli` or `stdio`) | CLI search, stdio MCP. Without `scope`, `cli` sees everything and `stdio` gets `mcp.stdio.default_scope`. The answer is `{"ok": true, "data": {"result": ...}}`; the error codes are `bad_argument`, `not_found`, `unknown_scope` and `failed` |
 
 - An error response is `{"ok": false, "error": {"code": "...", "message": "..."}}`.

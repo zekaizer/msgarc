@@ -78,5 +78,15 @@ The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes
 | R27, Audit log | `phase3.rs`: the three `r27_...` tests; `daemon::tests::refusals_are_logged_...` for the bound on refused-request lines |
 | D5 | `phase3.rs`: `d5_...` |
 | File permissions, Plugin isolation (executable) | `platform::tests::exposure_...`, `a_group_is_private_...` and `platform::unix::tests::users_whose_primary_group_...`; `phase3.rs`: `the_daemon_refuses_...`, `a_plugin_that_another_user_...` and `a_plugin_linked_...` (Unix) |
+| R5 | `query::hybrid_tests` with a fake endpoint whose vectors follow topic words; `phase4.rs`: `r5_...` through `msgarc mcp`. Real-model numbers in [eval/README.md](../../eval/README.md) |
+| R29 | `pipeline::embed::tests::r29_...` for item, plugin and configuration labels and for a source gone from the configuration; `phase4.rs`: `r29_...` checks every text the fake endpoint received |
+| R30 | `pipeline::embed::tests::r30_...`; `phase4.rs`: `r30_a_changed_model_...` (status and `semantic: unavailable`, then `--reembed`) and `r30_a_daemon_that_starts_...` (the check before the first semantic search) |
+| R32 | `embed::tests::r32_...` finds the length of a server that cuts and of one that refuses; `pipeline::embed::tests::r32_...` leaves the stage failed with no vector stored |
+| R10, embed stage | `pipeline::embed::tests::r10_...`: the endpoint goes away after a committed batch, the rerun stores the rest, and the vectors equal those of an uninterrupted run |
+| NFR5 | `embed::tests::nfr5_...` for the pacer; `pipeline::embed::tests::nfr5_...` stops at `max_runtime_minutes` with a clock that each request moves on, and the next run goes on; recent chunks first in `every_chunk_is_embedded_once_...` |
+| Chunking configuration change | `pipeline::embed::tests::changed_chunk_settings_...` and `a_renamed_container_...`; `pipeline::chunk::tests` for sessions, splits, partial re-chunking, the fingerprint and the length bound |
+| Vector index | `search::vector::tests`: the int8 scan with f32 rescoring equals the exact top 10; a scope hiding 90% still gets 100; filters before scoring; `search::semantic::tests` for the idle release, the query cache and the model check that holds no lock during its request. Real vectors: `msgarc eval` reports the agreement |
+| R23 | `phase4.rs`: `r23_...` with `[embed] enabled = false`: no request, no chunk, `semantic: disabled` |
+| Evaluation harness | `phase4.rs`: `eval_...` for the three rankings and the index agreement; `embed_check_...` for `msgarc embed check` |
 
 The evaluation harness (U3) takes a file that holds queries and the lists of correct item ids, and reports recall@10 and MRR. It is used for choosing a model and for tuning chunk settings.

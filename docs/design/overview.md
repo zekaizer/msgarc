@@ -87,7 +87,7 @@ flowchart TD
 | `msgarc plugin list`, `msgarc plugin check NAME` | Lists plugins; checks the contract by calling `describe` | No |
 | `msgarc autostart enable`, `msgarc autostart disable` | Registers or unregisters autostart at logon | No |
 | `msgarc token new --scope NAME` | Creates an HTTP token for a scope. The token is printed once, together with the `token_sha256` line to put in the configuration | No |
-| `msgarc embed check` | Measures and reports the embedding endpoint's dimension, usable input length, batch limit, and throughput | No |
+| `msgarc embed check` | Measures and reports the embedding endpoint's dimension, usable input length, batch limit, throughput and reproducibility, and whether `chunk.max_chars` fits | No |
 | `msgarc eval --queries FILE` | Reports recall@10 and MRR of keyword, semantic, and hybrid search side by side for an evaluation query set | Yes |
 | `msgarc mcp [--scope NAME]` | stdio MCP server. Launched by the MCP client. `--scope` selects the scope | Yes |
 
@@ -243,7 +243,7 @@ Tests that need a real plugin process live in `crates/msgarc-cli/tests/`. `msgar
 | `plugin` | `msgarc-core` | Protocol types (from `msgarc-protocol`), process execution, record validation |
 | `pipeline` | `msgarc-core` | The `ingest`, `index`, and `embed` stages. Chunking runs inside `embed` |
 | `embed` | `msgarc-core` | The `Embedder` trait and its HTTP client implementation, model change detection |
-| `search` | `msgarc-core` | Keyword search. Hybrid search and the vector index join it in Phase 4 |
+| `search` | `msgarc-core` | Keyword search, the int8 vector index (`search::vector`) and the daemon's semantic search service (`search::semantic`); `query` fuses the rankings |
 | `query` | `msgarc-core` | The five read operations behind the MCP tools and `msgarc search`: arguments, the scope filter, answer shapes and response limits |
 | `daemon` | `msgarc-core` | Runtime, scheduler, job runner, control server |
 | `control` | `msgarc-core` | Control channel client |
@@ -257,7 +257,7 @@ Tests that need a real plugin process live in `crates/msgarc-cli/tests/`. `msgar
 | Async runtime, named pipe, Unix socket | `tokio` |
 | MCP | `rmcp`. A version that supports 2026-07-28 |
 | HTTP | `axum` |
-| Calling the embedding endpoint | `reqwest` |
+| Calling the embedding endpoint | `ureq` with rustls ([ADR 0003](../adr/0003-embeddings-from-an-openai-compatible-endpoint.md)) |
 | Normalization | `unicode-normalization` |
 | Hash | `blake3` |
 | Configuration and serialization | `toml`, `serde`, `serde_json` |
@@ -285,7 +285,9 @@ Phase 0 is complete. The results, and what they changed in this design, are in [
 
 Phase 2 is complete. `start`, `daemon`, `stop`, `status`, `run` and `autostart enable|disable` work as the table above describes; `run` takes the stages `ingest` and `index` with `--source`, `--full`, `--reset-labels` and `--wait`. The R11-R16 and IC3 tests pass on Linux and on Win11.
 
-Phase 3 is complete. The daemon answers the five tools on the control channel, `msgarc mcp [--scope NAME]` serves them on stdio, and with `[mcp.http]` the daemon serves them over Streamable HTTP. `msgarc search` asks the daemon. `msgarc token new --scope NAME` creates HTTP tokens. Scopes, labels, the limits and the audit log work as [mcp.md](mcp.md) and [security.md](security.md) describe. The R6-R8, R18, R19, R23, R24, R26, R27 and IC2 tests pass on Linux and on Win11, and Claude Code 2.1.332 ran a search followed by a context lookup over stdio and HTTP, with the new protocol version and with `MCP_PROTOCOL_NEGOTIATION=legacy`. Semantic search is Phase 4; until then `search` answers `semantic: disabled`.
+Phase 3 is complete. The daemon answers the five tools on the control channel, `msgarc mcp [--scope NAME]` serves them on stdio, and with `[mcp.http]` the daemon serves them over Streamable HTTP. `msgarc search` asks the daemon. `msgarc token new --scope NAME` creates HTTP tokens. Scopes, labels, the limits and the audit log work as [mcp.md](mcp.md) and [security.md](security.md) describe. The R6-R8, R18, R19, R23, R24, R26, R27 and IC2 tests pass on Linux and on Win11, and Claude Code 2.1.332 ran a search followed by a context lookup over stdio and HTTP, with the new protocol version and with `MCP_PROTOCOL_NEGOTIATION=legacy`.
+
+Phase 4 is complete. With `[embed]` set, `msgarc run` adds the embed stage after the index stage: it chunks the conversations, sends the chunks that `embed.allow_labels` allows to an OpenAI-compatible endpoint, most recent first, and stops on a changed model or an input length the endpoint does not read. `msgarc run embed --reembed` builds the vectors again, `msgarc embed check` measures an endpoint, and `msgarc eval --queries FILE` scores the keyword, semantic and hybrid rankings. `search` fuses the keyword and semantic rankings and answers `semantic: unavailable` with keyword hits when the endpoint or the model fails. The R5, R10 (embed stage), R23, R29, R30, R32 and NFR5 tests pass on Linux and on Win11. Against a local llama.cpp server with Qwen3-Embedding-0.6B (Q8_0, CPU), hybrid search raised recall@10 over the lines of the hits from 0.695 to 0.897 on the synthetic corpus and from 0.633 to 0.780 on LoCoMo, and the int8 index with f32 rescoring held 1.000 of the exact top 10 over 44 and 1,978 query vectors; [eval/README.md](../../eval/README.md#semantic-search) has the numbers.
 
 Phase 1 is complete. It provides these subcommands of the table above: `run` with the stages `ingest` and `index` and the flags `--source`, `--full` and `--reset-labels`, `search QUERY [--limit N]`, `plugin list` and `plugin check`. In Phase 1, `msgarc run` worked in the calling process; Phase 2 moved it into the daemon, which holds the lock file `<db>.lock` while it runs. `msgarc search` takes no lock and reads while the daemon writes. [testing.md](testing.md#implemented-so-far) lists the tests for Phase 1. They pass on Linux and on Win11.
 
@@ -301,11 +303,10 @@ Phase 1 can be verified with the jsonl plugin alone, but real data arrives only 
 | U7 | Model name, API format, authentication, input limit, and rate limit of the shared serving | Check the endpoint's documentation, or make one call |
 | U2 | GPU memory of the local serving machine and the actual usage of the candidate models | Check Task Manager; run local serving once |
 | D14 | Which source's bodies are sent to which endpoint | Owner decision. Can be restricted with `embed.allow_labels` |
-| Index accuracy | The accuracy of the int8 scan and f32 re-scoring was checked with proxy vectors only | Measure again with real-model vectors in Phase 4 |
 | R32, NFR5 | Proposed requirements for embedding | Approve the Proposed items (R32, NFR5) in the [requirements](../requirements.md) |
 | U3 | Search evaluation query set | Write 20-30 queries from real conversations. A synthetic corpus with 44 questions and its harness are in [eval/](../../eval/README.md); they measure the MCP tools but do not stand in for real conversations |
 | D1, D2 | Messenger kind; whether edits and deletions can be reflected | Implementation phase |
-| D3 | Embedding model | With shared serving, the serving side decides. If local serving allows a choice, choose by the Phase 4 evaluation |
+| D3 | Embedding model | With shared serving, the serving side decides. Qwen3-Embedding-0.6B was measured locally on CPU ([eval/README.md](../../eval/README.md#semantic-search)); if local serving allows a choice, compare candidates with `msgarc eval` |
 | D11 | Attachment scope | The current design stores metadata only. If storing originals becomes necessary, add file storage named by content hash |
 | R22 interpretation | Partial success in units of `cursor` records | Approve the R22 interpretation note in the [requirements](../requirements.md) |
 | U8 | The clients to attach to scopes other than `cloud`, and their protocol versions | Confirm when the clients are chosen. If they speak the new protocol version, remove legacy client acceptance |
@@ -319,7 +320,8 @@ Phase 1 can be verified with the jsonl plugin alone, but real data arrives only 
 | Share on another machine | Exclusive-lock WAL and plugin execution were measured on a share of the same machine only | Repeat `spike-platform sqlite lock` against a share on another machine |
 | Remote execution, network drop | What happens to a remote plugin when the network drops was not produced; only the end of the local `ssh` process was | Measure with a firewall rule, or rely on `ServerAliveInterval` and the no-output timeout |
 | Log rotation | `daemon.log` and `audit.log` grow without bound | Rotate daily once their size matters |
-| Cost of one search | The `sender` filter, the substring checks and the per-row checks of `mode: any` run in the host over every FTS match, in BM25 order, until `limit` hits are kept. A common term with a sender filter that matches little reads every match; four such calls hold all read connections | Measure with the evaluation set of Phase 4; move `sender` into SQL or bound the rows read |
+| Cost of one search | The `sender` filter, the substring checks and the per-row checks of `mode: any` run in the host over every FTS match, in BM25 order, until `limit` hits are kept. A common term with a sender filter that matches little reads every match; four such calls hold all read connections. Semantic search checks its candidates 200 at a time in the database until 100 pass, so a sender filter that matches little checks every vector of the filtered chunks | The evaluation sets hold no such query: the median search took 1.6 ms on the synthetic corpus and 13 ms on LoCoMo. Measure one on real data; move `sender` into SQL or bound the rows read |
+| Batch size after a refusal | A batch the endpoint refuses as too large halves the batch size for the rest of the run, so a server that limits a request by its total size can bring a run down to one chunk per request | Chunks stay within the measured input length, so only a limit on the request's size does this. If a server shows it, find the batch size once, as `embed check` does, instead of halving on every refusal |
 | DB on a network path, queries | With the DB on a network path only one connection exists, and it belongs to the job runner; the read connections of the queries fail to open | Share the write connection with the queries between batches, as [Paths](#paths-r25) intends, when the DB is put on a share |
 | `XDG_RUNTIME_DIR` over SSH | Whether `sshd` on Linux sets the variable in a non-interactive session | Run `ssh <linux host> 'echo $XDG_RUNTIME_DIR'`. The fallback works either way |
 | Limits of scopes | Within one account, processes with the same user privileges and the `sqlite3` CLI cannot be blocked | When a boundary is needed, use [Isolated deployment](security.md#isolated-deployment). Decide which deployment to use |

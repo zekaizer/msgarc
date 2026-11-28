@@ -6,7 +6,10 @@
 python3 -I eval/mcp_eval.py validate
 python3 -I eval/mcp_eval.py retrieval
 python3 -I eval/mcp_eval.py agent [--model sonnet] [--only fam-q01 dev-q07] [--sample 8] [--budget 1.0]
+python3 -I eval/mcp_eval.py rankings --embed-url http://127.0.0.1:8090/v1
 ```
+
+`--embed-url` adds an `[embed]` section for that OpenAI-compatible endpoint, so that ingest embeds the corpus and `search` fuses both rankings; `--embed-model` and `--query-prefix` name the model and its query instruction. `rankings` runs `msgarc eval` on the queries: keyword, semantic and hybrid side by side, and the vector index against an exact scan ([Semantic search](#semantic-search)).
 
 `--corpus DIR` runs another corpus: a folder with `sources.json` (each source's `kind` and `labels`), one folder of `*.jsonl` item files per source, and `queries/`. `--sample N` takes N questions of each type, the same ones on every run.
 
@@ -39,7 +42,7 @@ The agent runs with `--strict-mcp-config`, `--setting-sources project` and `--no
 ## Limits
 
 - The corpus is synthetic. Real conversations differ in length, noise and phrasing, so these numbers are a baseline for comparing changes of msgarc, not a measure of G1. U3 still asks for a query set from real conversations.
-- Embedding is not built, so `search` is keyword only and `semantic` is `disabled`. The `paraphrase` questions show what semantic search (R5) has to add.
+- Without `--embed-url`, `search` is keyword only and `semantic` is `disabled`. The retrieval and agent results below were measured that way.
 - The agent part varies from run to run, and its cost is paid per question. Compare runs on the same model, and repeat a run before reading a small difference as a change.
 - Correctness is a string check. A right answer worded differently (`오후 4시` written as `16:00`) counts as wrong unless the query lists that form; read the wrong answers in `report.md` before trusting the rate.
 
@@ -120,3 +123,45 @@ The wrong answers fall into three groups:
 - Three `multi-hop` answers stopped after the first search and listed only part of the gold items.
 - Two `open-domain` answers need knowledge the conversation does not hold: that the theme of the film is by John Williams, and that Lake Tahoe is in California. The prompt forbids answering from anything but the archive, so this category is measured against that rule.
 - One `absent` answer rejected the false premise of the question and still said what the conversation does contain. One `temporal` answer found the right date but would not call the "fashion internship" of the turn the "design internship" of the question.
+
+## Semantic search
+
+The endpoint was a local llama.cpp server on CPU with Qwen3-Embedding-0.6B (Q8_0 GGUF, SHA-256 `06507c7b…c439`). The model file stays under `.local/`.
+
+```bash
+mkdir -p .local/models
+curl -sSfL -o .local/models/Qwen3-Embedding-0.6B-Q8_0.gguf https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
+docker run -d --name msgarc-embed -p 127.0.0.1:8090:8080 -v "$PWD/.local/models:/models:ro" ghcr.io/ggml-org/llama.cpp:server -m /models/Qwen3-Embedding-0.6B-Q8_0.gguf --embedding --pooling last -c 8192 -ub 8192 -b 8192 --host 0.0.0.0 --port 8080 -t 16
+python3 -I eval/mcp_eval.py rankings --embed-url http://127.0.0.1:8090/v1
+python3 -I eval/mcp_eval.py rankings --embed-url http://127.0.0.1:8090/v1 --corpus .local/eval/locomo/corpus
+```
+
+`msgarc embed check` against it reported dimension 1024, an input read to 5,482 characters, batches of 256 or more, 0.6 chunks of 1,200 characters per second, and a cosine of 0.9996 between a text embedded alone and inside a batch.
+
+`msgarc eval` scores each ranking by the lines of its 10 hits, the anchors, and the reciprocal rank of the first hit whose lines hold a relevant item. That rank counts lines, so its MRR is higher than the anchor MRR of `retrieval` above. 2026-11-28, build `947434a`.
+
+Synthetic corpus, 366 chunks, 39 answerable questions:
+
+| Type | Questions | Keyword lines | Semantic lines | Hybrid lines | Keyword MRR | Hybrid MRR |
+|---|---|---|---|---|---|---|
+| keyword | 13 | 0.841 | 1.000 | 1.000 | 0.833 | 0.885 |
+| filter | 6 | 0.889 | 1.000 | 1.000 | 0.611 | 0.667 |
+| thread | 6 | 0.651 | 0.933 | 0.933 | 0.667 | 0.833 |
+| multi | 6 | 0.521 | 0.778 | 0.597 | 0.589 | 0.493 |
+| paraphrase | 8 | 0.475 | 0.735 | 0.850 | 0.625 | 1.000 |
+| all | 39 | 0.695 | 0.901 | 0.897 | 0.693 | 0.807 |
+
+LoCoMo, 879 chunks, 1,532 answerable questions:
+
+| Type | Questions | Keyword lines | Semantic lines | Hybrid lines | Keyword MRR | Hybrid MRR |
+|---|---|---|---|---|---|---|
+| single-hop | 841 | 0.792 | 0.789 | 0.904 | 0.597 | 0.708 |
+| temporal | 320 | 0.668 | 0.762 | 0.817 | 0.443 | 0.617 |
+| open-domain | 89 | 0.220 | 0.502 | 0.449 | 0.190 | 0.381 |
+| multi-hop | 282 | 0.248 | 0.556 | 0.471 | 0.277 | 0.474 |
+| all | 1,532 | 0.633 | 0.724 | 0.780 | 0.482 | 0.627 |
+
+- Hybrid search finds more than either ranking alone on single questions (`paraphrase`, `single-hop`, `temporal`). On questions whose evidence is spread over several places (`multi`, `multi-hop`, `open-domain`), semantic alone does better than hybrid. A likely cause, not yet checked hit by hit: keyword hits that share only common words with the question take places in the fused top 10.
+- A semantic hit is a whole chunk, so its lines cover more of the evidence while its anchor is only the chunk's first item: the anchor recall of semantic search is the lowest of the three (0.379 and 0.179).
+- The int8 scan with f32 rescoring held 1.000 of the exact top 10 on both corpora, over 44 and 1,978 query vectors.
+- At 0.6 chunks per second, embedding the corpora takes about 10 and 25 minutes on this CPU (an estimate from the throughput, not timed). A `rankings` run of LoCoMo's 1,978 questions took 273 seconds.
