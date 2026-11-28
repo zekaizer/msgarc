@@ -55,7 +55,7 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 - E2. Personal use, single user.
 - E3. An embedding model can be used at night.
 - E4. The most painful problem is that information in old conversations cannot be found.
-- E5. Email ingestion is implemented later. For now only the ability to extend to it is required.
+- E5. Email is the first real source, ahead of a messenger (owner decision, 2026-11-28). The mail account is reached over IMAP.
 - E6. The candidate machine for local serving is a laptop with a discrete GPU. Its dedicated GPU memory is not verified (U2).
 - E7. The primary MCP client is the latest Claude Code.
 - E8. The target setup runs Claude Code through an API gateway (`ANTHROPIC_BASE_URL` is overridden).
@@ -100,7 +100,7 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R17 | WHEN items of a new source kind are stored THEN the system SHALL apply the existing search, context lookup and MCP tools to those items without change. | Must | After an email source is added, mail items are searched and looked up with the same tool names and arguments. | owner | Approved |
 | R18 | The system SHALL take the bind address of the HTTP transport from configuration. | Must | With a loopback address, connections from other devices are refused; with a LAN address they are accepted. | owner | Approved |
 | R19 | IF an HTTP request has no valid token THEN the system SHALL reject it. On a loopback bind, requests without a token are the exception when anonymous loopback is enabled in configuration. | Should | On a loopback bind, a request without a token cannot call a tool. With anonymous loopback enabled, it is served with the configured scope. | E1, G3 | Proposed revision |
-| R20 | Implementation of email ingestion. | Won't | Not done this time. Extensibility is guaranteed by R17 and NFR4. | E5 | Approved |
+| R20 | WHEN an IMAP source is configured THEN the system SHALL ingest the mail of its mailboxes, the sent mailbox included, as items grouped into threads, and continue from the last committed position on the next run. | Should | Against an IMAP server, the first run stores every mail of the configured mailboxes; a mail added afterwards is the only one the next run fetches; a reply and the mail it answers share a container. | E5, R17 | Proposed revision |
 | R21 | The system SHALL allow a new source kind to be added without rebuilding the host. | Should | With the host executable unchanged, adding only a plugin file and configuration makes that source's items ingested and searchable. | owner | Approved |
 | R22 | IF a plugin fails or emits items that violate the contract THEN the system SHALL record the run as failed and leave already stored items unchanged. | Must | After running a plugin that deliberately emits broken output, the stored count and content are unchanged and a failure record exists. | R10, R21 | Approved |
 | R23 | WHERE embedding is disabled, the system SHALL provide ingest, index, keyword search, context lookup and the MCP tools without an embedding endpoint. | Should | With embedding disabled, the tests for R1-R4 and R6-R8 pass and the embedding endpoint is not called. | owner | Proposed |
@@ -196,7 +196,7 @@ Proposed exclusions, pending approval:
 | D5 | Behavior of stdio MCP search when the daemon is not running | Design | The daemon is required; fail with a clear error |
 | D6 | How autostart is registered | Start of work | Windows 11: the current user's Run registry key. Linux: a systemd user service. A Task Scheduler logon trigger is not the default: there is a reported case of `schtasks` requiring elevation to register one (not verified) |
 | D7 | Run interval of ingest and keyword indexing | Start of work | The same scheduled time as embedding |
-| D8 | Which email source | When email is added | - |
+| D8 | Which email source | Owner, 2026-11-28 | IMAP, through the plugin `msgarc-plugin-imap` ([ADR 0004](adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)) |
 | D9 | Default bind address | Start of work | `127.0.0.1` |
 | D11 | Backup range for attachments | Start of work | Text, plus only the file name and type of attachments |
 | D12 | Plugin transfer format and language restrictions | Design | A separate executable + JSON Lines, no language restriction |

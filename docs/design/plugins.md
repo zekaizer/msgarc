@@ -133,6 +133,55 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 
 For tests, `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
 
+## IMAP plugin
+
+`msgarc-plugin-imap` reads mail from an IMAP server (R20, [ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)). It is a crate of its own and is released next to `msgarc`. `describe` answers `kind: "email"`, `incremental: true` and `deletes: false`.
+
+```toml
+[[source]]
+name   = "mail"
+plugin = "msgarc-plugin-imap"
+env    = ["MSGARC_IMAP_PASSWORD"]   # the password reaches the plugin only through a named variable
+
+[source.config]
+host         = "imap.example.com"
+user         = "me@example.com"
+password_env = "MSGARC_IMAP_PASSWORD"
+```
+
+| `[source.config]` key | Default | Meaning |
+|---|---|---|
+| `host` | required | The server |
+| `port` | 993 | The port |
+| `tls` | `true` | TLS from the first byte (IMAPS). `false` is accepted for a loopback `host` only, for tests and local bridges |
+| `ca_file` | none | A PEM file of certificates trusted in addition to the public roots |
+| `user` | required | The login name |
+| `password_env` | required | The name of the environment variable that holds the password; list it in the source's `env` |
+| `mailboxes` | `INBOX` and every mailbox the server marks `\Sent` | The mailboxes to read, in this order |
+| `labels` | `[]` | The labels that `describe` answers |
+| `timeout_seconds` | 60 | How long one read from the server may wait |
+
+Mapping of a mail to an item:
+
+| Item field | From the mail |
+|---|---|
+| `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, `From`, `Subject` and body |
+| `container.id` | The thread root: the first id of `References`, else `In-Reply-To`, else the mail's own `id` |
+| `container.name` | `Subject` without leading `Re:`, `Fwd:`, `Fw:`, `회신:`, `답장:` and `전달:` prefixes |
+| `reply_to` | The first id of `In-Reply-To` |
+| `sender` | `name`: the display name of `From`, else its address; `id`: the address in lower case |
+| `ts` | `Date`; the server's `INTERNALDATE` when `Date` is missing or invalid |
+| `title` | `Subject` |
+| `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, with a `log` record, so that a line stays under 8 MB |
+| `attachments` | Name, MIME type and size of every attachment |
+| `extra` | `message_id`, `to`, `cc` (addresses) and `mailbox` |
+
+- Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The first mail of a thread usually holds the quoted text in its own item.
+- The same mail in two mailboxes has one `id`. The host keeps the first copy and ignores the second.
+- The cursor is `{"v": 1, "mailboxes": {"<name>": {"uidvalidity": V, "uid": U}}}`: for each mailbox the `UIDVALIDITY` and the highest UID written. A run reads each mailbox from `U + 1`. When the server answers another `UIDVALIDITY`, the plugin reads that mailbox from the start, and the host drops what it already has. A cursor follows every 100 mails and the end of every mailbox.
+- Mail deleted on the server stays in the archive: the plugin writes no `delete` records.
+- Only `LOGIN`, `LIST`, `EXAMINE`, `UID SEARCH`, `UID FETCH` and `LOGOUT` are sent. `EXAMINE` opens a mailbox read-only and `BODY.PEEK[]` leaves the `\Seen` flag alone, so the plugin changes nothing on the server.
+
 ## Remote execution (SSH)
 
 When the daemon and the source are on different machines, `ssh` is used as the plugin command. An example is a setup where the daemon runs on a Linux server and the messenger export files are on a Win11 PC. A plugin receives the request on stdin and emits records on stdout, so the protocol passes through an SSH connection unchanged. The host runs `ssh` exactly like any other plugin.
