@@ -780,8 +780,23 @@ fn to_json(value: toml::Value) -> serde_json::Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A configured source with `labels` and nothing else of note.
+    pub(crate) fn source(name: &str, labels: &[&str]) -> SourceConfig {
+        SourceConfig {
+            name: name.to_string(),
+            plugin: "/p".into(),
+            args: vec![],
+            labels: labels.iter().map(|label| label.to_string()).collect(),
+            enabled: true,
+            idle_timeout: Duration::from_secs(60),
+            state_dir: None,
+            env: vec![],
+            config: serde_json::json!({}),
+        }
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None

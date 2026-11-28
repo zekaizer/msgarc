@@ -347,7 +347,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::{ChunkConfig, EmbedConfig, SourceConfig};
+    use crate::config::tests::source as source_config;
+    use crate::config::{ChunkConfig, EmbedConfig};
     use crate::embed::tests::{config as embed_config, hashed};
     use crate::embed::{EmbedError, Endpoint};
     use crate::store::NewItem;
@@ -466,7 +467,7 @@ mod tests {
                 file: None,
                 data_dir: "/data".into(),
                 db: "/data/archive.db".into(),
-                sources: vec![],
+                sources: vec![source_config("chat-main", &[])],
                 schedules: vec![],
                 mcp: Default::default(),
                 audit: Default::default(),
@@ -649,23 +650,27 @@ mod tests {
 
         let mut labeled = World::new();
         labeled.add(&[("h1", "설정에서 라벨이 붙은 소스", 0)]);
-        labeled.config.sources = vec![SourceConfig {
-            name: "chat-main".to_string(),
-            plugin: "/p".into(),
-            args: vec![],
-            labels: vec!["hr".to_string()],
-            enabled: true,
-            idle_timeout: Duration::from_secs(60),
-            state_dir: None,
-            env: vec![],
-            config: serde_json::json!({}),
-        }];
+        labeled.config.sources = vec![source_config("chat-main", &["hr"])];
         assert_eq!(
             labeled.run(EmbedOptions::default()).unwrap().embedded,
             0,
             "a source label of the configuration counts"
         );
         assert!(!labeled.sent().iter().any(|text| text.contains("라벨이")));
+    }
+
+    #[test]
+    fn r29_a_source_gone_from_the_configuration_is_not_sent() {
+        let mut world = World::new();
+        world.config.sources = vec![source_config("chat-other", &[])];
+        world.add(&[("h1", "설정에서 빠진 소스", 0)]);
+        let report = world.run(EmbedOptions::default()).unwrap();
+        assert_eq!((report.embedded, report.remaining), (0, 0));
+        assert!(
+            !world.sent().iter().any(|text| text.contains("빠진")),
+            "its configuration labels are unknown: {:?}",
+            world.sent()
+        );
     }
 
     #[test]

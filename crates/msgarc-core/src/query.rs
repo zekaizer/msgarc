@@ -593,8 +593,9 @@ fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::
     Ok(Visible { deny, sources })
 }
 
-/// The mask of blocked label bits and the ids of the sources `allow` may see; for the embed stage,
-/// which sends only what `embed.allow_labels` allows (R29).
+/// The mask of blocked label bits and the ids of the configured sources `allow` may see; for the
+/// embed stage, which sends only what `embed.allow_labels` allows (R29). A source gone from the
+/// configuration is left out: its configuration labels are no longer known.
 pub(crate) fn allowed(
     store: &Store,
     configured: &[SourceConfig],
@@ -603,7 +604,12 @@ pub(crate) fn allowed(
     let visible = visible(store, configured, allow)?;
     Ok((
         visible.deny,
-        visible.sources.iter().map(|source| source.id).collect(),
+        visible
+            .sources
+            .iter()
+            .filter(|source| configured.iter().any(|c| c.name == source.name))
+            .map(|source| source.id)
+            .collect(),
     ))
 }
 
@@ -1538,17 +1544,8 @@ mod tests {
         }
 
         fn configure(&mut self, name: &str, labels: &[&str]) {
-            self.configured.push(SourceConfig {
-                name: name.to_string(),
-                plugin: "/p".into(),
-                args: vec![],
-                labels: labels.iter().map(|l| l.to_string()).collect(),
-                enabled: true,
-                idle_timeout: std::time::Duration::from_secs(60),
-                state_dir: None,
-                env: vec![],
-                config: json!({}),
-            });
+            self.configured
+                .push(crate::config::tests::source(name, labels));
         }
 
         fn archive(&self) -> Archive<'_> {
@@ -2733,7 +2730,7 @@ mod hybrid_tests {
             file: None,
             data_dir: "/d".into(),
             db: "/d/a.db".into(),
-            sources: vec![],
+            sources: vec![crate::config::tests::source("chat-main", &[])],
             schedules: vec![],
             mcp: Default::default(),
             audit: Default::default(),
