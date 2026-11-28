@@ -1263,3 +1263,60 @@ fn a_second_run_is_refused_while_one_is_working_on_the_archive() {
     );
     world.msgarc(&["run"]).ok();
 }
+
+#[test]
+fn jsonl_a_replaced_or_truncated_file_is_read_from_the_beginning() {
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..4));
+    world.msgarc(&["run"]).ok();
+
+    // Same name, other content: the head no longer matches the cursor.
+    world.write("a.jsonl", &numbered(100..106));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 10, "all six lines of the new file are read");
+
+    // Shorter than at the cursor.
+    world.write("a.jsonl", &numbered(200..201));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 11);
+
+    // The cursor file is gone: the remaining files are read from the start.
+    std::fs::remove_file(world.input().join("a.jsonl")).unwrap();
+    world.write("b.jsonl", &numbered(300..302));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 13);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 13, "and the new cursor holds");
+}
+
+#[test]
+fn jsonl_an_empty_folder_is_an_empty_run_and_a_missing_one_a_failure() {
+    let world = World::new();
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 0);
+    std::fs::remove_dir(world.input()).unwrap();
+    let run = world.msgarc(&["run"]).failed();
+    assert!(run.stdout.contains("exited with code 1"), "{}", run.stdout);
+}
+
+#[test]
+fn jsonl_labels_reach_the_archive() {
+    let world = World::new();
+    world.configure("", "labels = ['corp']");
+    let mut labeled: serde_json::Value = serde_json::from_str(&item("1", "하나")).unwrap();
+    labeled["labels"] = serde_json::json!(["hr"]);
+    world.write("a.jsonl", &[labeled.to_string(), item("2", "둘")]);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.count("SELECT label_mask FROM sources"),
+        world.count("SELECT 1 << id FROM labels WHERE name = 'corp'")
+    );
+    assert_eq!(
+        world.count("SELECT label_mask FROM items WHERE src_item_id = '1'"),
+        world.count("SELECT 1 << id FROM labels WHERE name = 'hr'")
+    );
+    assert_eq!(
+        world.count("SELECT label_mask FROM items WHERE src_item_id = '2'"),
+        0
+    );
+}

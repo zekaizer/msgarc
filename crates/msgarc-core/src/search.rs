@@ -204,6 +204,45 @@ mod tests {
     }
 
     #[test]
+    fn text_and_query_meet_after_normalization() {
+        use unicode_normalization::UnicodeNormalization;
+
+        let decomposed: String = "주간회의 자료".nfd().collect();
+        let store = indexed(&[
+            &decomposed,
+            "주간회의 일정",
+            "회\u{200B}의록",
+            "ＵＳＢ 허브",
+            "NUL\u{0}사이 회의",
+        ]);
+        let decomposed_query: String = "주간회의".nfd().collect();
+        assert_eq!(
+            ids(&store, "주간회의"),
+            [1, 2],
+            "text copied from a macOS file name is in NFD"
+        );
+        assert_eq!(ids(&store, &decomposed_query), [1, 2]);
+        assert_eq!(
+            ids(&store, "회의록"),
+            [3],
+            "a zero-width space inside a word is ignored"
+        );
+        assert_eq!(ids(&store, "usb"), [4], "fullwidth letters are folded");
+        assert_eq!(ids(&store, "사이"), [5], "a NUL character separates words");
+        let hit = &keyword_search(&store, "사이", 1).unwrap()[0];
+        assert_eq!(hit.text, "NUL\u{0}사이 회의", "the stored text keeps it");
+    }
+
+    #[test]
+    fn a_large_body_is_indexed_and_found() {
+        let mut body = "가나다라 ".repeat(500_000);
+        body.push_str("마지막단어");
+        let store = indexed(&[&body]);
+        assert_eq!(ids(&store, "마지막단어"), [1]);
+        assert_eq!(ids(&store, "가나다라"), [1]);
+    }
+
+    #[test]
     fn fts_syntax_in_a_query_is_searched_as_words() {
         let store = indexed(&["회의 AND 자료", "c++ 빌드 NOT 실패", "평범한 문장"]);
         for query in [
