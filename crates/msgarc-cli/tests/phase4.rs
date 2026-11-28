@@ -215,6 +215,17 @@ fn r23_with_embedding_off_nothing_is_sent_and_search_is_keyword_only() {
     assert_eq!(result["semantic"], "disabled");
     assert_eq!(result["hits"].as_array().unwrap().len(), 1);
     assert_eq!(fake.requests(), 0, "the endpoint is never called");
+    for args in [
+        &["run", "embed", "--wait"][..],
+        &["run", "--reembed", "--wait"],
+    ] {
+        let refused = world.msgarc(args).failed();
+        assert!(
+            refused.stderr.contains("embedding is off"),
+            "{args:?}: {}",
+            refused.stderr
+        );
+    }
     assert_eq!(
         world.count("SELECT count(*) FROM chunks"),
         0,

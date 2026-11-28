@@ -15,7 +15,8 @@ use tokio::sync::{Notify, mpsc};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::control::{
-    Answer, Data, ErrorBody, LastLine, NextLine, ProgressLine, Report, Request, Status, Via,
+    Answer, Data, ErrorBody, LastLine, NextLine, ProgressLine, Report, Request, StageName, Status,
+    Via,
 };
 use crate::pipeline::{self, IngestOptions, Job, Progress, RunOptions, Stage};
 use crate::platform::control::{self, ListenError};
@@ -1131,6 +1132,12 @@ async fn serve(
                     connection.finish().await;
                     return;
                 }
+            }
+            if config.embed.is_none() && (reembed || stages.contains(&StageName::Embed)) {
+                let problem = "embedding is off; add [embed] to the configuration";
+                let _ = answer(&mut connection, Answer::error("embedding_off", problem)).await;
+                connection.finish().await;
+                return;
             }
             if reset_labels {
                 // Labels that a run resets can make hidden items visible.
