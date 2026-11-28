@@ -377,6 +377,70 @@ mod tests {
         );
     }
 
+    /// R10 for the index stage: stopping after the first batch keeps that batch, and a rerun reaches
+    /// the state of an uninterrupted run. A process killed in the middle of a batch leaves the same
+    /// state, because the batch is one transaction. The stop comes from the stage's own progress
+    /// report, so the test does not race the stage.
+    #[test]
+    fn r10_index_stopped_after_a_batch_completes_on_rerun() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let texts: Vec<String> = (0..2_500).map(|i| format!("메시지 번호{i}")).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let uninterrupted = indexed(&texts);
+
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "fake", 0)
+            .unwrap()
+            .id;
+        let tx = store.begin().unwrap();
+        for (i, text) in texts.iter().enumerate() {
+            tx.upsert_item(source, &new_item(i + 1, None, text), 0, false)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let cancel = AtomicBool::new(false);
+        let stop_after_first_batch = |_| cancel.store(true, Ordering::Relaxed);
+        let job = crate::pipeline::Job {
+            trigger: "cli",
+            cancel: &cancel,
+            progress: &stop_after_first_batch,
+        };
+        assert!(matches!(
+            index(&store, &FixedClock, &job),
+            Err(crate::Error::Cancelled)
+        ));
+        let indexed_items: i64 = store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM items WHERE fts_version IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            indexed_items,
+            crate::pipeline::index::BATCH as i64,
+            "the first batch stays"
+        );
+        let status: String = store
+            .conn()
+            .query_row("SELECT status FROM job_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "cancelled");
+
+        index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
+        for query in ["메시지", "번호1234", "번호2499", "번호24*", "없는말"] {
+            assert_eq!(ids(&store, query), ids(&uninterrupted, query), "{query}");
+        }
+        let rows: i64 = store
+            .conn()
+            .query_row("SELECT count(*) FROM items_fts_docsize", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2_500, "one FTS row per item");
+    }
+
     fn hangul_word() -> impl Strategy<Value = String> {
         // A small alphabet makes repeated syllables and shared bigrams common.
         proptest::collection::vec(
