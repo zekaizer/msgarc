@@ -12,7 +12,7 @@ use msgarc_core::clock::SystemClock;
 use msgarc_core::config::Config;
 use msgarc_core::control::{self, Answer, ClientError, Data, Report, Request};
 use msgarc_core::plugin::{Plugin, ProcessPlugin};
-use msgarc_core::{Error, daemon, pipeline, platform, search};
+use msgarc_core::{Error, daemon, platform, query};
 
 /// `println!` that returns the error instead of panicking when standard output is closed.
 macro_rules! out {
@@ -63,8 +63,21 @@ enum Command {
     /// Keyword search. Separate words with spaces; every word must match.
     Search {
         query: String,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
+        /// Hits to show, at most 50.
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
+    },
+    /// Serve MCP on standard input and output, for an MCP client that starts it. Tool calls go to the
+    /// daemon.
+    Mcp {
+        /// The scope of the tools; `mcp.stdio.default_scope` when absent.
+        #[arg(long, value_name = "NAME")]
+        scope: Option<String>,
+    },
+    /// Create HTTP tokens.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
     },
     /// Inspect the configured source plugins.
     Plugin {
@@ -75,6 +88,15 @@ enum Command {
     Autostart {
         #[command(subcommand)]
         command: AutostartCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Create a token for a scope. It is printed once; the configuration holds only its hash.
+    New {
+        #[arg(long, value_name = "NAME")]
+        scope: String,
     },
 }
 
@@ -293,6 +315,12 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                         ..
                     } => {
                         out!("daemon: running, pid {}", status.pid);
+                        if let Some(http) = &status.http {
+                            out!("mcp: http://{}/mcp", http.address);
+                            if let Some(warning) = &http.warning {
+                                out!("warning: {warning}");
+                            }
+                        }
                         match &status.running {
                             Some(job) => {
                                 let source = job
@@ -413,20 +441,60 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             }))
         }
         Command::Search { query, limit } => {
-            let store = pipeline::open_store(&load_config()?)?;
-            for hit in search::keyword_search(&store, &query, limit)? {
-                let title = hit
-                    .title
-                    .map(|title| format!("[{title}] "))
-                    .unwrap_or_default();
-                out!(
-                    "{} | {} | {} | {title}{}",
-                    local_time(hit.ts_ms),
-                    hit.container.unwrap_or_default(),
-                    hit.sender,
-                    one_line(&hit.text)
+            let mut args = query::SearchArgs::new(query);
+            args.limit = Some(limit);
+            let request = Request::Query {
+                tool: query::Tool::Search,
+                args: serde_json::to_value(&args).expect("arguments serialize"),
+                scope: None,
+                via: control::Via::Cli,
+            };
+            let mut code = ExitCode::SUCCESS;
+            let sent = call(&request, &mut |answer| {
+                match answer {
+                    Answer::Ok {
+                        data: Data::Result { result },
+                        ..
+                    } => {
+                        let result: query::SearchResult = serde_json::from_value(result)
+                            .map_err(|e| Error::Config(format!("the daemon answered: {e}")))?;
+                        print_hits(&result)?;
+                    }
+                    Answer::Error { error, .. } => {
+                        eprintln!("error: {}", error.message);
+                        code = if error.code == "bad_argument" {
+                            ExitCode::from(2)
+                        } else {
+                            ExitCode::FAILURE
+                        };
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            Ok(sent.unwrap_or(code))
+        }
+        Command::Token {
+            command: TokenCommand::New { scope },
+        } => {
+            if !msgarc_core::config::is_label_name(&scope) {
+                eprintln!(
+                    "error: {scope:?} is not a scope name (at most 32 lowercase letters, digits, - and _)"
                 );
+                return Ok(ExitCode::from(2));
             }
+            let (token, hash) = msgarc_core::mcp::new_token()?;
+            out!("token: {token}");
+            out!("");
+            out!("Put this line in the [[mcp.scope]] named {scope:?} of the configuration:");
+            out!("token_sha256 = \"{hash}\"");
+            out!("");
+            out!("The token is shown only now. MCP clients send it as the header");
+            out!("Authorization: Bearer <token>");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Mcp { scope } => {
+            msgarc_core::mcp::serve_stdio(platform::control::address(), scope)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Plugin {
@@ -482,14 +550,33 @@ fn run(command: Command) -> Result<ExitCode, Error> {
     }
 }
 
-fn local_time(ts_ms: i64) -> String {
-    match jiff::Timestamp::from_millisecond(ts_ms) {
-        Ok(ts) => ts
-            .to_zoned_datetime(jiff::tz::TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M")
-            .to_string(),
-        Err(_) => ts_ms.to_string(),
+/// One line per hit: the item that matched, with its time, container and sender.
+fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
+    for hit in &result.hits {
+        let Some(line) = hit
+            .lines
+            .iter()
+            .find(|line| line.item_id == hit.anchor_item_id)
+        else {
+            continue;
+        };
+        let title = line
+            .title
+            .as_ref()
+            .map(|title| format!("[{title}] "))
+            .unwrap_or_default();
+        out!(
+            "{} | {} | {} | {title}{}",
+            line.ts,
+            hit.container.name.as_deref().unwrap_or_default(),
+            line.sender,
+            one_line(&line.text)
+        );
     }
+    if result.truncated {
+        out!("(more hits than fit in one answer)");
+    }
+    Ok(())
 }
 
 /// A hit is one output line, whatever line breaks its text holds.

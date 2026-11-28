@@ -12,10 +12,58 @@ use crate::{Error, Result, platform};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// The file the configuration was read from; None when it was parsed from text.
+    pub file: Option<PathBuf>,
     pub data_dir: PathBuf,
     pub db: PathBuf,
     pub sources: Vec<SourceConfig>,
     pub schedules: Vec<ScheduleConfig>,
+    pub mcp: McpConfig,
+    pub audit: AuditConfig,
+}
+
+/// The `[mcp.*]` tables (`docs/design/mcp.md`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpConfig {
+    /// None when the HTTP transport is off.
+    pub http: Option<HttpConfig>,
+    /// The scope of `msgarc mcp` without `--scope`. None means a scope that allows no label.
+    pub stdio_default_scope: Option<String>,
+    pub scopes: Vec<ScopeConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpConfig {
+    pub bind: std::net::SocketAddr,
+    /// Requests without a token get this scope. Only allowed with a loopback bind.
+    pub anonymous_loopback_scope: Option<String>,
+    /// `Host` values accepted besides the loopback names and the bind address.
+    pub allowed_hosts: Vec<String>,
+}
+
+/// A `[[mcp.scope]]`: the labels one MCP connection may see.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeConfig {
+    pub name: String,
+    /// Label names; `*` allows every label.
+    pub allow_labels: Vec<String>,
+    /// SHA-256 of the scope's HTTP token. The token itself is never stored.
+    pub token_sha256: Option<[u8; 32]>,
+}
+
+impl ScopeConfig {
+    pub fn allows(&self, label: &str) -> bool {
+        self.allow_labels
+            .iter()
+            .any(|allowed| allowed == "*" || allowed == label)
+    }
+}
+
+/// The `[audit]` table (`docs/design/security.md`, "Audit log").
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AuditConfig {
+    /// Write the search query into the audit log.
+    pub log_queries: bool,
 }
 
 /// A `[[schedule]]` entry: run `stages` every day at each local time in `at`.
@@ -55,6 +103,58 @@ struct Raw {
     source: Vec<RawSource>,
     #[serde(default)]
     schedule: Vec<RawSchedule>,
+    #[serde(default)]
+    mcp: RawMcp,
+    #[serde(default)]
+    audit: RawAudit,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawMcp {
+    http: Option<RawHttp>,
+    #[serde(default)]
+    stdio: RawStdio,
+    #[serde(default)]
+    scope: Vec<RawScope>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHttp {
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    #[serde(default = "default_bind")]
+    bind: String,
+    anonymous_loopback_scope: Option<String>,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+}
+
+fn default_bind() -> String {
+    "127.0.0.1:7801".to_string()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawStdio {
+    default_scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScope {
+    name: String,
+    #[serde(default)]
+    allow_labels: Vec<String>,
+    token_sha256: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawAudit {
+    #[serde(default)]
+    log_queries: bool,
 }
 
 #[derive(Deserialize)]
@@ -123,9 +223,10 @@ fn is_source_name(name: &str) -> bool {
         && !name.ends_with('.')
 }
 
-/// Label names use lowercase ASCII letters, digits, `-` and `_`.
+/// Label and scope names use lowercase ASCII letters, digits, `-` and `_`, at most 32 of them.
 pub fn is_label_name(name: &str) -> bool {
     !name.is_empty()
+        && name.len() <= 32
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
@@ -142,7 +243,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| Error::Io(format!("reading the configuration {}", path.display()), e))?;
-        Config::parse(&text, &|name| std::env::var(name).ok())
+        let mut config = Config::parse(&text, &|name| std::env::var(name).ok())?;
+        config.file = Some(path.to_path_buf());
+        Ok(config)
     }
 
     /// `env` looks up an environment variable: for `${VAR}` in paths and for the PATH lookup of plugins.
@@ -191,7 +294,7 @@ impl Config {
             }
             if let Some(label) = source.labels.iter().find(|label| !is_label_name(label)) {
                 return Err(fail(format!(
-                    "{label:?} is not a label name (lowercase letters, digits, - and _)"
+                    "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _)"
                 )));
             }
             let idle_timeout = Duration::try_from_secs_f64(source.idle_timeout_minutes * 60.0)
@@ -224,12 +327,125 @@ impl Config {
             schedules.push(schedule(entry, &schedules)?);
         }
         Ok(Config {
+            file: None,
             data_dir,
             db,
             sources,
             schedules,
+            mcp: mcp(raw.mcp)?,
+            audit: AuditConfig {
+                log_queries: raw.audit.log_queries,
+            },
         })
     }
+}
+
+fn mcp(raw: RawMcp) -> Result<McpConfig> {
+    let mut scopes: Vec<ScopeConfig> = Vec::new();
+    for scope in raw.scope {
+        let name = scope.name;
+        let fail = |problem: String| Error::Config(format!("mcp.scope {name:?}: {problem}"));
+        if !is_label_name(&name) {
+            return Err(fail(
+                "a scope name uses at most 32 lowercase letters, digits, - and _".to_string(),
+            ));
+        }
+        if scopes.iter().any(|other| other.name == name) {
+            return Err(fail("the name is used more than once".to_string()));
+        }
+        if let Some(label) = scope
+            .allow_labels
+            .iter()
+            .find(|label| *label != "*" && !is_label_name(label))
+        {
+            return Err(fail(format!(
+                "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _) or *"
+            )));
+        }
+        let token_sha256 = match &scope.token_sha256 {
+            None => None,
+            Some(hex) => Some(sha256_hex(hex).ok_or_else(|| {
+                fail(
+                    "token_sha256 must be 64 hexadecimal digits, as `msgarc token new` prints them"
+                        .to_string(),
+                )
+            })?),
+        };
+        if token_sha256.is_some()
+            && scopes
+                .iter()
+                .any(|other| other.token_sha256 == token_sha256)
+        {
+            return Err(fail(
+                "token_sha256 is the same as that of another scope".to_string(),
+            ));
+        }
+        scopes.push(ScopeConfig {
+            name,
+            allow_labels: scope.allow_labels,
+            token_sha256,
+        });
+    }
+    let known = |key: &str, name: &Option<String>| match name {
+        Some(name) if !scopes.iter().any(|scope| &scope.name == name) => Err(Error::Config(
+            format!("{key} names the scope {name:?}, which no [[mcp.scope]] defines"),
+        )),
+        _ => Ok(()),
+    };
+    known("mcp.stdio.default_scope", &raw.stdio.default_scope)?;
+    let http = match raw.http.filter(|http| http.enabled) {
+        None => None,
+        Some(http) => {
+            known(
+                "mcp.http.anonymous_loopback_scope",
+                &http.anonymous_loopback_scope,
+            )?;
+            let bind: std::net::SocketAddr = http.bind.parse().map_err(|_| {
+                Error::Config(format!(
+                    "mcp.http.bind {:?} is not an address and port such as 127.0.0.1:7801",
+                    http.bind
+                ))
+            })?;
+            if http.anonymous_loopback_scope.is_some() && !bind.ip().is_loopback() {
+                return Err(Error::Config(
+                    "mcp.http.anonymous_loopback_scope requires a loopback bind address"
+                        .to_string(),
+                ));
+            }
+            // R19: without a token nothing could call over HTTP, or everything could.
+            if http.anonymous_loopback_scope.is_none()
+                && scopes.iter().all(|scope| scope.token_sha256.is_none())
+            {
+                return Err(Error::Config(
+                    "mcp.http is enabled but no [[mcp.scope]] has a token_sha256; create one with `msgarc token new --scope NAME`".to_string(),
+                ));
+            }
+            Some(HttpConfig {
+                bind,
+                anonymous_loopback_scope: http.anonymous_loopback_scope,
+                allowed_hosts: http.allowed_hosts,
+            })
+        }
+    };
+    Ok(McpConfig {
+        http,
+        stdio_default_scope: raw.stdio.default_scope,
+        scopes,
+    })
+}
+
+/// 64 hexadecimal digits, either case.
+fn sha256_hex(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = [0; 32];
+    for (i, pair) in bytes.chunks(2).enumerate() {
+        out[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(out)
 }
 
 fn schedule(raw: RawSchedule, earlier: &[ScheduleConfig]) -> Result<ScheduleConfig> {
@@ -495,12 +711,17 @@ nested = {{ on = true, names = ['a'] }}
         let env = |name: &str| {
             (name == "LOCALAPPDATA").then(|| format!("{}/home/me/AppData/Local", root!()))
         };
-        let example = example.replace("%LOCALAPPDATA%", "${LOCALAPPDATA}");
+        let example = example
+            .replace("%LOCALAPPDATA%", "${LOCALAPPDATA}")
+            .replacen("<hex>", TOKEN_A, 1)
+            .replacen("<hex>", TOKEN_B, 1);
         let config = Config::parse(&example, &env).unwrap();
         assert_eq!(config.sources.len(), 1);
         assert_eq!(config.sources[0].name, "chat-main");
         assert_eq!(config.sources[0].labels, ["corp"]);
         assert_eq!(config.sources[0].config["path"], r"\\nas\exports\chat");
+        assert_eq!(config.mcp.scopes.len(), 2);
+        assert_eq!(config.mcp.stdio_default_scope.as_deref(), Some("cloud"));
     }
 
     #[test]
@@ -629,6 +850,121 @@ nested = {{ on = true, names = ['a'] }}
         );
     }
 
+    const TOKEN_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TOKEN_B: &str = "0123456789ABCDEFabcdef0123456789abcdef0123456789abcdef0123456789";
+
+    #[test]
+    fn mcp_sections_with_every_key() {
+        let text = format!(
+            "{BASE}[mcp.http]\nbind = '192.168.0.5:7900'\nallowed_hosts = ['nas.local']\n[mcp.stdio]\ndefault_scope = 'cloud'\n[[mcp.scope]]\nname = 'cloud'\nallow_labels = []\ntoken_sha256 = '{TOKEN_A}'\n[[mcp.scope]]\nname = 'internal'\nallow_labels = ['corp', '*']\ntoken_sha256 = '{TOKEN_B}'\n[audit]\nlog_queries = true\n"
+        );
+        let config = parse(&text).unwrap();
+        let http = config.mcp.http.as_ref().unwrap();
+        assert_eq!(http.bind, "192.168.0.5:7900".parse().unwrap());
+        assert_eq!(http.allowed_hosts, ["nas.local"]);
+        assert_eq!(http.anonymous_loopback_scope, None);
+        assert_eq!(config.mcp.stdio_default_scope.as_deref(), Some("cloud"));
+        let [cloud, internal] = &config.mcp.scopes[..] else {
+            panic!("two scopes")
+        };
+        assert_eq!(cloud.token_sha256, Some([0xaa; 32]));
+        assert_eq!(internal.token_sha256.unwrap()[..3], [0x01, 0x23, 0x45]);
+        assert!(!cloud.allows("corp") && internal.allows("corp") && internal.allows("later"));
+        assert!(config.audit.log_queries);
+    }
+
+    #[test]
+    fn mcp_defaults() {
+        let config = parse(BASE).unwrap();
+        assert_eq!(config.mcp, McpConfig::default(), "no HTTP, no scope");
+        assert!(!config.audit.log_queries);
+        let text = format!(
+            "{BASE}[mcp.http]\nanonymous_loopback_scope = 'me'\n[[mcp.scope]]\nname = 'me'\n"
+        );
+        let config = parse(&text).unwrap();
+        let http = config.mcp.http.unwrap();
+        assert_eq!(http.bind, "127.0.0.1:7801".parse().unwrap(), "D9");
+        assert_eq!(
+            config.mcp.scopes[0].allow_labels,
+            Vec::<String>::new(),
+            "a scope allows no label unless it says so"
+        );
+        let off = format!("{BASE}[mcp.http]\nenabled = false\n");
+        assert_eq!(
+            parse(&off).unwrap().mcp.http,
+            None,
+            "a disabled transport needs no token"
+        );
+    }
+
+    #[test]
+    fn r19_http_without_a_token_or_anonymous_loopback_is_refused() {
+        let scope = "[[mcp.scope]]\nname = 'cloud'\n";
+        let message = config_error(&format!("{BASE}[mcp.http]\n{scope}"));
+        assert!(message.contains("token_sha256"), "{message}");
+        let message = config_error(&format!(
+            "{BASE}[mcp.http]\nbind = '0.0.0.0:7801'\nanonymous_loopback_scope = 'cloud'\n{scope}"
+        ));
+        assert!(message.contains("loopback"), "{message}");
+        let ipv6 = format!(
+            "{BASE}[mcp.http]\nbind = '[::1]:7801'\nanonymous_loopback_scope = 'cloud'\n{scope}"
+        );
+        assert!(parse(&ipv6).is_ok());
+    }
+
+    #[test]
+    fn mcp_mistakes_are_reported() {
+        let scope = |keys: &str| format!("{BASE}[[mcp.scope]]\nname = 'cloud'\n{keys}\n");
+        for (text, expected) in [
+            (scope("token_sha256 = 'abc'"), "64 hexadecimal"),
+            (
+                scope(&format!("token_sha256 = '{}g'", &TOKEN_A[1..])),
+                "64 hexadecimal",
+            ),
+            (scope("allow_labels = ['Corp']"), "Corp"),
+            (scope("allow = []"), "allow"),
+            (
+                format!("{BASE}[[mcp.scope]]\nname = 'Cloud'\n"),
+                "scope name",
+            ),
+            (
+                format!("{}[[mcp.scope]]\nname = 'cloud'\n", scope("")),
+                "more than once",
+            ),
+            (
+                format!(
+                    "{}[[mcp.scope]]\nname = 'other'\ntoken_sha256 = '{}'\n",
+                    scope(&format!("token_sha256 = '{TOKEN_A}'")),
+                    TOKEN_A.to_uppercase()
+                ),
+                "another scope",
+            ),
+            (
+                format!("{}[mcp.stdio]\ndefault_scope = 'nope'\n", scope("")),
+                "nope",
+            ),
+            (
+                format!(
+                    "{}[mcp.http]\nanonymous_loopback_scope = 'nope'\n",
+                    scope("")
+                ),
+                "nope",
+            ),
+            (
+                format!(
+                    "{}[mcp.http]\nbind = 'localhost'\n",
+                    scope(&format!("token_sha256 = '{TOKEN_A}'"))
+                ),
+                "mcp.http.bind",
+            ),
+            (format!("{BASE}[mcp.http]\nport = 1\n"), "port"),
+            (format!("{BASE}[audit]\nlog_query = true\n"), "log_query"),
+        ] {
+            let message = config_error(&text);
+            assert!(message.contains(expected), "{text}: {message}");
+        }
+    }
+
     #[test]
     fn label_names() {
         for good in ["corp", "hr_2", "a-b", "0"] {
@@ -637,5 +973,7 @@ nested = {{ on = true, names = ['a'] }}
         for bad in ["", "Corp", "a b", "한글", "a.b", "*"] {
             assert!(!is_label_name(bad), "{bad}");
         }
+        assert!(is_label_name(&"a".repeat(32)));
+        assert!(!is_label_name(&"a".repeat(33)), "at most 32 characters");
     }
 }

@@ -1,0 +1,7 @@
+{"type": "item", "id": "c1", "container": {"id": "team", "name": "팀 채팅"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:30:00+09:00", "text": "이번 주 주간회의는 목요일 오후 3시로 옮깁니다"}
+{"type": "item", "id": "c2", "container": {"id": "team", "name": "팀 채팅"}, "sender": {"name": "김철수"}, "ts": "2026-11-27T19:31:00+09:00", "text": "네 알겠습니다. 회의실은 그대로인가요?", "reply_to": "c1"}
+{"type": "item", "id": "c3", "container": {"id": "team", "name": "팀 채팅"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:33:00+09:00", "text": "3층 대회의실로 바뀌었어요", "reply_to": "c2"}
+{"type": "item", "id": "c4", "container": {"id": "team", "name": "팀 채팅"}, "sender": {"name": "이영희"}, "ts": "2026-11-27T19:40:00+09:00", "text": "저는 목요일에 출장이라 불참합니다"}
+{"type": "item", "id": "c5", "container": {"id": "team", "name": "팀 채팅"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:45:00+09:00", "text": "분기 보고서 초안은 내일까지 공유해 주세요", "labels": ["corp"]}
+{"type": "item", "id": "f1", "container": {"id": "family", "name": "가족방"}, "sender": {"name": "엄마"}, "ts": "2026-11-27T20:00:00+09:00", "text": "주말에 회의 끝나면 같이 저녁 먹자"}
+{"type": "item", "id": "f2", "container": {"id": "family", "name": "가족방"}, "sender": {"name": "아빠"}, "ts": "2026-11-27T20:05:00+09:00", "text": "토요일 저녁 7시 어때"}

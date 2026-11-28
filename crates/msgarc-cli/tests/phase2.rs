@@ -16,6 +16,7 @@ fn ic3_without_a_daemon_the_commands_that_need_one_exit_with_3() {
         &["run"],
         &["run", "index", "--wait"],
         &["stop"],
+        &["search", "회의"],
     ] {
         let output = world.command(args).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -24,7 +25,6 @@ fn ic3_without_a_daemon_the_commands_that_need_one_exit_with_3() {
     }
     // Commands that work without the daemon.
     world.msgarc(&["plugin", "list"]).ok();
-    world.msgarc(&["search", "회의"]).ok();
 }
 
 #[test]

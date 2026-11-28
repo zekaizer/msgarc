@@ -25,6 +25,38 @@ pub enum Request {
         wait: bool,
     },
     Stop,
+    /// One of the read operations behind the MCP tools.
+    Query {
+        tool: crate::query::Tool,
+        #[serde(default)]
+        args: serde_json::Value,
+        /// The scope to apply. Without one, the CLI sees everything and stdio MCP gets
+        /// `mcp.stdio.default_scope`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default)]
+        via: Via,
+    },
+}
+
+/// The access path of a query, for the scope rules and the audit log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Via {
+    #[default]
+    Cli,
+    Stdio,
+    Http,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Cli => "cli",
+            Via::Stdio => "stdio",
+            Via::Http => "http",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,7 +128,8 @@ pub mod monostate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
-    /// `bad_request`, `peer`, `unknown_source`, `stopping` or `failed`.
+    /// `bad_request`, `peer`, `unknown_source`, `stopping`, `failed`, or for queries `bad_argument`,
+    /// `not_found` and `unknown_scope`.
     pub code: String,
     pub message: String,
 }
@@ -105,9 +138,19 @@ pub struct ErrorBody {
 #[serde(untagged)]
 pub enum Data {
     Status(Status),
-    Report { report: Report },
-    Queued { queued: bool },
-    Stopping { stopping: bool },
+    Report {
+        report: Report,
+    },
+    Queued {
+        queued: bool,
+    },
+    Stopping {
+        stopping: bool,
+    },
+    /// The answer of a query, as the matching type of `query` serializes it.
+    Result {
+        result: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,10 +166,21 @@ pub struct ProgressLine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub pid: u32,
+    /// Where MCP over HTTP listens, when it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpLine>,
     pub running: Option<ProgressLine>,
     pub queued: usize,
     pub last: Vec<LastLine>,
     pub next: Vec<NextLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpLine {
+    /// `host:port` as bound.
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +429,10 @@ mod tests {
             },
             Answer::ok(Data::Status(Status {
                 pid: 7,
+                http: Some(HttpLine {
+                    address: "127.0.0.1:7801".to_string(),
+                    warning: None,
+                }),
                 running: None,
                 queued: 0,
                 last: vec![],

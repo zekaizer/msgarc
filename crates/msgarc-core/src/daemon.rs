@@ -13,9 +13,12 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::clock::Clock;
 use crate::config::Config;
-use crate::control::{Answer, Data, LastLine, NextLine, ProgressLine, Report, Request, Status};
+use crate::control::{
+    Answer, Data, ErrorBody, LastLine, NextLine, ProgressLine, Report, Request, Status, Via,
+};
 use crate::pipeline::{self, IngestOptions, Job, Progress, RunOptions, Stage};
 use crate::platform::control::{self, ListenError};
+use crate::query::{Allow, Archive, QueryError, Tool};
 use crate::scheduler::{self, Decision};
 use crate::store::{ScheduleState, Store};
 use crate::{Error, Result};
@@ -30,15 +33,20 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Progress lines go out at most this often to a client that waits.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
-/// Appends timestamped lines to `<data folder>/logs/daemon.log`. Item bodies never go here.
+/// Appends timestamped lines to a file in `<data folder>/logs/`. Item bodies never go there.
 pub struct Log(Mutex<std::fs::File>);
 
 impl Log {
+    /// `daemon.log`.
     pub fn open(config: &Config) -> Result<Log> {
+        Log::open_file(config, "daemon.log")
+    }
+
+    pub fn open_file(config: &Config, name: &str) -> Result<Log> {
         let folder = config.data_dir.join("logs");
         std::fs::create_dir_all(&folder)
             .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
-        let path = folder.join("daemon.log");
+        let path = folder.join(name);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -54,6 +62,244 @@ impl Log {
             // The log is diagnostics; a full disk must not stop the daemon.
             let _ = writeln!(file, "{stamp} {message}");
         }
+    }
+}
+
+/// The read connections of the query operations. Each query takes one; at most `READERS` run at once
+/// and the others wait.
+struct Readers {
+    db: std::path::PathBuf,
+    idle: Mutex<Vec<Store>>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+const READERS: usize = 4;
+
+impl Readers {
+    fn new(db: std::path::PathBuf) -> Readers {
+        Readers {
+            db,
+            idle: Mutex::new(Vec::new()),
+            permits: Arc::new(tokio::sync::Semaphore::new(READERS)),
+        }
+    }
+
+    /// Runs `work` on a read connection, off the runtime thread.
+    async fn with<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> Result<T> {
+        // The permit moves into the work: a caller that stops waiting does not free it early.
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("never closed");
+        let readers = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let pooled = readers
+                .idle
+                .lock()
+                .expect("the reader lock is not poisoned")
+                .pop();
+            let store = match pooled {
+                Some(store) => store,
+                None => Store::open_read(&readers.db)?,
+            };
+            let out = work(&store);
+            readers
+                .idle
+                .lock()
+                .expect("the reader lock is not poisoned")
+                .push(store);
+            Ok(out)
+        })
+        .await
+        .map_err(|e| Error::Io("running a query".to_string(), std::io::Error::other(e)))?
+    }
+}
+
+/// Refused requests logged per minute at most; a flood of them must not fill the disk.
+const REFUSALS_PER_MINUTE: u32 = 60;
+
+/// Decides which refused requests get an audit line.
+#[derive(Default)]
+struct Throttle {
+    window_start: i64,
+    logged: u32,
+    suppressed: u64,
+}
+
+impl Throttle {
+    /// None when the refusal at `now_ms` is not logged; otherwise how many refusals of the previous
+    /// window were not logged.
+    fn admit(&mut self, now_ms: i64) -> Option<u64> {
+        let elapsed = now_ms - self.window_start;
+        if !(0..60_000).contains(&elapsed) {
+            let dropped = std::mem::take(&mut self.suppressed);
+            *self = Throttle {
+                window_start: now_ms,
+                logged: 1,
+                suppressed: 0,
+            };
+            return Some(dropped);
+        }
+        if self.logged < REFUSALS_PER_MINUTE {
+            self.logged += 1;
+            Some(0)
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+}
+
+/// Answers the query operations for every access path.
+struct Queries {
+    config: Arc<Config>,
+    readers: Arc<Readers>,
+    log: Arc<Log>,
+    /// `audit.log` (R27): one line per query and per refused HTTP request, without item bodies.
+    audit: Arc<Log>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    refusals: Mutex<Throttle>,
+}
+
+impl Queries {
+    /// The scope a request gets: its own when it names one, everything for the CLI, and the default
+    /// scope of stdio MCP, which allows no label when the configuration names none.
+    fn resolve(
+        &self,
+        via: Via,
+        scope: Option<&str>,
+    ) -> std::result::Result<(String, Allow), ErrorBody> {
+        let named = |name: &str| {
+            self.config
+                .mcp
+                .scopes
+                .iter()
+                .find(|scope| scope.name == name)
+                .map(|scope| (scope.name.clone(), Allow::of(scope)))
+                .ok_or_else(|| ErrorBody {
+                    code: "unknown_scope".to_string(),
+                    message: format!("there is no scope named {name:?} in the configuration"),
+                })
+        };
+        match (scope, via) {
+            (Some(name), _) => named(name),
+            (None, Via::Cli) => Ok(("(unrestricted)".to_string(), Allow::All)),
+            (None, _) => match &self.config.mcp.stdio_default_scope {
+                Some(name) => named(name),
+                None => Ok(("(default)".to_string(), Allow::Labels(Vec::new()))),
+            },
+        }
+    }
+
+    async fn answer(
+        &self,
+        via: Via,
+        scope: Option<&str>,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        // The query text is personal data; it is logged only when the configuration asks.
+        let query = match (&args, tool) {
+            (serde_json::Value::Object(args), Tool::Search) if self.config.audit.log_queries => {
+                args.get("query").map(|query| format!(" query={query}"))
+            }
+            _ => None,
+        }
+        .unwrap_or_default();
+        let audit = |name: &str, outcome: &str| {
+            self.audit.line(&format!(
+                "via={} scope={name} tool={} {outcome}{query}",
+                via.as_str(),
+                tool.as_str()
+            ));
+        };
+        let (name, allow) = match self.resolve(via, scope) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // A name that no scope has may hold any character; quoted, it stays on its line.
+                audit(
+                    &scope.map_or("?".to_string(), |name| format!("{name:?}")),
+                    &format!("error={}", error.code),
+                );
+                return Err(error);
+            }
+        };
+        let sources = self.config.clone();
+        let outcome = self
+            .readers
+            .with(move |store| {
+                let archive = Archive {
+                    store,
+                    sources: &sources.sources,
+                    tz: jiff::tz::TimeZone::system(),
+                };
+                archive.call(&allow, tool, args)
+            })
+            .await;
+        let error = |code: &str, message: String| ErrorBody {
+            code: code.to_string(),
+            message,
+        };
+        let result = match outcome {
+            Ok(Ok((result, count))) => {
+                audit(&name, &format!("results={count}"));
+                return Ok(result);
+            }
+            Ok(Err(QueryError::BadArgument(message))) => error("bad_argument", message),
+            Ok(Err(QueryError::NotFound(message))) => error("not_found", message),
+            Ok(Err(failure @ QueryError::Archive(_))) => {
+                if let QueryError::Archive(detail) = &failure {
+                    self.log
+                        .line(&format!("query {} failed: {detail}", tool.as_str()));
+                }
+                error("failed", failure.to_string())
+            }
+            Err(detail) => {
+                self.log
+                    .line(&format!("query {} failed: {detail}", tool.as_str()));
+                error("failed", QueryError::Archive(detail).to_string())
+            }
+        };
+        audit(&name, &format!("error={}", result.code));
+        Err(result)
+    }
+}
+
+impl crate::mcp::Backend for Queries {
+    fn call(
+        &self,
+        caller: crate::mcp::Caller,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> crate::mcp::BoxFuture<'_, std::result::Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            self.answer(caller.via, caller.scope.as_deref(), tool, args)
+                .await
+                .map_err(|error| error.message)
+        })
+    }
+
+    fn refused(&self, reason: &str, peer: std::net::SocketAddr) {
+        let admitted = self
+            .refusals
+            .lock()
+            .expect("the throttle lock is not poisoned")
+            .admit(self.clock.now_ms());
+        let Some(dropped) = admitted else { return };
+        let dropped = if dropped > 0 {
+            format!(" unlogged_before={dropped}")
+        } else {
+            String::new()
+        };
+        self.audit.line(&format!(
+            "via=http refused=\"{reason}\" peer={peer}{dropped}"
+        ));
     }
 }
 
@@ -93,6 +339,8 @@ struct Shared {
     in_flight: Mutex<HashSet<String>>,
     /// The scheduler looks again when a job ends: a failure starts a retry wait.
     job_ended: Notify,
+    /// Where MCP over HTTP listens, for `status`.
+    http: Option<crate::control::HttpLine>,
 }
 
 impl Shared {
@@ -275,6 +523,7 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
 /// Runs the daemon at the address of `MSGARC_CONTROL` or the default one, until a `stop` request or,
 /// on Unix, SIGTERM or SIGINT. Returns when the job in progress has stopped at its last commit.
 pub fn run(config: Config, clock: Arc<dyn Clock + Send + Sync>) -> Result<()> {
+    crate::platform::restrict_new_files();
     run_at(config, clock, control::address(), true)
 }
 
@@ -317,6 +566,9 @@ fn serve_until_stopped(
                 ListenError::Other(message) => Error::Config(message),
             })?;
     let _archive = pipeline::lock_archive(&config)?;
+    for warning in check_permissions(&config)? {
+        log.line(&format!("warning: {warning}"));
+    }
     let store = pipeline::open_store(&config)?;
     let interrupted = store.fail_interrupted_jobs(clock.now_ms())?;
 
@@ -357,6 +609,34 @@ fn serve_until_stopped(
         config.db.display()
     ));
 
+    let http_listener = match &config.mcp.http {
+        None => None,
+        Some(http) => {
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind(http.bind))
+                .map_err(|e| Error::Io(format!("listening on mcp.http.bind {}", http.bind), e))?;
+            let bound = listener
+                .local_addr()
+                .map_err(|e| Error::Io("reading the HTTP address".to_string(), e))?;
+            let warning = (!bound.ip().is_loopback()).then(|| {
+                format!(
+                    "MCP over HTTP listens on {bound}, beyond loopback: tokens and answers cross the network in plaintext"
+                )
+            });
+            log.line(&format!("mcp http listening on {bound}"));
+            if let Some(warning) = &warning {
+                log.line(&format!("warning: {warning}"));
+            }
+            Some((
+                listener,
+                crate::control::HttpLine {
+                    address: bound.to_string(),
+                    warning,
+                },
+            ))
+        }
+    };
+
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue::default()),
         wake: Condvar::new(),
@@ -364,6 +644,7 @@ fn serve_until_stopped(
         schedule: Mutex::new(schedule),
         in_flight: Mutex::new(HashSet::new()),
         job_ended: Notify::new(),
+        http: http_listener.as_ref().map(|(_, line)| line.clone()),
     });
     let config = Arc::new(config);
     let runner = {
@@ -375,9 +656,40 @@ fn serve_until_stopped(
             .map_err(|e| Error::Io("starting the job runner".to_string(), e))?
     };
 
+    let queries = Arc::new(Queries {
+        config: config.clone(),
+        readers: Arc::new(Readers::new(config.db.clone())),
+        log: log.clone(),
+        audit: Arc::new(Log::open_file(&config, "audit.log")?),
+        clock: clock.clone(),
+        refusals: Mutex::new(Throttle::default()),
+    });
     let stop = Arc::new(Notify::new());
+    let http_stop = Arc::new(Notify::new());
     let mut connections = tokio::task::JoinSet::new();
     runtime.block_on(async {
+        let http_server = http_listener.map(|(listener, _)| {
+            let http = config
+                .mcp
+                .http
+                .as_ref()
+                .expect("bound because it is configured");
+            let backend: Arc<dyn crate::mcp::Backend> = queries.clone();
+            let router = crate::mcp::http_router(backend, http, &config.mcp.scopes);
+            let http_stop = http_stop.clone();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let served = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move { http_stop.notified().await })
+                .await;
+                if let Err(error) = served {
+                    log.line(&format!("mcp http server failed: {error}"));
+                }
+            })
+        });
         let scheduler = tokio::spawn(schedule_loop(
             shared.clone(),
             config.clone(),
@@ -395,6 +707,7 @@ fn serve_until_stopped(
                             clock.clone(),
                             stop.clone(),
                             log.clone(),
+                            queries.clone(),
                         ));
                         // Forget the connections that are done, so that the set does not grow.
                         while connections.try_join_next().is_some() {}
@@ -425,15 +738,52 @@ fn serve_until_stopped(
             shared.wake.notify_all();
         }
         // The runtime keeps running meanwhile, so that waiting clients get the end of their job.
+        http_stop.notify_one();
         let _ = tokio::task::spawn_blocking(move || runner.join()).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
             while connections.join_next().await.is_some() {}
+            if let Some(http_server) = http_server {
+                let _ = http_server.await;
+            }
         })
         .await;
     });
     listener.close();
     log.line("daemon stopped");
     Ok(())
+}
+
+/// Refuses to start when another user can change the configuration, the data folder or the archive,
+/// and returns a warning for each of them another user can read.
+fn check_permissions(config: &Config) -> Result<Vec<String>> {
+    use crate::platform::{Exposure, exposure};
+
+    let mut warnings = Vec::new();
+    let checked = [
+        ("the configuration", config.file.clone()),
+        ("the data folder", Some(config.data_dir.clone())),
+        ("the archive", Some(config.db.clone())),
+    ];
+    for (what, path) in checked {
+        let Some(path) = path else { continue };
+        match exposure(&path) {
+            Ok(Exposure::Private) => {}
+            Ok(Exposure::Readable(how)) => warnings.push(format!(
+                "another user can read {what} {}: {how}",
+                path.display()
+            )),
+            Ok(Exposure::Writable(how)) => {
+                return Err(Error::Config(format!(
+                    "another user can change {what} {}: {how}; make it yours alone",
+                    path.display()
+                )));
+            }
+            // The archive of a first start does not exist yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(format!("checking {}", path.display()), error)),
+        }
+    }
+    Ok(warnings)
 }
 
 /// The schedule entries that have a stage to run. An entry that lists only `embed` has none yet, and
@@ -575,6 +925,7 @@ async fn serve(
     clock: Arc<dyn Clock + Send + Sync>,
     stop: Arc<Notify>,
     log: Arc<Log>,
+    queries: Arc<Queries>,
 ) {
     // A client that connects and sends nothing does not hold its connection open.
     let Ok(Ok(line)) = tokio::time::timeout(REQUEST_TIMEOUT, connection.read_request()).await
@@ -612,6 +963,28 @@ async fn serve(
             };
             let _ = answer(&mut connection, reply).await;
         }
+        Request::Query {
+            tool,
+            args,
+            scope,
+            via,
+        } => {
+            let reply = if via == Via::Http {
+                Answer::error(
+                    "bad_request",
+                    "http is not an access path of the control channel",
+                )
+            } else {
+                match queries.answer(via, scope.as_deref(), tool, args).await {
+                    Ok(result) => Answer::ok(Data::Result { result }),
+                    Err(error) => Answer::Error {
+                        ok: crate::control::monostate::False,
+                        error,
+                    },
+                }
+            };
+            let _ = answer(&mut connection, reply).await;
+        }
         Request::Stop => {
             let _ = answer(
                 &mut connection,
@@ -644,6 +1017,13 @@ async fn serve(
                     connection.finish().await;
                     return;
                 }
+            }
+            if reset_labels {
+                // Labels that a run resets can make hidden items visible.
+                queries.audit.line(&format!(
+                    "via=cli run reset_labels source={}",
+                    source.as_deref().unwrap_or("*")
+                ));
             }
             let mut stages: Vec<Stage> = stages.into_iter().map(Stage::from).collect();
             stages.sort_by_key(|stage| *stage as u8);
@@ -746,6 +1126,7 @@ async fn status(
         .collect();
     Ok(Status {
         pid: std::process::id(),
+        http: shared.http.clone(),
         running,
         queued,
         last: last.into_iter().map(LastLine::from_run).collect(),
@@ -833,10 +1214,13 @@ mod tests {
                 control::address_from(dir.path().join("c.sock").to_str().unwrap())
             };
             let config = Config {
+                file: None,
                 data_dir: dir.path().join("data"),
                 db: dir.path().join("data").join("archive.db"),
                 sources,
                 schedules,
+                mcp: Default::default(),
+                audit: Default::default(),
             };
             Fixture {
                 _dir: dir,
@@ -935,6 +1319,28 @@ mod tests {
     }
 
     const INDEX_RUNS: &str = "SELECT count(*) FROM job_runs WHERE stage = 'index'";
+
+    #[test]
+    fn refusals_are_logged_up_to_a_limit_per_minute_and_the_rest_are_counted() {
+        let mut throttle = Throttle::default();
+        let start = 1_000_000;
+        for n in 0..REFUSALS_PER_MINUTE {
+            assert_eq!(throttle.admit(start + i64::from(n)), Some(0), "{n}");
+        }
+        assert_eq!(throttle.admit(start + 100), None);
+        assert_eq!(throttle.admit(start + 59_999), None);
+        assert_eq!(
+            throttle.admit(start + 60_000),
+            Some(2),
+            "the next window reports what was dropped"
+        );
+        assert_eq!(throttle.admit(start + 60_001), Some(0));
+        assert_eq!(
+            throttle.admit(start - 5_000),
+            Some(0),
+            "a clock set back starts a new window"
+        );
+    }
 
     #[test]
     fn r11_a_scheduled_time_runs_its_entry_once() {

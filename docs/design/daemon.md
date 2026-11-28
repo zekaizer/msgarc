@@ -8,7 +8,7 @@
 - One daemon runs per control address. On Win11 the named pipe is created as first-instance-only. On Linux the daemon takes the lock file `control.sock.lock` and then opens the socket. If a daemon already exists, the new one exits with "already running".
 - One daemon works on an archive. After the control address, the daemon takes the lock file `<db>.lock`, so a second daemon with another address but the same archive exits as well.
 - The environment variable `MSGARC_CONTROL` names another control address: a socket path on Linux, a pipe name on Win11. The tests use it, and it allows a second daemon with its own configuration and archive. While it is set, `msgarc start` does not go through systemd.
-- Startup order: read the configuration → take the control address → take the archive lock → open the DB and run migrations → mark `job_runs` rows left in `running` as `failed` (interrupted) → register new schedule entries → control server → MCP HTTP → scheduler.
+- Startup order: read the configuration → on Linux set umask 077 → take the control address → take the archive lock → check the permissions of the configuration, the data folder and the DB ([File permissions](security.md#file-permissions)) → open the DB and run migrations → mark `job_runs` rows left in `running` as `failed` (interrupted) → register new schedule entries → control server → MCP HTTP → scheduler.
 - If HTTP is enabled and no scope has a token, the daemon refuses to start (R19). A configuration that binds to loopback and sets `anonymous_loopback_scope` is the exception.
 
 ## Configuration changes
@@ -62,12 +62,13 @@
 | `status` | - | R13 |
 | `run` | `stages`, `source`, `full`, `reset_labels`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line |
 | `stop` | - | R15 |
-| `search`, `context`, `range`, `sources`, `containers` | Same as the [MCP tools](mcp.md#tools) | CLI search, stdio MCP |
+| `query` | `tool` (`search`, `context`, `range`, `sources` or `containers`), `args` as the [MCP tool](mcp.md#tools) takes them, `scope`, `via` (`cli` or `stdio`) | CLI search, stdio MCP. Without `scope`, `cli` sees everything and `stdio` gets `mcp.stdio.default_scope`. The answer is `{"ok": true, "data": {"result": ...}}`; the error codes are `bad_argument`, `not_found`, `unknown_scope` and `failed` |
 
 - An error response is `{"ok": false, "error": {"code": "...", "message": "..."}}`.
 - If the CLI fails to connect to the control channel, it prints "daemon is not running" and exits with exit code 3 (IC3).
 - `status` opens a read connection of its own, so it answers while a job holds the write connection. With the DB on a network path, where only one connection is possible, `status` fails while a job runs.
-- `search` and the other query operations stay in the CLI process until Phase 3, which moves them behind the control channel together with MCP.
+- Each query runs on one of four read-only connections, off the runtime thread; a fifth waits for one to be free. Queries therefore answer while a job holds the write connection.
+- `status` shows where MCP over HTTP listens (`mcp: http://<address>/mcp`) and, when that is beyond loopback, a warning.
 
 ## Autostart (D6)
 
@@ -105,4 +106,5 @@ WantedBy=default.target
 ## Logs
 
 - The daemon appends timestamped lines to `<data folder>/logs/daemon.log`: start, stop, each job with its trigger and counts, and errors. Item bodies are not logged; only counts and identifiers are.
-- The file is not rotated yet. `tracing` with daily files is the plan once MCP adds request logging (Phase 3).
+- `<data folder>/logs/audit.log` is the audit log of [security.md](security.md#audit-log).
+- Neither file is rotated yet.

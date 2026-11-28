@@ -162,7 +162,7 @@ fn check_describe(describe: &Describe) -> Result<()> {
     }
     match describe.labels.iter().find(|label| !is_label_name(label)) {
         Some(label) => Err(Error::Plugin(PluginError::Describe(format!(
-            "{label:?} is not a label name"
+            "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _)"
         )))),
         None => Ok(()),
     }
@@ -185,9 +185,17 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
             item.id
         ))
     })?;
+    // The queries sort an item without `seq` as this value; a real one would tie with it.
+    if item.seq == Some(i64::MIN) {
+        return Err(invalid(format!(
+            "item {:?}: seq must be greater than {}",
+            item.id,
+            i64::MIN
+        )));
+    }
     if let Some(label) = item.labels.iter().find(|label| !is_label_name(label)) {
         return Err(invalid(format!(
-            "item {:?}: {label:?} is not a label name",
+            "item {:?}: {label:?} is not a label name (at most 32 lowercase letters, digits, - and _)",
             item.id
         )));
     }
@@ -624,6 +632,7 @@ mod tests {
             json!({"type": "item", "id": "", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
             json!({"type": "item", "id": "x", "container": {"id": ""}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "labels": ["Not Valid"]}),
+            json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "seq": i64::MIN}),
         ];
         for bad in bad_records {
             let store = Store::open_in_memory().unwrap();
@@ -748,6 +757,7 @@ mod tests {
             ("name", json!("")),
             ("kind", json!("")),
             ("labels", json!(["BAD"])),
+            ("labels", json!(["a".repeat(33)])),
         ] {
             let mut plugin = Fake::new(vec![item("1", "하나")]);
             let mut describe = serde_json::to_value(&plugin.describe).unwrap();
@@ -766,7 +776,7 @@ mod tests {
                 &store,
                 "SELECT count(*) FROM job_runs WHERE status = 'failed' AND source_id IS NULL"
             ),
-            3
+            4
         );
     }
 

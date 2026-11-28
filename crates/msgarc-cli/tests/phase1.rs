@@ -274,13 +274,15 @@ fn r10_ingest_killed_in_the_middle_of_a_batch_completes_on_rerun() {
     uninterrupted.msgarc(&["run", "ingest"]).ok();
 
     let world = World::new();
-    // The plugin stops after two cursors and five more items, for ever; those five sit in an open
-    // transaction until the daemon is killed.
-    world.configure("", "cursor_every = 10\nhold_after_records = 27");
+    // The plugin stops after two cursors and five more items; those five sit in an open transaction
+    // until the daemon is killed.
+    world.configure("", &format!("cursor_every = 10\n{}", world.hold_after(27)));
     world.write("a.jsonl", &numbered(0..40));
     world.run_queued(&["ingest"]).ok();
     world.wait_for("SELECT count(*) FROM items", |items| items == 20);
     world.kill_daemon();
+    // Nobody ends the plugin of a killed daemon. Released, it writes into the closed pipe and exits.
+    world.release();
     assert_eq!(
         world.items(),
         20,
@@ -897,12 +899,11 @@ fn an_archive_that_is_not_a_database_is_refused_and_left_alone() {
             .stderr
             .contains("database")
     );
-    assert!(
-        world
-            .msgarc(&["search", "하나"])
-            .failed()
-            .stderr
-            .contains("database")
+    let search = world.command(&["search", "하나"]).output().unwrap();
+    assert_eq!(
+        search.status.code(),
+        Some(3),
+        "search asks the daemon, which cannot start"
     );
     assert_eq!(
         std::fs::read(world.data().join("archive.db")).unwrap(),
@@ -964,9 +965,21 @@ fn a_second_daemon_is_refused_and_identical_requests_are_merged() {
 #[test]
 fn a_closed_output_ends_search_quietly() {
     let world = World::new();
-    world.write("a.jsonl", &numbered(0..3000));
+    // Long bodies in containers of their own: the hits fill more than a pipe buffer holds.
+    let long = "가".repeat(3_000);
+    let items: Vec<String> = (0..50)
+        .map(|i| {
+            serde_json::json!({
+                "type": "item", "id": format!("m{i}"), "container": {"id": format!("r{i}")},
+                "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00",
+                "text": format!("메시지 {long}")
+            })
+            .to_string()
+        })
+        .collect();
+    world.write("a.jsonl", &items);
     world.msgarc(&["run"]).ok();
-    let mut search = world.command(&["search", "메시지", "--limit", "3000"]);
+    let mut search = world.command(&["search", "메시지", "--limit", "50"]);
     let mut child = search
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
