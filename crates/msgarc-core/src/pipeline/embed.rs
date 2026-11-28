@@ -218,25 +218,19 @@ fn run(
             }
         }
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        if refs.is_empty() {
+            remaining = rest;
+            continue;
+        }
         let vectors: Vec<Option<Vec<f32>>> = match embedder.embed_docs(&refs) {
             Ok(vectors) => vectors.into_iter().map(Some).collect(),
-            Err(EmbedError::TooLarge(_)) if batch_size > 1 => {
+            Err(EmbedError::TooLarge(_)) if batch_size > 1 && refs.len() > 1 => {
                 // For the rest of this run.
                 batch_size = (batch_size / 2).max(1);
                 continue;
             }
-            Err(EmbedError::Rejected { .. } | EmbedError::TooLarge(_)) if refs.len() > 1 => {
-                // Find the chunk the endpoint refuses; the others go in.
-                refs.iter()
-                    .map(|text| match embedder.embed_docs(&[text]) {
-                        Ok(mut vector) => Ok(vector.pop()),
-                        Err(EmbedError::Rejected { .. } | EmbedError::TooLarge(_)) => Ok(None),
-                        Err(error) => Err(endpoint(error)),
-                    })
-                    .collect::<Result<_>>()?
-            }
-            Err(EmbedError::Rejected { .. } | EmbedError::TooLarge(_)) => vec![None; refs.len()],
-            Err(error) => return Err(endpoint(error)),
+            // A failure that may be one chunk's: try them one by one.
+            Err(_) => isolate(embedder, &refs)?,
         };
         let tx = store.begin()?;
         for (hash, vector) in chunks.iter().zip(&vectors) {
@@ -270,6 +264,27 @@ fn run(
         )?;
     }
     Ok(())
+}
+
+/// The vectors of `texts` asked one at a time; None for a text the endpoint fails on while it still
+/// answers the first canary, so that one chunk cannot hold up the rest. An endpoint that answers
+/// nothing ends the stage.
+fn isolate(embedder: &Embedder, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
+    let mut healthy: Option<bool> = None;
+    texts
+        .iter()
+        .map(|text| match embedder.embed_docs(&[text]) {
+            Ok(mut vector) => Ok(vector.pop()),
+            Err(EmbedError::Rejected { .. } | EmbedError::TooLarge(_) | EmbedError::Invalid(_)) => {
+                Ok(None)
+            }
+            Err(error) => {
+                let up =
+                    *healthy.get_or_insert_with(|| embedder.embed_docs(&CANARIES[..1]).is_ok());
+                if up { Ok(None) } else { Err(endpoint(error)) }
+            }
+        })
+        .collect()
 }
 
 /// The chunks whose items may all be sent to the endpoint (R29) and whose text has no vector of
@@ -369,6 +384,13 @@ mod tests {
                     status: 422,
                     message: "no".into(),
                 });
+            }
+            // Input-specific failures: a 500 for one text, a zero vector for another.
+            if inputs.iter().any(|input| input.contains("BOOM")) {
+                return Err(EmbedError::Unreachable("500: boom".into()));
+            }
+            if inputs.iter().any(|input| input.contains("ZERO")) {
+                return Ok(inputs.iter().map(|_| vec![0.0; 32]).collect());
             }
             let limit = b.limit.load(Ordering::SeqCst);
             inputs
@@ -775,6 +797,23 @@ mod tests {
             (report.embedded, report.skipped, report.remaining),
             (2, 1, 1)
         );
+    }
+
+    #[test]
+    fn a_chunk_the_endpoint_fails_on_does_not_hold_up_the_others() {
+        let world = World::new();
+        world.add(&[
+            ("h1", "하나", 0),
+            ("h2", "BOOM", 0),
+            ("h3", "셋", 0),
+            ("h4", "ZERO", 0),
+            ("h5", "다섯", 0),
+        ]);
+        let report = world.run(EmbedOptions::default()).unwrap();
+        assert_eq!((report.embedded, report.skipped), (3, 2), "{report:?}");
+        assert_eq!(report.remaining, 2, "the two are tried again next time");
+        let again = world.run(EmbedOptions::default()).unwrap();
+        assert_eq!((again.embedded, again.skipped), (0, 2));
     }
 
     #[test]
