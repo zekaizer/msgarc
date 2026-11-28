@@ -132,6 +132,16 @@ impl Config {
             Some(db) => PathBuf::from(expand(db)?),
             None => data_dir.join("archive.db"),
         };
+        // A relative path would depend on the folder msgarc starts in, and a relative plugin path under
+        // it on the plugin's working folder, which is the state folder.
+        for (key, path) in [("storage.data_dir", &data_dir), ("storage.db", &db)] {
+            if !path.is_absolute() {
+                return Err(Error::Config(format!(
+                    "{key} must be an absolute path, not {}",
+                    path.display()
+                )));
+            }
+        }
 
         let mut sources: Vec<SourceConfig> = Vec::new();
         for source in raw.source {
@@ -234,18 +244,35 @@ mod tests {
         }
     }
 
-    const BASE: &str = "[storage]\ndata_dir = '/data/msgarc'\n";
+    /// A drive on Windows, nothing on Unix: storage paths must be absolute.
+    #[cfg(windows)]
+    macro_rules! root {
+        () => {
+            "C:"
+        };
+    }
+    #[cfg(not(windows))]
+    macro_rules! root {
+        () => {
+            ""
+        };
+    }
+
+    const BASE: &str = concat!("[storage]\ndata_dir = '", root!(), "/data/msgarc'\n");
+
+    fn abs(path: &str) -> PathBuf {
+        PathBuf::from(format!("{}{path}", root!()))
+    }
 
     #[test]
     fn storage_paths_and_defaults() {
         let config = parse(BASE).unwrap();
-        assert_eq!(config.data_dir, PathBuf::from("/data/msgarc"));
-        assert_eq!(config.db, PathBuf::from("/data/msgarc/archive.db"));
+        assert_eq!(config.data_dir, abs("/data/msgarc"));
+        assert_eq!(config.db, abs("/data/msgarc/archive.db"));
         assert!(config.sources.is_empty());
 
-        let config =
-            parse("[storage]\ndata_dir = '/data/msgarc'\ndb = '/fast/archive.db'\n").unwrap();
-        assert_eq!(config.db, PathBuf::from("/fast/archive.db"));
+        let config = parse(&format!("{BASE}db = '{}/fast/archive.db'\n", root!())).unwrap();
+        assert_eq!(config.db, abs("/fast/archive.db"));
     }
 
     #[test]
@@ -301,7 +328,7 @@ nested = {{ on = true, names = ['a'] }}
         ))
         .unwrap()
         .sources[0];
-        assert_eq!(source.plugin, PathBuf::from("/data/msgarc/plugins/export"));
+        assert_eq!(source.plugin, abs("/data/msgarc/plugins/export"));
     }
 
     #[cfg(unix)]
@@ -334,14 +361,14 @@ nested = {{ on = true, names = ['a'] }}
     #[test]
     fn variables_in_paths_are_expanded() {
         let env = |name: &str| match name {
-            "BASE" => Some("/mnt/big".to_string()),
+            "BASE" => Some(format!("{}/mnt/big", root!())),
             "TOOLS" => Some("/opt/tools".to_string()),
             _ => None,
         };
         let text = "[storage]\ndata_dir = '${BASE}/msgarc'\ndb = '${BASE}/db/a.db'\n[[source]]\nname = 's'\nplugin = '${TOOLS}/export'\n[source.config]\npath = '${BASE}/untouched'\n";
         let config = Config::parse(text, &env).unwrap();
-        assert_eq!(config.data_dir, PathBuf::from("/mnt/big/msgarc"));
-        assert_eq!(config.db, PathBuf::from("/mnt/big/db/a.db"));
+        assert_eq!(config.data_dir, abs("/mnt/big/msgarc"));
+        assert_eq!(config.db, abs("/mnt/big/db/a.db"));
         assert_eq!(config.sources[0].plugin, PathBuf::from("/opt/tools/export"));
         assert_eq!(
             config.sources[0].config["path"], "${BASE}/untouched",
@@ -358,8 +385,9 @@ nested = {{ on = true, names = ['a'] }}
             .expect("the configuration example")
             + "```toml\n".len();
         let example = &design[start..start + design[start..].find("```").unwrap()];
-        let env =
-            |name: &str| (name == "LOCALAPPDATA").then(|| "/home/me/AppData/Local".to_string());
+        let env = |name: &str| {
+            (name == "LOCALAPPDATA").then(|| format!("{}/home/me/AppData/Local", root!()))
+        };
         let example = example.replace("%LOCALAPPDATA%", "${LOCALAPPDATA}");
         let config = Config::parse(&example, &env).unwrap();
         assert_eq!(config.sources.len(), 1);
@@ -416,6 +444,21 @@ nested = {{ on = true, names = ['a'] }}
             parse(&week).unwrap().sources[0].idle_timeout,
             Duration::from_secs(10080 * 60)
         );
+    }
+
+    #[test]
+    fn storage_paths_must_be_absolute() {
+        // A relative path would be resolved against whatever folder msgarc happens to start in, and a
+        // relative plugin path inside it against the plugin's own working folder.
+        assert!(config_error("[storage]\ndata_dir = 'data'\n").contains("absolute"));
+        assert!(config_error(&format!("{BASE}db = 'archive.db'\n")).contains("absolute"));
+        assert!(config_error("[storage]\ndata_dir = './data'\n").contains("data_dir"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_at_the_start_is_accepted() {
+        let config = parse(&format!("\u{FEFF}{BASE}")).unwrap();
+        assert_eq!(config.data_dir, abs("/data/msgarc"));
     }
 
     #[test]

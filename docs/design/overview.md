@@ -136,7 +136,7 @@ The default locations of the config folder and the data folder are in the table 
 | `<data folder>/plugins/` | Plugin executables (recommended location) |
 | `<data folder>/plugin-state/<source name>/` | State the plugin keeps for itself (tokens, cache) |
 
-The data folder is changed with `storage.data_dir` and the DB location with `storage.db`. On Windows, UNC paths are also accepted. Keeping the DB on a local disk is recommended. The behavior when the DB is on a network share is described in [Paths](#paths-r25). Do not place the DB on a path reached through WSL's `/mnt/c`.
+The data folder is changed with `storage.data_dir` and the DB location with `storage.db`. Both must be absolute paths, after variables are expanded. A relative path would depend on the folder msgarc starts in. On Windows, UNC paths are also accepted. Keeping the DB on a local disk is recommended. The behavior when the DB is on a network share is described in [Paths](#paths-r25). Do not place the DB on a path reached through WSL's `/mnt/c`.
 
 ### Paths (R25)
 
