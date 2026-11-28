@@ -196,6 +196,14 @@ mod tests {
     }
 
     #[test]
+    fn letters_that_older_unicode_tables_do_not_know_are_found() {
+        // U+19B0 is a letter for the host and a separator for the unicode61 tokenizer of SQLite.
+        let store = indexed(&["\u{19B0} 회의", "회의"]);
+        assert_eq!(ids(&store, "\u{19B0}"), [1]);
+        assert_eq!(ids(&store, "\u{19B0} 회의"), [1]);
+    }
+
+    #[test]
     fn fts_syntax_in_a_query_is_searched_as_words() {
         let store = indexed(&["회의 AND 자료", "c++ 빌드 NOT 실패", "평범한 문장"]);
         for query in [
@@ -360,6 +368,34 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Query injection: whatever a user types, the translated query is valid FTS5 syntax.
+        #[test]
+        fn any_query_is_valid_fts_syntax(query in "\\PC{0,40}", documents in proptest::collection::vec("\\PC{0,40}", 0..4)) {
+            let store = indexed(&documents.iter().map(String::as_str).collect::<Vec<_>>());
+            prop_assert!(keyword_search(&store, &query, 10).is_ok(), "{query:?}");
+        }
+
+        /// Queries built from the characters that FTS5 and the translation treat specially.
+        #[test]
+        fn syntax_characters_in_any_order_are_valid(query in "[\"*():^+\\-{}\\[\\]. a회의ㅋ0]{0,30}") {
+            let store = indexed(&["회의 a 0 ㅋㅋ"]);
+            prop_assert!(keyword_search(&store, &query, 10).is_ok(), "{query:?}");
+        }
+
+        /// A word of letters or digits is found by itself, whatever script it is in.
+        #[test]
+        fn any_alphanumeric_word_finds_its_document(word in "[\\p{L}\\p{N}]{1,8}", filler in "[a-z ]{0,10}") {
+            let document = format!("{filler} {word} {filler}");
+            let store = indexed(&[&document]);
+            let normalized = crate::text::normalize(&word);
+            prop_assume!(!normalized.is_empty() && normalized.chars().all(char::is_alphanumeric));
+            prop_assert_eq!(ids(&store, &word), vec![1], "{:?} in {:?}", word, document);
         }
     }
 }

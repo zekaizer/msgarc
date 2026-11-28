@@ -13,7 +13,8 @@
 - Each run of consecutive characters of the same class produces tokens.
   - CJK run: a run of length 1 yields that one character; a run of length 2 or more yields overlapping bigrams.
   - Word run: the whole run is one token.
-- The tokens are joined with spaces and stored in the `title` and `body` columns of `items_fts`. The FTS5 tokenizer stays `unicode61`.
+- The tokens are joined with spaces and stored in the `title` and `body` columns of `items_fts`. The FTS5 table uses the built-in `ascii` tokenizer. It splits only at ASCII characters that are not letters or digits, and treats every other character as part of a token, so FTS5 stores the tokens of this module unchanged.
+- `unicode61` is not used, because its character table is older than the one of the host: a letter that the host treats as part of a word may be a separator for `unicode61`. FTS5 then drops the token, and a query for that word becomes an empty phrase that matches nothing. The Phase 1 property test found this with U+19B0, a letter of the New Tai Lue script.
 - A custom FTS5 tokenizer is not used: it needs FFI `unsafe`, and the database could no longer be opened without the extension, which conflicts with R9.
 
 | Original text | Index tokens |

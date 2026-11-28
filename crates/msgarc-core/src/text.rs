@@ -1,6 +1,7 @@
 //! Normalization, tokenization and query translation for the FTS index (`docs/design/indexing.md`).
 //!
-//! Pure functions. The index stores the tokens produced here; the FTS5 tokenizer itself stays `unicode61`.
+//! Pure functions. The index stores the tokens produced here. The FTS5 table uses the `ascii` tokenizer,
+//! which splits only at ASCII separators, so the tokens reach the index unchanged.
 
 /// Changing the normalization or tokenization rules requires a new value; the index stage then rebuilds FTS.
 pub const TOKENIZER_VERSION: i64 = 1;

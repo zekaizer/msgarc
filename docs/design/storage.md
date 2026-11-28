@@ -78,7 +78,7 @@ CREATE VIRTUAL TABLE items_fts USING fts5 (
   body,
   content = '',
   contentless_delete = 1,
-  tokenize = "unicode61 remove_diacritics 0",
+  tokenize = "ascii",                    -- the host tokenizes; see indexing.md
   prefix = '1'
 );
 
