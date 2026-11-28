@@ -477,6 +477,54 @@ pub fn plugin_with_env(op: &str, config: &Value, cursor: &Value, env: &[(&str, &
     )
 }
 
+/// Runs the PST plugin once, as `plugin` runs the IMAP one.
+pub fn pst(op: &str, config: &Value, cursor: &Value) -> Run {
+    spawn(
+        env!("CARGO_BIN_EXE_msgarc-plugin-pst"),
+        op,
+        config,
+        cursor,
+        &[],
+    )
+}
+
+/// Runs `msgarc-plugin-pst` with `args` and no request: its own command line, such as `--stats`.
+pub fn pst_command(args: &[&std::path::Path]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-pst"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Writes a PST file at `path` whose folders hold `mails`, through pstsmith's EML conversion.
+/// A folder named `Inbox`, `Sent Items` or `Deleted Items` is the store's own folder of that name.
+pub fn pst_file(path: &std::path::Path, folders: &[(&str, &[&str])]) {
+    let source = tempfile::tempdir().unwrap();
+    for (folder, mails) in folders {
+        let dir = source.path().join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, mail) in mails.iter().enumerate() {
+            std::fs::write(dir.join(format!("{i:04}.eml")), mail.replace('\n', "\r\n")).unwrap();
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    let mut converter = pstsmith::convert::mail::Converter::create(
+        pstsmith::convert::Output::File(path.to_path_buf()),
+        &pstsmith::convert::ManifestOptions::default(),
+    )
+    .unwrap();
+    for (folder, _) in folders {
+        converter.add_path(&source.path().join(folder)).unwrap();
+    }
+    converter.finish().unwrap();
+}
+
 /// Runs the POP3 plugin once, as `plugin` runs the IMAP one.
 pub fn pop3(op: &str, config: &Value, cursor: &Value) -> Run {
     pop3_with_env(op, config, cursor, &[(PASSWORD_ENV, PASSWORD)])
