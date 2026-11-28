@@ -21,6 +21,14 @@ type QueryCache = (
     VecDeque<(String, String)>,
 );
 
+/// What the check after startup found: None before it ran, then the reason when the model changed.
+/// `generation` counts the `forget_check` calls, so that a check that started before one is not kept.
+#[derive(Default)]
+struct Checked {
+    generation: u64,
+    result: Option<Option<String>>,
+}
+
 struct Loaded {
     index: Arc<VectorIndex>,
     used: Instant,
@@ -30,9 +38,8 @@ pub struct SemanticService {
     embedder: Embedder,
     index: Mutex<Option<Loaded>>,
     queries: Mutex<QueryCache>,
-    /// What the first check after startup found: None before it ran, then the reason when the model
-    /// changed.
-    checked: Mutex<Option<Option<String>>>,
+    /// Held only to read or write the result, never during a request.
+    checked: Mutex<Checked>,
 }
 
 impl SemanticService {
@@ -41,7 +48,7 @@ impl SemanticService {
             embedder,
             index: Mutex::new(None),
             queries: Mutex::new((HashMap::new(), VecDeque::new())),
-            checked: Mutex::new(None),
+            checked: Mutex::new(Checked::default()),
         }
     }
 
@@ -66,7 +73,9 @@ impl SemanticService {
     /// Makes the next semantic search check the model again: the embed stage may have rebuilt the
     /// vectors or found the model back.
     pub fn forget_check(&self) {
-        *self.checked.lock().expect("the check lock is not poisoned") = None;
+        let mut checked = self.checked.lock().expect("the check lock is not poisoned");
+        checked.generation += 1;
+        checked.result = None;
     }
 
     /// What the check after startup found, without checking: for `status`.
@@ -74,6 +83,7 @@ impl SemanticService {
         self.checked
             .lock()
             .expect("the check lock is not poisoned")
+            .result
             .clone()
             .flatten()
     }
@@ -94,10 +104,13 @@ impl SemanticService {
         {
             return Ok(Some(reason));
         }
-        let mut checked = self.checked.lock().expect("the check lock is not poisoned");
-        if let Some(result) = checked.as_ref() {
-            return Ok(result.clone());
-        }
+        let generation = {
+            let checked = self.checked.lock().expect("the check lock is not poisoned");
+            if let Some(result) = &checked.result {
+                return Ok(result.clone());
+            }
+            checked.generation
+        };
         let Some(stored) = store
             .meta(&meta_key("canaries", model_id))
             .map_err(|e| e.to_string())?
@@ -121,7 +134,10 @@ impl SemanticService {
                 "the model behind {model_id} changed: fixed sentences match their stored vectors with cosine {lowest:.3}; run `msgarc run embed --reembed`"
             )
         });
-        *checked = Some(result.clone());
+        let mut checked = self.checked.lock().expect("the check lock is not poisoned");
+        if checked.generation == generation {
+            checked.result = Some(result.clone());
+        }
         Ok(result)
     }
 
@@ -153,6 +169,8 @@ impl SemanticService {
         Ok(vector)
     }
 
+    /// Loads under the lock, so that searches arriving during a load wait for it instead of each
+    /// loading a copy, and `drop_index` cannot be overtaken by a load of the old vectors.
     fn index(&self, store: &Store, model_id: &str) -> Result<Arc<VectorIndex>, String> {
         let mut index = self.index.lock().expect("the index lock is not poisoned");
         match index.as_mut() {
@@ -214,6 +232,79 @@ mod tests {
         service.index(&store, "m").unwrap();
         service.drop_index();
         assert!(!service.holds_index());
+    }
+
+    /// An endpoint that records, at each request, whether `status` could read the check result.
+    struct Watching {
+        service: std::sync::OnceLock<std::sync::Weak<SemanticService>>,
+        readable: Mutex<Vec<bool>>,
+        /// Whether each request ends with an embed job's `forget_check`.
+        forget: bool,
+    }
+    impl crate::embed::Endpoint for Arc<Watching> {
+        fn post(
+            &self,
+            inputs: &[String],
+            _: Duration,
+        ) -> Result<Vec<Vec<f32>>, crate::embed::EmbedError> {
+            let service = self.service.get().unwrap().upgrade().unwrap();
+            self.readable
+                .lock()
+                .unwrap()
+                .push(service.checked.try_lock().is_ok());
+            if self.forget {
+                service.forget_check();
+            }
+            Ok(inputs
+                .iter()
+                .map(|text| crate::embed::tests::hashed(text))
+                .collect())
+        }
+    }
+
+    fn watched(forget: bool) -> (Arc<Watching>, Arc<SemanticService>, Store) {
+        let watching = Arc::new(Watching {
+            service: std::sync::OnceLock::new(),
+            readable: Mutex::new(Vec::new()),
+            forget,
+        });
+        let service = Arc::new(SemanticService::new(Embedder::new(
+            Box::new(watching.clone()),
+            &config("http://127.0.0.1:1/v1"),
+        )));
+        watching.service.set(Arc::downgrade(&service)).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        tx.set_meta(&meta_key("canaries", "m"), "[[1.0]]").unwrap();
+        tx.commit().unwrap();
+        (watching, service, store)
+    }
+
+    #[test]
+    fn the_model_check_holds_no_lock_while_it_waits_for_the_endpoint() {
+        let (watching, service, store) = watched(false);
+        assert!(service.problem(&store, "m").unwrap().is_some());
+        assert_eq!(*watching.readable.lock().unwrap(), [true]);
+        assert!(service.known_problem().is_some());
+        service.problem(&store, "m").unwrap();
+        assert_eq!(
+            watching.readable.lock().unwrap().len(),
+            1,
+            "the result is kept"
+        );
+    }
+
+    #[test]
+    fn a_check_that_an_embed_job_overtook_is_not_kept() {
+        let (watching, service, store) = watched(true);
+        assert!(service.problem(&store, "m").unwrap().is_some());
+        assert_eq!(service.known_problem(), None);
+        service.problem(&store, "m").unwrap();
+        assert_eq!(
+            watching.readable.lock().unwrap().len(),
+            2,
+            "the next search checks again"
+        );
     }
 
     #[test]
