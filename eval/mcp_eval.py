@@ -108,8 +108,10 @@ def visible_in_cloud(source, item):
 class Instance:
     """A daemon of its own with the corpus ingested; torn down on exit."""
 
-    def __init__(self, run):
+    def __init__(self, run, embed=None):
         self.run = run
+        # (base_url, model, query_prefix) of an embedding endpoint, or None for keyword search only.
+        self.embed = embed
         self.root = f"/tmp/msgarc-eval-{run}"
         self.bin = os.path.join(REPO, "target", "debug")
         self.env = dict(os.environ, XDG_CONFIG_HOME=f"{self.root}/config", MSGARC_CONTROL=f"{self.root}/c.sock")
@@ -135,8 +137,13 @@ class Instance:
                 f"[[source]]\nname = '{name}'\nplugin = '{self.bin}/msgarc-plugin-jsonl'\n[source.config]\n"
                 f"path = '{CORPUS}/{name}'\nkind = '{spec['kind']}'\nlabels = {json.dumps(spec['labels'])}\n\n"
             )
+        embed = ""
+        if self.embed:
+            url, model, prefix = self.embed
+            embed = (f"[embed]\nbase_url = '{url}'\nmodel = '{model}'\nquery_prefix = {json.dumps(prefix)}\n"
+                     "batch_size = 16\ntimeout_seconds = 600\nquery_timeout_ms = 30000\nallow_labels = ['*']\n\n")
         config = (
-            f"[storage]\ndata_dir = '{self.root}/data'\n\n{sources}"
+            f"[storage]\ndata_dir = '{self.root}/data'\n\n{sources}{embed}"
             "[mcp.stdio]\ndefault_scope = 'cloud'\n\n"
             "[[mcp.scope]]\nname = 'cloud'\n\n"
             "[[mcp.scope]]\nname = 'internal'\nallow_labels = ['corp']\n"
@@ -419,7 +426,10 @@ def agent_report(rows, model):
 def main():
     global CORPUS
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["validate", "retrieval", "agent"])
+    parser.add_argument("command", choices=["validate", "retrieval", "agent", "rankings"])
+    parser.add_argument("--embed-url", help="an OpenAI-compatible embeddings endpoint; keyword search only without it")
+    parser.add_argument("--embed-model", default="qwen3-embedding-0.6b")
+    parser.add_argument("--query-prefix", default="Instruct: Given a question, retrieve the messages that answer it\nQuery:")
     parser.add_argument("--corpus", default=CORPUS, help="a folder with sources.json, the sources and queries/")
     parser.add_argument("--model", default="sonnet")
     parser.add_argument("--judge-model", default="haiku", help="grades free-text answers")
@@ -448,11 +458,26 @@ def main():
     run = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     out = os.path.join(REPO, "target", "eval", run)
     os.makedirs(out)
-    with Instance(run) as instance:
+    embed = (args.embed_url, args.embed_model, args.query_prefix) if args.embed_url else None
+    with Instance(run, embed) as instance:
         header = [f"# MCP evaluation {run}", "",
                   f"- Build: `{subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=REPO, capture_output=True, text=True).stdout.strip()}`",
                   f"- Corpus: `{os.path.relpath(CORPUS, REPO)}`, {len(instance.ids)} items; {len(chosen)} of {len(queries())} queries", ""]
-        if args.command == "retrieval":
+        if embed:
+            header.append(f"- Embedding: `{args.embed_model}` at `{args.embed_url}`; ingest report: "
+                          f"{' / '.join(line for line in instance.ingest_report.splitlines() if line.startswith('embed'))}")
+            header.append("")
+        if args.command == "rankings":
+            questions = os.path.join(instance.root, "questions.jsonl")
+            with open(questions, "w", encoding="utf-8") as f:
+                for q in chosen:
+                    f.write(json.dumps({"id": q["id"], "type": q["type"], "search": q["search"],
+                                        "relevant": q.get("relevant", []), "scope": q["scope"]}, ensure_ascii=False) + "\n")
+            started = time.perf_counter()
+            done = instance.msgarc("eval", "--queries", questions, check=False)
+            rows = {"stdout": done.stdout, "stderr": done.stderr, "seconds": round(time.perf_counter() - started, 1)}
+            body = "## Rankings (`msgarc eval`)\n\n```text\n" + done.stdout + done.stderr + "```\n"
+        elif args.command == "retrieval":
             rows = retrieval(instance, chosen)
             body = retrieval_report(rows)
         else:
