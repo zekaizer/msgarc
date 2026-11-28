@@ -5,80 +5,6 @@ mod common;
 use common::*;
 use serde_json::{Value, json};
 
-const FIRST: &str = "Message-ID: <t1@example.com>
-From: 홍길동 <Hong@example.com>
-To: tester@example.com
-Subject: 주간 회의 일정
-Date: Thu, 26 Nov 2026 10:00:00 +0900
-Content-Type: text/plain; charset=utf-8
-
-이번 주 회의는 목요일 3시입니다.
-";
-
-const REPLY: &str = "Message-ID: <t2@example.com>
-From: Tester <tester@example.com>
-To: hong@example.com
-Cc: kim@example.com
-Subject: Re: 주간 회의 일정
-In-Reply-To: <t1@example.com>
-References: <t1@example.com>
-Date: Thu, 26 Nov 2026 10:30:00 +0900
-Content-Type: text/plain; charset=utf-8
-
-참석하겠습니다.
-
-2026년 11월 26일 (목) 오전 10:00, 홍길동 <hong@example.com>님이 작성:
-> 이번 주 회의는 목요일 3시입니다.
-";
-
-const SECOND_REPLY: &str = "Message-ID: <t3@example.com>
-From: 홍길동 <hong@example.com>
-To: tester@example.com
-Subject: RE: Re: 주간 회의 일정
-In-Reply-To: <t2@example.com>
-References: <t1@example.com> <t2@example.com>
-Date: Thu, 26 Nov 2026 11:00:00 +0900
-Content-Type: text/plain; charset=utf-8
-
-감사합니다.
-
------Original Message-----
-From: Tester
-참석하겠습니다.
-";
-
-/// EUC-KR in the subject (an RFC 2047 encoded word) and in the body (base64).
-const LEGACY: &str = "Message-ID: <k1@example.com>
-From: =?EUC-KR?B?utCx4iCw+MH2?= <notice@example.com>
-To: tester@example.com
-Subject: =?EUC-KR?B?utCx4iCw+MH2?=
-Date: Fri, 27 Nov 2026 09:00:00 +0900
-Content-Type: text/plain; charset=euc-kr
-Content-Transfer-Encoding: base64
-
-vsiz58fPvLy/5C4gtNnAvSDB1iC/+b/kwM/AuiDI3rmrwNS0z7TZLg==
-";
-
-/// HTML only, an attachment, and no Message-ID.
-const HTML: &str = "From: lunch@example.com
-To: tester@example.com
-Subject: 점심 투표
-Date: Fri, 27 Nov 2026 11:30:00 +0900
-Content-Type: multipart/mixed; boundary=\"b1\"
-
---b1
-Content-Type: text/html; charset=utf-8
-
-<html><body><p>점심 <b>메뉴</b> 투표</p></body></html>
---b1
-Content-Type: application/pdf; name=\"menu.pdf\"
-Content-Disposition: attachment; filename=\"menu.pdf\"
-Content-Transfer-Encoding: base64
-
-JVBERi0xLjQK
---b1--
-";
-
 fn server() -> FakeImap {
     let server = FakeImap::start();
     server.mailbox("INBOX", &["\\HasNoChildren"], 7);
@@ -354,4 +280,52 @@ fn a_foreign_cursor_a_missing_mailbox_and_an_unknown_key_fail_the_run() {
     let refused = plugin("describe", &typo, &Value::Null);
     assert!(!refused.success);
     assert!(refused.stderr.contains("mailbox"), "{}", refused.stderr);
+}
+
+#[test]
+fn a_line_break_in_the_credentials_never_reaches_the_server() {
+    let server = server();
+    let run = plugin_with_env(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[(PASSWORD_ENV, "x\r\nA1 DELETE INBOX")],
+    );
+    assert!(!run.success);
+    assert!(run.stderr.contains("line break"), "{}", run.stderr);
+    assert!(
+        server.commands().iter().all(|c| !c.contains("DELETE")),
+        "{:?}",
+        server.commands()
+    );
+}
+
+#[test]
+fn mailbox_names_beyond_ascii_are_spoken_in_modified_utf7() {
+    let server = FakeImap::start();
+    server.mailbox("INBOX", &[], 7);
+    server.mailbox("&vPSwuNO4ycDVaA-", &["\\Sent"], 9);
+    server.mailbox("Sent &- Drafts", &[], 10);
+    server.add("&vPSwuNO4ycDVaA-", REPLY);
+    server.add("Sent &- Drafts", LEGACY);
+    let found = plugin("fetch", &server.config(), &Value::Null);
+    assert!(found.success, "{}", found.stderr);
+    assert_eq!(
+        item(&found, "t2@example.com")["extra"]["mailbox"],
+        "보낸편지함"
+    );
+    assert_eq!(
+        found.last_cursor()["mailboxes"]["보낸편지함"],
+        json!({"uidvalidity": 9, "uid": 1})
+    );
+
+    let mut config = server.config();
+    config["mailboxes"] = json!(["보낸편지함", "Sent & Drafts"]);
+    let named = plugin("fetch", &config, &Value::Null);
+    assert!(named.success, "{}", named.stderr);
+    assert_eq!(named.ids(), ["t2@example.com", "k1@example.com"]);
+    assert_eq!(
+        item(&named, "k1@example.com")["extra"]["mailbox"],
+        "Sent & Drafts"
+    );
 }

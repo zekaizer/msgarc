@@ -1,0 +1,248 @@
+//! The POP3 source plugin (R20, ADR 0005): reads the mail of an account's maildrop over POP3 and
+//! writes it as items of protocol v1. The keys of `[source.config]` and the cursor are described in
+//! `docs/design/plugins.md`, "Mail plugins".
+
+use std::io::{BufRead, BufReader, Write};
+use std::time::Duration;
+
+use msgarc_plugin_mail::{
+    CURSOR_EVERY, Server, Stream, connect, log, mail, password, request, write,
+};
+use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const CURSOR_VERSION: u32 = 1;
+
+/// The `UIDL` values the cursor keeps: enough to find the place after the newest few went away.
+const RECENT: usize = 50;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    host: String,
+    #[serde(default = "default_port")]
+    port: u16,
+    #[serde(default = "yes")]
+    tls: bool,
+    ca_file: Option<String>,
+    user: String,
+    password_env: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default = "default_timeout")]
+    timeout_seconds: u64,
+}
+
+fn default_port() -> u16 {
+    995
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_timeout() -> u64 {
+    60
+}
+
+/// The last `UIDL` values written, newest last.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    v: u32,
+    recent: Vec<String>,
+}
+
+fn main() {
+    if let Err(message) = run() {
+        eprintln!("msgarc-plugin-pop3: {message}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let request = request()?;
+    let config: Config = serde_json::from_value(request.config)
+        .map_err(|e| format!("[source.config] is not valid: {e}"))?;
+    let mut out = std::io::stdout().lock();
+    match request.op {
+        Op::Describe => {
+            let describe = Describe {
+                protocol: PROTOCOL_VERSION,
+                name: "pop3".to_string(),
+                kind: "email".to_string(),
+                labels: config.labels,
+                capabilities: Capabilities {
+                    incremental: true,
+                    deletes: false,
+                },
+            };
+            write(&mut out, &describe)
+        }
+        Op::Fetch => {
+            let cursor = match request.cursor {
+                None | Some(Value::Null) => Cursor::default(),
+                Some(value) => serde_json::from_value::<Cursor>(value)
+                    .ok()
+                    .filter(|cursor| cursor.v == CURSOR_VERSION)
+                    .ok_or(
+                        "the cursor is not one this plugin wrote; run a full re-ingest (--full)",
+                    )?,
+            };
+            let mut session = Pop3::login(&config)?;
+            let result = fetch(&mut session, cursor, &mut out);
+            let _ = session.command("QUIT");
+            result?;
+            write(&mut out, &Record::<Value>::Done)
+        }
+    }
+}
+
+/// A POP3 session in the TRANSACTION state (RFC 1939).
+struct Pop3 {
+    stream: BufReader<Box<dyn Stream>>,
+}
+
+impl Pop3 {
+    fn login(config: &Config) -> Result<Pop3, String> {
+        let password = password(&config.user, &config.password_env)?;
+        let stream = connect(&Server {
+            host: &config.host,
+            port: config.port,
+            tls: config.tls,
+            ca_file: config.ca_file.as_deref(),
+            timeout: Duration::from_secs(config.timeout_seconds.max(1)),
+        })?;
+        let mut session = Pop3 {
+            stream: BufReader::new(stream),
+        };
+        session
+            .status()
+            .map_err(|e| format!("reading the server greeting: {e}"))?;
+        let login = |e: String| format!("login as {} failed: {e}", config.user);
+        session
+            .command(&format!("USER {}", config.user))
+            .map_err(login)?;
+        session
+            .command(&format!("PASS {password}"))
+            .map_err(login)?;
+        Ok(session)
+    }
+
+    fn line(&mut self) -> Result<Vec<u8>, String> {
+        let mut line = Vec::new();
+        match self.stream.read_until(b'\n', &mut line) {
+            Ok(0) => Err("the server closed the connection".to_string()),
+            Ok(_) => Ok(line),
+            Err(e) => Err(format!("reading from the server: {e}")),
+        }
+    }
+
+    /// The text after `+OK`, or the server's `-ERR` line as the error.
+    fn status(&mut self) -> Result<String, String> {
+        let line = self.line()?;
+        let line = String::from_utf8_lossy(&line).trim_end().to_string();
+        match line.strip_prefix("+OK") {
+            Some(rest) => Ok(rest.trim().to_string()),
+            None => Err(line),
+        }
+    }
+
+    fn command(&mut self, command: &str) -> Result<String, String> {
+        let stream = self.stream.get_mut();
+        stream
+            .write_all(format!("{command}\r\n").as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("writing to the server: {e}"))?;
+        self.status()
+    }
+
+    /// The lines of a multi-line answer up to its terminating `.`, byte-stuffing undone.
+    fn lines(&mut self) -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        loop {
+            let line = self.line()?;
+            let content = line
+                .strip_suffix(b"\r\n")
+                .or_else(|| line.strip_suffix(b"\n"));
+            let content = content.unwrap_or(&line);
+            if content == b"." {
+                return Ok(body);
+            }
+            body.extend_from_slice(content.strip_prefix(b".").unwrap_or(content));
+            body.extend_from_slice(b"\r\n");
+        }
+    }
+
+    /// The maildrop as message numbers and `UIDL` values, in the server's order.
+    fn uidl(&mut self) -> Result<Vec<(u32, String)>, String> {
+        self.command("UIDL")
+            .map_err(|e| format!("UIDL failed: {e}"))?;
+        let listing = self.lines()?;
+        String::from_utf8_lossy(&listing)
+            .lines()
+            .map(|line| {
+                let (number, uidl) = line
+                    .split_once(' ')
+                    .ok_or_else(|| format!("a UIDL line is not valid: {line}"))?;
+                let number = number
+                    .parse()
+                    .map_err(|_| format!("a UIDL line is not valid: {line}"))?;
+                Ok((number, uidl.trim().to_string()))
+            })
+            .collect()
+    }
+
+    fn retr(&mut self, number: u32) -> Result<Vec<u8>, String> {
+        self.command(&format!("RETR {number}"))
+            .map_err(|e| format!("RETR {number} failed: {e}"))?;
+        self.lines()
+    }
+}
+
+fn fetch(session: &mut Pop3, mut cursor: Cursor, out: &mut impl Write) -> Result<(), String> {
+    cursor.v = CURSOR_VERSION;
+    let listing = session.uidl()?;
+    // The place is after the newest recent UIDL the server still has; without one, the start.
+    let start = cursor
+        .recent
+        .iter()
+        .rev()
+        .find_map(|seen| listing.iter().position(|(_, uidl)| uidl == seen))
+        .map_or(0, |at| at + 1);
+    let new = &listing[start..];
+    for batch in new.chunks(CURSOR_EVERY) {
+        for (number, uidl) in batch {
+            let raw = session.retr(*number)?;
+            match mail::item(&raw, "INBOX", None) {
+                Some((item, cut)) => {
+                    if cut {
+                        log(
+                            out,
+                            "warn",
+                            &format!(
+                                "the body of UIDL {uidl} was cut at {} characters",
+                                mail::MAX_TEXT_CHARS
+                            ),
+                        )?;
+                    }
+                    write(out, &Record::Item(Box::new(item)))?;
+                }
+                None => log(
+                    out,
+                    "warn",
+                    &format!("UIDL {uidl} is not a readable mail; skipped"),
+                )?,
+            }
+            cursor.recent.push(uidl.clone());
+        }
+        let excess = cursor.recent.len().saturating_sub(RECENT);
+        cursor.recent.drain(..excess);
+        write(out, &json!({"type": "cursor", "value": cursor}))?;
+    }
+    if new.is_empty() {
+        write(out, &json!({"type": "cursor", "value": cursor}))?;
+    }
+    Ok(())
+}

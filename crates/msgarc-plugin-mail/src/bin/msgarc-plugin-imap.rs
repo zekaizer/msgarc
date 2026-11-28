@@ -2,20 +2,16 @@
 //! writes it as items of protocol v1. The keys of `[source.config]`, the mapping of a mail to an item
 //! and the cursor are described in `docs/design/plugins.md`, "IMAP plugin".
 
-mod mail;
-
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::io::Write;
 use std::time::Duration;
 
-use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record, Request};
+use msgarc_plugin_mail::{
+    CURSOR_EVERY, Server, Stream, connect, log, mail, password, request, write,
+};
+use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-/// A cursor follows at most this many mails.
-const CURSOR_EVERY: usize = 100;
 
 const CURSOR_VERSION: u32 = 1;
 
@@ -62,9 +58,6 @@ struct Position {
     uid: u32,
 }
 
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
-
 type Session = imap::Session<Box<dyn Stream>>;
 
 fn main() {
@@ -75,15 +68,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("reading the request: {e}"))?;
-    let request: Request<Value> =
-        serde_json::from_str(&line).map_err(|e| format!("the request is not valid: {e}"))?;
-    if request.protocol != PROTOCOL_VERSION {
-        return Err(format!("protocol {} is not supported", request.protocol));
-    }
+    let request = request()?;
     let config: Config = serde_json::from_value(request.config)
         .map_err(|e| format!("[source.config] is not valid: {e}"))?;
     let mut out = std::io::stdout().lock();
@@ -111,7 +96,7 @@ fn run() -> Result<(), String> {
                         "the cursor is not one this plugin wrote; run a full re-ingest (--full)",
                     )?,
             };
-            let mut session = connect(&config)?;
+            let mut session = login(&config)?;
             let result = fetch(&mut session, &config, cursor, &mut out);
             let _ = session.logout();
             result?;
@@ -120,43 +105,15 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// Writes one line; a failed write ends the plugin, since the host has given up on the run.
-fn write(out: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
-    let line = serde_json::to_string(value).expect("records serialize");
-    writeln!(out, "{line}")
-        .and_then(|()| out.flush())
-        .map_err(|e| format!("writing to stdout: {e}"))
-}
-
-fn connect(config: &Config) -> Result<Session, String> {
-    let password = std::env::var(&config.password_env).map_err(|_| {
-        format!(
-            "the password variable {} is not set; name it in the source's env list",
-            config.password_env
-        )
+fn login(config: &Config) -> Result<Session, String> {
+    let password = password(&config.user, &config.password_env)?;
+    let stream = connect(&Server {
+        host: &config.host,
+        port: config.port,
+        tls: config.tls,
+        ca_file: config.ca_file.as_deref(),
+        timeout: Duration::from_secs(config.timeout_seconds.max(1)),
     })?;
-    if !config.tls && !is_loopback(&config.host) {
-        return Err(format!(
-            "tls = false is accepted for a loopback host only, not {}",
-            config.host
-        ));
-    }
-    let address = (config.host.as_str(), config.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("resolving {}: {e}", config.host))?
-        .next()
-        .ok_or_else(|| format!("{} has no address", config.host))?;
-    let timeout = Duration::from_secs(config.timeout_seconds.max(1));
-    let tcp = TcpStream::connect_timeout(&address, timeout)
-        .map_err(|e| format!("connecting to {}:{}: {e}", config.host, config.port))?;
-    tcp.set_read_timeout(Some(timeout))
-        .and_then(|()| tcp.set_write_timeout(Some(timeout)))
-        .map_err(|e| format!("setting the timeouts: {e}"))?;
-    let stream: Box<dyn Stream> = if config.tls {
-        Box::new(tls(config, tcp)?)
-    } else {
-        Box::new(tcp)
-    };
     let mut client = imap::Client::new(stream);
     client
         .read_greeting()
@@ -166,64 +123,127 @@ fn connect(config: &Config) -> Result<Session, String> {
         .map_err(|(e, _)| format!("login as {} failed: {e}", config.user))
 }
 
-fn is_loopback(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-fn tls(
-    config: &Config,
-    tcp: TcpStream,
-) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
-    let mut roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    if let Some(file) = &config.ca_file {
-        use rustls::pki_types::{CertificateDer, pem::PemObject};
-        for cert in
-            CertificateDer::pem_file_iter(file).map_err(|e| format!("reading {file}: {e}"))?
-        {
-            let cert = cert.map_err(|e| format!("reading {file}: {e}"))?;
-            roots
-                .add(cert)
-                .map_err(|e| format!("a certificate of {file}: {e}"))?;
-        }
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let name = rustls::pki_types::ServerName::try_from(config.host.clone())
-        .map_err(|e| format!("{} as a TLS name: {e}", config.host))?;
-    let connection =
-        rustls::ClientConnection::new(Arc::new(tls), name).map_err(|e| format!("TLS: {e}"))?;
-    Ok(rustls::StreamOwned::new(connection, tcp))
-}
-
 /// The mailboxes to read: those of the configuration, or `INBOX` and every mailbox marked `\Sent`.
-fn mailboxes(session: &mut Session, config: &Config) -> Result<Vec<String>, String> {
+/// Each is the name as the server spells it (modified UTF-7) and as people read it.
+fn mailboxes(session: &mut Session, config: &Config) -> Result<Vec<(String, String)>, String> {
     if let Some(names) = &config.mailboxes {
-        return Ok(names.clone());
+        return Ok(names
+            .iter()
+            .map(|name| (utf7::encode(name), name.clone()))
+            .collect());
     }
     let listed = session
         .list(None, Some("*"))
         .map_err(|e| format!("listing the mailboxes: {e}"))?;
-    let mut names = vec!["INBOX".to_string()];
+    let mut names = vec![("INBOX".to_string(), "INBOX".to_string())];
     for name in listed.iter() {
         let sent = name
             .attributes()
             .iter()
             .any(|a| matches!(a, imap_proto::NameAttribute::Sent));
-        if sent && !names.iter().any(|n| n == name.name()) {
-            names.push(name.name().to_string());
+        if sent && !names.iter().any(|(wire, _)| wire == name.name()) {
+            names.push((name.name().to_string(), utf7::decode(name.name())));
         }
     }
     Ok(names)
+}
+
+/// Mailbox names in the modified UTF-7 of RFC 3501, section 5.1.3.
+mod utf7 {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+
+    pub fn encode(name: &str) -> String {
+        let mut out = String::new();
+        let mut run: Vec<u16> = Vec::new();
+        for c in name.chars().chain(std::iter::once('\u{0}')) {
+            let printable = (' '..='~').contains(&c);
+            if !printable && c != '\u{0}' {
+                run.extend(c.encode_utf16(&mut [0; 2]).iter());
+                continue;
+            }
+            if !run.is_empty() {
+                out.push('&');
+                let bytes: Vec<u8> = run.iter().flat_map(|unit| unit.to_be_bytes()).collect();
+                for chunk in bytes.chunks(3) {
+                    let n = chunk.iter().fold(0u32, |n, b| n << 8 | u32::from(*b))
+                        << (8 * (3 - chunk.len()));
+                    for i in 0..=chunk.len() {
+                        out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+                    }
+                }
+                out.push('-');
+                run.clear();
+            }
+            match c {
+                '&' => out.push_str("&-"),
+                '\u{0}' => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// `name` as people read it; a name that is not valid modified UTF-7 stays as it is.
+    pub fn decode(name: &str) -> String {
+        decoded(name).unwrap_or_else(|| name.to_string())
+    }
+
+    fn decoded(name: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = name;
+        while let Some(at) = rest.find('&') {
+            out.push_str(&rest[..at]);
+            let end = rest[at..].find('-')? + at;
+            let encoded = &rest[at + 1..end];
+            if encoded.is_empty() {
+                out.push('&');
+            } else {
+                let mut bits = 0u32;
+                let mut count = 0;
+                let mut bytes = Vec::new();
+                for b in encoded.bytes() {
+                    let value = ALPHABET.iter().position(|a| *a == b)? as u32;
+                    bits = bits << 6 | value;
+                    count += 6;
+                    if count >= 8 {
+                        count -= 8;
+                        bytes.push((bits >> count) as u8);
+                        bits &= (1 << count) - 1;
+                    }
+                }
+                let units: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_be_bytes(*pair))
+                    .collect();
+                out.push_str(&String::from_utf16(&units).ok()?);
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        Some(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_examples_of_rfc_3501_and_korean_names() {
+            for (name, wire) in [
+                ("~peter/mail/台北/日本語", "~peter/mail/&U,BTFw-/&ZeVnLIqe-"),
+                ("보낸편지함", "&vPSwuNO4ycDVaA-"),
+                ("받은메일/2026", "&vBvHQLpUx3w-/2026"),
+                ("Sent & Drafts", "Sent &- Drafts"),
+                ("INBOX", "INBOX"),
+            ] {
+                assert_eq!(encode(name), wire, "{name}");
+                assert_eq!(decode(wire), name, "{wire}");
+            }
+            assert_eq!(decode("&bad"), "&bad", "not modified UTF-7: as it is");
+        }
+    }
 }
 
 fn fetch(
@@ -233,9 +253,9 @@ fn fetch(
     out: &mut impl Write,
 ) -> Result<(), String> {
     cursor.v = CURSOR_VERSION;
-    for name in mailboxes(session, config)? {
+    for (wire, name) in mailboxes(session, config)? {
         let mailbox = session
-            .examine(&name)
+            .examine(&wire)
             .map_err(|e| format!("opening mailbox {name}: {e}"))?;
         let uidvalidity = mailbox
             .uid_validity
@@ -309,14 +329,4 @@ fn fetch(
         }
     }
     Ok(())
-}
-
-fn log(out: &mut impl Write, level: &str, msg: &str) -> Result<(), String> {
-    write(
-        out,
-        &Record::<Value>::Log {
-            level: level.to_string(),
-            msg: msg.to_string(),
-        },
-    )
 }

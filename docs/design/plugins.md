@@ -133,9 +133,13 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 
 For tests, `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
 
-## IMAP plugin
+## Mail plugins
 
-`msgarc-plugin-imap` reads mail from an IMAP server (R20, [ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)). It is a crate of its own and is released next to `msgarc`. `describe` answers `kind: "email"`, `incremental: true` and `deletes: false`.
+Two plugins read a mail account (R20): `msgarc-plugin-imap` over IMAP ([ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)) and `msgarc-plugin-pop3` over POP3 ([ADR 0005](../adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)). They are the two binaries of the crate `msgarc-plugin-mail` and are released next to `msgarc`. Both answer `describe` with `kind: "email"`, `incremental: true` and `deletes: false`, and turn a mail into an item by the same rules.
+
+Prefer IMAP when the account offers it: POP3 reaches the maildrop only, so the user's own replies stay outside the archive.
+
+### IMAP
 
 ```toml
 [[source]]
@@ -152,16 +156,41 @@ password_env = "MSGARC_IMAP_PASSWORD"
 | `[source.config]` key | Default | Meaning |
 |---|---|---|
 | `host` | required | The server |
-| `port` | 993 | The port |
-| `tls` | `true` | TLS from the first byte (IMAPS). `false` is accepted for a loopback `host` only, for tests and local bridges |
+| `port` | 993 (995 for POP3) | The port |
+| `tls` | `true` | TLS from the first byte (IMAPS, POP3S). `false` is accepted for a loopback `host` only, for tests and local bridges |
 | `ca_file` | none | A PEM file of certificates trusted in addition to the public roots |
 | `user` | required | The login name |
 | `password_env` | required | The name of the environment variable that holds the password; list it in the source's `env` |
-| `mailboxes` | `INBOX` and every mailbox the server marks `\Sent` | The mailboxes to read, in this order |
+| `mailboxes` | `INBOX` and every mailbox the server marks `\Sent` | IMAP only. The mailboxes to read, in this order |
 | `labels` | `[]` | The labels that `describe` answers |
 | `timeout_seconds` | 60 | How long one read from the server may wait |
 
-Mapping of a mail to an item:
+- Mailbox names are written in `mailboxes` as people read them, such as `보낸편지함`. The plugin speaks them to the server in the modified UTF-7 of RFC 3501, and `extra.mailbox` and the cursor hold the readable name.
+- The same mail in two mailboxes has one `id`. The host keeps the first copy and ignores the second.
+- The cursor is `{"v": 1, "mailboxes": {"<name>": {"uidvalidity": V, "uid": U}}}`: for each mailbox the `UIDVALIDITY` and the highest UID written. A run reads each mailbox from `U + 1`. When the server answers another `UIDVALIDITY`, the plugin reads that mailbox from the start, and the host drops what it already has. A cursor follows every 100 mails and the end of every mailbox.
+- Only `LOGIN`, `LIST`, `EXAMINE`, `UID SEARCH`, `UID FETCH` and `LOGOUT` are sent. `EXAMINE` opens a mailbox read-only and `BODY.PEEK[]` leaves the `\Seen` flag alone, so the plugin changes nothing on the server.
+
+### POP3
+
+```toml
+[[source]]
+name   = "mail-pop"
+plugin = "msgarc-plugin-pop3"
+env    = ["MSGARC_POP3_PASSWORD"]
+
+[source.config]
+host         = "pop.example.com"
+user         = "me@example.com"
+password_env = "MSGARC_POP3_PASSWORD"
+```
+
+The keys are those of the table above without `mailboxes`.
+
+- Only `USER`, `PASS`, `UIDL`, `RETR` and `QUIT` are sent; never `DELE`. Some servers act on `RETR` by the account's settings: they mark the message as downloaded, or archive or delete it. Check that setting before the first run.
+- The maildrop is one mailbox: `extra.mailbox` is `INBOX`.
+- The cursor is `{"v": 1, "recent": ["<uidl>", ...]}`: the last 50 `UIDL` values written, newest last. A run lists `UIDL`, takes the newest of them that the server still has, and reads the messages after it. When none of them is left, it reads the maildrop from the start, and the host drops what it already has. A cursor follows every 100 mails and the end of the run.
+
+### The mapping of a mail to an item
 
 | Item field | From the mail |
 |---|---|
@@ -170,17 +199,16 @@ Mapping of a mail to an item:
 | `container.name` | `Subject` without leading `Re:`, `Fwd:`, `Fw:`, `회신:`, `답장:` and `전달:` prefixes |
 | `reply_to` | The first id of `In-Reply-To` |
 | `sender` | `name`: the display name of `From`, else its address; `id`: the address in lower case |
-| `ts` | `Date`; the server's `INTERNALDATE` when `Date` is missing or invalid |
+| `ts` | `Date`; else the server's `INTERNALDATE` (IMAP); else the date of the newest `Received` header. A mail with none of them is skipped with a `log` record |
 | `title` | `Subject` |
-| `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, with a `log` record, so that a line stays under 8 MB |
+| `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, and shorter when the item's line would still reach 8 MB, with a `log` record |
 | `attachments` | Name, MIME type and size of every attachment |
 | `extra` | `message_id`, `to`, `cc` (addresses) and `mailbox` |
 
-- Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The first mail of a thread usually holds the quoted text in its own item.
-- The same mail in two mailboxes has one `id`. The host keeps the first copy and ignores the second.
-- The cursor is `{"v": 1, "mailboxes": {"<name>": {"uidvalidity": V, "uid": U}}}`: for each mailbox the `UIDVALIDITY` and the highest UID written. A run reads each mailbox from `U + 1`. When the server answers another `UIDVALIDITY`, the plugin reads that mailbox from the start, and the host drops what it already has. A cursor follows every 100 mails and the end of every mailbox.
-- Mail deleted on the server stays in the archive: the plugin writes no `delete` records.
-- Only `LOGIN`, `LIST`, `EXAMINE`, `UID SEARCH`, `UID FETCH` and `LOGOUT` are sent. `EXAMINE` opens a mailbox read-only and `BODY.PEEK[]` leaves the `\Seen` flag alone, so the plugin changes nothing on the server.
+- Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The mail quoted is usually in the archive as an item of its own.
+- Mail deleted on the server stays in the archive: neither plugin writes `delete` records.
+- Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, at most 1,000 addresses in each of `to` and `cc`, at most 1,000 attachments with names of 255 characters.
+- A time is written only when the host reads it as RFC 3339: a `Date` such as the 31st of February falls back to the next time in the order above.
 
 ## Remote execution (SSH)
 

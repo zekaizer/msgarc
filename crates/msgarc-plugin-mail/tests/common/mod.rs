@@ -1,4 +1,4 @@
-//! A fake IMAP server and a runner for the plugin binary.
+//! Fake IMAP and POP3 servers, runners for the two plugin binaries, and the mails they read.
 //!
 //! The server speaks the part of IMAP4rev1 the plugin uses: `CAPABILITY`, `LOGIN`, `LIST`,
 //! `EXAMINE`, `SELECT`, `UID SEARCH UID <n>:*`, `UID FETCH <set> (...)` and `LOGOUT`, over plain TCP
@@ -287,6 +287,149 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     }
 }
 
+#[derive(Default)]
+pub struct Pop3State {
+    /// UIDL and raw message, oldest first, as a maildrop lists them.
+    pub mails: Vec<(String, String)>,
+    pub commands: Vec<String>,
+    added: usize,
+    /// The connection ends at this RETR, counted over the server's life.
+    pub drop_at_retr: Option<usize>,
+    retrieved: usize,
+}
+
+/// A POP3 server: `USER`, `PASS`, `STAT`, `UIDL`, `RETR`, `DELE`, `QUIT`, in plain text on loopback.
+pub struct FakePop3 {
+    pub port: u16,
+    pub state: Arc<Mutex<Pop3State>>,
+}
+
+impl FakePop3 {
+    pub fn start() -> FakePop3 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(Pop3State::default()));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let shared = shared.clone();
+                std::thread::spawn(move || serve_pop3(stream, &shared));
+            }
+        });
+        FakePop3 { port, state }
+    }
+
+    /// Adds a mail at the end of the maildrop; its UIDL is `u<n>`, n counting every mail added.
+    pub fn add(&self, raw: &str) -> String {
+        let mut state = self.state.lock().unwrap();
+        state.added += 1;
+        let uidl = format!("u{}", state.added);
+        state.mails.push((uidl.clone(), raw.replace('\n', "\r\n")));
+        uidl
+    }
+
+    /// The server lets the mail go, as a retention rule or another client does.
+    pub fn remove(&self, uidl: &str) {
+        self.state.lock().unwrap().mails.retain(|(u, _)| u != uidl);
+    }
+
+    pub fn commands(&self) -> Vec<String> {
+        self.state.lock().unwrap().commands.clone()
+    }
+
+    pub fn config(&self) -> Value {
+        json!({"host": "127.0.0.1", "port": self.port, "tls": false, "user": USER, "password_env": PASSWORD_ENV})
+    }
+}
+
+fn serve_pop3(stream: TcpStream, state: &Mutex<Pop3State>) {
+    let mut out = stream.try_clone().unwrap();
+    let mut lines = BufReader::new(stream);
+    let mut user = None;
+    let mut authenticated = false;
+    let _ = out.write_all(b"+OK fake POP3 ready\r\n");
+    loop {
+        let mut line = String::new();
+        if lines.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let line = line.trim_end().to_string();
+        let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
+        let command = command.to_ascii_uppercase();
+        // The password is not kept in the record of commands.
+        let recorded = if command == "PASS" {
+            "PASS".to_string()
+        } else {
+            line.clone()
+        };
+        state.lock().unwrap().commands.push(recorded);
+        let reply = match command.as_str() {
+            "USER" => {
+                user = Some(argument.to_string());
+                "+OK\r\n".to_string()
+            }
+            "PASS" => {
+                if user.as_deref() == Some(USER) && argument == PASSWORD {
+                    authenticated = true;
+                    "+OK logged in\r\n".to_string()
+                } else {
+                    "-ERR [AUTH] wrong\r\n".to_string()
+                }
+            }
+            _ if !authenticated && command != "QUIT" => "-ERR log in first\r\n".to_string(),
+            "STAT" => {
+                let state = state.lock().unwrap();
+                let size: usize = state.mails.iter().map(|(_, raw)| raw.len()).sum();
+                format!("+OK {} {size}\r\n", state.mails.len())
+            }
+            "UIDL" => {
+                let state = state.lock().unwrap();
+                let mut reply = "+OK\r\n".to_string();
+                for (i, (uidl, _)) in state.mails.iter().enumerate() {
+                    reply.push_str(&format!("{} {uidl}\r\n", i + 1));
+                }
+                reply + ".\r\n"
+            }
+            "RETR" => {
+                let mut state = state.lock().unwrap();
+                state.retrieved += 1;
+                if state.drop_at_retr == Some(state.retrieved) {
+                    return;
+                }
+                match argument
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| state.mails.get(n.wrapping_sub(1)))
+                {
+                    Some((_, raw)) => {
+                        let mut reply = format!("+OK {} octets\r\n", raw.len());
+                        for line in raw.trim_end_matches("\r\n").split("\r\n") {
+                            // Byte-stuffing, RFC 1939 section 3.
+                            if line.starts_with('.') {
+                                reply.push('.');
+                            }
+                            reply.push_str(line);
+                            reply.push_str("\r\n");
+                        }
+                        reply + ".\r\n"
+                    }
+                    None => "-ERR no such message\r\n".to_string(),
+                }
+            }
+            "DELE" => "+OK marked\r\n".to_string(),
+            "QUIT" => {
+                let _ = out.write_all(b"+OK bye\r\n");
+                return;
+            }
+            _ => "-ERR unknown\r\n".to_string(),
+        };
+        if out.write_all(reply.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
 /// What the plugin wrote, and how it ended.
 pub struct Run {
     pub records: Vec<Value>,
@@ -325,9 +468,34 @@ pub fn plugin(op: &str, config: &Value, cursor: &Value) -> Run {
 }
 
 pub fn plugin_with_env(op: &str, config: &Value, cursor: &Value, env: &[(&str, &str)]) -> Run {
+    spawn(
+        env!("CARGO_BIN_EXE_msgarc-plugin-imap"),
+        op,
+        config,
+        cursor,
+        env,
+    )
+}
+
+/// Runs the POP3 plugin once, as `plugin` runs the IMAP one.
+pub fn pop3(op: &str, config: &Value, cursor: &Value) -> Run {
+    pop3_with_env(op, config, cursor, &[(PASSWORD_ENV, PASSWORD)])
+}
+
+pub fn pop3_with_env(op: &str, config: &Value, cursor: &Value, env: &[(&str, &str)]) -> Run {
+    spawn(
+        env!("CARGO_BIN_EXE_msgarc-plugin-pop3"),
+        op,
+        config,
+        cursor,
+        env,
+    )
+}
+
+fn spawn(exe: &str, op: &str, config: &Value, cursor: &Value, env: &[(&str, &str)]) -> Run {
     let state = tempfile_dir();
     let request = json!({"protocol": 1, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
-    let mut command = Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-imap"));
+    let mut command = Command::new(exe);
     command
         .env_remove(PASSWORD_ENV)
         .stdin(Stdio::piped())
@@ -353,3 +521,79 @@ pub fn plugin_with_env(op: &str, config: &Value, cursor: &Value, env: &[(&str, &
 fn tempfile_dir() -> String {
     std::env::temp_dir().to_string_lossy().into_owned()
 }
+
+// Synthetic mails that both plugins read.
+
+pub const FIRST: &str = "Message-ID: <t1@example.com>
+From: 홍길동 <Hong@example.com>
+To: tester@example.com
+Subject: 주간 회의 일정
+Date: Thu, 26 Nov 2026 10:00:00 +0900
+Content-Type: text/plain; charset=utf-8
+
+이번 주 회의는 목요일 3시입니다.
+";
+
+pub const REPLY: &str = "Message-ID: <t2@example.com>
+From: Tester <tester@example.com>
+To: hong@example.com
+Cc: kim@example.com
+Subject: Re: 주간 회의 일정
+In-Reply-To: <t1@example.com>
+References: <t1@example.com>
+Date: Thu, 26 Nov 2026 10:30:00 +0900
+Content-Type: text/plain; charset=utf-8
+
+참석하겠습니다.
+
+2026년 11월 26일 (목) 오전 10:00, 홍길동 <hong@example.com>님이 작성:
+> 이번 주 회의는 목요일 3시입니다.
+";
+
+pub const SECOND_REPLY: &str = "Message-ID: <t3@example.com>
+From: 홍길동 <hong@example.com>
+To: tester@example.com
+Subject: RE: Re: 주간 회의 일정
+In-Reply-To: <t2@example.com>
+References: <t1@example.com> <t2@example.com>
+Date: Thu, 26 Nov 2026 11:00:00 +0900
+Content-Type: text/plain; charset=utf-8
+
+감사합니다.
+
+-----Original Message-----
+From: Tester
+참석하겠습니다.
+";
+
+/// EUC-KR in the subject (an RFC 2047 encoded word) and in the body (base64).
+pub const LEGACY: &str = "Message-ID: <k1@example.com>
+From: =?EUC-KR?B?utCx4iCw+MH2?= <notice@example.com>
+To: tester@example.com
+Subject: =?EUC-KR?B?utCx4iCw+MH2?=
+Date: Fri, 27 Nov 2026 09:00:00 +0900
+Content-Type: text/plain; charset=euc-kr
+Content-Transfer-Encoding: base64
+
+vsiz58fPvLy/5C4gtNnAvSDB1iC/+b/kwM/AuiDI3rmrwNS0z7TZLg==
+";
+
+/// HTML only, an attachment, and no Message-ID.
+pub const HTML: &str = "From: lunch@example.com
+To: tester@example.com
+Subject: 점심 투표
+Date: Fri, 27 Nov 2026 11:30:00 +0900
+Content-Type: multipart/mixed; boundary=\"b1\"
+
+--b1
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>점심 <b>메뉴</b> 투표</p></body></html>
+--b1
+Content-Type: application/pdf; name=\"menu.pdf\"
+Content-Disposition: attachment; filename=\"menu.pdf\"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b1--
+";
