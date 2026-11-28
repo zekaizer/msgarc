@@ -81,7 +81,7 @@ flowchart TD
 | `msgarc start` | Starts the daemon as a detached process and returns once the control channel is open | - |
 | `msgarc daemon` | Runs the daemon in the foreground. For debugging; `start` calls it internally. The systemd unit on Linux also runs this command | - |
 | `msgarc stop` | Stops the daemon (R15) | Yes |
-| `msgarc status` | Running jobs, last run result, next scheduled time (R13) | Yes |
+| `msgarc status` | The daemon's pid, the state of embedding, where MCP over HTTP listens, running and queued jobs, the last run of each stage and source, next scheduled time (R13) | Yes |
 | `msgarc run [STAGE...] [--source NAME] [--full] [--reset-labels] [--reembed] [--wait]` | Runs stages immediately (R14). STAGE is `ingest`, `index`, or `embed`; all of them if omitted. `--full` ignores the cursor and ingests from the beginning. `--reset-labels` replaces the labels a plugin attached with the declarations of this ingest. `--reembed` deletes the vectors of the current model and rebuilds them | Yes |
 | `msgarc search QUERY [FILTERS]` | CLI search. For evaluation and debugging | Yes |
 | `msgarc plugin list`, `msgarc plugin check NAME` | Lists plugins; checks the contract by calling `describe` | No |

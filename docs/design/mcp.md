@@ -171,10 +171,10 @@ Ordering uses the latest visible item of each container, computed per call. `con
 - A `limit`, `before` or `after` above its maximum is lowered to it; a `limit` below 1 is raised to 1.
 - A `thread` lookup follows `reply_to` within the source of the item. A link to an item that is missing, deleted or hidden ends the walk in that direction.
 - `next_cursor` is opaque. A cursor of one tool is refused by the other.
-- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike.
+- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, "there is no container with id N" for a missing and for a hidden container alike, and "the cursor is not one that this tool returned" for a foreign cursor.
 - Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and labels](#scopes-and-labels-r26).
 
-The tool description of `search` carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result.
+The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result.
 
 ## Skills over MCP: not included
 
