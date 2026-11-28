@@ -51,6 +51,18 @@ Commits follow Conventional Commits. A breaking change carries `!` after the typ
 2. Merge the branch into `main`.
 3. Tag that commit: `git tag -a vX.Y.Z -m "vX.Y.Z"`.
 4. Push `main`, then push the tag. The `pre-push` hook runs the full test suite for the push of `main` ([test process](test-process.md)).
+5. Publish a GitHub release for the tag. `.github/workflows/release.yml` then checks that the tag equals the workspace version, marks a `0.0.z` release as a pre-release, builds both platforms with the release profile, and attaches the archives with their SHA-256 files.
+
+Release archives:
+
+| Asset | Content |
+|---|---|
+| `msgarc-x86_64-unknown-linux-musl.tar.gz` | `msgarc` and `msgarc-plugin-jsonl`, statically linked with musl |
+| `msgarc-x86_64-pc-windows-msvc.zip` | `msgarc.exe` and `msgarc-plugin-jsonl.exe`, with the C runtime linked statically (`+crt-static`), so that they need no Visual C++ redistributable |
+
+Each archive also holds `README.md`, `LICENSE` and the plugin contract `PROTOCOL.md`, and comes with a `.sha256` file. Asset names carry no version, so `releases/latest/download/<asset>` always points at the newest release. Every executable runs on its own: it needs no shared library outside the operating system.
+
+The release profile builds with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1` and stripped symbols. Development, tests and CI use the dev profile, which builds fast.
 
 Rules:
 
