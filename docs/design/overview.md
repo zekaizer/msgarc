@@ -131,7 +131,8 @@ The default locations of the config folder and the data folder are in the table 
 |---|---|
 | `<config folder>/config.toml` | Configuration |
 | `<data folder>/archive.db` | DB (including WAL files) |
-| `<data folder>/archive.db.lock` | Held by the process that writes the DB. The operating system releases it when the process ends |
+| `<data folder>/archive.db.lock` | Held by the daemon, the process that writes the DB. The operating system releases it when the process ends |
+| `<data folder>/logs/daemon.log` | The daemon log |
 | `<data folder>/logs/` | Daemon logs, plugin stderr |
 | `<data folder>/plugins/` | Plugin executables (recommended location) |
 | `<data folder>/plugin-state/<source name>/` | State the plugin keeps for itself (tokens, cache) |
@@ -279,7 +280,9 @@ There are three candidates for ADRs in the repository: the plugin protocol (an e
 
 Phase 0 is complete. The results, and what they changed in this design, are in [Phase 0 results](phase0-results.md).
 
-Phase 1 is complete. It provides these subcommands of the table above: `run` with the stages `ingest` and `index` and the flags `--source`, `--full` and `--reset-labels`, `search QUERY [--limit N]`, `plugin list` and `plugin check`. Until Phase 2 adds the daemon, `msgarc run` and `msgarc search` work in the calling process, and only one `msgarc run` may work on an archive at a time. It holds the lock file `<db>.lock` while it runs, and a second `run` exits with an error. `msgarc search` takes no lock and reads while a run writes. [testing.md](testing.md#implemented-so-far) lists the tests for Phase 1. They pass on Linux and on Win11.
+Phase 2 is complete. `start`, `daemon`, `stop`, `status`, `run` and `autostart enable|disable` work as the table above describes; `run` takes the stages `ingest` and `index` with `--source`, `--full`, `--reset-labels` and `--wait`. `search` still reads the archive in the calling process until Phase 3. The R11-R16 and IC3 tests pass on Linux and on Win11.
+
+Phase 1 is complete. It provides these subcommands of the table above: `run` with the stages `ingest` and `index` and the flags `--source`, `--full` and `--reset-labels`, `search QUERY [--limit N]`, `plugin list` and `plugin check`. In Phase 1, `msgarc run` worked in the calling process; Phase 2 moved it into the daemon, which holds the lock file `<db>.lock` while it runs. `msgarc search` takes no lock and reads while the daemon writes. [testing.md](testing.md#implemented-so-far) lists the tests for Phase 1. They pass on Linux and on Win11.
 
 Phases 1-3 alone give a tool that is usable without embedding (R23). Phase 4 is an optional feature on top of that.
 
@@ -310,7 +313,6 @@ Phase 1 can be verified with the jsonl plugin alone, but real data arrives only 
 | Conflict between R25 and R9 | With the DB on UNC, the `sqlite3` CLI cannot open it while the daemon runs | Decide whether to keep the DB local or accept this restriction |
 | Share on another machine | Exclusive-lock WAL and plugin execution were measured on a share of the same machine only | Repeat `spike-platform sqlite lock` against a share on another machine |
 | Remote execution, network drop | What happens to a remote plugin when the network drops was not produced; only the end of the local `ssh` process was | Measure with a firewall rule, or rely on `ServerAliveInterval` and the no-output timeout |
-| Daemon start over SSH on Win11 | A detached daemon started inside an OpenSSH session is killed with the session, or keeps `ssh` from returning | Decide in Phase 2 whether remote start on Win11 is needed. Autostart covers the normal case |
 | Plugin executable permissions | The host does not yet refuse a plugin executable that another user can write ([Plugin execution](security.md#plugin-execution)). Where each user has a group of their own, another user cannot write a group-writable file, so the rule needs an exact definition before it is coded | Decide with the security hardening of Phase 3 |
 | `XDG_RUNTIME_DIR` over SSH | Whether `sshd` on Linux sets the variable in a non-interactive session | Run `ssh <linux host> 'echo $XDG_RUNTIME_DIR'`. The fallback works either way |
 | Limits of scopes | Within one account, processes with the same user privileges and the `sqlite3` CLI cannot be blocked | When a boundary is needed, use [Isolated deployment](security.md#isolated-deployment). Decide which deployment to use |

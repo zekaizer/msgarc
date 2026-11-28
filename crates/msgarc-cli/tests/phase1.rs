@@ -1,240 +1,14 @@
-//! Phase 1 end to end: the `msgarc` binary runs the real `msgarc-plugin-jsonl` process.
+//! Phase 1 end to end: the `msgarc` binary and its daemon run the real `msgarc-plugin-jsonl` process.
 //!
 //! Test names start with the requirement or the row of `docs/design/testing.md` they cover.
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+mod common;
+
+use std::path::Path;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags};
-
-/// A configuration folder, a data folder and an input folder of their own for one test.
-struct World {
-    dir: tempfile::TempDir,
-}
-
-fn literal(path: &Path) -> String {
-    let text = path.to_str().expect("temporary paths are Unicode");
-    assert!(
-        !text.contains('\''),
-        "a TOML literal string cannot hold a quote"
-    );
-    format!("'{text}'")
-}
-
-impl World {
-    fn new() -> World {
-        let world = World {
-            dir: tempfile::tempdir().unwrap(),
-        };
-        std::fs::create_dir_all(world.dir.path().join("config/msgarc")).unwrap();
-        std::fs::create_dir_all(world.input()).unwrap();
-        world.configure("", "");
-        world
-    }
-
-    fn input(&self) -> PathBuf {
-        self.dir.path().join("in")
-    }
-
-    fn data(&self) -> PathBuf {
-        self.dir.path().join("data")
-    }
-
-    fn source(&self, name: &str, source_keys: &str, plugin_keys: &str) -> String {
-        format!(
-            "[[source]]\nname = '{name}'\nplugin = {}\n{source_keys}\n[source.config]\npath = {}\n{plugin_keys}\n",
-            literal(Path::new(env!("CARGO_BIN_EXE_msgarc-plugin-jsonl"))),
-            literal(&self.input()),
-        )
-    }
-
-    /// One source named `chat-main` that reads the input folder. The arguments are extra TOML lines
-    /// for the source table and for the plugin's own configuration.
-    fn configure(&self, source_keys: &str, plugin_keys: &str) {
-        self.configure_raw(&self.source("chat-main", source_keys, plugin_keys));
-    }
-
-    fn configure_raw(&self, sources: &str) {
-        let text = format!(
-            "[storage]\ndata_dir = {}\n\n{sources}",
-            literal(&self.data())
-        );
-        std::fs::write(self.dir.path().join("config/msgarc/config.toml"), text).unwrap();
-    }
-
-    fn write(&self, file: &str, lines: &[String]) {
-        std::fs::write(
-            self.input().join(file),
-            lines
-                .iter()
-                .map(|line| format!("{line}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
-    }
-
-    fn append(&self, file: &str, lines: &[String]) {
-        use std::io::Write;
-        let mut handle = std::fs::OpenOptions::new()
-            .append(true)
-            .open(self.input().join(file))
-            .unwrap();
-        for line in lines {
-            writeln!(handle, "{line}").unwrap();
-        }
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_msgarc"));
-        let config_home = self.dir.path().join("config");
-        // The configuration folder comes from one of these, depending on the platform.
-        command
-            .args(args)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("APPDATA", &config_home);
-        command
-    }
-
-    fn msgarc(&self, args: &[&str]) -> Run {
-        let output = self.command(args).output().unwrap();
-        Run::from(output)
-    }
-
-    fn spawn(&self, args: &[&str]) -> Child {
-        self.command(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-
-    fn db(&self) -> Connection {
-        let connection = Connection::open_with_flags(
-            self.data().join("archive.db"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        connection.busy_timeout(Duration::from_secs(5)).unwrap();
-        connection
-    }
-
-    fn count(&self, sql: &str) -> i64 {
-        self.db().query_row(sql, [], |row| row.get(0)).unwrap()
-    }
-
-    fn items(&self) -> i64 {
-        self.count("SELECT count(*) FROM items")
-    }
-
-    /// Every stored item as `id|text`, for comparing two archives.
-    fn dump(&self) -> Vec<String> {
-        let db = self.db();
-        let mut statement = db
-            .prepare(
-                "SELECT i.src_item_id || '|' || i.text || '|' || i.ts_ms || '|' || i.sender_name || '|' || c.src_container_id
-                 FROM items i JOIN containers c ON c.id = i.container_id WHERE i.deleted_at IS NULL ORDER BY i.src_item_id",
-            )
-            .unwrap();
-        statement
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .map(|row| row.unwrap())
-            .collect()
-    }
-
-    fn cursor(&self) -> Option<String> {
-        self.db()
-            .query_row(
-                "SELECT cursor FROM sources WHERE name = 'chat-main'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
-    /// The status and error text of the most recent ingest run.
-    fn last_ingest(&self) -> (String, String) {
-        self.db()
-            .query_row(
-                "SELECT status, coalesce(error, '') FROM job_runs WHERE stage = 'ingest' ORDER BY id DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
-    }
-
-    /// Waits until `sql` returns a value that `ready` accepts, while another process writes the archive.
-    fn wait_for(&self, sql: &str, ready: impl Fn(i64) -> bool) -> i64 {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let path = self.data().join("archive.db");
-            let value = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .and_then(|db| db.query_row(sql, [], |row| row.get::<_, i64>(0)));
-            match value {
-                Ok(value) if ready(value) => return value,
-                _ if Instant::now() > deadline => panic!("timed out waiting for {sql}"),
-                _ => std::thread::sleep(Duration::from_millis(1)),
-            }
-        }
-    }
-}
-
-struct Run {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-}
-
-impl From<Output> for Run {
-    fn from(output: Output) -> Run {
-        Run {
-            code: output.status.code(),
-            stdout: String::from_utf8(output.stdout).expect("msgarc prints UTF-8"),
-            stderr: String::from_utf8(output.stderr).expect("msgarc prints UTF-8"),
-        }
-    }
-}
-
-impl Run {
-    #[track_caller]
-    fn ok(self) -> Run {
-        assert_eq!(
-            self.code,
-            Some(0),
-            "stdout: {}\nstderr: {}",
-            self.stdout,
-            self.stderr
-        );
-        self
-    }
-
-    #[track_caller]
-    fn failed(self) -> Run {
-        assert_eq!(
-            self.code,
-            Some(1),
-            "stdout: {}\nstderr: {}",
-            self.stdout,
-            self.stderr
-        );
-        self
-    }
-}
-
-fn item(id: &str, text: &str) -> String {
-    serde_json::json!({
-        "type": "item", "id": id, "container": {"id": "r1", "name": "가족방"},
-        "sender": {"id": "u1", "name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00", "text": text
-    })
-    .to_string()
-}
-
-fn numbered(range: std::ops::Range<usize>) -> Vec<String> {
-    range
-        .map(|i| item(&format!("m{i:05}"), &format!("메시지 번호{i}")))
-        .collect()
-}
+use common::*;
 
 #[test]
 fn r1_r2_new_items_are_added_and_known_items_are_not_stored_twice() {
@@ -357,20 +131,6 @@ fn index_runs_separately_from_ingest() {
             .count(),
         1
     );
-}
-
-/// Runs a broken source twice: once where the breakage follows a cursor, once where no cursor precedes it.
-#[track_caller]
-fn assert_run_fails(world: &World, expected_error: &str, committed: i64) {
-    let run = world.msgarc(&["run"]).failed();
-    assert!(run.stdout.contains("failed"), "{}", run.stdout);
-    let (status, error) = world.last_ingest();
-    assert_eq!(status, "failed");
-    assert!(
-        error.contains(expected_error),
-        "{error:?} does not mention {expected_error:?}"
-    );
-    assert_eq!(world.items(), committed);
 }
 
 #[test]
@@ -524,10 +284,9 @@ fn r10_ingest_killed_in_the_middle_of_a_batch_completes_on_rerun() {
         "cursor_every = 10\nstall_after_records = 27\nstall_seconds = 5",
     );
     world.write("a.jsonl", &numbered(0..40));
-    let mut host = world.spawn(&["run", "ingest"]);
+    world.run_queued(&["ingest"]).ok();
     world.wait_for("SELECT count(*) FROM items", |items| items == 20);
-    host.kill().unwrap();
-    host.wait().unwrap();
+    world.kill_daemon();
     assert_eq!(
         world.items(),
         20,
@@ -543,10 +302,9 @@ fn r10_ingest_killed_in_the_middle_of_a_batch_completes_on_rerun() {
             "SELECT count(*) FROM job_runs WHERE status = 'failed' AND error = 'interrupted'"
         ),
         1,
-        "the killed run is recorded as failed"
+        "the next daemon records the killed run as failed"
     );
 }
-
 #[test]
 fn r10_index_killed_in_the_middle_completes_on_rerun() {
     const ITEMS: usize = 30_000;
@@ -572,13 +330,12 @@ fn r10_index_killed_in_the_middle_completes_on_rerun() {
     let world = World::new();
     world.write("a.jsonl", &numbered(0..ITEMS));
     world.msgarc(&["run", "ingest"]).ok();
-    let mut host = world.spawn(&["run", "index"]);
+    world.run_queued(&["index"]).ok();
     let seen = world.wait_for(
         "SELECT count(*) FROM items WHERE fts_version IS NOT NULL",
         |indexed| indexed > 0,
     );
-    host.kill().unwrap();
-    host.wait().unwrap();
+    world.kill_daemon();
     let indexed = world.count("SELECT count(*) FROM items WHERE fts_version IS NOT NULL");
     assert!(
         seen < ITEMS as i64 && indexed < ITEMS as i64,
@@ -599,7 +356,6 @@ fn r10_index_killed_in_the_middle_completes_on_rerun() {
     assert_eq!(hits(&world), hits(&uninterrupted));
     assert_eq!(hits(&world), [ITEMS, 1, 11, 0]);
 }
-
 #[test]
 fn a_failing_source_does_not_stop_the_other_source_or_the_index_stage() {
     let world = World::new();
@@ -820,37 +576,45 @@ fn plugin_list_and_check() {
 #[test]
 fn usage_and_configuration_errors_have_their_exit_codes() {
     let world = World::new();
-    assert_eq!(world.msgarc(&["run", "--no-such-flag"]).code, Some(2));
     assert_eq!(
-        world.msgarc(&["run", "embed"]).code,
+        world
+            .command(&["run", "--no-such-flag"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        world
+            .command(&["run", "embed"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
         Some(2),
         "a stage that does not exist yet is a usage error"
     );
     assert_eq!(world.msgarc(&[]).code, Some(2));
     world.configure_raw("[[source]]\nname = 'x'\n");
-    let run = world.msgarc(&["run"]).failed();
-    assert!(run.stderr.contains("plugin"), "{}", run.stderr);
+    let start = world.msgarc(&["start"]).failed();
+    assert!(start.stderr.contains("plugin"), "{}", start.stderr);
     std::fs::remove_file(world.dir.path().join("config/msgarc/config.toml")).unwrap();
     assert!(
         world
-            .msgarc(&["run"])
+            .msgarc(&["start"])
+            .failed()
+            .stderr
+            .contains("config.toml")
+    );
+    assert!(
+        world
+            .msgarc(&["daemon"])
             .failed()
             .stderr
             .contains("config.toml")
     );
 }
-
-fn python() -> Option<&'static str> {
-    ["python3", "python"].into_iter().find(|name| {
-        Command::new(name)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
-}
-
 #[test]
 fn plugin_isolation_a_plugin_sees_only_the_allowed_environment() {
     let Some(python) = python() else {
@@ -879,15 +643,7 @@ else:
         )
     };
     let seen = |world: &World| -> Vec<String> {
-        let mut command = world.command(&["run", "ingest", "--full"]);
-        let run = Run::from(
-            command
-                .env("MSGARC_TEST_SECRET", "1")
-                .env("MSGARC_TEST_EXTRA", "1")
-                .output()
-                .unwrap(),
-        );
-        run.ok();
+        world.msgarc(&["run", "ingest", "--full"]).ok();
         let text: String = world
             .db()
             .query_row("SELECT text FROM items", [], |row| row.get(0))
@@ -895,6 +651,8 @@ else:
         text.split(' ').map(str::to_string).collect()
     };
 
+    world.daemon_env("MSGARC_TEST_SECRET", "1");
+    world.daemon_env("MSGARC_TEST_EXTRA", "1");
     world.configure_raw(&source(""));
     let names = seen(&world);
     assert!(names.contains(&"PYTHONUTF8".to_string()), "{names:?}");
@@ -968,31 +726,6 @@ else:
             .count(),
         3
     );
-}
-
-/// A source whose plugin is the Python script `body`, with `request` bound to the parsed request.
-/// Returns None when no interpreter is available.
-fn python_source(world: &World, name: &str, body: &str, source_keys: &str) -> Option<String> {
-    let python = python()?;
-    let script = world.dir.path().join(format!("{name}.py"));
-    let prelude = "import json, os, sys, time\nrequest = json.loads(sys.stdin.readline())\n";
-    std::fs::write(&script, format!("{prelude}{body}")).unwrap();
-    Some(format!(
-        "[[source]]\nname = '{name}'\nplugin = '{python}'\nargs = [{}]\n{source_keys}\n",
-        literal(&script)
-    ))
-}
-
-const DESCRIBE: &str = r#"if request["op"] == "describe":
-    print(json.dumps({"protocol": 1, "name": "script", "kind": "chat"}))
-    sys.exit(0)
-"#;
-
-fn python_item(id: &str) -> String {
-    format!(
-        r#"print(json.dumps({{"type": "item", "id": "{id}", "container": {{"id": "c"}}, "sender": {{"name": "n"}}, "ts": "2026-11-27T19:35:00+09:00", "text": "주간회의 {id}"}}, ensure_ascii=False), flush=True)
-"#
-    )
 }
 
 #[test]
@@ -1213,8 +946,15 @@ fn an_archive_that_is_not_a_database_is_refused_and_left_alone() {
     std::fs::create_dir_all(world.data()).unwrap();
     let garbage = b"this is not an SQLite file, and it must stay as it is".repeat(100);
     std::fs::write(world.data().join("archive.db"), &garbage).unwrap();
-    let run = world.msgarc(&["run"]).failed();
-    assert!(run.stderr.contains("database"), "{}", run.stderr);
+    let start = world.msgarc(&["start"]).failed();
+    assert!(start.stderr.contains("not a database"), "{}", start.stderr);
+    assert!(
+        world
+            .msgarc(&["daemon"])
+            .failed()
+            .stderr
+            .contains("database")
+    );
     assert!(
         world
             .msgarc(&["search", "하나"])
@@ -1229,41 +969,55 @@ fn an_archive_that_is_not_a_database_is_refused_and_left_alone() {
 }
 
 #[test]
-fn a_second_run_is_refused_while_one_is_working_on_the_archive() {
+fn a_second_daemon_is_refused_and_identical_requests_are_merged() {
     let world = World::new();
     world.configure(
         "",
-        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 4",
+        "cursor_every = 1\nstall_after_records = 2\nstall_seconds = 3",
     );
     world.write("a.jsonl", &numbered(0..4));
-    let mut first = world.spawn(&["run"]);
+    world.run_queued(&[]).ok();
     world.wait_for("SELECT count(*) FROM items", |items| items == 1);
 
-    let second = world.msgarc(&["run"]).failed();
+    let same_address = world.msgarc(&["daemon"]).failed();
     assert!(
-        second.stderr.contains("another msgarc process"),
+        same_address.stderr.contains("already running"),
         "{}",
-        second.stderr
+        same_address.stderr
     );
+    let other_address = world
+        .command(&["daemon"])
+        .env("MSGARC_CONTROL", format!("{}-2", world.control()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&other_address.stderr);
+    assert_eq!(other_address.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("another msgarc process"), "{stderr}");
+
     let searching = world.msgarc(&["search", "메시지"]).ok();
     assert_eq!(
         searching.stdout, "",
-        "search reads while the run writes; nothing is indexed yet"
+        "search reads while the daemon writes; nothing is indexed yet"
     );
 
+    // The same request while the first one runs gets the result of the first one.
+    let merged = world.msgarc(&["run"]).ok();
     assert!(
-        first.wait().unwrap().success(),
-        "the first run is not disturbed"
+        merged.stdout.contains("ingest chat-main: 4 items"),
+        "{}",
+        merged.stdout
     );
     assert_eq!(world.items(), 4);
     assert_eq!(
-        world.count("SELECT count(*) FROM job_runs WHERE status != 'ok'"),
-        0,
-        "no run was marked as interrupted"
+        world.count("SELECT count(*) FROM job_runs WHERE stage = 'ingest'"),
+        1,
+        "one job served both"
     );
-    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs WHERE status != 'ok'"),
+        0
+    );
 }
-
 #[test]
 fn a_closed_output_ends_search_quietly() {
     let world = World::new();
@@ -1381,4 +1135,17 @@ fn jsonl_labels_reach_the_archive() {
         world.count("SELECT label_mask FROM items WHERE src_item_id = '2'"),
         0
     );
+}
+
+#[test]
+fn the_plugin_contract_is_printed_without_a_configuration() {
+    let world = World::new();
+    std::fs::remove_file(world.dir.path().join("config/msgarc/config.toml")).unwrap();
+    let printed = world.msgarc(&["plugin", "protocol"]).ok().stdout;
+    let source = include_str!("../../msgarc-protocol/PROTOCOL.md");
+    assert_eq!(
+        printed, source,
+        "the binary carries the document of the repository"
+    );
+    assert!(printed.starts_with("# msgarc plugin protocol, version 1"));
 }

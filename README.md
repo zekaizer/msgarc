@@ -15,7 +15,7 @@
 msgarc keeps a continuous backup of your messenger conversations (email later) on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
 
 > [!NOTE]
-> msgarc is in early development. Ingest through plugins, the full-text index and keyword search work from the command line (`msgarc run`, `msgarc search`). The daemon, the schedule, MCP and semantic search described below are not built yet.
+> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, and starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`); `msgarc search` finds items by keyword. MCP and semantic search described below are not built yet.
 
 ## Why
 
@@ -71,11 +71,12 @@ flowchart LR
 | 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
 | 5 | The first real messenger plugin |
 
-Phases 0 and 1 are done ([Phase 0 results](docs/design/phase0-results.md)). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
+Phases 0 to 2 are done ([Phase 0 results](docs/design/phase0-results.md)). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
 
 ## Documentation
 
 - [Requirements](docs/requirements.md): what msgarc must do, open decisions, risks.
+- [Plugin protocol](crates/msgarc-protocol/PROTOCOL.md): the contract for writing a source plugin. `msgarc plugin protocol` prints it.
 - [Design overview](docs/design/overview.md): architecture, subcommands, configuration, and links to the per-topic design files (storage, plugins, indexing, embedding, search, daemon, MCP, security, testing).
 - Development: [conventions](docs/dev/conventions.md), [test process](docs/dev/test-process.md), [versioning](docs/dev/versioning.md), [public repository rules](docs/dev/public-repo.md).
 

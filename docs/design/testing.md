@@ -52,7 +52,7 @@ The order is RED → GREEN. The clock and the embedder are injected through trai
 
 ## Implemented so far
 
-The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes are in `crates/msgarc-core/src/` next to the code. Tests that run the `msgarc` binary against the real `msgarc-plugin-jsonl` process are in `crates/msgarc-cli/tests/phase1.rs`; their names start with the row they cover.
+The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes are in `crates/msgarc-core/src/` next to the code. Tests that run the `msgarc` binary against the real `msgarc-plugin-jsonl` process are in `crates/msgarc-cli/tests/`; their names start with the row they cover. Each test has a daemon of its own, at its own `MSGARC_CONTROL` address, from `tests/common`.
 
 | Row | Where |
 |---|---|
@@ -65,6 +65,8 @@ The whole suite passes on Linux and on Win11 (2026-11-28). Unit tests with fakes
 | R21 | `r21_...`, with a Python script as the plugin |
 | Plugin isolation (environment only) | `plugin_isolation_...` |
 | R22, process faults | `a_plugin_that_cannot_be_started_...`, `..._closes_its_output_...`, `..._ended_by_a_signal_...` (Unix), `a_describe_answer_...` |
-| One writer per archive | `a_second_run_is_refused_...` |
+| One writer per archive, merged requests | `a_second_daemon_is_refused_and_identical_requests_are_merged` |
+| Control channel and daemon edges | `phase2.rs`: bad requests, a silent client, a client that leaves, stop with queued jobs, stop during index, retry after a failed scheduled run, SIGTERM and a killed daemon (Unix), sixteen clients at once, no item body in the logs |
+| IC3, R12-R16 | `crates/msgarc-cli/tests/phase2.rs`: `ic3_...`, `r12_...` to `r16_...`. The scheduler rules (R11, R16, retries) also with a fake clock in `scheduler` |
 
 The evaluation harness (U3) takes a file that holds queries and the lists of correct item ids, and reports recall@10 and MRR. It is used for choosing a model and for tuning chunk settings.

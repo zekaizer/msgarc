@@ -1,0 +1,722 @@
+//! The daemon (`docs/design/daemon.md`): one per user, the only process that writes the archive.
+//!
+//! Threads: the job runner owns the write connection and runs one job at a time. A tokio runtime on
+//! the calling thread serves the control channel and runs the scheduler.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Notify, mpsc};
+
+use crate::clock::Clock;
+use crate::config::Config;
+use crate::control::{Answer, Data, LastLine, NextLine, ProgressLine, Report, Request, Status};
+use crate::pipeline::{self, IngestOptions, Job, Progress, RunOptions, Stage};
+use crate::platform::control::{self, ListenError};
+use crate::scheduler::{self, Decision};
+use crate::store::{ScheduleState, Store};
+use crate::{Error, Result};
+
+/// The scheduler wakes at least this often and reads the wall clock again, so that a missed time is
+/// noticed soon after the computer wakes from sleep or the clock is set.
+const MAX_SLEEP: Duration = Duration::from_secs(60);
+
+/// A client has this long to send its request line after it connected.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Progress lines go out at most this often to a client that waits.
+const PROGRESS_EVERY: Duration = Duration::from_millis(500);
+
+/// Appends timestamped lines to `<data folder>/logs/daemon.log`. Item bodies never go here.
+pub struct Log(Mutex<std::fs::File>);
+
+impl Log {
+    pub fn open(config: &Config) -> Result<Log> {
+        let folder = config.data_dir.join("logs");
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
+        let path = folder.join("daemon.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| Error::Io(format!("opening {}", path.display()), e))?;
+        Ok(Log(Mutex::new(file)))
+    }
+
+    pub fn line(&self, message: &str) {
+        let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+        let stamp = now.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z");
+        if let Ok(mut file) = self.0.lock() {
+            // The log is diagnostics; a full disk must not stop the daemon.
+            let _ = writeln!(file, "{stamp} {message}");
+        }
+    }
+}
+
+/// What waits in the queue or runs.
+struct Pending {
+    options: RunOptions,
+    trigger: &'static str,
+    /// Schedule entries this job completes, with the scheduled instant (ms) of each.
+    entries: Vec<(String, i64)>,
+    waiters: Vec<mpsc::UnboundedSender<Event>>,
+}
+
+enum Event {
+    Progress(ProgressLine),
+    Done(std::result::Result<Report, String>),
+}
+
+struct Running {
+    pending: Pending,
+    progress: Option<ProgressLine>,
+    last_sent: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<Pending>,
+    running: Option<Running>,
+    stopping: bool,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+    cancel: AtomicBool,
+    schedule: Mutex<HashMap<String, ScheduleState>>,
+    /// Entries whose job is queued or running.
+    in_flight: Mutex<HashSet<String>>,
+    /// The scheduler looks again when a job ends: a failure starts a retry wait.
+    job_ended: Notify,
+}
+
+impl Shared {
+    /// Queues a job, or attaches its waiters to an identical one that is queued or running (the stages
+    /// are idempotent, so the result is the same).
+    fn submit(&self, pending: Pending) -> std::result::Result<(), Pending> {
+        let mut queue = self.queue.lock().expect("the queue lock is not poisoned");
+        if queue.stopping {
+            return Err(pending);
+        }
+        if let Some(running) = queue
+            .running
+            .as_mut()
+            .filter(|running| running.pending.options == pending.options)
+        {
+            running.pending.waiters.extend(pending.waiters);
+            running.pending.entries.extend(pending.entries);
+            return Ok(());
+        }
+        if let Some(queued) = queue
+            .waiting
+            .iter_mut()
+            .find(|queued| queued.options == pending.options)
+        {
+            queued.waiters.extend(pending.waiters);
+            queued.entries.extend(pending.entries);
+            return Ok(());
+        }
+        queue.waiting.push_back(pending);
+        self.wake.notify_all();
+        Ok(())
+    }
+}
+
+fn progress_line(progress: &Progress) -> ProgressLine {
+    match progress {
+        Progress::Ingest { source, items } => ProgressLine {
+            stage: "ingest".into(),
+            source: Some(source.clone()),
+            done: *items,
+            total: None,
+        },
+        Progress::Index { done, total } => ProgressLine {
+            stage: "index".into(),
+            source: None,
+            done: *done,
+            total: Some(*total),
+        },
+    }
+}
+
+/// The job runner: takes jobs from the queue until the daemon stops.
+fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, log: &Log) {
+    loop {
+        let (options, trigger, entries) = {
+            let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
+            while queue.waiting.is_empty() && !queue.stopping {
+                queue = shared
+                    .wake
+                    .wait(queue)
+                    .expect("the queue lock is not poisoned");
+            }
+            if queue.stopping {
+                return;
+            }
+            let pending = queue.waiting.pop_front().expect("checked above");
+            let picked = (
+                pending.options.clone(),
+                pending.trigger,
+                pending.entries.clone(),
+            );
+            queue.running = Some(Running {
+                pending,
+                progress: None,
+                last_sent: None,
+            });
+            picked
+        };
+        // The attempt is recorded before the work, so that a crash during it still starts a retry wait.
+        let now = clock.now_ms();
+        for (entry, _) in &entries {
+            let mut schedule = shared
+                .schedule
+                .lock()
+                .expect("the schedule lock is not poisoned");
+            let state = schedule.entry(entry.clone()).or_default();
+            state.last_attempt_at = Some(now);
+            if let Err(error) = store.save_schedule_state(entry, *state) {
+                log.line(&format!("saving the state of schedule {entry:?}: {error}"));
+            }
+        }
+        log.line(&format!(
+            "job started: trigger={trigger} stages={:?} source={:?}",
+            options.stages, options.source
+        ));
+
+        let report_progress = |progress: Progress| {
+            let line = progress_line(&progress);
+            let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
+            let Some(running) = queue.running.as_mut() else {
+                return;
+            };
+            running.progress = Some(line.clone());
+            if running
+                .last_sent
+                .is_none_or(|sent| sent.elapsed() >= PROGRESS_EVERY)
+            {
+                running.last_sent = Some(Instant::now());
+                running
+                    .pending
+                    .waiters
+                    .retain(|waiter| waiter.send(Event::Progress(line.clone())).is_ok());
+            }
+        };
+        let job = Job {
+            trigger,
+            cancel: &shared.cancel,
+            progress: &report_progress,
+        };
+        let outcome = pipeline::run_stages(store, config, clock, &options, &job);
+
+        let finished = {
+            let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
+            queue.running.take().expect("the runner set it").pending
+        };
+        let result = match &outcome {
+            Ok(report) => {
+                let report = Report::from(report);
+                log.line(&format!(
+                    "job ended: failed={} cancelled={} indexed={:?} sources={}",
+                    report.failed(),
+                    report.cancelled,
+                    report.indexed,
+                    report
+                        .ingest
+                        .iter()
+                        .map(|line| format!(
+                            "{}:{}{}",
+                            line.source,
+                            line.items,
+                            if line.error.is_some() { ":failed" } else { "" }
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+                Ok(report)
+            }
+            Err(error) => {
+                log.line(&format!("job failed: {error}"));
+                Err(error.to_string())
+            }
+        };
+        let succeeded = result.as_ref().is_ok_and(|report| !report.failed());
+        for (entry, due) in &finished.entries {
+            if succeeded {
+                let mut schedule = shared
+                    .schedule
+                    .lock()
+                    .expect("the schedule lock is not poisoned");
+                let state = schedule.entry(entry.clone()).or_default();
+                state.done_due_at = Some(state.done_due_at.map_or(*due, |done| done.max(*due)));
+                if let Err(error) = store.save_schedule_state(entry, *state) {
+                    log.line(&format!("saving the state of schedule {entry:?}: {error}"));
+                }
+            }
+            shared
+                .in_flight
+                .lock()
+                .expect("the in-flight lock is not poisoned")
+                .remove(entry);
+        }
+        for waiter in finished.waiters {
+            let _ = waiter.send(Event::Done(result.clone()));
+        }
+        shared.job_ended.notify_one();
+    }
+}
+
+/// Runs the daemon until a `stop` request or, on Unix, SIGTERM or SIGINT. Returns when the job in
+/// progress has stopped at its last commit.
+pub fn run(config: Config, clock: Arc<dyn Clock + Send + Sync>) -> Result<()> {
+    let log = Arc::new(Log::open(&config)?);
+    let result = serve_until_stopped(config, clock, log.clone());
+    if let Err(error) = &result {
+        // `msgarc start` shows this line when the detached daemon exits before it answers.
+        log.line(&format!("daemon failed: {error}"));
+    }
+    result
+}
+
+fn serve_until_stopped(
+    config: Config,
+    clock: Arc<dyn Clock + Send + Sync>,
+    log: Arc<Log>,
+) -> Result<()> {
+    let address = control::address();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::Io("starting the runtime".to_string(), e))?;
+    // The control address first: a second `msgarc daemon` is told that one is already running.
+    let mut listener =
+        runtime
+            .block_on(control::listen(&address))
+            .map_err(|error| match error {
+                ListenError::AlreadyRunning => {
+                    Error::Config(format!("a daemon is already running at {address}"))
+                }
+                ListenError::Other(message) => Error::Config(message),
+            })?;
+    let _archive = pipeline::lock_archive(&config)?;
+    let store = pipeline::open_store(&config)?;
+    let interrupted = store.fail_interrupted_jobs(clock.now_ms())?;
+
+    // A new entry is done up to its latest scheduled time: it runs from the next one on.
+    let now = timestamp(clock.now_ms());
+    let tz = jiff::tz::TimeZone::system();
+    let mut schedule = HashMap::new();
+    for entry in config
+        .schedules
+        .iter()
+        .filter(|entry| entry.stages.is_empty())
+    {
+        log.line(&format!(
+            "schedule {:?} lists only stages that are not built yet; it is ignored",
+            entry.name
+        ));
+    }
+    for entry in active(&config) {
+        let state = match store.schedule_state(&entry.name)? {
+            Some(state) => state,
+            None => {
+                let done =
+                    scheduler::latest_due(&entry.at, &tz, now).map(jiff::Timestamp::as_millisecond);
+                let state = ScheduleState {
+                    done_due_at: done,
+                    last_attempt_at: None,
+                };
+                store.save_schedule_state(&entry.name, state)?;
+                state
+            }
+        };
+        schedule.insert(entry.name.clone(), state);
+    }
+
+    log.line(&format!(
+        "daemon started: pid={} control={address} archive={} interrupted_runs={interrupted}",
+        std::process::id(),
+        config.db.display()
+    ));
+
+    let shared = Arc::new(Shared {
+        queue: Mutex::new(Queue::default()),
+        wake: Condvar::new(),
+        cancel: AtomicBool::new(false),
+        schedule: Mutex::new(schedule),
+        in_flight: Mutex::new(HashSet::new()),
+        job_ended: Notify::new(),
+    });
+    let config = Arc::new(config);
+    let runner = {
+        let (shared, config, clock, log) =
+            (shared.clone(), config.clone(), clock.clone(), log.clone());
+        std::thread::Builder::new()
+            .name("job runner".to_string())
+            .spawn(move || run_jobs(&shared, &store, &config, clock.as_ref(), &log))
+            .map_err(|e| Error::Io("starting the job runner".to_string(), e))?
+    };
+
+    let stop = Arc::new(Notify::new());
+    let mut connections = tokio::task::JoinSet::new();
+    runtime.block_on(async {
+        let scheduler = tokio::spawn(schedule_loop(
+            shared.clone(),
+            config.clone(),
+            clock.clone(),
+            log.clone(),
+        ));
+        let server = async {
+            loop {
+                match listener.accept().await {
+                    Ok(connection) => {
+                        connections.spawn(serve(
+                            connection,
+                            shared.clone(),
+                            config.clone(),
+                            clock.clone(),
+                            stop.clone(),
+                        ));
+                        // Forget the connections that are done, so that the set does not grow.
+                        while connections.try_join_next().is_some() {}
+                    }
+                    Err(error) => log.line(&format!("accepting a control connection: {error}")),
+                }
+            }
+        };
+        tokio::select! {
+            () = server => {}
+            () = stop.notified() => log.line("stop requested"),
+            () = signalled() => log.line("stop signal received"),
+        }
+        scheduler.abort();
+
+        // Stop at the last commit: the runner sees the flag between records and between batches.
+        {
+            let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
+            queue.stopping = true;
+            shared.cancel.store(true, Ordering::Relaxed);
+            for pending in queue.waiting.drain(..) {
+                for waiter in pending.waiters {
+                    let _ = waiter.send(Event::Done(Err(
+                        "the daemon stopped before the job started".to_string(),
+                    )));
+                }
+            }
+            shared.wake.notify_all();
+        }
+        // The runtime keeps running meanwhile, so that waiting clients get the end of their job.
+        let _ = tokio::task::spawn_blocking(move || runner.join()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+    });
+    listener.close();
+    log.line("daemon stopped");
+    Ok(())
+}
+
+/// The schedule entries that have a stage to run. An entry that lists only `embed` has none yet, and
+/// an empty stage list would mean every stage.
+fn active(config: &Config) -> impl Iterator<Item = &crate::config::ScheduleConfig> {
+    config
+        .schedules
+        .iter()
+        .filter(|entry| !entry.stages.is_empty())
+}
+
+fn timestamp(ms: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+}
+
+#[cfg(unix)]
+async fn signalled() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(mut terminate), Ok(mut interrupt)) => {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        }
+        _ => std::future::pending().await,
+    }
+}
+
+#[cfg(windows)]
+async fn signalled() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Submits each entry whose scheduled time has come, then sleeps until the next one can be due.
+async fn schedule_loop(
+    shared: Arc<Shared>,
+    config: Arc<Config>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    log: Arc<Log>,
+) {
+    let tz = jiff::tz::TimeZone::system();
+    let mut first = true;
+    loop {
+        let now = timestamp(clock.now_ms());
+        let mut wake = now
+            .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
+            .unwrap_or(now);
+        for entry in active(&config) {
+            let state = shared
+                .schedule
+                .lock()
+                .expect("the schedule lock is not poisoned")
+                .get(&entry.name)
+                .copied();
+            let busy = shared
+                .in_flight
+                .lock()
+                .expect("the in-flight lock is not poisoned")
+                .contains(&entry.name);
+            if !busy
+                && let Decision::Run { due } = scheduler::decide(
+                    state,
+                    scheduler::latest_due(&entry.at, &tz, now),
+                    now,
+                    entry.retry_after,
+                )
+            {
+                // Right after startup a due run was missed while the daemon was down (R16).
+                let trigger = if first { "catchup" } else { "schedule" };
+                let options = RunOptions {
+                    stages: entry.stages.clone(),
+                    source: None,
+                    ingest: IngestOptions::default(),
+                };
+                let pending = Pending {
+                    options,
+                    trigger,
+                    entries: vec![(entry.name.clone(), due.as_millisecond())],
+                    waiters: vec![],
+                };
+                shared
+                    .in_flight
+                    .lock()
+                    .expect("the in-flight lock is not poisoned")
+                    .insert(entry.name.clone());
+                if shared.submit(pending).is_err() {
+                    return;
+                }
+                log.line(&format!(
+                    "schedule {:?} due at {due} submitted ({trigger})",
+                    entry.name
+                ));
+            }
+            if let Some(next) = scheduler::next_wake(state, &entry.at, &tz, now, entry.retry_after)
+            {
+                wake = wake.min(next);
+            }
+        }
+        first = false;
+        let sleep = wake
+            .duration_since(now)
+            .try_into()
+            .unwrap_or(Duration::ZERO)
+            .min(MAX_SLEEP);
+        tokio::select! {
+            () = tokio::time::sleep(sleep + Duration::from_millis(5)) => {}
+            () = shared.job_ended.notified() => {}
+        }
+    }
+}
+
+async fn answer(connection: &mut control::Connection, answer: Answer) -> std::io::Result<()> {
+    connection.send(&answer.line()).await
+}
+
+async fn serve(
+    mut connection: control::Connection,
+    shared: Arc<Shared>,
+    config: Arc<Config>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    stop: Arc<Notify>,
+) {
+    // A client that connects and sends nothing does not hold its connection open.
+    let Ok(Ok(line)) = tokio::time::timeout(REQUEST_TIMEOUT, connection.read_request()).await
+    else {
+        connection.finish().await;
+        return;
+    };
+    if !connection.peer_is_same_user() {
+        let _ = answer(
+            &mut connection,
+            Answer::error("peer", "the client runs as another user"),
+        )
+        .await;
+        connection.finish().await;
+        return;
+    }
+    let request: Request = match serde_json::from_str(&line) {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = answer(
+                &mut connection,
+                Answer::error("bad_request", error.to_string()),
+            )
+            .await;
+            connection.finish().await;
+            return;
+        }
+    };
+    match request {
+        Request::Status => {
+            let status = status(&shared, &config, clock.as_ref()).await;
+            let reply = match status {
+                Ok(status) => Answer::ok(Data::Status(status)),
+                Err(error) => Answer::error("failed", error.to_string()),
+            };
+            let _ = answer(&mut connection, reply).await;
+        }
+        Request::Stop => {
+            let _ = answer(
+                &mut connection,
+                Answer::ok(Data::Stopping { stopping: true }),
+            )
+            .await;
+            stop.notify_one();
+        }
+        Request::Run {
+            stages,
+            source,
+            full,
+            reset_labels,
+            wait,
+        } => {
+            if let Some(name) = &source {
+                let problem = match config
+                    .sources
+                    .iter()
+                    .find(|candidate| &candidate.name == name)
+                {
+                    None => Some(format!("there is no source named {name:?}")),
+                    Some(candidate) if !candidate.enabled => {
+                        Some(format!("source {name:?} is disabled"))
+                    }
+                    Some(_) => None,
+                };
+                if let Some(problem) = problem {
+                    let _ = answer(&mut connection, Answer::error("unknown_source", problem)).await;
+                    connection.finish().await;
+                    return;
+                }
+            }
+            let mut stages: Vec<Stage> = stages.into_iter().map(Stage::from).collect();
+            stages.sort_by_key(|stage| *stage as u8);
+            stages.dedup();
+            let options = RunOptions {
+                stages,
+                source,
+                ingest: IngestOptions { full, reset_labels },
+            };
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            let pending = Pending {
+                options,
+                trigger: "cli",
+                entries: vec![],
+                waiters: if wait { vec![sender] } else { vec![] },
+            };
+            if shared.submit(pending).is_err() {
+                let _ = answer(
+                    &mut connection,
+                    Answer::error("stopping", "the daemon is stopping"),
+                )
+                .await;
+            } else if !wait {
+                let _ = answer(&mut connection, Answer::ok(Data::Queued { queued: true })).await;
+            } else {
+                while let Some(event) = receiver.recv().await {
+                    let (reply, last) = match event {
+                        Event::Progress(progress) => (Answer::Progress { progress }, false),
+                        Event::Done(Ok(report)) => (Answer::ok(Data::Report { report }), true),
+                        Event::Done(Err(message)) => (Answer::error("failed", message), true),
+                    };
+                    if answer(&mut connection, reply).await.is_err() || last {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    connection.finish().await;
+}
+
+async fn status(
+    shared: &Shared,
+    config: &Config,
+    clock: &(dyn Clock + Send + Sync),
+) -> Result<Status> {
+    let (running, queued) = {
+        let queue = shared.queue.lock().expect("the queue lock is not poisoned");
+        let running = queue.running.as_ref().map(|running| {
+            running.progress.clone().unwrap_or_else(|| ProgressLine {
+                stage: running
+                    .pending
+                    .options
+                    .stages
+                    .first()
+                    .map_or("ingest", |stage| stage.as_str())
+                    .to_string(),
+                source: running.pending.options.source.clone(),
+                done: 0,
+                total: None,
+            })
+        });
+        (running, queue.waiting.len())
+    };
+    // A connection of its own, so that status answers while a job holds the write connection.
+    let db = config.db.clone();
+    let last =
+        tokio::task::spawn_blocking(move || Store::open(&db).and_then(|store| store.last_runs()))
+            .await
+            .map_err(|e| {
+                Error::Io(
+                    "reading the last runs".to_string(),
+                    std::io::Error::other(e),
+                )
+            })??;
+    let now = timestamp(clock.now_ms());
+    let tz = jiff::tz::TimeZone::system();
+    let schedule = shared
+        .schedule
+        .lock()
+        .expect("the schedule lock is not poisoned");
+    let next = active(config)
+        .filter_map(|entry| {
+            let at = scheduler::next_wake(
+                schedule.get(&entry.name).copied(),
+                &entry.at,
+                &tz,
+                now,
+                entry.retry_after,
+            )?;
+            Some(NextLine {
+                entry: entry.name.clone(),
+                at: crate::control::local_time(at.as_millisecond()),
+            })
+        })
+        .collect();
+    Ok(Status {
+        pid: std::process::id(),
+        running,
+        queued,
+        last: last.into_iter().map(LastLine::from_run).collect(),
+        next,
+    })
+}

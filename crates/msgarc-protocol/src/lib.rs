@@ -1,11 +1,16 @@
-//! Plugin protocol v1: the lines a source plugin and the host exchange over stdin and stdout.
+#![doc = include_str!("../PROTOCOL.md")]
 //!
-//! The contract is specified in `docs/design/plugins.md`. `V` stands for a JSON value that only one side
-//! interprets (the cursor, the source configuration, `extra`); this crate does not depend on a JSON library.
+//! ## This crate
+//!
+//! The types below are the lines of the protocol. `V` stands for a JSON value that only one side
+//! interprets (the cursor, the source configuration, `extra`); the crate depends on serde only.
 
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The contract as a Markdown document, the text that `msgarc plugin protocol` prints.
+pub const SPECIFICATION: &str = include_str!("../PROTOCOL.md");
 
 /// A line, without its line ending, may not be longer than this.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;

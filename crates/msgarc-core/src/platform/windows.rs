@@ -143,3 +143,226 @@ pub fn working_dir_too_long(path: &Path) -> bool {
 
     path.as_os_str().encode_wide().count() > 258
 }
+
+pub struct Detached {
+    process: windows_sys::Win32::Foundation::HANDLE,
+    id: u32,
+}
+
+// SAFETY: a process handle may be used from any thread.
+unsafe impl Send for Detached {}
+
+/// Quotes one argument the way the C runtime splits a command line.
+fn quote(argument: &str) -> String {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
+        return argument.to_string();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0;
+    for c in argument.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+pub fn spawn_detached(program: &Path, args: &[&str]) -> std::io::Result<Detached> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let program_text = program
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("the program path is not Unicode"))?;
+    let line: Vec<String> = std::iter::once(program_text)
+        .chain(args.iter().copied())
+        .map(quote)
+        .collect();
+    let application: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    // Breaking away keeps the daemon alive when the starter's job ends, such as an SSH session.
+    // A job that forbids it refuses the flag; the daemon then lives as long as that job.
+    for flags in [
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+    ] {
+        let mut command_line: Vec<u16> = line.join(" ").encode_utf16().chain([0]).collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: every pointer is valid for the call. Handles are not inherited (FALSE), so the daemon
+        // holds nothing of the starter, whose pipes can close when it exits.
+        let created = unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                flags,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            )
+        };
+        if created != 0 {
+            // SAFETY: the thread handle is not needed and is closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(info.hThread) };
+            return Ok(Detached {
+                process: info.hProcess,
+                id: info.dwProcessId,
+            });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_ACCESS_DENIED)
+            || flags & CREATE_BREAKAWAY_FROM_JOB == 0
+        {
+            return Err(error);
+        }
+    }
+    unreachable!("the second attempt returns")
+}
+
+impl Detached {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn exit_code(&mut self) -> Option<Option<i32>> {
+        use windows_sys::Win32::Foundation::STILL_ACTIVE;
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+
+        let mut code = 0u32;
+        // SAFETY: the process handle is valid until drop.
+        if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0
+            || code == STILL_ACTIVE as u32
+        {
+            return None;
+        }
+        Some(Some(code as i32))
+    }
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateProcessW and is closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.process) };
+    }
+}
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "msgarc";
+
+/// The command line the Run key holds: `msgarc start` at logon (Phase 0: no elevation needed).
+pub fn run_key_command(program: &Path) -> String {
+    format!("{} start", quote(&program.to_string_lossy()))
+}
+
+fn wide_text(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+pub fn autostart_enable(
+    program: &Path,
+    _running: bool,
+) -> Result<super::autostart::Enabled, String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+
+    let data = wide_text(&run_key_command(program));
+    let (key, value) = (wide_text(RUN_KEY), wide_text(RUN_VALUE));
+    // SAFETY: every pointer is valid and NUL-terminated; the size counts the bytes of `data`.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            REG_SZ,
+            data.as_ptr().cast(),
+            (data.len() * 2) as u32,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "writing HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    Ok(super::autostart::Enabled {
+        registered: format!("HKCU\\{RUN_KEY}\\{RUN_VALUE}"),
+        notes: vec![
+            "the daemon starts at the next logon; `msgarc start` starts it now".to_string(),
+        ],
+    })
+}
+
+pub fn autostart_disable() -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let (key, value) = (wide_text(RUN_KEY), wide_text(RUN_VALUE));
+    // SAFETY: both names are NUL-terminated.
+    let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) };
+    if status != 0 && status != ERROR_FILE_NOT_FOUND {
+        return Err(format!(
+            "removing HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    Ok(())
+}
+
+pub fn autostart_manages_start() -> bool {
+    false
+}
+
+pub fn autostart_start() -> Result<(), String> {
+    Err("no service manager starts the daemon on Windows".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_are_quoted_for_the_c_runtime() {
+        assert_eq!(quote("plain"), "plain");
+        assert_eq!(
+            quote(r"C:\Program Files\msgarc\msgarc.exe"),
+            r#""C:\Program Files\msgarc\msgarc.exe""#
+        );
+        assert_eq!(quote(""), r#""""#);
+        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote(r"ends with\ "), r#""ends with\ ""#);
+        assert_eq!(quote(r"dir with space\"), r#""dir with space\\""#);
+    }
+
+    #[test]
+    fn the_run_key_starts_this_executable() {
+        assert_eq!(
+            run_key_command(Path::new(r"C:\Users\me\bin\msgarc.exe")),
+            r"C:\Users\me\bin\msgarc.exe start"
+        );
+        assert_eq!(
+            run_key_command(Path::new(r"C:\Program Files\msgarc\msgarc.exe")),
+            r#""C:\Program Files\msgarc\msgarc.exe" start"#
+        );
+    }
+}

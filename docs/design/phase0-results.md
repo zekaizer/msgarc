@@ -34,7 +34,7 @@ These are the points where the design needed a correction or an addition. The de
 3. **A Unix socket path is limited to 107 bytes.** The default location is far below that; a long `XDG_RUNTIME_DIR` is not.
 4. **An error on one control connection must not end the daemon.** The first version of the spike server exited with a broken-pipe error when a client hung up before reading the answer.
 5. **A plugin's working directory is limited to 260 characters on Windows**, although file access through long paths works. A `cmd.exe`-based plugin cannot have a UNC working directory at all.
-6. **`msgarc start` does not work inside a Windows OpenSSH session.** The detached process is killed when the session ends. If it leaves the session's job object it survives, but then the `ssh` command does not return.
+6. **`msgarc start` does not work inside a Windows OpenSSH session.** The detached process is killed when the session ends. If it leaves the session's job object it survives, but then the `ssh` command does not return. Phase 2 resolved this: created with `CreateProcessW` without handle inheritance and outside the job object, the daemon survives and `ssh` returns.
 7. **With PowerShell as the remote default shell, the exit code of a remote plugin is reduced to 0 or 1.** Only zero versus non-zero is reliable across shells.
 8. **A remote plugin that neither reads nor writes survives a dropped connection.** The rule that a remote plugin must exit when a write fails is confirmed and is the only cleanup there is.
 9. **An HTTP bind beyond loopback needs rmcp's host allowlist.** rmcp accepts only loopback `Host` values by default and checks `Origin` only when an allowlist is configured.

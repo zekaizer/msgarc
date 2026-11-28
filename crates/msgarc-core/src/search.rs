@@ -77,7 +77,7 @@ mod tests {
                 .unwrap();
         }
         tx.commit().unwrap();
-        index(&store, &FixedClock).unwrap();
+        index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
         store
     }
 
@@ -181,7 +181,7 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
-        index(&store, &FixedClock).unwrap();
+        index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
         let hits = keyword_search(&store, "안건", 10).unwrap();
         assert_eq!(
             (hits.len(), hits[0].id, hits[0].title.as_deref()),
@@ -303,12 +303,15 @@ mod tests {
             "a deleted item is not a hit even before the stage runs"
         );
 
-        assert_eq!(index(&store, &FixedClock).unwrap(), 3);
+        assert_eq!(
+            index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap(),
+            3
+        );
         assert_eq!(ids(&store, "주간회의"), Vec::<i64>::new());
         assert_eq!(ids(&store, "월간보고"), [1]);
         assert_eq!(ids(&store, "메뉴"), [3]);
         assert_eq!(
-            index(&store, &FixedClock).unwrap(),
+            index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap(),
             0,
             "nothing is pending afterwards"
         );
@@ -317,7 +320,7 @@ mod tests {
         tx.upsert_item(source, &new_item(2, None, "점심 메뉴"), 0, false)
             .unwrap();
         tx.commit().unwrap();
-        index(&store, &FixedClock).unwrap();
+        index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
         assert_eq!(
             ids(&store, "메뉴"),
             [2, 3],
@@ -343,7 +346,10 @@ mod tests {
         tx.commit().unwrap();
         assert_eq!(ids(&store, "점심"), Vec::<i64>::new());
 
-        assert_eq!(index(&store, &FixedClock).unwrap(), 2);
+        assert_eq!(
+            index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap(),
+            2
+        );
         assert_eq!(ids(&store, "점심"), [2]);
         assert_eq!(ids(&store, "엉뚱한"), Vec::<i64>::new());
         assert_eq!(

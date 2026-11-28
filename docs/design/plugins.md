@@ -8,51 +8,7 @@
 
 ## Protocol v1
 
-The host writes one request line to stdin and closes it. There are two values of `op`: `describe` (self-description) and `fetch` (ingest).
-
-```json
-{"protocol": 1, "op": "fetch", "source": "chat-main", "cursor": null, "state_dir": "C:/Users/me/AppData/Local/msgarc/plugin-state/chat-main", "config": {"path": "D:/exports/chat"}}
-```
-
-The response to `describe` is one line.
-
-```json
-{"protocol": 1, "name": "jsonl", "kind": "chat", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false}}
-```
-
-The response to `fetch` is a sequence of records written to stdout, one per line.
-
-| type | Fields | Meaning |
-|---|---|---|
-| `item` | see the table below | One item |
-| `delete` | `id` | An item deleted at the origin |
-| `cursor` | `value` | Ingest position. The host commits it together with the items received up to this point |
-| `log` | `level`, `msg` | Forwarded to the daemon log |
-| `done` | - | Marks normal completion. The last line |
-
-The fields of `item` are as follows (IC5).
-
-| Field | Required | Format | Notes |
-|---|---|---|---|
-| `id` | yes | string | Unique identifier within the source |
-| `container.id` | yes | string | Identifier of the chat room or thread |
-| `container.name` | no | string | Display name |
-| `sender.id` | no | string | |
-| `sender.name` | yes | string | |
-| `ts` | yes | RFC 3339 string | Includes the offset |
-| `seq` | no | integer | Order within one timestamp. Sources that have only minute-resolution timestamps set it |
-| `text` | yes | string | Empty string allowed (items with attachments only) |
-| `title` | no | string | Email subject |
-| `reply_to` | no | string | `id` of the parent item. A reply in a messenger, the first post of a thread inside a room, the In-Reply-To of a mail |
-| `attachments` | no | `[{name, mime, size}]` | Metadata only (D11) |
-| `extra` | no | object | Source-specific information. The host only stores it |
-| `labels` | no | array of strings | Sensitivity labels of this item (R26). Added to the source labels |
-
-```json
-{"type": "item", "id": "r1:8812", "container": {"id": "r1", "name": "가족방"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00", "text": "주간회의 자료 공유합니다"}
-{"type": "cursor", "value": {"last_id": 8812}}
-{"type": "done"}
-```
+The contract that a plugin keeps is in [crates/msgarc-protocol/PROTOCOL.md](../../crates/msgarc-protocol/PROTOCOL.md): the request, the `describe` answer, the records of `fetch`, the line rules, the commit points as a plugin sees them, and the rules for writing a plugin. `msgarc plugin protocol` prints the same text, and the `msgarc-protocol` crate carries it as its documentation. This file describes how the host implements the contract and why.
 
 The source kind (`kind`) is declared by `describe`, and the host records it in `sources.kind` (IC4).
 
@@ -129,20 +85,7 @@ Items committed at `done` are outside the cursor, so they arrive again in the ne
 
 ## Plugin authoring rules
 
-A plugin author follows these rules.
-
-- Emit a cursor after emitting every item that the cursor covers. In a bulk ingest, emit one about every 1,000 items.
-- For a source without unique identifiers, build `id` deterministically. A text export file is such a source. The same input must always produce the same `id`. For example, take a hash of the container, timestamp, sender and text, and append an ordinal within the same hash.
-- The items in one container that share the same timestamp are called a batch. A plugin that uses synthetic `id` or `seq` does not split a batch. It places the cursor only on a batch boundary, and on restart it reads from the beginning of the last batch. Starting in the middle of a batch renumbers the ordinals from 0, so an `id` collides with that of a different message.
-- Put into the cursor the identifying information of the target that the cursor points at. For a file, that is the path and a hash of its leading part. If the target has changed, emit from the beginning again. This rule prevents the accident of skipping to the old position after the path in the configuration was changed.
-- For a source in which items arrive late or are edited afterwards, re-emit an overlapping recent range on every run. The host filters duplicates.
-- For a source that cannot do incremental ingest, emitting everything every time is allowed. It is only slower; the result is the same.
-- When changing the format of `cursor.value`, keep reading the old format too. If it cannot be read, exit with an error and point the user to a `--full` re-ingest.
-- Do not put passwords and tokens in `[source.config]`. The configuration file is plain text. Read secrets from environment variables or the operating system's credential store, and keep refreshed tokens in `state_dir`.
-- Write only records to stdout. Emit diagnostics to stderr or as `log` records.
-- Write stdout as UTF-8. Set the encoding explicitly in code instead of leaving it to the runtime's default.
-- If a write to stdout fails, exit immediately. It means the host has aborted the ingest. In remote execution this is the only way the plugin learns of the abort.
-- Express sensitivity only through labels: `labels` in `describe` for the whole source, `labels` in `item` for a single item. Filtering is done by the host.
+The rules for plugin authors are in [Writing a plugin](../../crates/msgarc-protocol/PROTOCOL.md#writing-a-plugin) of the contract. The reasons for the batch rule and for the cursor identity rule are in [Incremental ingest and state](#incremental-ingest-and-state-r1-r2-r10) above.
 
 ## Mapping by source kind (R17, NFR4)
 

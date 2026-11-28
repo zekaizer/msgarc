@@ -2,10 +2,13 @@
 
 pub mod clock;
 pub mod config;
+pub mod control;
+pub mod daemon;
 mod error;
 pub mod pipeline;
 pub mod platform;
 pub mod plugin;
+pub mod scheduler;
 pub mod search;
 pub mod store;
 pub mod text;

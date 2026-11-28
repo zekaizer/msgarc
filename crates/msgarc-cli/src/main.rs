@@ -1,15 +1,26 @@
-//! The `msgarc` command: parses arguments, calls the core once per subcommand, prints for people and
-//! turns errors into exit codes (0 success, 1 failure, 2 usage).
+//! The `msgarc` command: parses arguments, calls the core or the daemon once per subcommand, prints for
+//! people and turns errors into exit codes (0 success, 1 failure, 2 usage, 3 the daemon is not running).
 
 use std::io::Write;
 use std::process::ExitCode;
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use clap::{Parser, Subcommand, ValueEnum};
 use msgarc_core::clock::SystemClock;
 use msgarc_core::config::Config;
-use msgarc_core::pipeline::{self, IngestOptions, RunOptions, Stage};
+use msgarc_core::control::{self, Answer, ClientError, Data, Report, Request};
 use msgarc_core::plugin::{Plugin, ProcessPlugin};
-use msgarc_core::{Error, search};
+use msgarc_core::{Error, daemon, pipeline, platform, search};
+
+/// `println!` that returns the error instead of panicking when standard output is closed.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        writeln!(std::io::stdout().lock(), $($arg)*)
+            .map_err(|e| Error::Io("writing to standard output".to_string(), e))?
+    };
+}
 
 #[derive(Parser)]
 #[command(
@@ -24,7 +35,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run stages now, in this process. All stages when none is named.
+    /// Start the daemon in the background and return once it answers.
+    Start,
+    /// Run the daemon in this process, until `msgarc stop`.
+    Daemon,
+    /// Stop the daemon. A job in progress stops at its last commit.
+    Stop,
+    /// Show the running job, the last runs and the next scheduled times.
+    Status,
+    /// Ask the daemon to run stages now. All stages when none is named.
     Run {
         #[arg(value_enum)]
         stages: Vec<StageName>,
@@ -37,6 +56,9 @@ enum Command {
         /// Replace the labels that plugins attached with what this ingest declares.
         #[arg(long)]
         reset_labels: bool,
+        /// Wait for the job to end, show its progress and its result, and exit with 1 if it failed.
+        #[arg(long)]
+        wait: bool,
     },
     /// Keyword search. Separate words with spaces; every word must match.
     Search {
@@ -49,6 +71,17 @@ enum Command {
         #[command(subcommand)]
         command: PluginCommand,
     },
+    /// Start the daemon when you log on: a systemd user service on Linux, the Run key on Windows.
+    Autostart {
+        #[command(subcommand)]
+        command: AutostartCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutostartCommand {
+    Enable,
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -57,12 +90,126 @@ enum PluginCommand {
     List,
     /// Call `describe` on the plugin of a source and show its answer.
     Check { name: String },
+    /// Print the contract a plugin has to keep (protocol version 1).
+    Protocol,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum StageName {
     Ingest,
     Index,
+}
+
+const NOT_RUNNING: u8 = 3;
+
+/// Sends a request to the daemon. A daemon that is not running gives exit code 3 (IC3).
+fn call(
+    request: &Request,
+    on_answer: &mut dyn FnMut(Answer) -> Result<(), Error>,
+) -> Result<Option<ExitCode>, Error> {
+    let mut failure = None;
+    let sent = control::send(request, &mut |answer| {
+        if failure.is_none() {
+            failure = on_answer(answer).err();
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    match sent {
+        Ok(()) => Ok(None),
+        Err(error @ ClientError::NotRunning(_)) => {
+            eprintln!("{error}");
+            Ok(Some(ExitCode::from(NOT_RUNNING)))
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            Ok(Some(ExitCode::FAILURE))
+        }
+    }
+}
+
+fn print_report(report: &Report) -> Result<(), Error> {
+    for line in &report.ingest {
+        match &line.error {
+            None => out!("ingest {}: {} items", line.source, line.items),
+            Some(error) => out!(
+                "ingest {}: failed, {} items kept: {error}",
+                line.source,
+                line.items
+            ),
+        }
+    }
+    if let Some(indexed) = report.indexed {
+        out!("index: {indexed} items");
+    }
+    if report.cancelled {
+        out!("cancelled: the daemon stopped the job at its last commit");
+    }
+    Ok(())
+}
+
+/// The last line in which the daemon logged why it could not start.
+fn startup_failure(config: &Config) -> Option<String> {
+    let log = std::fs::read_to_string(config.data_dir.join("logs").join("daemon.log")).ok()?;
+    let line = log
+        .lines()
+        .rev()
+        .find(|line| line.contains("daemon failed: "))?;
+    Some(line.split_once("daemon failed: ")?.1.to_string())
+}
+
+fn current_exe() -> Result<std::path::PathBuf, Error> {
+    std::env::current_exe().map_err(|e| Error::Io("finding the msgarc executable".to_string(), e))
+}
+
+fn start(config: &Config) -> Result<ExitCode, Error> {
+    if control::reachable() {
+        out!("the daemon is already running");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    if platform::autostart::manages_start() {
+        // The registered unit owns the daemon, so that systemd sees it and restarts it after a crash.
+        if let Err(message) = platform::autostart::start() {
+            eprintln!("error: {message}");
+            return Ok(ExitCode::FAILURE);
+        }
+        while !control::reachable() {
+            if Instant::now() > deadline {
+                eprintln!(
+                    "error: the daemon did not answer within 30 seconds; see systemctl --user status msgarc"
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        out!("daemon started by systemd");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let program = current_exe()?;
+    let mut daemon = platform::spawn_detached(&program, &["daemon"])
+        .map_err(|e| Error::Io(format!("starting {} daemon", program.display()), e))?;
+    loop {
+        if control::reachable() {
+            out!("daemon started (pid {})", daemon.id());
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let Some(code) = daemon.exit_code() {
+            let reason =
+                startup_failure(config).unwrap_or_else(|| format!("it exited with code {code:?}"));
+            eprintln!("error: the daemon did not start: {reason}");
+            return Ok(ExitCode::FAILURE);
+        }
+        if Instant::now() > deadline {
+            eprintln!(
+                "error: the daemon did not answer within 30 seconds; see {}",
+                config.data_dir.join("logs").join("daemon.log").display()
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn main() -> ExitCode {
@@ -79,56 +226,194 @@ fn main() -> ExitCode {
     }
 }
 
-/// `println!` that returns the error instead of panicking when standard output is closed.
-macro_rules! out {
-    ($($arg:tt)*) => {
-        writeln!(std::io::stdout().lock(), $($arg)*)
-            .map_err(|e| Error::Io("writing to standard output".to_string(), e))?
-    };
+fn load_config() -> Result<Config, Error> {
+    Config::load(&Config::default_path()?)
 }
 
 fn run(command: Command) -> Result<ExitCode, Error> {
-    let config = Config::load(&Config::default_path()?)?;
     match command {
+        Command::Start => start(&load_config()?),
+        Command::Autostart {
+            command: AutostartCommand::Enable,
+        } => {
+            // A configuration error found now is better than a daemon that fails at every logon.
+            load_config()?;
+            match platform::autostart::enable(&current_exe()?, control::reachable()) {
+                Ok(enabled) => {
+                    out!("autostart enabled: {}", enabled.registered);
+                    for note in &enabled.notes {
+                        out!("note: {note}");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
+        Command::Autostart {
+            command: AutostartCommand::Disable,
+        } => match platform::autostart::disable() {
+            Ok(()) => {
+                out!("autostart disabled");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                Ok(ExitCode::FAILURE)
+            }
+        },
+        Command::Daemon => {
+            daemon::run(load_config()?, Arc::new(SystemClock))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Stop => {
+            if let Some(code) = call(&Request::Stop, &mut |_| Ok(()))? {
+                return Ok(code);
+            }
+            // The daemon answers first and then stops its job at the last commit.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while control::reachable() {
+                if Instant::now() > deadline {
+                    eprintln!("error: the daemon is still running after 120 seconds");
+                    return Ok(ExitCode::FAILURE);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            out!("daemon stopped");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Status => {
+            let mut failed = false;
+            let code = call(&Request::Status, &mut |answer| {
+                match answer {
+                    Answer::Ok {
+                        data: Data::Status(status),
+                        ..
+                    } => {
+                        out!("daemon: running, pid {}", status.pid);
+                        match &status.running {
+                            Some(job) => {
+                                let source = job
+                                    .source
+                                    .as_deref()
+                                    .map(|source| format!(" {source}"))
+                                    .unwrap_or_default();
+                                let total = job
+                                    .total
+                                    .map(|total| format!(" of {total}"))
+                                    .unwrap_or_default();
+                                out!("running: {}{source}, {}{total} items", job.stage, job.done)
+                            }
+                            None => out!("running: nothing"),
+                        }
+                        if status.queued > 0 {
+                            out!("queued: {} jobs", status.queued);
+                        }
+                        for last in &status.last {
+                            let source = last
+                                .source
+                                .as_deref()
+                                .map(|source| format!(" {source}"))
+                                .unwrap_or_default();
+                            let items = last
+                                .items
+                                .map(|items| format!(", {items} items"))
+                                .unwrap_or_default();
+                            let error = last
+                                .error
+                                .as_deref()
+                                .map(|error| format!(": {error}"))
+                                .unwrap_or_default();
+                            out!(
+                                "last: {}{source} {} ({}) at {}{items}{error}",
+                                last.stage,
+                                last.status,
+                                last.trigger,
+                                last.finished_at
+                            );
+                        }
+                        for next in &status.next {
+                            out!("next: {} at {}", next.entry, next.at);
+                        }
+                    }
+                    Answer::Error { error, .. } => {
+                        eprintln!("error: {}", error.message);
+                        failed = true;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            Ok(code.unwrap_or(if failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }))
+        }
         Command::Run {
             stages,
             source,
             full,
             reset_labels,
+            wait,
         } => {
             let stages = stages
                 .into_iter()
                 .map(|stage| match stage {
-                    StageName::Ingest => Stage::Ingest,
-                    StageName::Index => Stage::Index,
+                    StageName::Ingest => control::StageName::Ingest,
+                    StageName::Index => control::StageName::Index,
                 })
                 .collect();
-            let options = RunOptions {
+            let request = Request::Run {
                 stages,
                 source,
-                ingest: IngestOptions { full, reset_labels },
+                full,
+                reset_labels,
+                wait,
             };
-            let report = pipeline::run(&config, &SystemClock, &options)?;
-            for (name, ingest) in &report.ingest {
-                match &ingest.error {
-                    None => out!("ingest {name}: {} items", ingest.items),
-                    Some(error) => out!(
-                        "ingest {name}: failed, {} items kept: {error}",
-                        ingest.items
-                    ),
+            let mut failed = false;
+            let code = call(&request, &mut |answer| {
+                match answer {
+                    Answer::Progress { progress } => {
+                        let source = progress
+                            .source
+                            .map(|source| format!(" {source}"))
+                            .unwrap_or_default();
+                        let total = progress
+                            .total
+                            .map(|total| format!(" of {total}"))
+                            .unwrap_or_default();
+                        eprintln!("{}{source}: {}{total}", progress.stage, progress.done);
+                    }
+                    Answer::Ok {
+                        data: Data::Report { report },
+                        ..
+                    } => {
+                        print_report(&report)?;
+                        failed = report.failed();
+                    }
+                    Answer::Ok {
+                        data: Data::Queued { .. },
+                        ..
+                    } => out!("queued"),
+                    Answer::Ok { .. } => {}
+                    Answer::Error { error, .. } => {
+                        eprintln!("error: {}", error.message);
+                        failed = true;
+                    }
                 }
-            }
-            if let Some(indexed) = report.indexed {
-                out!("index: {indexed} items");
-            }
-            Ok(if report.failed() {
+                Ok(())
+            })?;
+            Ok(code.unwrap_or(if failed {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
-            })
+            }))
         }
         Command::Search { query, limit } => {
-            let store = pipeline::open_store(&config)?;
+            let store = pipeline::open_store(&load_config()?)?;
             for hit in search::keyword_search(&store, &query, limit)? {
                 let title = hit
                     .title
@@ -147,6 +432,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Plugin {
             command: PluginCommand::List,
         } => {
+            let config = load_config()?;
             for source in &config.sources {
                 let state = if source.enabled {
                     "enabled"
@@ -163,8 +449,20 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Plugin {
+            command: PluginCommand::Protocol,
+        } => {
+            write!(
+                std::io::stdout().lock(),
+                "{}",
+                msgarc_protocol::SPECIFICATION
+            )
+            .map_err(|e| Error::Io("writing to standard output".to_string(), e))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Plugin {
             command: PluginCommand::Check { name },
         } => {
+            let config = load_config()?;
             let source = config
                 .sources
                 .iter()
