@@ -146,7 +146,7 @@ impl Queries {
         }
     }
 
-    async fn call(
+    async fn answer(
         &self,
         via: Via,
         scope: Option<&str>,
@@ -196,6 +196,26 @@ impl Queries {
     }
 }
 
+impl crate::mcp::Backend for Queries {
+    fn call(
+        &self,
+        caller: crate::mcp::Caller,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> crate::mcp::BoxFuture<'_, std::result::Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            self.answer(caller.via, caller.scope.as_deref(), tool, args)
+                .await
+                .map_err(|error| error.message)
+        })
+    }
+
+    fn refused(&self, reason: &str, peer: std::net::SocketAddr) {
+        self.log
+            .line(&format!("mcp http request refused: {reason}, from {peer}"));
+    }
+}
+
 /// What waits in the queue or runs.
 struct Pending {
     options: RunOptions,
@@ -232,6 +252,8 @@ struct Shared {
     in_flight: Mutex<HashSet<String>>,
     /// The scheduler looks again when a job ends: a failure starts a retry wait.
     job_ended: Notify,
+    /// Where MCP over HTTP listens, for `status`.
+    http: Option<crate::control::HttpLine>,
 }
 
 impl Shared {
@@ -496,6 +518,34 @@ fn serve_until_stopped(
         config.db.display()
     ));
 
+    let http_listener = match &config.mcp.http {
+        None => None,
+        Some(http) => {
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind(http.bind))
+                .map_err(|e| Error::Io(format!("listening on mcp.http.bind {}", http.bind), e))?;
+            let bound = listener
+                .local_addr()
+                .map_err(|e| Error::Io("reading the HTTP address".to_string(), e))?;
+            let warning = (!bound.ip().is_loopback()).then(|| {
+                format!(
+                    "MCP over HTTP listens on {bound}, beyond loopback: tokens and answers cross the network in plaintext"
+                )
+            });
+            log.line(&format!("mcp http listening on {bound}"));
+            if let Some(warning) = &warning {
+                log.line(&format!("warning: {warning}"));
+            }
+            Some((
+                listener,
+                crate::control::HttpLine {
+                    address: bound.to_string(),
+                    warning,
+                },
+            ))
+        }
+    };
+
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue::default()),
         wake: Condvar::new(),
@@ -503,6 +553,7 @@ fn serve_until_stopped(
         schedule: Mutex::new(schedule),
         in_flight: Mutex::new(HashSet::new()),
         job_ended: Notify::new(),
+        http: http_listener.as_ref().map(|(_, line)| line.clone()),
     });
     let config = Arc::new(config);
     let runner = {
@@ -520,8 +571,31 @@ fn serve_until_stopped(
         log: log.clone(),
     });
     let stop = Arc::new(Notify::new());
+    let http_stop = Arc::new(Notify::new());
     let mut connections = tokio::task::JoinSet::new();
     runtime.block_on(async {
+        let http_server = http_listener.map(|(listener, _)| {
+            let http = config
+                .mcp
+                .http
+                .as_ref()
+                .expect("bound because it is configured");
+            let backend: Arc<dyn crate::mcp::Backend> = queries.clone();
+            let router = crate::mcp::http_router(backend, http, &config.mcp.scopes);
+            let http_stop = http_stop.clone();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let served = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move { http_stop.notified().await })
+                .await;
+                if let Err(error) = served {
+                    log.line(&format!("mcp http server failed: {error}"));
+                }
+            })
+        });
         let scheduler = tokio::spawn(schedule_loop(
             shared.clone(),
             config.clone(),
@@ -570,9 +644,13 @@ fn serve_until_stopped(
             shared.wake.notify_all();
         }
         // The runtime keeps running meanwhile, so that waiting clients get the end of their job.
+        http_stop.notify_one();
         let _ = tokio::task::spawn_blocking(move || runner.join()).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
             while connections.join_next().await.is_some() {}
+            if let Some(http_server) = http_server {
+                let _ = http_server.await;
+            }
         })
         .await;
     });
@@ -770,7 +848,7 @@ async fn serve(
                     "http is not an access path of the control channel",
                 )
             } else {
-                match queries.call(via, scope.as_deref(), tool, args).await {
+                match queries.answer(via, scope.as_deref(), tool, args).await {
                     Ok(result) => Answer::ok(Data::Result { result }),
                     Err(error) => Answer::Error {
                         ok: crate::control::monostate::False,
@@ -914,6 +992,7 @@ async fn status(
         .collect();
     Ok(Status {
         pid: std::process::id(),
+        http: shared.http.clone(),
         running,
         queued,
         last: last.into_iter().map(LastLine::from_run).collect(),

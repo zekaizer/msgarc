@@ -166,10 +166,21 @@ pub struct ProgressLine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub pid: u32,
+    /// Where MCP over HTTP listens, when it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpLine>,
     pub running: Option<ProgressLine>,
     pub queued: usize,
     pub last: Vec<LastLine>,
     pub next: Vec<NextLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpLine {
+    /// `host:port` as bound.
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +429,10 @@ mod tests {
             },
             Answer::ok(Data::Status(Status {
                 pid: 7,
+                http: Some(HttpLine {
+                    address: "127.0.0.1:7801".to_string(),
+                    warning: None,
+                }),
                 running: None,
                 queued: 0,
                 last: vec![],

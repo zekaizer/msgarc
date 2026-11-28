@@ -300,3 +300,318 @@ fn d5_stdio_without_a_daemon_answers_with_a_tool_error() {
     assert!(text.contains("daemon is not running"), "{text}");
     assert!(text.contains("msgarc start"), "{text}");
 }
+
+const CLOUD_TOKEN: &str = "test-token-cloud";
+const INTERNAL_TOKEN: &str = "test-token-internal";
+
+/// HTTP on `bind` with two scopes: `cloud` sees unlabeled items, `internal` also those labeled corp.
+fn http_scopes(bind: &str, extra: &str) -> String {
+    format!(
+        "[mcp.http]\nbind = '{bind}'\n{extra}\n\
+         [[mcp.scope]]\nname = 'cloud'\ntoken_sha256 = '62433ba50d49799e4e55526fc11e2710d8992d30492736c7a18b98a8b11775ff'\n\
+         [[mcp.scope]]\nname = 'internal'\nallow_labels = ['corp']\ntoken_sha256 = '9fb242fc1899b514b8f540f48c42b240a6408a3d0f44c2ad13aff71ae7d62ee5'\n"
+    )
+}
+
+/// The `host:port` the daemon serves MCP at, as `msgarc status` shows it.
+fn http_address(world: &World) -> String {
+    world.ensure_daemon();
+    let status = world.msgarc(&["status"]).ok().stdout;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("mcp: http://"))
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .unwrap_or_else(|| panic!("status shows no MCP address: {status}"))
+        .to_string()
+}
+
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("{} {}", self.status, self.body))
+    }
+}
+
+/// One HTTP/1.1 exchange on a connection of its own. A `Host` in `headers` replaces the default one.
+fn http(address: &str, method: &str, headers: &[(&str, &str)], body: &str) -> Reply {
+    use std::io::Read;
+
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let mut head = format!("{method} /mcp HTTP/1.1\r\nConnection: close\r\n");
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        head.push_str(&format!("Host: {address}\r\n"));
+    }
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").expect("a complete response");
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    let chunked = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked")
+    });
+    let body = if chunked {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn dechunk(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let size = usize::from_str_radix(size.trim(), 16).unwrap();
+        if size == 0 {
+            break;
+        }
+        out.push_str(&rest[..size]);
+        body = &rest[size + 2..];
+    }
+    out
+}
+
+/// A JSON-RPC message over HTTP with the headers of its protocol generation.
+fn mcp_post(address: &str, token: Option<&str>, message: &Value, extra: &[(&str, &str)]) -> Reply {
+    let bearer = token.map(|token| format!("Bearer {token}"));
+    let method = message["method"].as_str().unwrap_or_default().to_string();
+    let name = message["params"]["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let new = message["params"]["_meta"].is_object();
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+    ];
+    if let Some(bearer) = &bearer {
+        headers.push(("Authorization", bearer));
+    }
+    if new {
+        headers.push(("MCP-Protocol-Version", NEW));
+        headers.push(("Mcp-Method", &method));
+        if !name.is_empty() {
+            headers.push(("Mcp-Name", &name));
+        }
+    }
+    headers.extend_from_slice(extra);
+    http(address, "POST", &headers, &message.to_string())
+}
+
+fn hits_over_http(address: &str, token: Option<&str>, query: &str) -> usize {
+    let reply = mcp_post(
+        address,
+        token,
+        &call(1, "search", json!({"query": query}), Some(NEW)),
+        &[],
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    tool_json(&reply.json())["hits"].as_array().unwrap().len()
+}
+
+#[test]
+fn r19_http_needs_a_token_even_on_loopback_and_the_token_picks_the_scope() {
+    let world = archive(&http_scopes("127.0.0.1:0", ""));
+    let address = http_address(&world);
+    let list = request(1, "tools/list", json!({}), Some(NEW));
+
+    let none = mcp_post(&address, None, &list, &[]);
+    assert_eq!(none.status, 401, "{}", none.body);
+    assert!(
+        none.header("www-authenticate")
+            .is_some_and(|v| v.starts_with("Bearer"))
+    );
+    assert_eq!(mcp_post(&address, Some("wrong"), &list, &[]).status, 401);
+    let listed = mcp_post(&address, Some(CLOUD_TOKEN), &list, &[]);
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert!(
+        listed
+            .header("content-type")
+            .is_some_and(|v| v.starts_with("application/json"))
+    );
+    assert_eq!(
+        listed.json()["result"]["tools"].as_array().unwrap().len(),
+        5
+    );
+
+    assert_eq!(
+        hits_over_http(&address, Some(CLOUD_TOKEN), "보고서"),
+        0,
+        "R26"
+    );
+    assert_eq!(hits_over_http(&address, Some(INTERNAL_TOKEN), "보고서"), 1);
+    assert_eq!(hits_over_http(&address, Some(CLOUD_TOKEN), "회의"), 2);
+
+    // A legacy client: no session is issued, and none is needed afterwards.
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
+    });
+    let initialized = mcp_post(&address, Some(CLOUD_TOKEN), &initialize, &[]);
+    assert_eq!(initialized.status, 200, "{}", initialized.body);
+    assert!(initialized.header("mcp-session-id").is_none());
+    let legacy = [("MCP-Protocol-Version", LEGACY)];
+    let found = mcp_post(
+        &address,
+        Some(CLOUD_TOKEN),
+        &call(1, "search", json!({"query": "주간회의"}), None),
+        &legacy,
+    );
+    assert_eq!(found.status, 200, "{}", found.body);
+    let anchor = tool_json(&found.json())["hits"][0]["anchor_item_id"].clone();
+    let context = mcp_post(
+        &address,
+        Some(CLOUD_TOKEN),
+        &call(2, "context", json!({"item_id": anchor}), None),
+        &legacy,
+    );
+    assert!(
+        !tool_json(&context.json())["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn r19_anonymous_loopback_requests_get_the_configured_scope() {
+    let world = archive(&http_scopes(
+        "127.0.0.1:0",
+        "anonymous_loopback_scope = 'internal'",
+    ));
+    let address = http_address(&world);
+    assert_eq!(hits_over_http(&address, None, "보고서"), 1);
+    assert_eq!(
+        hits_over_http(&address, Some(CLOUD_TOKEN), "보고서"),
+        0,
+        "a token still picks its own scope"
+    );
+    let wrong = mcp_post(
+        &address,
+        Some("wrong"),
+        &request(1, "tools/list", json!({}), Some(NEW)),
+        &[],
+    );
+    assert_eq!(wrong.status, 401, "a wrong token is not anonymous");
+}
+
+#[test]
+fn http_refuses_browser_origins_foreign_hosts_and_large_bodies() {
+    let world = archive(&http_scopes("127.0.0.1:0", ""));
+    let address = http_address(&world);
+    let list = request(1, "tools/list", json!({}), Some(NEW));
+    let port = address.rsplit(':').next().unwrap().to_string();
+    let local_origin = format!("http://localhost:{port}");
+    for (header, value) in [
+        ("Origin", "http://evil.example"),
+        ("Origin", local_origin.as_str()),
+        ("Host", "evil.example"),
+    ] {
+        let reply = mcp_post(&address, Some(CLOUD_TOKEN), &list, &[(header, value)]);
+        assert_eq!(reply.status, 403, "{header}: {value}: {}", reply.body);
+    }
+    let large = mcp_post(
+        &address,
+        Some(CLOUD_TOKEN),
+        &json!(null),
+        &[("Content-Length", "2000000")],
+    );
+    assert_eq!(large.status, 413, "{}", large.body);
+    let stream = http(
+        &address,
+        "GET",
+        &[
+            ("Authorization", &format!("Bearer {CLOUD_TOKEN}")),
+            ("Accept", "text/event-stream"),
+        ],
+        "",
+    );
+    assert_eq!(stream.status, 405, "no SSE stream");
+}
+
+/// An address of this machine other than loopback, if it has one.
+fn other_interface() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Connecting a UDP socket sends nothing; it only picks the interface of the route.
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+#[test]
+fn r18_a_loopback_bind_is_closed_to_other_interfaces_and_a_lan_bind_is_open() {
+    let Some(lan) = other_interface() else {
+        eprintln!("skipped: this machine has no interface besides loopback");
+        return;
+    };
+    let world = archive(&http_scopes("127.0.0.1:0", ""));
+    let address = http_address(&world);
+    let port: u16 = address.rsplit(':').next().unwrap().parse().unwrap();
+    let outside = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::new(lan, port),
+        Duration::from_secs(10),
+    );
+    assert!(outside.is_err(), "{lan}:{port} answered");
+    let status = world.msgarc(&["status"]).ok().stdout;
+    assert!(!status.contains("warning"), "{status}");
+
+    world.configure_raw(&format!(
+        "{}\n{}",
+        world.source("chat-main", "", ""),
+        http_scopes(&format!("{lan}:0"), "")
+    ));
+    let address = http_address(&world);
+    assert!(address.starts_with(&lan.to_string()), "{address}");
+    assert_eq!(hits_over_http(&address, Some(CLOUD_TOKEN), "회의"), 2);
+    let status = world.msgarc(&["status"]).ok().stdout;
+    assert!(
+        status.contains("warning") && status.contains("plaintext"),
+        "{status}"
+    );
+    assert!(
+        world.daemon_log().contains("plaintext"),
+        "the warning is logged at startup"
+    );
+}

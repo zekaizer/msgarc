@@ -301,6 +301,12 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                         ..
                     } => {
                         out!("daemon: running, pid {}", status.pid);
+                        if let Some(http) = &status.http {
+                            out!("mcp: http://{}/mcp", http.address);
+                            if let Some(warning) = &http.warning {
+                                out!("warning: {warning}");
+                            }
+                        }
                         match &status.running {
                             Some(job) => {
                                 let source = job
