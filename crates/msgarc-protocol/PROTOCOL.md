@@ -76,7 +76,7 @@ The fields of `item`:
 | `sender.id` | no | string | |
 | `sender.name` | yes | string | |
 | `ts` | yes | RFC 3339 with an offset | When the item was sent, such as `2026-11-27T19:35:00+09:00` |
-| `seq` | no | integer | The order among items of one container with the same `ts`. Set it when the source has only minute resolution |
+| `seq` | no | integer greater than -2^63 | The order among items of one container with the same `ts`. Set it when the source has only minute resolution |
 | `text` | yes | string | The body. It may be empty, for an item that is only an attachment |
 | `title` | no | string | A mail subject |
 | `reply_to` | no | string | The `id` of the item this one answers |
