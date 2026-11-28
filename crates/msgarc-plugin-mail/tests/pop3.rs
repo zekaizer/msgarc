@@ -237,3 +237,37 @@ fn a_line_break_in_the_credentials_never_reaches_the_server() {
         "{commands:?}"
     );
 }
+
+#[test]
+fn a_connection_lost_midway_fails_the_run_after_its_last_cursor() {
+    let server = FakePop3::start();
+    for i in 0..150 {
+        server.add(&FIRST.replace("t1@example.com", &format!("n{i}@example.com")));
+    }
+    server.state.lock().unwrap().drop_at_retr = Some(120);
+    let run = pop3("fetch", &server.config(), &Value::Null);
+    assert!(!run.success);
+    assert!(run.stderr.contains("closed"), "{}", run.stderr);
+    assert!(run.records.iter().all(|r| r["type"] != "done"));
+    assert_eq!(
+        run.last_cursor()["recent"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        "u100"
+    );
+    assert_eq!(
+        run.ids().len(),
+        119,
+        "the host keeps the 100 before the cursor"
+    );
+
+    let again = pop3("fetch", &server.config(), &run.last_cursor());
+    assert!(again.success, "{}", again.stderr);
+    assert_eq!(
+        again.ids().len(),
+        50,
+        "the next run goes on from the cursor"
+    );
+}

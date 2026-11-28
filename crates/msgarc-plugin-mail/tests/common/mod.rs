@@ -293,6 +293,9 @@ pub struct Pop3State {
     pub mails: Vec<(String, String)>,
     pub commands: Vec<String>,
     added: usize,
+    /// The connection ends at this RETR, counted over the server's life.
+    pub drop_at_retr: Option<usize>,
+    retrieved: usize,
 }
 
 /// A POP3 server: `USER`, `PASS`, `STAT`, `UIDL`, `RETR`, `DELE`, `QUIT`, in plain text on loopback.
@@ -389,7 +392,11 @@ fn serve_pop3(stream: TcpStream, state: &Mutex<Pop3State>) {
                 reply + ".\r\n"
             }
             "RETR" => {
-                let state = state.lock().unwrap();
+                let mut state = state.lock().unwrap();
+                state.retrieved += 1;
+                if state.drop_at_retr == Some(state.retrieved) {
+                    return;
+                }
                 match argument
                     .parse::<usize>()
                     .ok()
