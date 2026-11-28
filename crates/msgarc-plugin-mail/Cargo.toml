@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+# The host parses `ts` with jiff; a time it would refuse is not written.
+jiff.workspace = true
 # An alpha release, pinned so that an upgrade is a deliberate change (ADR 0004).
 imap = { version = "=3.0.0-alpha.15", default-features = false }
 # The version `imap` uses; it does not re-export the mailbox attributes.

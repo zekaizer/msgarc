@@ -258,7 +258,7 @@ Tests that need a real plugin process live in `crates/msgarc-cli/tests/`. `msgar
 | MCP | `rmcp`. A version that supports 2026-07-28 |
 | HTTP | `axum` |
 | Calling the embedding endpoint | `ureq` with rustls ([ADR 0003](../adr/0003-embeddings-from-an-openai-compatible-endpoint.md)) |
-| The mail plugins (crate `msgarc-plugin-mail`, binaries `msgarc-plugin-imap` and `msgarc-plugin-pop3`) | `imap` (exact alpha version, no default features), `rustls` with ring, `webpki-roots`, `mail-parser` with `full_encoding`; POP3 by a client of its own ([ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md), [ADR 0005](../adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)) |
+| The mail plugins (crate `msgarc-plugin-mail`, binaries `msgarc-plugin-imap` and `msgarc-plugin-pop3`) | `imap` (exact alpha version, no default features), `rustls` with ring, `webpki-roots`, `mail-parser` with `full_encoding`, `jiff` to check times as the host reads them; POP3 by a client of its own ([ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md), [ADR 0005](../adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)) |
 | Normalization | `unicode-normalization` |
 | Hash | `blake3` |
 | Configuration and serialization | `toml`, `serde`, `serde_json` |

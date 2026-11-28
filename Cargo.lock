@@ -1165,6 +1165,7 @@ dependencies = [
  "blake3",
  "imap",
  "imap-proto",
+ "jiff",
  "mail-parser",
  "msgarc-protocol",
  "rustls",
