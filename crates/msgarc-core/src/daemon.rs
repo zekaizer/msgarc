@@ -9,17 +9,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use rusqlite::OptionalExtension;
 use tokio::sync::{Notify, mpsc};
 
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::control::{
-    Answer, Data, ErrorBody, LastLine, NextLine, ProgressLine, Report, Request, Status, Via,
+    Answer, Data, ErrorBody, LastLine, NextLine, ProgressLine, Report, Request, StageName, Status,
+    Via,
 };
 use crate::pipeline::{self, IngestOptions, Job, Progress, RunOptions, Stage};
 use crate::platform::control::{self, ListenError};
 use crate::query::{Allow, Archive, QueryError, Tool};
 use crate::scheduler::{self, Decision};
+use crate::search::semantic::SemanticService;
 use crate::store::{ScheduleState, Store};
 use crate::{Error, Result};
 
@@ -165,6 +168,7 @@ struct Queries {
     audit: Arc<Log>,
     clock: Arc<dyn Clock + Send + Sync>,
     refusals: Mutex<Throttle>,
+    semantic: Option<Arc<SemanticService>>,
 }
 
 impl Queries {
@@ -231,6 +235,7 @@ impl Queries {
             }
         };
         let sources = self.config.clone();
+        let semantic = self.semantic.clone();
         let outcome = self
             .readers
             .with(move |store| {
@@ -238,6 +243,9 @@ impl Queries {
                     store,
                     sources: &sources.sources,
                     tz: jiff::tz::TimeZone::system(),
+                    semantic: semantic
+                        .as_deref()
+                        .map(|s| s as &dyn crate::query::SemanticSource),
                 };
                 archive.call(&allow, tool, args)
             })
@@ -268,6 +276,83 @@ impl Queries {
         };
         audit(&name, &format!("error={}", result.code));
         Err(result)
+    }
+}
+
+impl Queries {
+    /// The three rankings on every question of `list`, in its scope, and the index's agreement with an
+    /// exact scan on the questions' query vectors.
+    async fn evaluate(
+        &self,
+        list: Vec<crate::query::EvalQuery>,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        let mut scoped = Vec::new();
+        for query in list {
+            let (_, allow) = self.resolve(Via::Cli, query.scope.as_deref())?;
+            scoped.push((query, allow));
+        }
+        let config = self.config.clone();
+        let semantic = self.semantic.clone();
+        let count = scoped.len();
+        let outcome = self
+            .readers
+            .with(
+                move |store| -> std::result::Result<serde_json::Value, String> {
+                    let archive = Archive {
+                        store,
+                        sources: &config.sources,
+                        tz: jiff::tz::TimeZone::system(),
+                        semantic: semantic
+                            .as_deref()
+                            .map(|s| s as &dyn crate::query::SemanticSource),
+                    };
+                    let mut questions = Vec::new();
+                    let mut skipped = Vec::new();
+                    let mut agreements = Vec::new();
+                    for (query, allow) in &scoped {
+                        match archive.evaluate(allow, query).map_err(|e| e.to_string())? {
+                            Some(scores) => questions.push(serde_json::json!({
+                                "id": query.id, "type": query.kind, "scores": scores,
+                            })),
+                            None => skipped.push(query.id.clone()),
+                        }
+                        if let Some(service) = &semantic
+                            && let Ok((vector, index)) = crate::query::SemanticSource::prepare(
+                                service.as_ref(),
+                                store,
+                                &query.search.query,
+                            )
+                        {
+                            agreements.push(
+                                crate::search::vector::agreement(store, &index, &vector)
+                                    .map_err(|e| e.to_string())?,
+                            );
+                        }
+                    }
+                    let agreement = (!agreements.is_empty())
+                        .then(|| agreements.iter().sum::<f64>() / agreements.len() as f64);
+                    Ok(serde_json::json!({
+                        "questions": questions,
+                        "skipped": skipped,
+                        "index": {"queries": agreements.len(), "agreement": agreement},
+                    }))
+                },
+            )
+            .await;
+        let failed = |message: String| ErrorBody {
+            code: "failed".to_string(),
+            message,
+        };
+        match outcome {
+            Ok(Ok(result)) => {
+                self.audit.line(&format!(
+                    "via=cli scope=(per question) tool=eval results={count}"
+                ));
+                Ok(result)
+            }
+            Ok(Err(message)) => Err(failed(message)),
+            Err(error) => Err(failed(error.to_string())),
+        }
     }
 }
 
@@ -341,6 +426,8 @@ struct Shared {
     job_ended: Notify,
     /// Where MCP over HTTP listens, for `status`.
     http: Option<crate::control::HttpLine>,
+    /// Semantic search, when embedding is on.
+    semantic: Option<Arc<SemanticService>>,
 }
 
 impl Shared {
@@ -386,6 +473,12 @@ fn progress_line(progress: &Progress) -> ProgressLine {
         },
         Progress::Index { done, total } => ProgressLine {
             stage: "index".into(),
+            source: None,
+            done: *done,
+            total: Some(*total),
+        },
+        Progress::Embed { done, total } => ProgressLine {
+            stage: "embed".into(),
             source: None,
             done: *done,
             total: Some(*total),
@@ -513,6 +606,12 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
                 .expect("the in-flight lock is not poisoned")
                 .remove(entry);
         }
+        let embedded = options.stages.is_empty() || options.stages.contains(&Stage::Embed);
+        if let Some(semantic) = shared.semantic.as_ref().filter(|_| embedded) {
+            // The next semantic search loads the vectors as they are now and checks the model again.
+            semantic.drop_index();
+            semantic.forget_check();
+        }
         for waiter in finished.waiters {
             let _ = waiter.send(Event::Done(result.clone()));
         }
@@ -576,17 +675,7 @@ fn serve_until_stopped(
     let now = timestamp(clock.now_ms());
     let tz = jiff::tz::TimeZone::system();
     let mut schedule = HashMap::new();
-    for entry in config
-        .schedules
-        .iter()
-        .filter(|entry| entry.stages.is_empty())
-    {
-        log.line(&format!(
-            "schedule {:?} lists only stages that are not built yet; it is ignored",
-            entry.name
-        ));
-    }
-    for entry in active(&config) {
+    for entry in config.schedules.iter() {
         let state = match store.schedule_state(&entry.name)? {
             Some(state) => state,
             None => {
@@ -637,6 +726,22 @@ fn serve_until_stopped(
         }
     };
 
+    let semantic = match &config.embed {
+        None => None,
+        Some(settings) => {
+            if settings.base_url.starts_with("http://")
+                && !crate::embed::is_loopback(&settings.base_url)
+            {
+                log.line(&format!(
+                    "warning: the embedding endpoint {} is plaintext HTTP beyond loopback: chunks and queries cross the network unencrypted",
+                    settings.base_url
+                ));
+            }
+            Some(Arc::new(SemanticService::new(
+                crate::embed::Embedder::from_config(settings)?,
+            )))
+        }
+    };
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue::default()),
         wake: Condvar::new(),
@@ -645,6 +750,7 @@ fn serve_until_stopped(
         in_flight: Mutex::new(HashSet::new()),
         job_ended: Notify::new(),
         http: http_listener.as_ref().map(|(_, line)| line.clone()),
+        semantic: semantic.clone(),
     });
     let config = Arc::new(config);
     let runner = {
@@ -663,6 +769,7 @@ fn serve_until_stopped(
         audit: Arc::new(Log::open_file(&config, "audit.log")?),
         clock: clock.clone(),
         refusals: Mutex::new(Throttle::default()),
+        semantic: semantic.clone(),
     });
     let stop = Arc::new(Notify::new());
     let http_stop = Arc::new(Notify::new());
@@ -786,15 +893,6 @@ fn check_permissions(config: &Config) -> Result<Vec<String>> {
     Ok(warnings)
 }
 
-/// The schedule entries that have a stage to run. An entry that lists only `embed` has none yet, and
-/// an empty stage list would mean every stage.
-fn active(config: &Config) -> impl Iterator<Item = &crate::config::ScheduleConfig> {
-    config
-        .schedules
-        .iter()
-        .filter(|entry| !entry.stages.is_empty())
-}
-
 fn timestamp(ms: i64) -> jiff::Timestamp {
     jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH)
 }
@@ -839,11 +937,16 @@ async fn schedule_loop(
     let tz = jiff::tz::TimeZone::system();
     let mut first = true;
     loop {
+        if let (Some(semantic), Some(settings)) = (&shared.semantic, &config.embed)
+            && semantic.drop_if_idle(Instant::now(), settings.index_idle)
+        {
+            log.line("vector index released after index_idle_minutes without a semantic search");
+        }
         let now = timestamp(clock.now_ms());
         let mut wake = now
             .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
             .unwrap_or(now);
-        for entry in active(&config) {
+        for entry in config.schedules.iter() {
             let state = shared
                 .schedule
                 .lock()
@@ -869,6 +972,7 @@ async fn schedule_loop(
                     stages: entry.stages.clone(),
                     source: None,
                     ingest: IngestOptions::default(),
+                    embed: Default::default(),
                 };
                 let pending = Pending {
                     options,
@@ -985,6 +1089,16 @@ async fn serve(
             };
             let _ = answer(&mut connection, reply).await;
         }
+        Request::Eval { queries: list } => {
+            let reply = match queries.evaluate(list).await {
+                Ok(result) => Answer::ok(Data::Result { result }),
+                Err(error) => Answer::Error {
+                    ok: crate::control::monostate::False,
+                    error,
+                },
+            };
+            let _ = answer(&mut connection, reply).await;
+        }
         Request::Stop => {
             let _ = answer(
                 &mut connection,
@@ -998,6 +1112,7 @@ async fn serve(
             source,
             full,
             reset_labels,
+            reembed,
             wait,
         } => {
             if let Some(name) = &source {
@@ -1018,6 +1133,12 @@ async fn serve(
                     return;
                 }
             }
+            if config.embed.is_none() && (reembed || stages.contains(&StageName::Embed)) {
+                let problem = "embedding is off; add [embed] to the configuration";
+                let _ = answer(&mut connection, Answer::error("embedding_off", problem)).await;
+                connection.finish().await;
+                return;
+            }
             if reset_labels {
                 // Labels that a run resets can make hidden items visible.
                 queries.audit.line(&format!(
@@ -1032,6 +1153,7 @@ async fn serve(
                 stages,
                 source,
                 ingest: IngestOptions { full, reset_labels },
+                embed: pipeline::embed::EmbedOptions { reembed },
             };
             let (sender, mut receiver) = mpsc::unbounded_channel();
             let pending = Pending {
@@ -1069,6 +1191,40 @@ async fn serve(
     connection.finish().await;
 }
 
+/// The embedding line of `status`, read from the archive.
+fn embed_status(
+    store: &Store,
+    config: &Config,
+    known: Option<String>,
+) -> Result<crate::control::EmbedStatus> {
+    let model_id = store.meta("embed.model_id")?;
+    let (remaining, problem) = match &model_id {
+        Some(model) => (
+            pipeline::embed::pending(store, config, model)?.len() as i64,
+            store
+                .meta(&pipeline::embed::meta_key("changed", model))?
+                .or(known),
+        ),
+        None => (0, None),
+    };
+    let per_minute = store
+        .conn()
+        .query_row(
+            "SELECT items_in, finished_at - started_at FROM job_runs
+             WHERE stage = 'embed' AND items_in > 0 AND finished_at > started_at ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+        .map(|(items, ms)| items as f64 * 60_000.0 / ms as f64);
+    Ok(crate::control::EmbedStatus {
+        model_id,
+        remaining,
+        problem,
+        per_minute,
+    })
+}
+
 async fn status(
     shared: &Shared,
     config: &Config,
@@ -1093,23 +1249,37 @@ async fn status(
         (running, queue.waiting.len())
     };
     // A connection of its own, so that status answers while a job holds the write connection.
-    let db = config.db.clone();
-    let last =
-        tokio::task::spawn_blocking(move || Store::open(&db).and_then(|store| store.last_runs()))
-            .await
-            .map_err(|e| {
-                Error::Io(
-                    "reading the last runs".to_string(),
-                    std::io::Error::other(e),
-                )
-            })??;
+    let reading = {
+        let config = config.clone();
+        let known = shared
+            .semantic
+            .as_ref()
+            .and_then(|semantic| semantic.known_problem());
+        move || -> Result<_> {
+            let store = Store::open(&config.db)?;
+            let last = store.last_runs()?;
+            let embed = match &config.embed {
+                None => None,
+                Some(_) => Some(embed_status(&store, &config, known)?),
+            };
+            Ok((last, embed))
+        }
+    };
+    let (last, embed) = tokio::task::spawn_blocking(reading).await.map_err(|e| {
+        Error::Io(
+            "reading the last runs".to_string(),
+            std::io::Error::other(e),
+        )
+    })??;
     let now = timestamp(clock.now_ms());
     let tz = jiff::tz::TimeZone::system();
     let schedule = shared
         .schedule
         .lock()
         .expect("the schedule lock is not poisoned");
-    let next = active(config)
+    let next = config
+        .schedules
+        .iter()
         .filter_map(|entry| {
             let at = scheduler::next_wake(
                 schedule.get(&entry.name).copied(),
@@ -1127,6 +1297,7 @@ async fn status(
     Ok(Status {
         pid: std::process::id(),
         http: shared.http.clone(),
+        embed,
         running,
         queued,
         last: last.into_iter().map(LastLine::from_run).collect(),
@@ -1221,6 +1392,8 @@ mod tests {
                 schedules,
                 mcp: Default::default(),
                 audit: Default::default(),
+                embed: None,
+                chunk: Default::default(),
             };
             Fixture {
                 _dir: dir,
@@ -1431,35 +1604,5 @@ mod tests {
         daemon.wait_for(failed, 2);
         daemon.stop();
         assert_eq!(daemon.done_due_at("nightly"), undone);
-    }
-
-    #[test]
-    fn an_entry_without_a_stage_to_run_is_not_scheduled() {
-        // `stages = ['embed']` parses to no stage until the embed stage exists.
-        let date = today();
-        let mut daemon = Fixture::new(
-            vec![entry("vectors", vec![])],
-            vec![],
-            local(date, 10, 0, 0),
-        );
-        daemon.start();
-        let mut next = None;
-        send_at(daemon.address.clone(), &Request::Status, &mut |answer| {
-            if let Answer::Ok {
-                data: Data::Status(status),
-                ..
-            } = answer
-            {
-                next = Some(status.next);
-            }
-        })
-        .unwrap();
-        daemon.stop();
-        assert_eq!(next, Some(vec![]), "status shows no next time for it");
-        assert_eq!(
-            daemon.count("SELECT count(*) FROM schedule_state"),
-            0,
-            "it is not registered"
-        );
     }
 }

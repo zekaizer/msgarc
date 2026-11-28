@@ -17,6 +17,8 @@ pub enum Error {
     InUse(std::path::PathBuf),
     /// The job was asked to stop.
     Cancelled,
+    /// The embed stage cannot go on: the endpoint failed, the model changed, or chunks do not fit.
+    Embed(String),
 }
 
 impl fmt::Display for Error {
@@ -28,6 +30,7 @@ impl fmt::Display for Error {
             Error::Plugin(error) => write!(f, "{error}"),
             Error::TooManyLabels => write!(f, "more than 63 labels"),
             Error::Cancelled => write!(f, "cancelled"),
+            Error::Embed(message) => write!(f, "embed: {message}"),
             Error::InUse(path) => {
                 write!(f, "another msgarc process is working on {}", path.display())
             }
@@ -44,7 +47,8 @@ impl std::error::Error for Error {
             | Error::Plugin(_)
             | Error::TooManyLabels
             | Error::InUse(_)
-            | Error::Cancelled => None,
+            | Error::Cancelled
+            | Error::Embed(_) => None,
         }
     }
 }

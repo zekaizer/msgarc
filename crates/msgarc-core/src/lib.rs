@@ -4,6 +4,7 @@ pub mod clock;
 pub mod config;
 pub mod control;
 pub mod daemon;
+pub mod embed;
 mod error;
 pub mod mcp;
 pub mod pipeline;

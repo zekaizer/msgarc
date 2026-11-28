@@ -56,6 +56,9 @@ enum Command {
         /// Replace the labels that plugins attached with what this ingest declares.
         #[arg(long)]
         reset_labels: bool,
+        /// Delete the vectors of the current embedding model and embed everything again.
+        #[arg(long)]
+        reembed: bool,
         /// Wait for the job to end, show its progress and its result, and exit with 1 if it failed.
         #[arg(long)]
         wait: bool,
@@ -74,6 +77,18 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         scope: Option<String>,
     },
+    /// Measure the embedding endpoint of the configuration.
+    Embed {
+        #[command(subcommand)]
+        command: EmbedCommand,
+    },
+    /// Score keyword, semantic and hybrid search side by side on an evaluation set: recall@10 over
+    /// the lines and the anchors of the hits, and MRR.
+    Eval {
+        /// JSON Lines of questions, as in eval/corpus/queries/; may be given several times.
+        #[arg(long, value_name = "FILE", required = true)]
+        queries: Vec<std::path::PathBuf>,
+    },
     /// Create HTTP tokens.
     Token {
         #[command(subcommand)]
@@ -89,6 +104,13 @@ enum Command {
         #[command(subcommand)]
         command: AutostartCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum EmbedCommand {
+    /// Report the endpoint's dimension, the input length it reads, its batch limit, throughput and
+    /// reproducibility, and whether chunk.max_chars fits.
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -120,6 +142,7 @@ enum PluginCommand {
 enum StageName {
     Ingest,
     Index,
+    Embed,
 }
 
 const NOT_RUNNING: u8 = 3;
@@ -164,6 +187,30 @@ fn print_report(report: &Report) -> Result<(), Error> {
     }
     if let Some(indexed) = report.indexed {
         out!("index: {indexed} items");
+    }
+    if let Some(embed) = &report.embed {
+        match &embed.error {
+            Some(error) => out!("embed: failed, {} chunks embedded: {error}", embed.embedded),
+            None => out!(
+                "embed: {} chunks{}{}{}",
+                embed.embedded,
+                if embed.skipped > 0 {
+                    format!(", {} refused by the endpoint", embed.skipped)
+                } else {
+                    String::new()
+                },
+                if embed.remaining > 0 {
+                    format!(", {} remaining", embed.remaining)
+                } else {
+                    String::new()
+                },
+                if embed.limited {
+                    ", stopped at max_runtime_minutes"
+                } else {
+                    ""
+                }
+            ),
+        }
     }
     if report.cancelled {
         out!("cancelled: the daemon stopped the job at its last commit");
@@ -315,6 +362,20 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                         ..
                     } => {
                         out!("daemon: running, pid {}", status.pid);
+                        if let Some(embed) = &status.embed {
+                            let rate = embed
+                                .per_minute
+                                .map(|rate| format!(", last run {rate:.1} chunks per minute"))
+                                .unwrap_or_default();
+                            out!(
+                                "embed: {}, {} chunks without a vector{rate}",
+                                embed.model_id.as_deref().unwrap_or("not run yet"),
+                                embed.remaining
+                            );
+                            if let Some(problem) = &embed.problem {
+                                out!("warning: semantic search is unavailable: {problem}");
+                            }
+                        }
                         if let Some(http) = &status.http {
                             out!("mcp: http://{}/mcp", http.address);
                             if let Some(warning) = &http.warning {
@@ -345,9 +406,15 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                                 .as_deref()
                                 .map(|source| format!(" {source}"))
                                 .unwrap_or_default();
+                            // The embed stage counts the chunks it embedded.
+                            let unit = if last.stage == "embed" {
+                                "chunks"
+                            } else {
+                                "items"
+                            };
                             let items = last
                                 .items
-                                .map(|items| format!(", {items} items"))
+                                .map(|items| format!(", {items} {unit}"))
                                 .unwrap_or_default();
                             let error = last
                                 .error
@@ -385,6 +452,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             source,
             full,
             reset_labels,
+            reembed,
             wait,
         } => {
             let stages = stages
@@ -392,6 +460,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 .map(|stage| match stage {
                     StageName::Ingest => control::StageName::Ingest,
                     StageName::Index => control::StageName::Index,
+                    StageName::Embed => control::StageName::Embed,
                 })
                 .collect();
             let request = Request::Run {
@@ -399,6 +468,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 source,
                 full,
                 reset_labels,
+                reembed,
                 wait,
             };
             let mut failed = false;
@@ -493,6 +563,111 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             out!("Authorization: Bearer <token>");
             Ok(ExitCode::SUCCESS)
         }
+        Command::Eval { queries } => {
+            let mut list = Vec::new();
+            for path in &queries {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| Error::Io(format!("reading {}", path.display()), e))?;
+                for (number, line) in text
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| !line.trim().is_empty())
+                {
+                    match serde_json::from_str::<query::EvalQuery>(line) {
+                        Ok(question) => list.push(question),
+                        Err(error) => {
+                            eprintln!("error: {}:{}: {error}", path.display(), number + 1);
+                            return Ok(ExitCode::from(2));
+                        }
+                    }
+                }
+            }
+            let mut code = ExitCode::SUCCESS;
+            let sent = call(&Request::Eval { queries: list }, &mut |answer| {
+                match answer {
+                    Answer::Ok {
+                        data: Data::Result { result },
+                        ..
+                    } => print_eval(&result)?,
+                    Answer::Error { error, .. } => {
+                        eprintln!("error: {}", error.message);
+                        code = ExitCode::FAILURE;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            Ok(sent.unwrap_or(code))
+        }
+        Command::Embed {
+            command: EmbedCommand::Check,
+        } => {
+            let config = load_config()?;
+            let Some(settings) = &config.embed else {
+                eprintln!("error: embedding is off; add [embed] to the configuration");
+                return Ok(ExitCode::FAILURE);
+            };
+            let embedder = msgarc_core::embed::Embedder::from_config(settings)?;
+            out!(
+                "endpoint: {}/embeddings, model {}",
+                settings.base_url,
+                settings.model
+            );
+            let found = match msgarc_core::embed::check(
+                &embedder,
+                msgarc_core::pipeline::embed::PROBE_UPPER,
+                config.chunk.max_chars,
+                settings.batch_size,
+                settings.timeout,
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
+            let needed = config.chunk.max_chars
+                + msgarc_core::pipeline::embed::HEADER_ALLOWANCE
+                + settings.doc_prefix.chars().count();
+            out!("model_id: {}", found.model_id);
+            out!("dimension: {}", found.dim);
+            out!("input read to its end: {} characters", found.input_chars);
+            out!(
+                "batch limit: {}{}",
+                found.batch_limit,
+                if found.batch_limit == msgarc_core::embed::MAX_PROBE_BATCH {
+                    " or more"
+                } else {
+                    ""
+                }
+            );
+            out!(
+                "throughput: {:.1} chunks of {} characters per second, {} per batch",
+                found.chunks_per_second,
+                config.chunk.max_chars,
+                settings.batch_size
+            );
+            out!(
+                "reproducibility: cosine {:.4} between a text alone and in a batch",
+                found.reproducibility
+            );
+            if needed > found.input_chars {
+                out!(
+                    "problem: chunk.max_chars {} and {} header characters need {needed}; lower chunk.max_chars",
+                    config.chunk.max_chars,
+                    msgarc_core::pipeline::embed::HEADER_ALLOWANCE
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            if found.reproducibility < msgarc_core::pipeline::embed::SAME_MODEL {
+                out!(
+                    "problem: the endpoint is less reproducible than the model change check assumes"
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            out!("ok: chunks of {needed} characters with their header fit");
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Mcp { scope } => {
             msgarc_core::mcp::serve_stdio(platform::control::address(), scope)?;
             Ok(ExitCode::SUCCESS)
@@ -548,6 +723,85 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// A table per ranking and question type: recall@10 over lines and anchors, and MRR.
+fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
+    let questions = result["questions"].as_array().cloned().unwrap_or_default();
+    let mut types: Vec<String> = questions
+        .iter()
+        .map(|q| q["type"].as_str().unwrap_or("-").to_string())
+        .collect();
+    types.sort();
+    types.dedup();
+    types.push("all".to_string());
+    out!(
+        "{:<12} {:<9} {:>9} {:>14} {:>16} {:>7}",
+        "type",
+        "ranking",
+        "questions",
+        "recall@10 lines",
+        "recall@10 anchors",
+        "MRR"
+    );
+    for kind in &types {
+        let group: Vec<&serde_json::Value> = questions
+            .iter()
+            .filter(|q| kind == "all" || q["type"].as_str().unwrap_or("-") == kind)
+            .collect();
+        for ranking in ["keyword", "semantic", "hybrid"] {
+            let scores: Vec<&serde_json::Value> = group
+                .iter()
+                .filter_map(|q| {
+                    q["scores"]
+                        .as_array()?
+                        .iter()
+                        .find(|s| s["ranking"] == ranking)
+                })
+                .collect();
+            let mean = |key: &str| {
+                scores.iter().filter_map(|s| s[key].as_f64()).sum::<f64>()
+                    / scores.len().max(1) as f64
+            };
+            out!(
+                "{kind:<12} {ranking:<9} {:>9} {:>14.3} {:>16.3} {:>7.3}",
+                scores.len(),
+                mean("recall_lines"),
+                mean("recall_anchors"),
+                mean("reciprocal_rank")
+            );
+        }
+    }
+    let unavailable = questions
+        .iter()
+        .filter(|q| {
+            q["scores"].as_array().is_some_and(|scores| {
+                scores
+                    .iter()
+                    .any(|s| s["ranking"] == "semantic" && s["semantic"] != "ok")
+            })
+        })
+        .count();
+    if unavailable > 0 {
+        out!("semantic search was not available for {unavailable} questions");
+    }
+    if let Some(skipped) = result["skipped"]
+        .as_array()
+        .filter(|skipped| !skipped.is_empty())
+    {
+        out!(
+            "{} questions without a relevant item in the archive were left out",
+            skipped.len()
+        );
+    }
+    if let Some(agreement) = result["index"]["agreement"].as_f64() {
+        out!(
+            "vector index: the int8 scan with f32 rescoring holds {:.3} of the exact top 10, over {} query vectors",
+            agreement,
+            result["index"]["queries"]
+        );
+    }
+    Ok(())
 }
 
 /// One line per hit: the item that matched, with its time, container and sender.

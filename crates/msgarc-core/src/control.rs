@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::platform::control::{self, Address, ConnectError};
 use crate::store::{LastRun, Stage};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Status,
@@ -20,11 +20,19 @@ pub enum Request {
         full: bool,
         #[serde(default)]
         reset_labels: bool,
+        /// Delete the vectors of the current embedding model and build them again.
+        #[serde(default)]
+        reembed: bool,
         /// Stream progress and answer when the job ended, instead of when it was queued.
         #[serde(default)]
         wait: bool,
     },
     Stop,
+    /// Scores the keyword, semantic and hybrid rankings on an evaluation set, and the vector index
+    /// against an exact scan.
+    Eval {
+        queries: Vec<crate::query::EvalQuery>,
+    },
     /// One of the read operations behind the MCP tools.
     Query {
         tool: crate::query::Tool,
@@ -64,6 +72,7 @@ impl Via {
 pub enum StageName {
     Ingest,
     Index,
+    Embed,
 }
 
 impl From<StageName> for Stage {
@@ -71,6 +80,7 @@ impl From<StageName> for Stage {
         match stage {
             StageName::Ingest => Stage::Ingest,
             StageName::Index => Stage::Index,
+            StageName::Embed => Stage::Embed,
         }
     }
 }
@@ -163,16 +173,34 @@ pub struct ProgressLine {
     pub total: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub pid: u32,
     /// Where MCP over HTTP listens, when it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpLine>,
+    /// The state of embedding, when it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed: Option<EmbedStatus>,
     pub running: Option<ProgressLine>,
     pub queued: usize,
     pub last: Vec<LastLine>,
     pub next: Vec<NextLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbedStatus {
+    /// The model of the stored vectors; absent before the embed stage first ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Chunks that may be sent and have no vector of that model.
+    pub remaining: i64,
+    /// Why semantic search answers `unavailable`, such as a changed model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Chunks per minute in the last embed run that embedded any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_minute: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,8 +253,23 @@ pub struct Report {
     /// Items the index stage handled; absent when the stage did not run to its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed: Option<i64>,
+    /// The embed stage, when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed: Option<EmbedLine>,
     #[serde(default)]
     pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedLine {
+    pub embedded: i64,
+    pub skipped: i64,
+    pub remaining: i64,
+    /// It stopped at `max_runtime_minutes`; the next run goes on.
+    #[serde(default)]
+    pub limited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,7 +282,9 @@ pub struct SourceLine {
 
 impl Report {
     pub fn failed(&self) -> bool {
-        self.cancelled || self.ingest.iter().any(|line| line.error.is_some())
+        self.cancelled
+            || self.ingest.iter().any(|line| line.error.is_some())
+            || self.embed.as_ref().is_some_and(|line| line.error.is_some())
     }
 }
 
@@ -256,6 +301,19 @@ impl From<&crate::pipeline::RunReport> for Report {
                 })
                 .collect(),
             indexed: report.indexed,
+            embed: report.embed.as_ref().map(|outcome| match outcome {
+                Ok(done) => EmbedLine {
+                    embedded: done.embedded,
+                    skipped: done.skipped,
+                    remaining: done.remaining,
+                    limited: done.limited,
+                    error: None,
+                },
+                Err(error) => EmbedLine {
+                    error: Some(error.clone()),
+                    ..EmbedLine::default()
+                },
+            }),
             cancelled: report.cancelled,
         }
     }
@@ -399,6 +457,7 @@ mod tests {
                 source: None,
                 full: false,
                 reset_labels: false,
+                reembed: false,
                 wait: true
             }
         );
@@ -415,6 +474,11 @@ mod tests {
                 report: Report {
                     ingest: vec![],
                     indexed: Some(3),
+                    embed: Some(EmbedLine {
+                        embedded: 4,
+                        remaining: 1,
+                        ..EmbedLine::default()
+                    }),
                     cancelled: false,
                 },
             }),
@@ -432,6 +496,12 @@ mod tests {
                 http: Some(HttpLine {
                     address: "127.0.0.1:7801".to_string(),
                     warning: None,
+                }),
+                embed: Some(EmbedStatus {
+                    model_id: Some("m/1024/abcd".to_string()),
+                    remaining: 3,
+                    problem: None,
+                    per_minute: Some(36.5),
                 }),
                 running: None,
                 queued: 0,

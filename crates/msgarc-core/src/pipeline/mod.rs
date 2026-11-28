@@ -1,5 +1,7 @@
 //! The stages that move data through the archive: ingest, then index.
 
+pub mod chunk;
+pub mod embed;
 pub mod index;
 pub mod ingest;
 
@@ -19,6 +21,7 @@ pub struct RunOptions {
     /// Ingest only this source.
     pub source: Option<String>,
     pub ingest: IngestOptions,
+    pub embed: embed::EmbedOptions,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,13 +30,17 @@ pub struct RunReport {
     pub ingest: Vec<(String, IngestReport)>,
     /// How many items the index stage handled. None when the stage did not run to its end.
     pub indexed: Option<i64>,
+    /// The embed stage's outcome. None when it did not run: embedding is off, or it was not asked for.
+    pub embed: Option<std::result::Result<embed::EmbedReport, String>>,
     /// The job was asked to stop before it finished.
     pub cancelled: bool,
 }
 
 impl RunReport {
     pub fn failed(&self) -> bool {
-        self.cancelled || self.ingest.iter().any(|(_, report)| report.error.is_some())
+        self.cancelled
+            || self.ingest.iter().any(|(_, report)| report.error.is_some())
+            || matches!(self.embed, Some(Err(_)))
     }
 }
 
@@ -85,6 +92,7 @@ pub struct Job<'a> {
 pub enum Progress {
     Ingest { source: String, items: i64 },
     Index { done: i64, total: i64 },
+    Embed { done: i64, total: i64 },
 }
 
 static NEVER_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -160,6 +168,28 @@ pub fn run_stages(
             Ok(indexed) => report.indexed = Some(indexed),
             Err(Error::Cancelled) => {}
             Err(error) => return Err(error),
+        }
+    }
+    if wants(Stage::Embed)
+        && !job.cancelled()
+        && let Some(settings) = &config.embed
+    {
+        let outcome = crate::embed::Embedder::from_config(settings).and_then(|embedder| {
+            embed::embed(
+                store,
+                config,
+                &embedder,
+                clock,
+                &jiff::tz::TimeZone::system(),
+                options.embed,
+                job,
+            )
+        });
+        match outcome {
+            Ok(done) => report.embed = Some(Ok(done)),
+            Err(Error::Cancelled) => {}
+            // Ingest and index keep what they did; the stage failed, and the report says why.
+            Err(error) => report.embed = Some(Err(error.to_string())),
         }
     }
     report.cancelled = job.cancelled();

@@ -529,3 +529,138 @@ impl Started {
         Run::from(self.0.wait_with_output().unwrap())
     }
 }
+
+/// An embedding endpoint for tests, speaking the OpenAI embeddings API on loopback. A text's vector
+/// comes from the topic words it holds, so that texts of one topic are close whatever their words.
+pub struct FakeEmbedder {
+    pub url: String,
+    state: std::sync::Arc<FakeEmbedState>,
+}
+
+#[derive(Default)]
+struct FakeEmbedState {
+    inputs: std::sync::Mutex<Vec<String>>,
+    requests: AtomicUsize,
+    /// Another model behind the same name: every vector is turned around.
+    swapped: std::sync::atomic::AtomicBool,
+}
+
+const TOPICS: [&[&str]; 4] = [
+    &["병원", "정형외과", "진료", "치과", "검진"],
+    &["저녁", "점심", "식당", "밥"],
+    &["회의", "미팅", "안건"],
+    &["여행", "비행기", "숙소"],
+];
+
+fn topical(text: &str, swapped: bool) -> Vec<f32> {
+    let mut vector = vec![0.0f32; 12];
+    for (topic, words) in TOPICS.iter().enumerate() {
+        if words.iter().any(|word| text.contains(word)) {
+            vector[topic] += 1.0;
+        }
+    }
+    for (i, byte) in blake3::hash(text.as_bytes()).as_bytes()[..8]
+        .iter()
+        .enumerate()
+    {
+        vector[4 + i] = f32::from(*byte) / 2550.0;
+    }
+    if swapped {
+        vector.reverse();
+    }
+    vector
+}
+
+impl FakeEmbedder {
+    pub fn start() -> FakeEmbedder {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let state = std::sync::Arc::new(FakeEmbedState::default());
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let state = shared.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let request: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let inputs: Vec<String> = request["input"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|i| i.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    state.requests.fetch_add(1, Ordering::SeqCst);
+                    state.inputs.lock().unwrap().extend(inputs.iter().cloned());
+                    let swapped = state.swapped.load(Ordering::SeqCst);
+                    let data: Vec<serde_json::Value> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, text)| serde_json::json!({"index": i, "embedding": topical(text, swapped)}))
+                        .collect();
+                    let answer = serde_json::json!({"object": "list", "data": data}).to_string();
+                    let mut stream = reader.into_inner();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                });
+            }
+        });
+        FakeEmbedder { url, state }
+    }
+
+    /// Puts another model behind the same name.
+    pub fn swap(&self) {
+        self.state.swapped.store(true, Ordering::SeqCst);
+    }
+
+    /// Every text it was asked to embed.
+    pub fn inputs(&self) -> Vec<String> {
+        self.state.inputs.lock().unwrap().clone()
+    }
+
+    pub fn requests(&self) -> usize {
+        self.state.requests.load(Ordering::SeqCst)
+    }
+
+    /// The `[embed]` table for this endpoint.
+    pub fn section(&self, extra: &str) -> String {
+        format!(
+            "[embed]\nbase_url = '{}'\nmodel = 'fake'\nbatch_size = 4\n{extra}\n",
+            self.url
+        )
+    }
+}
+
+/// An item at a time of day, `HH:MM`, on 2026-11-27.
+pub fn timed(id: &str, at: &str, text: &str) -> String {
+    serde_json::json!({
+        "type": "item", "id": id, "container": {"id": "r1", "name": "가족방"},
+        "sender": {"id": "u1", "name": "홍길동"}, "ts": format!("2026-11-27T{at}:00+09:00"), "text": text
+    })
+    .to_string()
+}

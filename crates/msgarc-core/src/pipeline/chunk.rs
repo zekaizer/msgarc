@@ -1,0 +1,661 @@
+//! Chunking, the first step of the embed stage (`docs/design/embedding.md`, "Chunking").
+//!
+//! A container's items are cut into sessions at gaps longer than `session_gap`, a session into chunks
+//! of at most `max_chars` characters at item boundaries, and an item longer than that at paragraph,
+//! line and sentence boundaries. The chunk text is not stored: `chunk_text` builds it again from the
+//! chunk's items, and the `text_hash` tells which piece of a split item a chunk is.
+
+use jiff::tz::TimeZone;
+use rusqlite::{OptionalExtension, params};
+
+use crate::Result;
+use crate::config::ChunkConfig;
+use crate::store::Store;
+
+/// Changing the chunk rules requires a new value; every container is then chunked again.
+pub const CHUNKER_VERSION: i64 = 2;
+
+/// One item as chunking sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub item_id: i64,
+    pub ts_ms: i64,
+    pub sender: String,
+    pub title: Option<String>,
+    pub text: String,
+}
+
+/// One chunk to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub ts_start: i64,
+    pub ts_end: i64,
+    /// Position within its session.
+    pub part_no: i64,
+    pub items: Vec<i64>,
+    pub text: String,
+    pub hash: [u8; 32],
+}
+
+pub fn text_hash(text: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&CHUNKER_VERSION.to_le_bytes());
+    hasher.update(text.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+fn header(source: &str, container: &str, ts_ms: i64, tz: &TimeZone) -> String {
+    let date = jiff::Timestamp::from_millisecond(ts_ms)
+        .map(|ts| {
+            ts.to_zoned_datetime(tz.clone())
+                .strftime("%Y-%m-%d")
+                .to_string()
+        })
+        .unwrap_or_default();
+    // Names are cut, so that a header stays well inside `HEADER_ALLOWANCE`.
+    format!(
+        "[{} / {} / {date}]",
+        first(source, 40),
+        first(container, 100)
+    )
+}
+
+/// The first `n` characters of `text`.
+fn first(text: &str, n: usize) -> String {
+    text.chars().take(n).collect()
+}
+
+fn line_text(line: &Line) -> String {
+    match &line.title {
+        Some(title) => format!("{}: [{title}] {}", line.sender, line.text),
+        None => format!("{}: {}", line.sender, line.text),
+    }
+}
+
+/// Pieces of `text`, each at most `max` characters, cut at the last paragraph break, line break or
+/// sentence end that fits, and hard at `max` when none does.
+fn split_long(text: &str, max: usize) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut rest = text.trim();
+    while rest.chars().count() > max {
+        let limit = rest
+            .char_indices()
+            .nth(max)
+            .map_or(rest.len(), |(at, _)| at);
+        let window = &rest[..limit];
+        let cut = ["\n\n", "\n", ". ", "? ", "! ", "。", "다. ", "요. "]
+            .iter()
+            .filter_map(|mark| window.rfind(mark).map(|at| at + mark.len()))
+            .filter(|at| *at > 0)
+            .max()
+            .unwrap_or(limit);
+        pieces.push(rest[..cut].trim().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() {
+        pieces.push(rest.to_string());
+    }
+    pieces
+}
+
+/// The chunks of `lines`, which are the live items of one container in container order.
+pub fn plan(
+    source: &str,
+    container: &str,
+    lines: &[Line],
+    config: &ChunkConfig,
+    tz: &TimeZone,
+) -> Vec<Plan> {
+    let gap = config.session_gap.as_millis() as i64;
+    let max = config.max_chars;
+    let mut plans = Vec::new();
+    let mut part_no = 0;
+    let mut open: Vec<(&Line, String)> = Vec::new();
+    let mut open_chars = 0;
+    let mut previous: Option<i64> = None;
+
+    let flush = |open: &mut Vec<(&Line, String)>,
+                 open_chars: &mut usize,
+                 part_no: &mut i64,
+                 plans: &mut Vec<Plan>| {
+        if open.is_empty() {
+            return;
+        }
+        let body: Vec<&str> = open.iter().map(|(_, text)| text.as_str()).collect();
+        let text = format!(
+            "{}\n{}",
+            header(source, container, open[0].0.ts_ms, tz),
+            body.join("\n")
+        );
+        plans.push(Plan {
+            ts_start: open[0].0.ts_ms,
+            ts_end: open[open.len() - 1].0.ts_ms,
+            part_no: *part_no,
+            items: open.iter().map(|(line, _)| line.item_id).collect(),
+            hash: text_hash(&text),
+            text,
+        });
+        *part_no += 1;
+        open.clear();
+        *open_chars = 0;
+    };
+
+    for line in lines {
+        if previous.is_some_and(|previous| line.ts_ms - previous > gap) {
+            flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
+            part_no = 0;
+        }
+        previous = Some(line.ts_ms);
+        let text = line_text(line);
+        let chars = text.chars().count();
+        if chars > max {
+            flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
+            // The sender and the title before each piece are cut, so that a piece keeps most of `max`.
+            let sender = first(&line.sender, 40);
+            let lead = match &line.title {
+                Some(title) => format!("{sender}: [{}] ", first(title, max / 4)),
+                None => format!("{sender}: "),
+            };
+            let room = max.saturating_sub(lead.chars().count()).max(1);
+            for piece in split_long(&line.text, room) {
+                open.push((line, format!("{lead}{piece}")));
+                flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
+            }
+            continue;
+        }
+        // The newline between two lines counts as one character.
+        if !open.is_empty() && open_chars + 1 + chars > max {
+            flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
+        }
+        open_chars += chars + usize::from(!open.is_empty());
+        open.push((line, text));
+    }
+    flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
+    plans
+}
+
+/// The text of a stored chunk, built again from its items: the plan of those items whose hash is the
+/// chunk's. None when the items no longer give that chunk.
+pub fn chunk_text(
+    source: &str,
+    container: &str,
+    lines: &[Line],
+    config: &ChunkConfig,
+    tz: &TimeZone,
+    hash: &[u8; 32],
+) -> Option<String> {
+    plan(source, container, lines, config, tz)
+        .into_iter()
+        .find(|plan| &plan.hash == hash)
+        .map(|plan| plan.text)
+}
+
+/// The fingerprint of the chunk settings kept in `meta`; a change chunks everything again. The time
+/// zone is part of it, because the headers carry local dates.
+pub fn fingerprint(config: &ChunkConfig, tz: &TimeZone) -> String {
+    let zone = tz
+        .iana_name()
+        .map(str::to_string)
+        .unwrap_or_else(|| tz.to_offset(jiff::Timestamp::UNIX_EPOCH).to_string());
+    format!(
+        "{CHUNKER_VERSION}:{}:{}:{zone}",
+        config.session_gap.as_millis(),
+        config.max_chars
+    )
+}
+
+/// The live items of a container from `from_ms` on, in container order.
+pub fn lines(store: &Store, container: i64, from_ms: i64) -> Result<Vec<Line>> {
+    let mut statement = store.conn().prepare_cached(
+        "SELECT id, ts_ms, coalesce(sender_name, ''), title, text FROM items
+         WHERE container_id = ?1 AND deleted_at IS NULL AND ts_ms >= ?2
+         ORDER BY ts_ms, seq, id",
+    )?;
+    let rows = statement.query_map(params![container, from_ms], |row| {
+        Ok(Line {
+            item_id: row.get(0)?,
+            ts_ms: row.get(1)?,
+            sender: row.get(2)?,
+            title: row.get(3)?,
+            text: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The start of the session that holds the last live item before `ts_ms`; None when there is none.
+fn session_start(store: &Store, container: i64, ts_ms: i64, gap_ms: i64) -> Result<Option<i64>> {
+    let mut statement = store.conn().prepare_cached(
+        "SELECT ts_ms FROM items WHERE container_id = ?1 AND deleted_at IS NULL AND ts_ms < ?2
+         ORDER BY ts_ms DESC, seq DESC, id DESC",
+    )?;
+    let mut rows = statement.query(params![container, ts_ms])?;
+    let mut start: Option<i64> = None;
+    while let Some(row) = rows.next()? {
+        let ts: i64 = row.get(0)?;
+        if start.is_some_and(|later| later - ts > gap_ms) {
+            break;
+        }
+        start = Some(ts);
+    }
+    Ok(start)
+}
+
+/// Chunks again every container that ingest marked, and every one when the settings changed. One
+/// container is one transaction. Returns the number of containers chunked.
+pub fn rechunk(
+    store: &Store,
+    config: &ChunkConfig,
+    tz: &TimeZone,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<usize> {
+    let fingerprint = fingerprint(config, tz);
+    if store.meta("chunk_fingerprint")?.as_deref() != Some(fingerprint.as_str()) {
+        let tx = store.begin()?;
+        // Before every item: the whole container is chunked again.
+        tx.conn()
+            .execute("UPDATE containers SET dirty_from_ms = ?1", [i64::MIN])?;
+        tx.set_meta("chunk_fingerprint", &fingerprint)?;
+        tx.commit()?;
+    }
+    let dirty: Vec<(i64, i64, String, String)> = store
+        .conn()
+        .prepare(
+            "SELECT c.id, c.dirty_from_ms, s.name, coalesce(c.name, c.src_container_id) FROM containers c
+             JOIN sources s ON s.id = c.source_id WHERE c.dirty_from_ms IS NOT NULL ORDER BY c.id",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let gap_ms = config.session_gap.as_millis() as i64;
+    let mut done = 0;
+    for (container, dirty_from, source, name) in dirty {
+        if cancelled() {
+            break;
+        }
+        let from = session_start(store, container, dirty_from, gap_ms)?.unwrap_or(i64::MIN);
+        let plans = plan(&source, &name, &lines(store, container, from)?, config, tz);
+        let tx = store.begin()?;
+        let conn = tx.conn();
+        conn.execute(
+            "DELETE FROM chunks WHERE container_id = ?1 AND ts_start >= ?2",
+            params![container, from],
+        )?;
+        for plan in &plans {
+            let chunk: i64 = conn.query_row(
+                "INSERT INTO chunks (container_id, ts_start, ts_end, part_no, text_hash, chunker_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                params![container, plan.ts_start, plan.ts_end, plan.part_no, plan.hash.as_slice(), CHUNKER_VERSION],
+                |row| row.get(0),
+            )?;
+            for item in &plan.items {
+                conn.execute(
+                    "INSERT OR IGNORE INTO chunk_items (chunk_id, item_id) VALUES (?1, ?2)",
+                    params![chunk, item],
+                )?;
+            }
+        }
+        // A mark that a later ingest moved is kept; this one is cleared only when it is still the same.
+        conn.execute(
+            "UPDATE containers SET dirty_from_ms = NULL WHERE id = ?1 AND dirty_from_ms = ?2",
+            params![container, dirty_from],
+        )?;
+        tx.commit()?;
+        done += 1;
+    }
+    Ok(done)
+}
+
+/// The source name, container name and lines of a stored chunk, for building its text again.
+pub fn chunk_lines(store: &Store, chunk: i64) -> Result<Option<(String, String, Vec<Line>)>> {
+    let names: Option<(String, String)> = store
+        .conn()
+        .query_row(
+            "SELECT s.name, coalesce(c.name, c.src_container_id) FROM chunks k
+             JOIN containers c ON c.id = k.container_id JOIN sources s ON s.id = c.source_id WHERE k.id = ?1",
+            [chunk],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((source, container)) = names else {
+        return Ok(None);
+    };
+    let mut statement = store.conn().prepare_cached(
+        "SELECT i.id, i.ts_ms, coalesce(i.sender_name, ''), i.title, i.text FROM chunk_items ci
+         JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1 ORDER BY i.ts_ms, i.seq, i.id",
+    )?;
+    let lines = statement
+        .query_map([chunk], |row| {
+            Ok(Line {
+                item_id: row.get(0)?,
+                ts_ms: row.get(1)?,
+                sender: row.get(2)?,
+                title: row.get(3)?,
+                text: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some((source, container, lines)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::store::NewItem;
+
+    const KST: TimeZone = TimeZone::fixed(jiff::tz::offset(9));
+    const MINUTE: i64 = 60_000;
+    /// 2026-11-27T00:00:00+09:00.
+    const DAY: i64 = 1795705200000;
+
+    fn line(id: i64, minute: i64, text: &str) -> Line {
+        Line {
+            item_id: id,
+            ts_ms: DAY + minute * MINUTE,
+            sender: "홍길동".to_string(),
+            title: None,
+            text: text.to_string(),
+        }
+    }
+
+    fn settings(gap_minutes: u64, max_chars: usize) -> ChunkConfig {
+        ChunkConfig {
+            session_gap: Duration::from_secs(gap_minutes * 60),
+            max_chars,
+        }
+    }
+
+    #[test]
+    fn a_gap_longer_than_the_session_gap_starts_a_new_session() {
+        let lines = [
+            line(1, 0, "회의 자료"),
+            line(2, 10, "확인"),
+            line(3, 41, "점심"),
+            line(4, 70, "저녁"),
+        ];
+        let plans = plan("chat-main", "가족방", &lines, &settings(30, 1200), &KST);
+        let items: Vec<Vec<i64>> = plans.iter().map(|p| p.items.clone()).collect();
+        assert_eq!(
+            items,
+            [vec![1, 2], vec![3, 4]],
+            "31 minutes is a new session, 29 is not"
+        );
+        assert_eq!(
+            plans[0].text,
+            "[chat-main / 가족방 / 2026-11-27]\n홍길동: 회의 자료\n홍길동: 확인"
+        );
+        assert_eq!(
+            (plans[0].ts_start, plans[0].ts_end),
+            (lines[0].ts_ms, lines[1].ts_ms)
+        );
+        assert_eq!((plans[0].part_no, plans[1].part_no), (0, 0));
+        assert_eq!(plans[0].hash, text_hash(&plans[0].text));
+    }
+
+    #[test]
+    fn a_long_session_is_split_at_item_boundaries() {
+        // "홍길동: " is 5 characters, so each line below is 45.
+        let text = "가".repeat(40);
+        let lines: Vec<Line> = (1..=5).map(|i| line(i, i, &text)).collect();
+        let plans = plan("s", "c", &lines, &settings(30, 100), &KST);
+        let items: Vec<Vec<i64>> = plans.iter().map(|p| p.items.clone()).collect();
+        assert_eq!(
+            items,
+            [vec![1, 2], vec![3, 4], vec![5]],
+            "two lines and a newline fit in 100"
+        );
+        assert_eq!(
+            plans.iter().map(|p| p.part_no).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn an_item_longer_than_the_limit_is_split_at_paragraphs_and_sentences() {
+        let mut mail = line(1, 0, "");
+        mail.title = Some("견적".to_string());
+        mail.text = format!(
+            "{}\n\n{}. {}",
+            "가".repeat(60),
+            "나".repeat(50),
+            "다".repeat(50)
+        );
+        let plans = plan(
+            "mail",
+            "견적",
+            &[line(9, -1, "앞"), mail, line(2, 1, "뒤")],
+            &settings(30, 100),
+            &KST,
+        );
+        let bodies: Vec<&str> = plans
+            .iter()
+            .map(|p| p.text.split_once('\n').unwrap().1)
+            .collect();
+        assert_eq!(bodies[0], "홍길동: 앞");
+        assert!(
+            bodies[1].starts_with("홍길동: [견적] 가") && !bodies[1].contains('나'),
+            "{}",
+            bodies[1]
+        );
+        assert!(
+            bodies[2].ends_with("나.") && bodies[3].ends_with('다'),
+            "{bodies:?}"
+        );
+        assert_eq!(bodies[4], "홍길동: 뒤");
+        assert!(
+            plans
+                .iter()
+                .all(|p| p.text.split_once('\n').unwrap().1.chars().count() <= 100)
+        );
+        assert_eq!(plans[1].items, [1]);
+        let a_piece = &plans[2];
+        assert_eq!(
+            chunk_text(
+                "mail",
+                "견적",
+                &[line(9, -1, "앞")],
+                &settings(30, 100),
+                &KST,
+                &a_piece.hash
+            ),
+            None
+        );
+        let lines = [mail_line()];
+        assert_eq!(
+            chunk_text(
+                "mail",
+                "견적",
+                &lines,
+                &settings(30, 100),
+                &KST,
+                &a_piece.hash
+            ),
+            Some(a_piece.text.clone()),
+            "a piece is found by its hash"
+        );
+        let unbroken = "가".repeat(250);
+        let pieces = split_long(&unbroken, 100);
+        assert_eq!(
+            pieces.iter().map(|p| p.chars().count()).collect::<Vec<_>>(),
+            [100, 100, 50],
+            "no boundary: a hard cut"
+        );
+    }
+
+    #[test]
+    fn no_chunk_is_longer_than_max_chars_and_the_header_allowance() {
+        let mut mail = line(1, 0, &"본문 ".repeat(800));
+        mail.title = Some("제목".repeat(1000));
+        mail.sender = "보낸이".repeat(100);
+        let mut short = line(2, 1, "짧다");
+        short.title = Some("t".repeat(150));
+        let container = "스레드".repeat(200);
+        let source = "s".repeat(300);
+        for max in [100, 300, 1200] {
+            for plan in plan(
+                &source,
+                &container,
+                &[mail.clone(), short.clone()],
+                &settings(30, max),
+                &KST,
+            ) {
+                let chars = plan.text.chars().count();
+                assert!(chars <= max + 200, "max {max}: {chars}");
+            }
+        }
+    }
+
+    fn mail_line() -> Line {
+        let mut mail = line(1, 0, "");
+        mail.title = Some("견적".to_string());
+        mail.text = format!(
+            "{}\n\n{}. {}",
+            "가".repeat(60),
+            "나".repeat(50),
+            "다".repeat(50)
+        );
+        mail
+    }
+
+    fn item(id: &str, minute: i64, text: &str) -> NewItem {
+        NewItem {
+            src_item_id: id.to_string(),
+            container_id: "room".to_string(),
+            container_name: Some("가족방".to_string()),
+            sender_id: None,
+            sender_name: "홍길동".to_string(),
+            ts_ms: DAY + minute * MINUTE,
+            seq: None,
+            title: None,
+            text: text.to_string(),
+            reply_to: None,
+            attachments: None,
+            extra: None,
+            label_mask: 0,
+        }
+    }
+
+    fn add(store: &Store, source: i64, items: &[NewItem]) {
+        let tx = store.begin().unwrap();
+        for item in items {
+            tx.upsert_item(source, item, 0, false).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    fn chunks(store: &Store) -> Vec<(i64, Vec<String>)> {
+        let mut statement = store
+            .conn()
+            .prepare(
+                "SELECT k.id, group_concat(i.src_item_id, ',') FROM chunks k JOIN chunk_items ci ON ci.chunk_id = k.id
+                 JOIN items i ON i.id = ci.item_id GROUP BY k.id ORDER BY k.ts_start, k.part_no",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                let ids: String = row.get(1)?;
+                Ok((row.get(0)?, ids.split(',').map(str::to_string).collect()))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn rechunked(store: &Store, config: &ChunkConfig) -> usize {
+        rechunk(store, config, &KST, &|| false).unwrap()
+    }
+
+    #[test]
+    fn only_the_session_around_a_change_is_chunked_again() {
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "fake", 0)
+            .unwrap()
+            .id;
+        let config = settings(30, 1200);
+        add(
+            &store,
+            source,
+            &[
+                item("a", 0, "하나"),
+                item("b", 5, "둘"),
+                item("c", 100, "셋"),
+            ],
+        );
+        assert_eq!(rechunked(&store, &config), 1);
+        let before = chunks(&store);
+        assert_eq!(
+            before.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
+            [vec!["a", "b"], vec!["c"]]
+        );
+        assert_eq!(rechunked(&store, &config), 0, "nothing is marked any more");
+
+        add(&store, source, &[item("d", 110, "넷")]);
+        assert_eq!(rechunked(&store, &config), 1);
+        let after = chunks(&store);
+        assert_eq!(after[0], before[0], "the first session keeps its chunk row");
+        assert_eq!(after[1].1, ["c", "d"]);
+
+        let tx = store.begin().unwrap();
+        tx.delete_item(source, "a", 0).unwrap();
+        tx.commit().unwrap();
+        rechunked(&store, &config);
+        assert_eq!(
+            chunks(&store)
+                .iter()
+                .map(|c| c.1.clone())
+                .collect::<Vec<_>>(),
+            [vec!["b"], vec!["c", "d"]],
+            "a deleted item leaves its chunk"
+        );
+    }
+
+    #[test]
+    fn changed_settings_chunk_everything_again_with_the_same_hash_for_the_same_text() {
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "fake", 0)
+            .unwrap()
+            .id;
+        add(
+            &store,
+            source,
+            &[item("a", 0, "하나"), item("b", 100, "둘")],
+        );
+        rechunked(&store, &settings(30, 1200));
+        let hashes = |store: &Store| -> Vec<Vec<u8>> {
+            store
+                .conn()
+                .prepare("SELECT text_hash FROM chunks ORDER BY ts_start")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let first = hashes(&store);
+        assert_eq!(rechunked(&store, &settings(30, 1200)), 0);
+        assert_eq!(
+            rechunked(&store, &settings(240, 1200)),
+            1,
+            "a new fingerprint marks every container"
+        );
+        assert_eq!(chunks(&store).len(), 1, "both items are one session now");
+        assert_eq!(rechunked(&store, &settings(30, 1200)), 1);
+        assert_eq!(hashes(&store), first, "the same text, the same hash");
+        let (source, container, lines) = chunk_lines(&store, chunks(&store)[0].0).unwrap().unwrap();
+        assert_eq!(
+            chunk_text(
+                &source,
+                &container,
+                &lines,
+                &settings(30, 1200),
+                &KST,
+                &first[0].clone().try_into().unwrap()
+            )
+            .unwrap(),
+            "[chat-main / 가족방 / 2026-11-27]\n홍길동: 하나"
+        );
+    }
+}

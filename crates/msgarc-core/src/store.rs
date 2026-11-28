@@ -63,6 +63,7 @@ pub enum Upsert {
 pub enum Stage {
     Ingest,
     Index,
+    Embed,
 }
 
 impl Stage {
@@ -70,6 +71,7 @@ impl Stage {
         match self {
             Stage::Ingest => "ingest",
             Stage::Index => "index",
+            Stage::Embed => "embed",
         }
     }
 }
@@ -390,6 +392,10 @@ impl Tx<'_> {
         Ok(self.tx.commit()?)
     }
 
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.tx
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -460,7 +466,10 @@ impl Tx<'_> {
     ) -> Result<Upsert> {
         let container: i64 = self.tx.query_row(
             "INSERT INTO containers (source_id, src_container_id, name) VALUES (?1, ?2, ?3)
-             ON CONFLICT (source_id, src_container_id) DO UPDATE SET name = coalesce(excluded.name, containers.name)
+             ON CONFLICT (source_id, src_container_id) DO UPDATE SET name = coalesce(excluded.name, containers.name),
+                 -- The name is in every chunk's header: a new one chunks the whole container again.
+                 dirty_from_ms = CASE WHEN excluded.name IS NOT NULL AND excluded.name IS NOT containers.name
+                                      THEN -9223372036854775808 ELSE containers.dirty_from_ms END
              RETURNING id",
             params![source_id, item.container_id, item.container_name],
             |row| row.get(0),

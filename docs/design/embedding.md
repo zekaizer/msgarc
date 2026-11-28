@@ -6,7 +6,7 @@ Chunking produces the unit of vector search. A single message is too short to ca
 
 - Within a container, items are read in `(ts_ms, seq, id)` order. A session is cut where the gap from the previous item exceeds `chunk.session_gap_minutes`.
 - A session longer than `chunk.max_chars` is split at item boundaries (`part_no` increments).
-- A single item that exceeds the limit (a long mail) is split at paragraph and sentence boundaries.
+- A single item that exceeds the limit (a long mail) is split at paragraph, line and sentence boundaries, and hard at the limit when a piece has none.
 - Deleted items are not put into chunks.
 - There is no overlap. Whether it is needed is decided by evaluation.
 
@@ -18,10 +18,12 @@ Hong Gildong: Sharing the weekly meeting materials
 Kim Cheolsu: Got it
 ```
 
-- `text_hash` is the blake3 of `chunker_version` and the chunk text. The chunk text is not stored; it is rebuilt from `chunk_items` when needed.
+- A line is `sender: text`, or `sender: [title] text` for an item with a title. The header's date is the local date of the first item.
+- A chunk is at most `max_chars` plus 200 characters long. The header cuts the source name to 40 characters and the container name to 100. Before each piece of a split item, the sender is cut to 40 characters and the title to `max_chars / 4`.
+- `text_hash` is the blake3 of `chunker_version` and the chunk text. The chunk text is not stored. To embed a chunk, the stage runs the same rules on the chunk's items and takes the piece whose hash is the stored one; this also finds the right piece of a split item.
 - Re-chunking: if a container's `dirty_from_ms` is T, the chunks from the start of the session that contains the item just before T through the end of the container are deleted and rebuilt, and then the mark is cleared. One container is one transaction. The session start is the first point, scanning backward from T, where the gap exceeds the limit.
 - Re-chunking changes the ids of chunk rows. A chunk with the same content has the same `text_hash` and reuses its vector. Nothing therefore depends on chunk ids.
-- A fingerprint of the chunking settings (`session_gap_minutes`, `max_chars`, `chunker_version`) is kept in `meta`. When the fingerprint changes, the embed stage re-chunks every container. A chunk with the same content has the same `text_hash`, so its vector is not requested again.
+- A fingerprint of the chunking settings (`session_gap_minutes`, `max_chars`, `chunker_version`, the time zone) is kept in `meta`. When the fingerprint changes, the embed stage re-chunks every container. A chunk with the same content has the same `text_hash`, so its vector is not requested again.
 
 ## Embedding
 
@@ -80,7 +82,7 @@ pub trait Embedder: Send + Sync {
 }
 ```
 
-- There is one implementation, an HTTP client. Tests inject a fake implementation.
+- In the code the contract is split in two. `embed::Endpoint` is one request, with no retries; `HttpEndpoint` on ureq is its one implementation, and tests inject fakes. `embed::Embedder` wraps an endpoint with the prefixes, the retries, the normalization, the `dim` cut and `model_id`.
 - Documents and queries are separate because the query-side format differs per model. Qwen3 adds an instruction to queries only, and the e5 family uses the `query:` and `passage:` prefixes. The OpenAI-compatible API does not distinguish queries from documents, so the host prepends `query_prefix` and `doc_prefix` before sending.
 - `model_id` is built from the model name, the dimension, and a hash of the two prefixes. Example: `qwen3-embedding-0.6b/1024/3f9a`. If any of them changes, it is treated as a different space.
 - The dimension is read from the first response. If `dim` is set, the host keeps only the first N dimensions and normalizes again. This reduction is used only with models trained for dimension reduction (MRL).
@@ -101,9 +103,9 @@ The serving side decides the model, so the host does not know the model's limits
 
 The input length is measured as follows.
 
-- If cutting the last 32 characters of the text leaves the vector unchanged, the server truncated the input before that point. If the request ends in an error, the server rejected the long input. The host finds the boundary by binary search.
+- If cutting the last 32 characters of the text leaves the vector unchanged, the server truncated the input before that point. If the request ends in an error, the server rejected the long input. The host finds the boundary by binary search up to 16,384 characters. When n characters give another vector than their first n - 32, at least n - 32 are read: the stored value is that lower bound, at most 64 characters below the real one.
 - This measurement is needed because a server that silently truncates long input leaves the tail of a chunk out of the vector. There is no error, so there is no other way to know.
-- At start, the embed stage compares `chunk.max_chars` plus a 200-character allowance for the header against the measured length. If it exceeds the measured length, the stage ends in failure and reports that `chunk.max_chars` must be reduced. Vectors made from truncated input are not stored.
+- At start, the embed stage compares `chunk.max_chars` plus a 200-character allowance for the header and the length of `doc_prefix` against the measured length. If it exceeds the measured length, the stage ends in failure and reports that `chunk.max_chars` must be reduced. Vectors made from truncated input are not stored.
 - The measured values are stored in `meta` per `model_id`.
 - The algorithm is verified with a fake endpoint. Against a server that truncates at 512 tokens (768 characters) and a server that rejects, it found 766 and 734 characters respectively, in 24 and 16 calls.
 - Random Korean words are assumed to use more tokens than real conversation. If so, the measured value comes out smaller than the real one, which is the safe side.
@@ -113,7 +115,7 @@ The input length is measured as follows.
 Shared serving can swap the model under the same name. When vectors from different models mix, ranking breaks silently.
 
 - At start, the embed stage embeds a few fixed sentences and compares them with the vectors stored in `meta`. If none are stored, it stores them.
-- If the cosine is below 0.99, that `model_id` is marked as changed. 0.99 is a Proposed value and is tuned with the reproducibility measurement of [Endpoint probing](#endpoint-probing-r32).
+- If the cosine is below 0.99, that `model_id` is marked as changed. Against the local llama.cpp server with Qwen3-Embedding-0.6B the same text alone and inside a batch had cosine 0.9996, so 0.99 leaves room for batching noise and still catches a different model.
 - Once marked as changed, the embed stage ends in failure, semantic search falls back to `unavailable`, and `status` shows the reason.
 - `msgarc run embed --reembed` deletes the vectors of that `model_id` and builds them again. They are not rebuilt automatically, so that a full re-embedding load is never put on a shared server without the user knowing.
 - The daemon makes the same comparison after startup, before the first semantic search.
@@ -122,6 +124,7 @@ Shared serving can swap the model under the same name. When vectors from differe
 
 - The embed stage sends chunk text to the endpoint, and search sends the search query.
 - `embed.allow_labels` follows the same rules as the scope's `allow_labels` (see [Scopes and labels](mcp.md#scopes-and-labels-r26)). The host does not send a chunk that contains even one item with a label that is not allowed. Such a chunk is found by keyword search only.
+- Chunks of a source that is no longer in the configuration are not sent: its configuration labels are no longer known. Its vectors already stored stay.
 - The default `[]` sends only items without a label.
 - To keep private conversations from going to the shared server, label that source and do not list the label in `allow_labels`.
 - There is one endpoint. Routing to different endpoints by label is not supported.
@@ -145,17 +148,17 @@ A failed request is handled as follows.
 - Connection failure, timeout and 5xx are retried up to 3 times with increasing intervals. If the request still fails, the stage ends in failure. Stored batches remain, and the scheduler runs the stage again after `retry_after_minutes`.
 - 429 is retried after waiting for the `Retry-After` of the response.
 - On a response saying the batch is too large, the batch size is halved for the rest of that run.
-- Other 4xx responses are not retried. The host skips that chunk and records the count in `job_runs`.
+- Other 4xx responses are not retried. When a batch is refused, its chunks are sent one by one; a chunk the endpoint refuses alone is skipped, counted in the run's report, and tried again on the next run.
 
 ### Backfill and request rate (NFR5)
 
 When embedding is first turned on, all accumulated chunks have to be sent. On a shared server this work is a burden on other users.
 
 - The most recent chunks are sent first. Even if the backfill takes several days, recent conversations enter semantic search first.
-- The number of concurrent requests is set by `concurrency`; the default is 1.
+- Requests go one at a time; `concurrency` accepts only 1, since parallel requests are not built.
 - If `requests_per_minute` is set, the host keeps the requests per minute below it.
 - If `max_runtime_minutes` is set, the stage stops after that time. The next run continues. This is used to restrict server use to night hours.
-- `status` shows the number of remaining chunks and the processing rate.
+- `status` shows the model, the number of remaining chunks, the chunks per minute of the last run that embedded any, and why semantic search is unavailable.
 
 ### Availability
 
@@ -217,7 +220,8 @@ The reasons for this order are as follows.
 
 Measurement conditions and limits are as follows.
 
-- The rescoring and hidden-chunk experiments used proxy vectors: 384-dimension LSA vectors of 47,000 local documents, and 500 queries. These are not vectors from a real embedding model, so the measurements are repeated with a real model in Phase 4.
+- The rescoring and hidden-chunk experiments used proxy vectors: 384-dimension LSA vectors of 47,000 local documents, and 500 queries.
+- With real-model vectors (Qwen3-Embedding-0.6B, 1024 dimensions), the int8 scan with f32 rescoring returned the exact top 10 for every query: 44 queries over 366 chunks of the synthetic corpus and 1,978 over 879 chunks of LoCoMo, measured by `msgarc eval`.
 - Scan time was measured with a plain loop written in C, built with `-O3 -march=native`, on a 2.1 GHz Xeon virtual machine, at 1024 dimensions.
 
 The following are not used.
@@ -230,6 +234,5 @@ The following are not used.
 - The model name, API format, authentication method, input length limit and rate limit of shared serving (U7).
 - Per-model settings for local serving. Qwen3 needs matching last-token pooling and query instruction. This is checked by comparing cosines against sentence-transformers results for a few sentences.
 - The GPU memory of the local serving machine and the actual usage of the candidate models (U2).
-- Whether, on real-model vectors, the int8 scan with f32 rescoring gives the same result as a full f32 comparison.
-- The time it takes to embed one day's worth of chunks.
-- The wording of the query prefix is chosen by evaluation.
+- The time it takes to embed one day's worth of chunks. On CPU (16 threads), a local llama.cpp server embedded 0.6 chunks of 1,200 characters per second; the share of one day depends on the volume (U1).
+- The wording of the query prefix is chosen by evaluation. The measurements used `Instruct: Given a question, retrieve the messages that answer it\nQuery:` without comparing others.

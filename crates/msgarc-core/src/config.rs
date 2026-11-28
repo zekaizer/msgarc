@@ -20,6 +20,57 @@ pub struct Config {
     pub schedules: Vec<ScheduleConfig>,
     pub mcp: McpConfig,
     pub audit: AuditConfig,
+    /// None when embedding is off (R23): no `[embed]`, or `enabled = false`.
+    pub embed: Option<EmbedConfig>,
+    pub chunk: ChunkConfig,
+}
+
+/// The `[embed]` table (`docs/design/embedding.md`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbedConfig {
+    /// The endpoint is `<base_url>/embeddings`.
+    pub base_url: String,
+    /// The model name the endpoint expects.
+    pub model: String,
+    pub api_key_file: Option<PathBuf>,
+    /// An extra certificate authority for a TLS endpoint, in PEM.
+    pub ca_file: Option<PathBuf>,
+    pub query_prefix: String,
+    pub doc_prefix: String,
+    /// 0 keeps the dimension the endpoint returns; N keeps the first N (MRL models only).
+    pub dim: usize,
+    pub batch_size: usize,
+    /// Requests in flight at once during the embed stage.
+    pub concurrency: usize,
+    /// 0 means no limit (NFR5).
+    pub requests_per_minute: u32,
+    pub max_runtime: Option<Duration>,
+    /// Per document request.
+    pub timeout: Duration,
+    /// Per search; past it, search answers with keywords only.
+    pub query_timeout: Duration,
+    /// The in-memory vector index is dropped after this long without a semantic search.
+    pub index_idle: Duration,
+    /// Labels whose items may be sent to the endpoint (R29); `*` allows every label.
+    pub allow_labels: Vec<String>,
+}
+
+/// The `[chunk]` table: how the embed stage cuts containers into chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkConfig {
+    /// A gap longer than this between two items starts a new session.
+    pub session_gap: Duration,
+    /// A session longer than this, in characters, is split at item boundaries.
+    pub max_chars: usize,
+}
+
+impl Default for ChunkConfig {
+    fn default() -> Self {
+        ChunkConfig {
+            session_gap: Duration::from_secs(30 * 60),
+            max_chars: 1200,
+        }
+    }
 }
 
 /// The `[mcp.*]` tables (`docs/design/mcp.md`).
@@ -72,7 +123,7 @@ pub struct ScheduleConfig {
     /// Identifies the entry in `schedule_state`; a renamed entry is a new one.
     pub name: String,
     pub at: Vec<jiff::civil::Time>,
-    /// In pipeline order. `embed` is accepted and left out until the embed stage exists (R23).
+    /// In pipeline order. `embed` does nothing while embedding is off (R23).
     pub stages: Vec<Stage>,
     pub retry_after: Duration,
 }
@@ -107,6 +158,88 @@ struct Raw {
     mcp: RawMcp,
     #[serde(default)]
     audit: RawAudit,
+    embed: Option<RawEmbed>,
+    #[serde(default)]
+    chunk: RawChunk,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEmbed {
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key_file: Option<String>,
+    ca_file: Option<String>,
+    #[serde(default)]
+    query_prefix: String,
+    #[serde(default)]
+    doc_prefix: String,
+    #[serde(default)]
+    dim: usize,
+    #[serde(default = "default_batch_size")]
+    batch_size: usize,
+    #[serde(default = "one")]
+    concurrency: usize,
+    #[serde(default)]
+    requests_per_minute: u32,
+    #[serde(default)]
+    max_runtime_minutes: f64,
+    #[serde(default = "default_timeout_seconds")]
+    timeout_seconds: f64,
+    #[serde(default = "default_query_timeout_ms")]
+    query_timeout_ms: f64,
+    #[serde(default = "default_index_idle_minutes")]
+    index_idle_minutes: f64,
+    #[serde(default)]
+    allow_labels: Vec<String>,
+}
+
+fn default_batch_size() -> usize {
+    16
+}
+
+fn one() -> usize {
+    1
+}
+
+fn default_timeout_seconds() -> f64 {
+    60.0
+}
+
+fn default_query_timeout_ms() -> f64 {
+    3000.0
+}
+
+fn default_index_idle_minutes() -> f64 {
+    10.0
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChunk {
+    #[serde(default = "default_session_gap_minutes")]
+    session_gap_minutes: f64,
+    #[serde(default = "default_max_chars")]
+    max_chars: usize,
+}
+
+impl Default for RawChunk {
+    fn default() -> Self {
+        RawChunk {
+            session_gap_minutes: default_session_gap_minutes(),
+            max_chars: default_max_chars(),
+        }
+    }
+}
+
+fn default_session_gap_minutes() -> f64 {
+    30.0
+}
+
+fn default_max_chars() -> usize {
+    1200
 }
 
 #[derive(Deserialize, Default)]
@@ -336,8 +469,106 @@ impl Config {
             audit: AuditConfig {
                 log_queries: raw.audit.log_queries,
             },
+            embed: match raw.embed.filter(|embed| embed.enabled) {
+                Some(embed) => Some(embed_config(embed, &expand)?),
+                None => None,
+            },
+            chunk: chunk_config(raw.chunk)?,
         })
     }
+}
+
+/// A positive duration from a number of `unit`s; None when the number is not one.
+fn positive(value: f64, unit: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(value * unit)
+        .ok()
+        .filter(|duration| !duration.is_zero())
+}
+
+fn embed_config(raw: RawEmbed, expand: &dyn Fn(&str) -> Result<String>) -> Result<EmbedConfig> {
+    let fail = |problem: &str| Error::Config(format!("embed: {problem}"));
+    let base_url = raw
+        .base_url
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .ok_or_else(|| fail("base_url must be an http:// or https:// address"))?;
+    let model = raw
+        .model
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| fail("model must name the model the endpoint serves"))?;
+    let path = |key: &str, value: Option<String>| -> Result<Option<PathBuf>> {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(expand(&value)?);
+        if !path.is_absolute() {
+            return Err(fail(&format!(
+                "{key} must be an absolute path, not {}",
+                path.display()
+            )));
+        }
+        Ok(Some(path))
+    };
+    if !(1..=2048).contains(&raw.batch_size) {
+        return Err(fail("batch_size must be between 1 and 2048"));
+    }
+    // Parallel requests are not built; one request at a time keeps NFR5 simple to hold.
+    if raw.concurrency != 1 {
+        return Err(fail(
+            "concurrency must be 1; parallel requests are not built",
+        ));
+    }
+    if let Some(label) = raw
+        .allow_labels
+        .iter()
+        .find(|label| *label != "*" && !is_label_name(label))
+    {
+        return Err(fail(&format!(
+            "{label:?} in allow_labels is not a label name or *"
+        )));
+    }
+    let max_runtime = match raw.max_runtime_minutes {
+        0.0 => None,
+        minutes => Some(positive(minutes, 60.0).ok_or_else(|| {
+            fail("max_runtime_minutes must be 0 (no limit) or a positive number of minutes")
+        })?),
+    };
+    Ok(EmbedConfig {
+        api_key_file: path("api_key_file", raw.api_key_file)?,
+        ca_file: path("ca_file", raw.ca_file)?,
+        base_url: base_url.trim_end_matches('/').to_string(),
+        model,
+        query_prefix: raw.query_prefix,
+        doc_prefix: raw.doc_prefix,
+        dim: raw.dim,
+        batch_size: raw.batch_size,
+        concurrency: raw.concurrency,
+        requests_per_minute: raw.requests_per_minute,
+        max_runtime,
+        timeout: positive(raw.timeout_seconds, 1.0)
+            .ok_or_else(|| fail("timeout_seconds must be a positive number of seconds"))?,
+        query_timeout: positive(raw.query_timeout_ms, 0.001)
+            .ok_or_else(|| fail("query_timeout_ms must be a positive number of milliseconds"))?,
+        index_idle: positive(raw.index_idle_minutes, 60.0)
+            .ok_or_else(|| fail("index_idle_minutes must be a positive number of minutes"))?,
+        allow_labels: raw.allow_labels,
+    })
+}
+
+fn chunk_config(raw: RawChunk) -> Result<ChunkConfig> {
+    // A chunk must hold at least one ordinary message besides its header.
+    if raw.max_chars < 100 {
+        return Err(Error::Config(
+            "chunk.max_chars must be at least 100".to_string(),
+        ));
+    }
+    Ok(ChunkConfig {
+        session_gap: positive(raw.session_gap_minutes, 60.0).ok_or_else(|| {
+            Error::Config(
+                "chunk.session_gap_minutes must be a positive number of minutes".to_string(),
+            )
+        })?,
+        max_chars: raw.max_chars,
+    })
 }
 
 fn mcp(raw: RawMcp) -> Result<McpConfig> {
@@ -475,7 +706,7 @@ fn schedule(raw: RawSchedule, earlier: &[ScheduleConfig]) -> Result<ScheduleConf
         match stage.as_str() {
             "ingest" => stages.push(Stage::Ingest),
             "index" => stages.push(Stage::Index),
-            "embed" => {}
+            "embed" => stages.push(Stage::Embed),
             other => {
                 return Err(fail(format!(
                     "{other:?} is not a stage (ingest, index, embed)"
@@ -549,8 +780,23 @@ fn to_json(value: toml::Value) -> serde_json::Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A configured source with `labels` and nothing else of note.
+    pub(crate) fn source(name: &str, labels: &[&str]) -> SourceConfig {
+        SourceConfig {
+            name: name.to_string(),
+            plugin: "/p".into(),
+            args: vec![],
+            labels: labels.iter().map(|label| label.to_string()).collect(),
+            enabled: true,
+            idle_timeout: Duration::from_secs(60),
+            state_dir: None,
+            env: vec![],
+            config: serde_json::json!({}),
+        }
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -806,12 +1052,12 @@ nested = {{ on = true, names = ['a'] }}
         );
         assert_eq!(
             nightly.stages,
-            [Stage::Ingest, Stage::Index],
-            "pipeline order, embed left out"
+            [Stage::Ingest, Stage::Index, Stage::Embed],
+            "pipeline order"
         );
         assert_eq!(nightly.retry_after, Duration::from_secs(30));
         let all = &config.schedules[1];
-        assert_eq!(all.stages, [Stage::Ingest, Stage::Index]);
+        assert_eq!(all.stages, [Stage::Ingest, Stage::Index, Stage::Embed]);
         assert_eq!(all.retry_after, Duration::from_secs(30 * 60));
         assert!(
             parse(BASE).unwrap().schedules.is_empty(),
@@ -959,6 +1205,117 @@ nested = {{ on = true, names = ['a'] }}
             ),
             (format!("{BASE}[mcp.http]\nport = 1\n"), "port"),
             (format!("{BASE}[audit]\nlog_query = true\n"), "log_query"),
+        ] {
+            let message = config_error(&text);
+            assert!(message.contains(expected), "{text}: {message}");
+        }
+    }
+
+    #[test]
+    fn embed_and_chunk_sections_with_every_key() {
+        let text = format!(
+            "{BASE}[chunk]\nsession_gap_minutes = 45\nmax_chars = 900\n[embed]\nenabled = true\nbase_url = 'https://embed.example.com/v1'\nmodel = 'qwen3-embedding-0.6b'\napi_key_file = '{root}/keys/embed'\nca_file = '{root}/keys/ca.pem'\nquery_prefix = 'Instruct: find\\nQuery: '\ndoc_prefix = ''\ndim = 512\nbatch_size = 8\nconcurrency = 1\nrequests_per_minute = 30\nmax_runtime_minutes = 90\ntimeout_seconds = 20\nquery_timeout_ms = 1500\nindex_idle_minutes = 5\nallow_labels = ['corp']\n",
+            root = root!()
+        );
+        let config = parse(&text).unwrap();
+        let embed = config.embed.unwrap();
+        assert_eq!(embed.base_url, "https://embed.example.com/v1");
+        assert_eq!(embed.model, "qwen3-embedding-0.6b");
+        assert_eq!(embed.api_key_file, Some(abs("/keys/embed")));
+        assert_eq!(embed.ca_file, Some(abs("/keys/ca.pem")));
+        assert_eq!(
+            embed.query_prefix, r"Instruct: find\nQuery: ",
+            "a TOML literal string keeps the backslash"
+        );
+        assert_eq!(
+            (
+                embed.dim,
+                embed.batch_size,
+                embed.concurrency,
+                embed.requests_per_minute
+            ),
+            (512, 8, 1, 30)
+        );
+        assert_eq!(embed.max_runtime, Some(Duration::from_secs(90 * 60)));
+        assert_eq!(embed.timeout, Duration::from_secs(20));
+        assert_eq!(embed.query_timeout, Duration::from_millis(1500));
+        assert_eq!(embed.index_idle, Duration::from_secs(300));
+        assert_eq!(embed.allow_labels, ["corp"]);
+        assert_eq!(
+            config.chunk,
+            ChunkConfig {
+                session_gap: Duration::from_secs(45 * 60),
+                max_chars: 900
+            }
+        );
+    }
+
+    #[test]
+    fn embedding_is_off_unless_the_configuration_turns_it_on() {
+        let config = parse(BASE).unwrap();
+        assert_eq!(config.embed, None, "R23: no [embed], no embedding");
+        assert_eq!(
+            config.chunk,
+            ChunkConfig {
+                session_gap: Duration::from_secs(30 * 60),
+                max_chars: 1200
+            }
+        );
+        let off = format!("{BASE}[embed]\nenabled = false\nbase_url = 'nonsense'\n");
+        assert_eq!(
+            parse(&off).unwrap().embed,
+            None,
+            "a disabled section is not checked further"
+        );
+        let minimal =
+            format!("{BASE}[embed]\nbase_url = 'http://127.0.0.1:8080/v1'\nmodel = 'm'\n");
+        let embed = parse(&minimal).unwrap().embed.unwrap();
+        assert_eq!(
+            (
+                embed.dim,
+                embed.batch_size,
+                embed.concurrency,
+                embed.requests_per_minute
+            ),
+            (0, 16, 1, 0)
+        );
+        assert_eq!(embed.max_runtime, None);
+        assert_eq!(embed.timeout, Duration::from_secs(60));
+        assert_eq!(embed.query_timeout, Duration::from_millis(3000));
+        assert_eq!(embed.index_idle, Duration::from_secs(600));
+        assert!(
+            embed.allow_labels.is_empty()
+                && embed.query_prefix.is_empty()
+                && embed.api_key_file.is_none()
+        );
+    }
+
+    #[test]
+    fn embed_mistakes_are_reported() {
+        let embed = |keys: &str| {
+            format!("{BASE}[embed]\nbase_url = 'http://127.0.0.1:8080/v1'\nmodel = 'm'\n{keys}\n")
+        };
+        for (text, expected) in [
+            (format!("{BASE}[embed]\nmodel = 'm'\n"), "base_url"),
+            (
+                format!("{BASE}[embed]\nbase_url = 'ftp://x'\nmodel = 'm'\n"),
+                "base_url",
+            ),
+            (format!("{BASE}[embed]\nbase_url = 'http://x'\n"), "model"),
+            (embed("batch_size = 0"), "batch_size"),
+            (embed("concurrency = 0"), "concurrency"),
+            (embed("concurrency = 2"), "concurrency"),
+            (embed("timeout_seconds = 0"), "timeout_seconds"),
+            (embed("query_timeout_ms = 0"), "query_timeout_ms"),
+            (embed("max_runtime_minutes = -1"), "max_runtime_minutes"),
+            (embed("api_key_file = 'key'"), "absolute"),
+            (embed("allow_labels = ['Corp']"), "Corp"),
+            (embed("modle = 'x'"), "modle"),
+            (format!("{BASE}[chunk]\nmax_chars = 10\n"), "max_chars"),
+            (
+                format!("{BASE}[chunk]\nsession_gap_minutes = 0\n"),
+                "session_gap_minutes",
+            ),
         ] {
             let message = config_error(&text);
             assert!(message.contains(expected), "{text}: {message}");

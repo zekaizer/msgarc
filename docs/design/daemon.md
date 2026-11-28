@@ -54,21 +54,22 @@
 
 ```json
 {"op": "status"}
-{"ok": true, "data": {"running": {"stage": "embed", "done": 1200, "total": 5400}, "last": [{"stage": "ingest", "status": "ok", "finished_at": "2026-11-27T02:31:10+09:00"}], "next": [{"entry": "nightly", "at": "2026-11-28T02:30:00+09:00"}]}}
+{"ok": true, "data": {"pid": 4242, "http": {"address": "127.0.0.1:8765"}, "embed": {"model_id": "qwen3-embedding-0.6b/1024/3f9a", "remaining": 4200, "per_minute": 36.0}, "running": {"stage": "embed", "done": 1200, "total": 5400}, "queued": 0, "last": [{"stage": "ingest", "status": "ok", "finished_at": "2026-11-27T02:31:10+09:00"}], "next": [{"entry": "nightly", "at": "2026-11-28T02:30:00+09:00"}]}}
 ```
 
 | op | Arguments | Purpose |
 |---|---|---|
 | `status` | - | R13 |
-| `run` | `stages`, `source`, `full`, `reset_labels`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line |
+| `run` | `stages`, `source`, `full`, `reset_labels`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line. The error codes are `unknown_source` for a source that is missing or disabled and `embedding_off` for the `embed` stage or `reembed` without `[embed]`; a run of all stages without `[embed]` skips the embed stage |
 | `stop` | - | R15 |
+| `eval` | `queries`: the questions of an evaluation set, in the format of `eval/corpus/queries/` | `msgarc eval`. The keyword, semantic and hybrid rankings of each question in its scope, and the vector index against an exact scan |
 | `query` | `tool` (`search`, `context`, `range`, `sources` or `containers`), `args` as the [MCP tool](mcp.md#tools) takes them, `scope`, `via` (`cli` or `stdio`) | CLI search, stdio MCP. Without `scope`, `cli` sees everything and `stdio` gets `mcp.stdio.default_scope`. The answer is `{"ok": true, "data": {"result": ...}}`; the error codes are `bad_argument`, `not_found`, `unknown_scope` and `failed` |
 
 - An error response is `{"ok": false, "error": {"code": "...", "message": "..."}}`.
-- If the CLI fails to connect to the control channel, it prints "daemon is not running" and exits with exit code 3 (IC3).
+- If the CLI fails to connect to the control channel, it prints "the daemon is not running (<address>); start it with `msgarc start`" and exits with exit code 3 (IC3).
 - `status` opens a read connection of its own, so it answers while a job holds the write connection. With the DB on a network path, where only one connection is possible, `status` fails while a job runs.
 - Each query runs on one of four read-only connections, off the runtime thread; a fifth waits for one to be free. Queries therefore answer while a job holds the write connection.
-- `status` shows where MCP over HTTP listens (`mcp: http://<address>/mcp`) and, when that is beyond loopback, a warning.
+- `status` shows where MCP over HTTP listens (`mcp: http://<address>/mcp`) and, when that is beyond loopback, a warning. With `[embed]`, it shows before that `embed: <model_id or not run yet>, <n> chunks without a vector`, the chunks per minute of the last run that embedded any, and `warning: semantic search is unavailable: <reason>` when it is. The last-run line of the embed stage counts chunks.
 
 ## Autostart (D6)
 
