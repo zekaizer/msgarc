@@ -299,6 +299,71 @@ pub fn measure_input_chars(
     Ok(good - PROBE_TAIL)
 }
 
+/// What `msgarc embed check` measures of an endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub model_id: String,
+    pub dim: usize,
+    /// The input length the endpoint reads to its end, up to the probe's upper bound.
+    pub input_chars: usize,
+    /// The largest batch of short texts that was accepted, up to `MAX_PROBE_BATCH`.
+    pub batch_limit: usize,
+    /// Chunks of `max_chars` characters per second, at `batch_size`.
+    pub chunks_per_second: f64,
+    /// The lowest cosine between a text's vector alone and inside a batch with others.
+    pub reproducibility: f32,
+}
+
+/// The largest batch `check` tries.
+pub const MAX_PROBE_BATCH: usize = 256;
+
+/// Measures the endpoint: dimension, input length (up to `upper` characters), batch limit,
+/// throughput on texts of `max_chars` in batches of `batch_size`, and reproducibility.
+pub fn check(
+    embedder: &Embedder,
+    upper: usize,
+    max_chars: usize,
+    batch_size: usize,
+    timeout: Duration,
+) -> Result<Check, EmbedError> {
+    let dim = embedder.dim()?;
+    let model_id = embedder.model_id()?;
+    let input_chars = measure_input_chars(embedder, upper, timeout)?;
+
+    let mut batch_limit = 0;
+    let mut size = 1;
+    while size <= MAX_PROBE_BATCH {
+        let texts: Vec<String> = (0..size).map(|i| format!("짧은 문장 {i}")).collect();
+        match embedder.embed_raw(&texts, timeout) {
+            Ok(_) => batch_limit = size,
+            Err(EmbedError::Invalid(why)) => return Err(EmbedError::Invalid(why)),
+            Err(_) => break,
+        }
+        size *= 2;
+    }
+
+    let text: Vec<char> = probe_text(max_chars * 4 + 4).chars().collect();
+    let chunk = |i: usize| text[i..i + max_chars].iter().collect::<String>();
+    let texts: Vec<String> = (0..batch_size.max(1) * 2).map(chunk).collect();
+    let started = std::time::Instant::now();
+    for batch in texts.chunks(batch_size.max(1)) {
+        embedder.embed_raw(batch, timeout)?;
+    }
+    let chunks_per_second = texts.len() as f64 / started.elapsed().as_secs_f64().max(1e-9);
+
+    let alone = embedder.embed_raw(&[texts[0].clone()], timeout)?;
+    let together = embedder.embed_raw(&texts[..texts.len().min(4)], timeout)?;
+    let reproducibility = cosine(&alone[0], &together[0]);
+    Ok(Check {
+        model_id,
+        dim,
+        input_chars,
+        batch_limit,
+        chunks_per_second,
+        reproducibility,
+    })
+}
+
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -780,6 +845,46 @@ pub(crate) mod tests {
             Pacer::new(7).interval_ms,
             8_572,
             "rounded up, never too fast"
+        );
+    }
+
+    #[test]
+    fn check_reports_what_the_endpoint_allows() {
+        struct Limited(Truncating, usize);
+        impl Endpoint for Limited {
+            fn post(
+                &self,
+                inputs: &[String],
+                timeout: Duration,
+            ) -> Result<Vec<Vec<f32>>, EmbedError> {
+                if inputs.len() > self.1 {
+                    return Err(EmbedError::TooLarge("batch".into()));
+                }
+                self.0.post(inputs, timeout)
+            }
+        }
+        let endpoint = Limited(
+            Truncating {
+                limit: 900,
+                reject: false,
+                calls: Mutex::new(0),
+            },
+            50,
+        );
+        let embedder = Embedder::new(Box::new(endpoint), &config("http://127.0.0.1:1/v1"));
+        let found = check(&embedder, 4096, 300, 4, Duration::from_secs(1)).unwrap();
+        assert_eq!(found.dim, 32);
+        assert!(found.model_id.starts_with("test-model/32/"));
+        assert!(
+            (900 - 64..=900).contains(&found.input_chars),
+            "{}",
+            found.input_chars
+        );
+        assert_eq!(found.batch_limit, 32, "the last power of two under 50");
+        assert!(found.chunks_per_second > 0.0);
+        assert!(
+            (found.reproducibility - 1.0).abs() < 1e-6,
+            "the fake gives the same vector in any batch"
         );
     }
 

@@ -77,6 +77,11 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         scope: Option<String>,
     },
+    /// Measure the embedding endpoint of the configuration.
+    Embed {
+        #[command(subcommand)]
+        command: EmbedCommand,
+    },
     /// Create HTTP tokens.
     Token {
         #[command(subcommand)]
@@ -92,6 +97,13 @@ enum Command {
         #[command(subcommand)]
         command: AutostartCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum EmbedCommand {
+    /// Report the endpoint's dimension, the input length it reads, its batch limit, throughput and
+    /// reproducibility, and whether chunk.max_chars fits.
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -522,6 +534,73 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             out!("");
             out!("The token is shown only now. MCP clients send it as the header");
             out!("Authorization: Bearer <token>");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Embed {
+            command: EmbedCommand::Check,
+        } => {
+            let config = load_config()?;
+            let Some(settings) = &config.embed else {
+                eprintln!("error: embedding is off; add [embed] to the configuration");
+                return Ok(ExitCode::FAILURE);
+            };
+            let embedder = msgarc_core::embed::Embedder::from_config(settings)?;
+            out!(
+                "endpoint: {}/embeddings, model {}",
+                settings.base_url,
+                settings.model
+            );
+            let found = match msgarc_core::embed::check(
+                &embedder,
+                msgarc_core::pipeline::embed::PROBE_UPPER,
+                config.chunk.max_chars,
+                settings.batch_size,
+                settings.timeout,
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
+            let needed = config.chunk.max_chars + msgarc_core::pipeline::embed::HEADER_ALLOWANCE;
+            out!("model_id: {}", found.model_id);
+            out!("dimension: {}", found.dim);
+            out!("input read to its end: {} characters", found.input_chars);
+            out!(
+                "batch limit: {}{}",
+                found.batch_limit,
+                if found.batch_limit == msgarc_core::embed::MAX_PROBE_BATCH {
+                    " or more"
+                } else {
+                    ""
+                }
+            );
+            out!(
+                "throughput: {:.1} chunks of {} characters per second, {} per batch",
+                found.chunks_per_second,
+                config.chunk.max_chars,
+                settings.batch_size
+            );
+            out!(
+                "reproducibility: cosine {:.4} between a text alone and in a batch",
+                found.reproducibility
+            );
+            if needed > found.input_chars {
+                out!(
+                    "problem: chunk.max_chars {} and {} header characters need {needed}; lower chunk.max_chars",
+                    config.chunk.max_chars,
+                    msgarc_core::pipeline::embed::HEADER_ALLOWANCE
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            if found.reproducibility < msgarc_core::pipeline::embed::SAME_MODEL {
+                out!(
+                    "problem: the endpoint is less reproducible than the model change check assumes"
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            out!("ok: chunks of {needed} characters with their header fit");
             Ok(ExitCode::SUCCESS)
         }
         Command::Mcp { scope } => {
