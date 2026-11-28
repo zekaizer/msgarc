@@ -1265,6 +1265,30 @@ fn a_second_run_is_refused_while_one_is_working_on_the_archive() {
 }
 
 #[test]
+fn a_closed_output_ends_search_quietly() {
+    let world = World::new();
+    world.write("a.jsonl", &numbered(0..3000));
+    world.msgarc(&["run"]).ok();
+    let mut search = world.command(&["search", "메시지", "--limit", "3000"]);
+    let mut child = search
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 16];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut first).unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a reader that stops early is not a failure: {stderr}"
+    );
+}
+
+#[test]
 fn jsonl_a_replaced_or_truncated_file_is_read_from_the_beginning() {
     let world = World::new();
     world.write("a.jsonl", &numbered(0..4));
