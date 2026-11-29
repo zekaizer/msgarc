@@ -60,7 +60,7 @@ Release archives:
 | `msgarc-x86_64-unknown-linux-musl.tar.gz` | `msgarc` and the plugins `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`, statically linked with musl |
 | `msgarc-x86_64-pc-windows-msvc.zip` | `msgarc.exe` and the same four plugins as `.exe`, with the C runtime linked statically (`+crt-static`), so that they need no Visual C++ redistributable |
 
-Each archive also holds `README.md`, `LICENSE` and the plugin contract `PROTOCOL.md`, and comes with a `.sha256` file. Asset names carry no version, so `releases/latest/download/<asset>` always points at the newest release. Every executable runs on its own: it needs no shared library outside the operating system.
+Each archive also holds `README.md`, `LICENSE` and the plugin contract `PROTOCOL.md`, and comes with a `.sha256` file. Asset names carry no version, so `releases/download/vX.Y.Z/<asset>` differs between releases only in the tag. `releases/latest/download/<asset>` skips pre-releases: it resolves only once a release that is not a pre-release exists, and until then it answers 404. Every executable runs on its own: it needs no shared library outside the operating system.
 
 The release profile builds with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1` and stripped symbols. Development, tests and CI use the dev profile, which builds fast.
 
