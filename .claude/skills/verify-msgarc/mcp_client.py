@@ -17,7 +17,9 @@ _meta and, over HTTP, the MCP-Protocol-Version, Mcp-Method and Mcp-Name headers.
 
 Each step prints one line to stdout: `ok <json>` for a result, `tool-error <text>` for a tool result
 with isError, `rpc-error <json>` for a JSON-RPC error, `http <status> <body>` for a non-200 HTTP reply.
-The transcript holds every message sent and received. Exit code 0 unless the transport failed.
+The transcript holds every message sent and received; over HTTP, each response header whose name
+starts with Mcp- comes as a `<< header Name: value` line before the body. Exit code 0 unless the
+transport failed.
 """
 import argparse
 import json
@@ -41,6 +43,10 @@ def meta():
     }
 
 
+def mcp_headers(headers):
+    return [(name, value) for name, value in headers.items() if name.lower().startswith("mcp-")]
+
+
 class Stdio:
     def __init__(self, command, timeout):
         self.timeout = timeout
@@ -59,11 +65,11 @@ class Stdio:
         self.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode())
         self.stdin.flush()
         if not reply:
-            return None, None
+            return None, None, []
         line = self.lines.get(timeout=self.timeout)
         if line is None:
             raise RuntimeError(f"msgarc mcp exited with {self.p.wait()}")
-        return 200, json.loads(line)
+        return 200, json.loads(line), []
 
     def close(self):
         self.stdin.close()
@@ -92,9 +98,9 @@ class Http:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = response.read().decode()
-                return response.status, (json.loads(body) if body else None)
+                return response.status, (json.loads(body) if body else None), mcp_headers(response.headers)
         except urllib.error.HTTPError as error:
-            return error.code, error.read().decode(errors="replace")
+            return error.code, error.read().decode(errors="replace"), mcp_headers(error.headers)
 
     def close(self):
         return 0
@@ -124,7 +130,9 @@ def main():
 
     def send(message, reply=True):
         log.write(">> " + json.dumps(message, ensure_ascii=False) + "\n")
-        status, answer = peer.exchange(message, reply)
+        status, answer, headers = peer.exchange(message, reply)
+        for name, value in headers:
+            log.write(f"<< header {name}: {value}\n")
         if reply:
             text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
             log.write(f"<< {status} {text}\n")
