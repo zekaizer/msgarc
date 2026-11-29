@@ -33,15 +33,168 @@ build_rev() {
 
 status_value() { msgarc status 2>/dev/null | sed -n "s/^$1//p" | head -1; }
 
+# The login of the fake mail server and the variables the mail sources read their passwords from.
+MAIL_USER='tester@example.com'
+PASSWORD_ENV='MSGARC_VERIFY_MAIL_PASSWORD'
+WRONG_ENV='MSGARC_VERIFY_MAIL_WRONG'
+
+# The seed mails by source_item_id, as the plugin of each mode delivers them.
+seed_mail_ids() {
+  case "$1" in
+    pop3) echo "t1@example.com t3@example.com k1@example.com $LUNCH_ID" ;;
+    imap) echo "t1@example.com t3@example.com k1@example.com $LUNCH_ID t2@example.com" ;;
+    pst) echo "t1@example.com t3@example.com k1@example.com $PST_LUNCH_ID t2@example.com" ;;
+  esac
+}
+LUNCH_ID='sha:358c69e6f88f769c1176a60e9cecd676'
+# The PST plugin derives another sha: id for the same mail.
+PST_LUNCH_ID='sha:b0c91f0042789de9b120171c44da13da'
+
+# Writes the PST files of the pst mode: pst/archive-2026.pst with the seed mailbox and a Deleted Items
+# folder, pst/broken.pst that is no PST, and pst-later/archive-later.pst for a later run.
+write_pst_seed() {
+  local seed="$SKILL_DIR/seed" gen="$REPO/target/debug/examples/pst-seed"
+  mkdir "$ROOT/pst" "$ROOT/pst-later"
+  "$gen" "$ROOT/pst/archive-2026.pst" "Inbox=$seed/mailbox/INBOX" "Sent Items=$seed/mailbox/보낸편지함" \
+    "Deleted Items=$seed/mailbox-deleted" || die "pst-seed failed"
+  printf 'not a PST file at all' > "$ROOT/pst/broken.pst"
+  "$gen" "$ROOT/pst-later/archive-later.pst" "Inbox=$seed/mailbox/INBOX" "Inbox=$seed/mailbox-later" ||
+    die "pst-seed failed"
+}
+
+# The [[source]] tables of the pst mode: `mail`, which up ingests, `mail-deleted` with Deleted Items,
+# and disabled sources that misconfigure it.
+pst_sources() {
+  local plugin="$BIN/msgarc-plugin-pst"
+  cat <<EOF
+[[source]]
+name = 'mail'
+plugin = '$plugin'
+[source.config]
+paths = ['$ROOT/pst']
+
+[[source]]
+name = 'mail-deleted'
+plugin = '$plugin'
+enabled = false
+[source.config]
+paths = ['$ROOT/pst']
+include_deleted = true
+
+[[source]]
+name = 'bad-key'
+plugin = '$plugin'
+enabled = false
+[source.config]
+path = '$ROOT/pst'
+
+[[source]]
+name = 'bad-path'
+plugin = '$plugin'
+enabled = false
+[source.config]
+paths = ['$ROOT/pst/nowhere.pst']
+EOF
+}
+
+# Starts the fake POP3 or IMAP server of this run and records its pid and port in run.env.
+start_mail_server() {
+  cp -r "$SKILL_DIR/seed/mailbox" "$ROOT/mailbox"
+  env "$PASSWORD_ENV=$MAIL_PASSWORD" python3 -I "$SKILL_DIR/fake_mail.py" "$MODE" --maildir "$ROOT/mailbox" \
+    --user "$MAIL_USER" --password-env "$PASSWORD_ENV" --log "$ROOT/mail-server.log" \
+    --port-file "$ROOT/mail.port" < /dev/null > "$ROOT/mail-server.err" 2>&1 &
+  MAIL_PID=$!
+  echo "MAIL_PID='$MAIL_PID'" >> "$ROOT/run.env"
+  for _ in $(seq 100); do [ -s "$ROOT/mail.port" ] && break; sleep 0.1; done
+  [ -s "$ROOT/mail.port" ] || { cmd_down "$RUN" >&2; die "the fake $MODE server did not start; see $ROOT/mail-server.err"; }
+  MAIL_PORT="$(cat "$ROOT/mail.port")"
+  echo "MAIL_PORT='$MAIL_PORT'" >> "$ROOT/run.env"
+}
+
+# The [[source]] tables of a mail mode: `mail`, which up ingests, and disabled sources that
+# misconfigure it one way each.
+mail_sources() {
+  local plugin="$BIN/msgarc-plugin-$MODE" server="host = '127.0.0.1'
+port = $MAIL_PORT
+tls = false
+user = '$MAIL_USER'"
+  cat <<EOF
+[[source]]
+name = 'mail'
+plugin = '$plugin'
+env = ['$PASSWORD_ENV']
+[source.config]
+$server
+password_env = '$PASSWORD_ENV'
+
+[[source]]
+name = 'bad-key'
+plugin = '$plugin'
+enabled = false
+env = ['$PASSWORD_ENV']
+[source.config]
+$server
+password_env = '$PASSWORD_ENV'
+mailbox = 'INBOX'
+
+[[source]]
+name = 'bad-plain'
+plugin = '$plugin'
+enabled = false
+env = ['$PASSWORD_ENV']
+[source.config]
+host = 'mail.example.com'
+tls = false
+user = '$MAIL_USER'
+password_env = '$PASSWORD_ENV'
+
+[[source]]
+name = 'bad-nopass'
+plugin = '$plugin'
+enabled = false
+[source.config]
+$server
+password_env = '$PASSWORD_ENV'
+
+[[source]]
+name = 'bad-pass'
+plugin = '$plugin'
+enabled = false
+env = ['$WRONG_ENV']
+[source.config]
+$server
+password_env = '$WRONG_ENV'
+EOF
+}
+
+# Starts the daemon of this run, with the mail passwords in its environment, and records its pid
+# and MCP URL in run.env in place of earlier ones.
+start_daemon() {
+  local out="$1"
+  ( if [ -n "${MAIL_PASSWORD:-}" ]; then export "$PASSWORD_ENV=$MAIL_PASSWORD" "$WRONG_ENV=$MAIL_WRONG"; fi
+    msgarc start ) >> "$out" || die "the daemon did not start; see $ROOT/data/logs/daemon.log"
+  local pid http
+  pid="$(status_value 'daemon: running, pid ')"
+  http="$(status_value 'mcp: ')"
+  [ -n "$pid" ] && [ -n "$http" ] || die "the daemon did not come up; see $ROOT/data/logs/daemon.log"
+  sed -i -e '/^DAEMON_PID=/d' -e '/^MCP_URL=/d' "$ROOT/run.env"
+  { echo "DAEMON_PID='$pid'"; echo "MCP_URL='$http'"; } >> "$ROOT/run.env"
+  DAEMON_PID="$pid"; MCP_URL="$http"
+}
+
 cmd_up() {
   command -v python3 >/dev/null || die "python3 is required"
+  MODE="${VERIFY_MAIL:-baseline}"
+  case "$MODE" in baseline|pop3|imap|pst) ;; *) die "VERIFY_MAIL is pop3, imap or pst, not $MODE" ;; esac
   (cd "$REPO" && cargo build -q --bins) || die "cargo build failed"
+  if [ "$MODE" = pst ]; then
+    (cd "$REPO" && cargo build -q -p msgarc-plugin-mail --example pst-seed) || die "cargo build of pst-seed failed"
+  fi
   RUN="$(date +%Y%m%d-%H%M%S)-$$"
   ROOT="$(root_of "$RUN")"
   EVIDENCE="$(evidence_of "$RUN")"
   mkdir -m 700 "$ROOT"
   mkdir -p "$EVIDENCE" "$ROOT/config/msgarc" "$ROOT/in"
-  cp -r "$SKILL_DIR/seed/chat" "$SKILL_DIR/seed/mail" "$ROOT/in/"
   local cloud internal
   cloud="$("$BIN/msgarc" token new --scope cloud)"
   internal="$("$BIN/msgarc" token new --scope internal)"
@@ -60,11 +213,19 @@ query_timeout_ms = 30000
 "
   fi
   umask 077
-  cat > "$ROOT/config/msgarc/config.toml" <<EOF
-[storage]
-data_dir = '$ROOT/data'
-
-[[source]]
+  {
+    echo "XDG_CONFIG_HOME='$ROOT/config'"
+    echo "MSGARC_CONTROL='$ROOT/c.sock'"
+    echo "CLOUD_TOKEN='$(echo "$cloud" | sed -n 's/^token: //p')'"
+    echo "INTERNAL_TOKEN='$(echo "$internal" | sed -n 's/^token: //p')'"
+    echo "EMBED_URL='${VERIFY_EMBED_URL:-}'"
+    echo "BUILD_REV='$(build_rev)'"
+    echo "MODE='$MODE'"
+  } > "$ROOT/run.env"
+  local sources
+  if [ "$MODE" = baseline ]; then
+    cp -r "$SKILL_DIR/seed/chat" "$SKILL_DIR/seed/mail" "$ROOT/in/"
+    sources="[[source]]
 name = 'chat-main'
 plugin = '$plugin'
 [source.config]
@@ -76,7 +237,25 @@ plugin = '$plugin'
 [source.config]
 path = '$ROOT/in/mail'
 kind = 'email'
-labels = ['corp']
+labels = ['corp']"
+  elif [ "$MODE" = pst ]; then
+    write_pst_seed
+    sources="$(pst_sources)"
+  else
+    # Synthetic passwords of this run, with a space as real ones may have.
+    MAIL_PASSWORD="$(head -c 9 /dev/urandom | base64 | tr '/+' 'xy') pass"
+    MAIL_WRONG="not $MAIL_PASSWORD"
+    { echo "MAIL_PASSWORD='$MAIL_PASSWORD'"; echo "MAIL_WRONG='$MAIL_WRONG'"; } >> "$ROOT/run.env"
+    start_mail_server
+    # A failed `up` leaves no fake server behind; `down` stops it otherwise.
+    trap 'if [ -z "${UP_DONE:-}" ] && is_mail_server; then kill "$MAIL_PID"; fi' EXIT
+    sources="$(mail_sources)"
+  fi
+  cat > "$ROOT/config/msgarc/config.toml" <<EOF
+[storage]
+data_dir = '$ROOT/data'
+
+$sources
 
 [mcp.http]
 bind = '127.0.0.1:0'
@@ -100,26 +279,15 @@ allow_labels = ['corp']
 
 $embed
 EOF
-  {
-    echo "XDG_CONFIG_HOME='$ROOT/config'"
-    echo "MSGARC_CONTROL='$ROOT/c.sock'"
-    echo "CLOUD_TOKEN='$(echo "$cloud" | sed -n 's/^token: //p')'"
-    echo "INTERNAL_TOKEN='$(echo "$internal" | sed -n 's/^token: //p')'"
-    echo "EMBED_URL='${VERIFY_EMBED_URL:-}'"
-    echo "BUILD_REV='$(build_rev)'"
-  } > "$ROOT/run.env"
   load "$RUN"
-  msgarc start > "$EVIDENCE/up.txt" || die "the daemon did not start; see $ROOT/data/logs/daemon.log"
-  local pid http
-  pid="$(status_value 'daemon: running, pid ')"
-  http="$(status_value 'mcp: ')"
-  [ -n "$pid" ] && [ -n "$http" ] || die "the daemon did not come up; see $ROOT/data/logs/daemon.log"
+  : > "$EVIDENCE/up.txt"
   # Recorded before the seed run, so that `down` can stop this daemon whatever the run does.
-  { echo "DAEMON_PID='$pid'"; echo "MCP_URL='$http'"; } >> "$ROOT/run.env"
+  start_daemon "$EVIDENCE/up.txt"
   if ! msgarc run --wait >> "$EVIDENCE/up.txt" 2>&1; then
     cmd_down "$RUN" >&2
     die "the seed run failed and the instance was removed; see $EVIDENCE/up.txt and daemon.log there"
   fi
+  UP_DONE=1
   echo "$RUN"
 }
 
@@ -136,7 +304,15 @@ cmd_doctor() {
     check "the embed stage ran and left no chunk without a vector" 'status_value "embed: " | grep -q ", 0 chunks without a vector"'
     check "semantic search is not marked unavailable" '! msgarc status 2>/dev/null | grep -q "semantic search is unavailable"'
   fi
-  check "the archive holds the seed (8 items)" '[ "$(python3 -I -c "import sqlite3,sys; print(sqlite3.connect(\"file:\"+sys.argv[1]+\"?mode=ro\",uri=True).execute(\"SELECT count(*) FROM items\").fetchone()[0])" "$ROOT/data/archive.db")" = 8 ]'
+  if [ "${MODE:-baseline}" = baseline ]; then
+    check "the archive holds the seed (8 items)" '[ "$(python3 -I -c "import sqlite3,sys; print(sqlite3.connect(\"file:\"+sys.argv[1]+\"?mode=ro\",uri=True).execute(\"SELECT count(*) FROM items\").fetchone()[0])" "$ROOT/data/archive.db")" = 8 ]'
+  else
+    if [ "$MODE" != pst ]; then
+      check "the fake $MODE server of this run (pid $MAIL_PID) greets at 127.0.0.1:$MAIL_PORT" 'is_mail_server && python3 -I -c "import socket,sys; s=socket.create_connection((\"127.0.0.1\",int(sys.argv[1])),5); sys.exit(not s.recv(64).startswith((b\"+OK\",b\"* OK\")))" "$MAIL_PORT"'
+    fi
+    local ids; ids="$(seed_mail_ids "$MODE")"
+    check "the archive holds the $(echo "$ids" | wc -w) seed mails of $MODE as source_item_id 1 to $(echo "$ids" | wc -w)" '[ "$(python3 -I -c "import sqlite3,sys; print(\" \".join(r[0] for r in sqlite3.connect(\"file:\"+sys.argv[1]+\"?mode=ro\",uri=True).execute(\"SELECT src_item_id FROM items WHERE id <= ? ORDER BY id\", (len(sys.argv[2].split()),))))" "$ROOT/data/archive.db" "$ids")" = "$ids" ]'
+  fi
   [ $ok = 1 ]
 }
 
@@ -173,18 +349,39 @@ cmd_logs() {
   load "$@"
   cp "$ROOT/data/logs/audit.log" "$EVIDENCE/audit.log" 2>/dev/null || true
   cp "$ROOT/data/logs/daemon.log" "$EVIDENCE/daemon.log" 2>/dev/null || true
+  cp "$ROOT/mail-server.log" "$EVIDENCE/mail-server.log" 2>/dev/null || true
+  local log
+  for log in "$ROOT"/data/logs/plugin-*.log; do [ -f "$log" ] && cp "$log" "$EVIDENCE/"; done
   echo "$EVIDENCE"
+}
+
+# Whether MAIL_PID is still the fake server this run started: its command line names fake_mail.py
+# and this run's folder.
+is_mail_server() {
+  [ -n "${MAIL_PID:-}" ] && kill -0 "$MAIL_PID" 2>/dev/null &&
+    tr '\0' ' ' < "/proc/$MAIL_PID/cmdline" 2>/dev/null | grep -q "fake_mail.py .*--maildir $ROOT/mailbox "
+}
+
+# restart RUN: stops the daemon and starts it again, so that it reads the configuration again.
+cmd_restart() {
+  load "$@"
+  msgarc stop > /dev/null
+  for _ in $(seq 100); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.1; done
+  ! kill -0 "$DAEMON_PID" 2>/dev/null || die "the daemon (pid $DAEMON_PID) did not stop"
+  start_daemon "$EVIDENCE/restart.txt"
+  echo "restarted: pid $DAEMON_PID, mcp $MCP_URL"
 }
 
 cmd_down() {
   load "$@"
   cmd_logs "$RUN" > /dev/null
   msgarc stop > /dev/null 2>&1 || true
-  for _ in $(seq 100); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.1; done
+  for _ in $(seq 100); do kill -0 "${DAEMON_PID:-}" 2>/dev/null || break; sleep 0.1; done
   # Only the daemon this run started, by its recorded pid; never by name.
-  if kill -0 "$DAEMON_PID" 2>/dev/null && [ "$(cat /proc/"$DAEMON_PID"/comm 2>/dev/null)" = msgarc ]; then
+  if [ -n "${DAEMON_PID:-}" ] && kill -0 "$DAEMON_PID" 2>/dev/null && [ "$(cat /proc/"$DAEMON_PID"/comm 2>/dev/null)" = msgarc ]; then
     kill "$DAEMON_PID"
   fi
+  if is_mail_server; then kill "$MAIL_PID"; fi
   rm -rf "$ROOT"
   echo "removed $ROOT; evidence kept in $EVIDENCE"
 }
@@ -195,6 +392,7 @@ case "${1:-}" in
   cli) shift; cmd_cli "$@" ;;
   mcp) shift; cmd_mcp "$@" ;;
   logs) shift; cmd_logs "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
   down) shift; cmd_down "$@" ;;
-  *) die "usage: verify.sh up | doctor RUN | cli RUN NAME -- ARGS | mcp RUN NAME stdio|http [new|legacy] [WHO] | logs RUN | down RUN" ;;
+  *) die "usage: [VERIFY_MAIL=pop3|imap|pst] verify.sh up | doctor RUN | cli RUN NAME -- ARGS | mcp RUN NAME stdio|http [new|legacy] [WHO] | logs RUN | restart RUN | down RUN" ;;
 esac
