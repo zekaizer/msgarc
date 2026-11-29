@@ -78,7 +78,7 @@ The access path determines the scope a request belongs to.
 | HTTP, with token | The scope that holds that token. If no scope matches, the request is rejected with 401 |
 | HTTP, without token | Rejected with 401. If the bind address is loopback and `mcp.http.anonymous_loopback_scope` is set, that scope |
 | stdio | `msgarc mcp --scope <name>`. If omitted, `mcp.stdio.default_scope` |
-| CLI commands such as `msgarc search` | Unrestricted |
+| CLI commands such as `msgarc search` and `msgarc context` | Unrestricted |
 
 - If `mcp.stdio.default_scope` is not set, or there is no `[[mcp.scope]]` at all, the host uses a scope with `allow_labels = []`. In a configuration that uses no labels, this default is the same as full visibility.
 - A scope name that is not in the configuration ends in an error.

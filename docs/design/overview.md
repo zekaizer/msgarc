@@ -83,7 +83,8 @@ flowchart TD
 | `msgarc stop` | Stops the daemon (R15) | Yes |
 | `msgarc status` | The daemon's pid, the state of embedding, where MCP over HTTP listens, running and queued jobs, the last run of each stage and source, next scheduled time (R13) | Yes |
 | `msgarc run [STAGE...] [--source NAME] [--full] [--reset-labels] [--reembed] [--wait]` | Runs stages immediately (R14). STAGE is `ingest`, `index`, or `embed`; all of them if omitted. `--full` ignores the cursor and ingests from the beginning. `--reset-labels` replaces the labels a plugin attached with the declarations of this ingest. `--reembed` deletes the vectors of the current model and rebuilds them | Yes |
-| `msgarc search QUERY [FILTERS]` | CLI search. For evaluation and debugging | Yes |
+| `msgarc search QUERY [--limit N] [--any] [--source NAME]... [--kind KIND]... [--container ID]... [--sender TEXT] [--from WHEN] [--to WHEN]` | CLI search with the filters of the `search` tool, unrestricted by scope. One line per hit: item id, time, container, sender, text. For evaluation and debugging | Yes |
+| `msgarc context ITEM_ID [--before N] [--after N] [--thread]` | The items around one item, or its reply thread, as the `context` tool returns them, in the line format of `search` | Yes |
 | `msgarc plugin list`, `msgarc plugin check NAME` | Lists plugins; checks the contract by calling `describe` | No |
 | `msgarc autostart enable`, `msgarc autostart disable` | Registers or unregisters autostart at logon | No |
 | `msgarc token new --scope NAME` | Creates an HTTP token for a scope. The token is printed once, together with the `token_sha256` line to put in the configuration | No |
