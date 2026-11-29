@@ -31,7 +31,7 @@ Preconditions:
 - **Filters.** Run `$V mcp "$RUN" search-filters stdio new` with the steps `call search {"query": "회의", "sender": "홍"}` and `call search {"query": "회의", "container_id": 2}`. The first has anchors 1 and 3, the second anchor 6.
 - **Legacy client and HTTP.** Run `$V mcp "$RUN" search-http-legacy http legacy cloud` with the steps `call search {"query": "주간회의"}` and `call context {"item_id": 1}`. The transcript starts with `initialize` and has no `<< header Mcp-Session-Id: ...` line (the server is stateless); both answers are `ok`, and the context answer holds items 1 to 4.
 - **Missing id.** Run `$V mcp "$RUN" context-missing stdio new <<< 'call context {"item_id": 999}'`. `tool-error there is no item with id 999`.
-- **Audit.** Run `$V logs "$RUN"` and read `target/verify-msgarc/$RUN/audit.log`. There is one line per tool call: `via=stdio scope=cloud tool=search results=4`, `via=http scope=cloud tool=context results=4`, `via=cli scope=(unrestricted) tool=search results=5`, and so on. No line holds `회의` or any item text.
+- **Audit.** Run `$V logs "$RUN"` and read `target/verify-msgarc/$RUN/audit.log`. There is one line per tool call: `via=stdio scope=cloud tool=search results=4`, `via=http scope=cloud tool=context results=4`, `via=cli scope=(unrestricted) tool=search results=5`, `via=stdio scope=cloud tool=context error=not_found` for the missing id, and so on, each after a timestamp. No line holds `회의` or any item text.
 
 ## Gotchas
 
