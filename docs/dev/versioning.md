@@ -69,3 +69,4 @@ Rules:
 - `CHANGELOG.md` starts with the first release and uses the Keep a Changelog format (`Added`, `Changed`, `Fixed`, `Removed`). Breaking entries start with **Breaking**.
 - Alpha releases (`0.0.z`) are marked as pre-release on GitHub. The version carries no `-alpha` suffix; the `0.0` prefix is what says alpha.
 - A pushed tag is never moved or deleted. A bad release is corrected by a new version.
+- A release whose build failed for a reason outside the source, such as the workflow itself, is finished without a new version: fix the workflow on `main`, then run the Release workflow by hand (`gh workflow run release.yml -f tag=vX.Y.Z`). It builds the tag's source and replaces the release's archives.

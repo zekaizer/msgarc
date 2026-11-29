@@ -2,15 +2,23 @@ name: Release
 
 # Builds msgarc for the two supported platforms when a GitHub release is published and attaches the
 # archives to it. Asset names carry no version, so `releases/latest/download/<asset>` always resolves.
+# Run by hand with a tag, it builds that tag's source again and replaces the release's archives: the
+# way to finish a release whose build failed for a reason outside the source, without moving its tag.
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the published release to build, such as v0.0.1
+        required: true
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
   version:
@@ -18,10 +26,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
 
       - name: Tag must match the workspace version
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${TAG#v}"
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[].version] | unique | .[]')"
           if [ "$tag" != "$version" ]; then
             echo "::error::release tag v$tag does not match the workspace version $version"
@@ -33,18 +43,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          case "${GITHUB_REF_NAME#v}" in
-            0.0.*) gh release edit "$GITHUB_REF_NAME" --prerelease ;;
+          case "${TAG#v}" in
+            0.0.*) gh release edit "$TAG" --prerelease ;;
           esac
 
   linux:
-    name: linux static (${{ github.ref_name }})
+    name: linux static (${{ github.event.release.tag_name || inputs.tag }})
     needs: version
     runs-on: ubuntu-latest
     env:
       TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -94,16 +106,18 @@ jobs:
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --clobber
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
 
   windows:
-    name: windows (${{ github.ref_name }})
+    name: windows (${{ github.event.release.tag_name || inputs.tag }})
     needs: version
     runs-on: windows-latest
     env:
       TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -152,4 +166,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$env:GITHUB_REF_NAME" (Get-ChildItem dist -File).FullName --clobber
+        run: gh release upload "$env:TAG" (Get-ChildItem dist -File).FullName --clobber
