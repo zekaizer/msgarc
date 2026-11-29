@@ -48,6 +48,7 @@ mod tag {
     pub const INTERNET_MESSAGE_ID: u16 = 0x1035;
     pub const INTERNET_REFERENCES: u16 = 0x1039;
     pub const IN_REPLY_TO: u16 = 0x1042;
+    pub const DISPLAY_NAME: u16 = 0x3001;
     pub const ADDRESS_TYPE: u16 = 0x3002;
     pub const EMAIL_ADDRESS: u16 = 0x3003;
     pub const CREATION_TIME: u16 = 0x3007;
@@ -419,6 +420,7 @@ fn item(
         attachments: attachments(message, code_page),
         to,
         cc,
+        folder: mailbox.to_string(),
         headers,
         extra: serde_json::Map::from_iter([
             ("mailbox".to_string(), json!(mailbox)),
@@ -557,8 +559,8 @@ fn rows(table: &Rc<dyn TableContext>, code_page: u32) -> Vec<BTreeMap<u16, Strin
         .collect()
 }
 
-/// The SMTP addresses of the To and Cc recipients.
-fn recipients(message: &Rc<dyn Message>, code_page: u32) -> (Vec<String>, Vec<String>) {
+/// The To and Cc recipients, with their SMTP address when Outlook kept one.
+fn recipients(message: &Rc<dyn Message>, code_page: u32) -> (Vec<mail::Person>, Vec<mail::Person>) {
     let (mut to, mut cc) = (Vec::new(), Vec::new());
     let Some(table) = message.recipient_table() else {
         return (to, cc);
@@ -569,12 +571,13 @@ fn recipients(message: &Rc<dyn Message>, code_page: u32) -> (Vec<String>, Vec<St
                 .filter(|t| t.eq_ignore_ascii_case("SMTP"))
                 .and(row.get(&tag::EMAIL_ADDRESS).cloned())
         });
-        let Some(address) = address.filter(|a| !a.is_empty()) else {
-            continue;
+        let person = mail::Person {
+            name: row.get(&tag::DISPLAY_NAME).cloned(),
+            address,
         };
         match row.get(&tag::RECIPIENT_TYPE).map(String::as_str) {
-            Some("1") => to.push(address),
-            Some("2") => cc.push(address),
+            Some("1") => to.push(person),
+            Some("2") => cc.push(person),
             _ => {}
         }
     }

@@ -49,6 +49,11 @@ fn r20_the_maildrop_is_read_into_threads_with_the_shared_mapping() {
     assert_eq!(reply["reply_to"], "t2@example.com");
     assert_eq!(reply["text"], "감사합니다.");
     assert_eq!(reply["extra"]["mailbox"], "INBOX");
+    assert_eq!(reply["folder"], "INBOX");
+    assert_eq!(
+        reply["recipients"],
+        json!([{"role": "to", "address": "tester@example.com"}])
+    );
     assert_eq!(item(&run, "k1@example.com")["title"], "분기 공지");
     assert_eq!(
         run.last_cursor(),

@@ -65,6 +65,7 @@ fn r20_a_thread_across_inbox_and_sent_is_one_container() {
     assert_eq!(first["title"], "주간 회의 일정");
     assert_eq!(first["text"], "이번 주 회의는 목요일 3시입니다.");
     assert_eq!(first["extra"]["mailbox"], "INBOX");
+    assert_eq!(first["folder"], "INBOX");
     assert!(
         first["extra"]["headers"]
             .as_str()
@@ -85,6 +86,11 @@ fn r20_a_thread_across_inbox_and_sent_is_one_container() {
     assert_eq!(reply["extra"]["mailbox"], "Sent");
     assert_eq!(reply["extra"]["to"], json!(["hong@example.com"]));
     assert_eq!(reply["extra"]["cc"], json!(["kim@example.com"]));
+    assert_eq!(reply["folder"], "Sent");
+    assert_eq!(
+        reply["recipients"],
+        json!([{"role": "to", "name": "홍길동", "address": "hong@example.com"}, {"role": "cc", "address": "kim@example.com"}])
+    );
 
     let second = item(&run, "t3@example.com");
     assert_eq!(second["container"]["id"], "t1@example.com");

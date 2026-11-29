@@ -1,7 +1,7 @@
 //! One mail as one item of protocol v1 (`docs/design/plugins.md`, "The mapping of a mail to an item").
 
 use mail_parser::{AddressList, DateTime, MessageParser, TextList};
-use msgarc_protocol::{Attachment, Container, Item, Sender};
+use msgarc_protocol::{Attachment, Container, Item, Recipient, Role, Sender};
 use serde_json::{Value, json};
 
 /// A body longer than this is cut, so that the item's line stays under the protocol's 8 MB.
@@ -12,6 +12,9 @@ pub const MAX_TEXT_CHARS: usize = 1_000_000;
 const MAX_NAME_CHARS: usize = 1_000;
 const MAX_ADDRESSES: usize = 1_000;
 const MAX_ADDRESS_CHARS: usize = 320;
+/// Recipient names are cut shorter than other names: a mail may have 2,000 recipients and its line
+/// must still fit.
+const MAX_RECIPIENT_NAME_CHARS: usize = 200;
 const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
 const MAX_HEADER_CHARS: usize = 100_000;
@@ -38,14 +41,22 @@ pub struct Parts {
     pub body: String,
     /// Name, MIME type and size.
     pub attachments: Vec<(String, Option<String>, Option<u64>)>,
-    pub to: Vec<String>,
-    pub cc: Vec<String>,
+    pub to: Vec<Person>,
+    pub cc: Vec<Person>,
+    /// The folder the mail was read from, such as `INBOX` or `Sent Items`.
+    pub folder: String,
     /// The internet header block, as sent.
     pub headers: Option<Vec<u8>>,
     /// Identifies a mail without `Message-ID`: the same values give the same id on every run.
     pub fallback: [String; 4],
     /// What the source adds to `extra`, such as `mailbox`.
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// A recipient as the mail names it; either part may be missing.
+pub struct Person {
+    pub name: Option<String>,
+    pub address: Option<String>,
 }
 
 /// The item of `raw`, a whole message as the server holds it, found in `mailbox`. The time is the
@@ -90,8 +101,9 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
                 )
             })
             .collect(),
-        to: addresses(message.to()),
-        cc: addresses(message.cc()),
+        to: people(message.to()),
+        cc: people(message.cc()),
+        folder: mailbox.to_string(),
         headers: Some(message.root_part().raw_headers().to_vec()),
         fallback: [
             message.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
@@ -144,16 +156,31 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
             size,
         })
         .collect();
-    let bound = |list: Vec<String>| -> Vec<String> {
-        list.into_iter()
-            .take(MAX_ADDRESSES)
-            .map(|a| first(&a.to_lowercase(), MAX_ADDRESS_CHARS))
-            .collect()
+    let mut recipients = Vec::new();
+    let mut extra_addresses = |role: Role, list: &[Person]| -> Vec<String> {
+        let mut addresses = Vec::new();
+        for person in list.iter().take(MAX_ADDRESSES) {
+            let address =
+                trimmed(&person.address).map(|a| first(&a.to_lowercase(), MAX_ADDRESS_CHARS));
+            let name = trimmed(&person.name).map(|n| first(n, MAX_RECIPIENT_NAME_CHARS));
+            if name.is_none() && address.is_none() {
+                continue;
+            }
+            addresses.extend(address.clone());
+            recipients.push(Recipient {
+                role,
+                name: name.filter(|name| Some(name) != address.as_ref()),
+                address,
+            });
+        }
+        addresses
     };
+    let to = extra_addresses(Role::To, &parts.to);
+    let cc = extra_addresses(Role::Cc, &parts.cc);
     let mut extra = serde_json::Map::from_iter([
         ("message_id".to_string(), json!(message_id)),
-        ("to".to_string(), json!(bound(parts.to))),
-        ("cc".to_string(), json!(bound(parts.cc))),
+        ("to".to_string(), json!(to)),
+        ("cc".to_string(), json!(cc)),
     ]);
     extra.extend(parts.extra);
     extra.insert(
@@ -173,8 +200,8 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         title: subject,
         reply_to: parent,
         attachments,
-        recipients: Vec::new(),
-        folder: None,
+        recipients,
+        folder: Some(first(&parts.folder, MAX_NAME_CHARS)).filter(|folder| !folder.is_empty()),
         extra: Some(Value::Object(extra)),
         labels: Vec::new(),
     };
@@ -220,6 +247,28 @@ fn addresses(header: Option<AddressList>) -> Vec<String> {
                 .filter_map(|mailbox| mailbox.address())
                 .take(MAX_ADDRESSES)
                 .map(|address| first(&address.to_lowercase(), MAX_ADDRESS_CHARS))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `text` without surrounding white space, when anything is left.
+fn trimmed(text: &Option<String>) -> Option<&str> {
+    text.as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// The named recipients of an address header.
+fn people(header: Option<AddressList>) -> Vec<Person> {
+    header
+        .map(|list| {
+            list.mailboxes()
+                .take(MAX_ADDRESSES)
+                .map(|mailbox| Person {
+                    name: mailbox.name().map(str::to_string),
+                    address: mailbox.address().map(str::to_string),
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -378,7 +427,13 @@ mod tests {
 
     #[test]
     fn no_mail_makes_a_line_over_the_protocol_limit() {
-        let to: Vec<String> = (0..400_000).map(|i| format!("r{i}@example.com")).collect();
+        let named = "이름".repeat(2_000);
+        let to: Vec<String> = (0..400_000)
+            .map(|i| match i {
+                0..2_000 => format!("\"{named}\" <r{i}@example.com>"),
+                _ => format!("r{i}@example.com"),
+            })
+            .collect();
         let mut raw = format!(
             "Message-ID: <huge@example.com>\r\nFrom: {}<a@example.com>\r\nTo: {}\r\nCc: {}\r\nSubject: {}\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
             "이름".repeat(200_000),
@@ -396,6 +451,12 @@ mod tests {
         raw.push_str("--b--\r\n");
         let (found, _) = item(raw.as_bytes(), "INBOX", None).unwrap();
         acceptable(&found);
+        assert_eq!(found.recipients.len(), 2_000, "1,000 of To and of Cc each");
+        assert!(found.recipients.iter().all(|r| {
+            r.name
+                .as_ref()
+                .is_none_or(|name| name.chars().count() <= MAX_RECIPIENT_NAME_CHARS)
+        }));
         let line = serde_json::to_string(&msgarc_protocol::Record::Item(Box::new(found))).unwrap();
         assert!(
             line.len() < msgarc_protocol::MAX_LINE_BYTES,
