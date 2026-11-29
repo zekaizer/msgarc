@@ -557,6 +557,8 @@ impl Tx<'_> {
                 "UPDATE items SET label_mask = ?2 WHERE id = ?1",
                 params![id, mask],
             )?;
+            // Chunks end where labels change.
+            self.touch_container(old_container, old_ts)?;
             Ok(Upsert::Relabeled)
         } else {
             Ok(Upsert::Unchanged)
@@ -920,6 +922,28 @@ mod tests {
             None
         );
         assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 1);
+    }
+
+    #[test]
+    fn a_relabeled_item_marks_its_container_for_chunking() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        let mut labeled = item("m1", 5_000, "text");
+        tx.upsert_item(source, &labeled, 1, false).unwrap();
+        tx.tx
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+        labeled.label_mask = tx.label_mask(&["corp".to_string()]).unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &labeled, 2, false).unwrap(),
+            Upsert::Relabeled
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+            Some(5_000),
+            "chunks end where labels change"
+        );
     }
 
     #[test]

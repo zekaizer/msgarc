@@ -2897,7 +2897,7 @@ mod hybrid_tests {
     }
 
     #[test]
-    fn r26_a_chunk_with_a_hidden_item_is_left_out_of_semantic_search() {
+    fn r26_a_hidden_item_is_left_out_of_semantic_search_but_not_its_neighbours() {
         let items = [
             (
                 "a".to_string(),
@@ -2918,11 +2918,11 @@ mod hybrid_tests {
             "{restricted:?}"
         );
         assert!(
-            restricted
-                .hits
-                .iter()
-                .all(|hit| w.text(hit.anchor_item_id) != "정형외과 예약함"),
-            "its chunk holds a hidden item"
+            restricted.hits.iter().any(|hit| {
+                w.text(hit.anchor_item_id) == "정형외과 예약함"
+                    && hit.matched == [Matched::Semantic]
+            }),
+            "a chunk ends where labels change, so the hidden item has a chunk of its own: {restricted:?}"
         );
         let everything = w.search(&Allow::All, json!({"query": "진료"}));
         assert!(everything.hits.iter().any(|hit| {
