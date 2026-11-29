@@ -127,8 +127,13 @@ jobs:
           & "$bin/msgarc.exe" --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & "$bin/msgarc.exe" plugin protocol | Select-Object -First 1
-          foreach ($exe in "msgarc.exe", "msgarc-plugin-imap.exe", "msgarc-plugin-pop3.exe", "msgarc-plugin-pst.exe") {
-            $imports = & dumpbin /dependents "$bin/$exe" 2>$null
+          # dumpbin is not on PATH outside a developer prompt; vswhere finds the MSVC tools that built them.
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe" | Select-Object -Last 1
+          if (-not $dumpbin) { Write-Error "dumpbin.exe not found under $vs"; exit 1 }
+          foreach ($exe in "msgarc.exe", "msgarc-plugin-jsonl.exe", "msgarc-plugin-imap.exe", "msgarc-plugin-pop3.exe", "msgarc-plugin-pst.exe") {
+            $imports = & $dumpbin.FullName /dependents "$bin/$exe"
+            if ($LASTEXITCODE -ne 0) { Write-Error "dumpbin failed on $exe"; exit 1 }
             if ($imports -match 'VCRUNTIME|MSVCP') { Write-Error "$exe needs the Visual C++ runtime"; exit 1 }
           }
 
