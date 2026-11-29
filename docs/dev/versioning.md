@@ -57,8 +57,8 @@ Release archives:
 
 | Asset | Content |
 |---|---|
-| `msgarc-x86_64-unknown-linux-musl.tar.gz` | `msgarc` and `msgarc-plugin-jsonl`, statically linked with musl |
-| `msgarc-x86_64-pc-windows-msvc.zip` | `msgarc.exe` and `msgarc-plugin-jsonl.exe`, with the C runtime linked statically (`+crt-static`), so that they need no Visual C++ redistributable |
+| `msgarc-x86_64-unknown-linux-musl.tar.gz` | `msgarc` and the plugins `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`, statically linked with musl |
+| `msgarc-x86_64-pc-windows-msvc.zip` | `msgarc.exe` and the same four plugins as `.exe`, with the C runtime linked statically (`+crt-static`), so that they need no Visual C++ redistributable |
 
 Each archive also holds `README.md`, `LICENSE` and the plugin contract `PROTOCOL.md`, and comes with a `.sha256` file. Asset names carry no version, so `releases/latest/download/<asset>` always points at the newest release. Every executable runs on its own: it needs no shared library outside the operating system.
 
