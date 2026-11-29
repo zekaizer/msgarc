@@ -94,7 +94,7 @@ The rules for plugin authors are in [Writing a plugin](../../crates/msgarc-proto
 | Container | Chat room | Thread |
 | `title` | none | Subject |
 | `sender` | Sender | From |
-| Recipients | none | `extra.to`, `extra.cc` |
+| Recipients | none | `recipients`, also `extra.to`, `extra.cc` |
 | `reply_to` | Reply target | In-Reply-To |
 | Body | Short messages | Long bodies, including quoted replies |
 
@@ -107,7 +107,8 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | Same chat room, same mail thread | Container | `context`, `range`, the `container_id` filter |
 | Reply | `reply_to` | `thread` of `context` |
 | Thread inside a chat room (Slack style) | `reply_to` pointing at the first post of the thread | `thread` of `context` |
-| Mail folders and labels | `extra` | none |
+| Mail folders | `folder` | the `folder` filter of `search` |
+| Mail labels | `extra` | none |
 | Same person across sources | none | none |
 
 - Containers have one level. Chat rooms and mail threads sit on the same level.

@@ -1536,6 +1536,8 @@ mod tests {
             reply_to: None,
             attachments: None,
             extra: None,
+            recipients: vec![],
+            folder: None,
             label_mask: 0,
         }
     }
@@ -2807,6 +2809,8 @@ mod hybrid_tests {
                     reply_to: None,
                     attachments: None,
                     extra: None,
+                    recipients: vec![],
+                    folder: None,
                     label_mask: if *labeled { corp } else { 0 },
                 },
                 0,

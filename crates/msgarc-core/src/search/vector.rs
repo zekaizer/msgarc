@@ -324,6 +324,8 @@ pub(crate) mod tests {
                 reply_to: None,
                 attachments: None,
                 extra: None,
+                recipients: vec![],
+                folder: None,
                 label_mask: if hide && i % 10 != 0 { 1 } else { 0 },
             };
             tx.upsert_item(source, &item, 0, false).unwrap();

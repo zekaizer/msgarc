@@ -173,6 +173,8 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         title: subject,
         reply_to: parent,
         attachments,
+        recipients: Vec::new(),
+        folder: None,
         extra: Some(Value::Object(extra)),
         labels: Vec::new(),
     };

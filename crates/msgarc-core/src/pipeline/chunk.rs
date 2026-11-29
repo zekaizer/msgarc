@@ -578,6 +578,8 @@ mod tests {
             reply_to: None,
             attachments: None,
             extra: None,
+            recipients: vec![],
+            folder: None,
             label_mask: 0,
         }
     }

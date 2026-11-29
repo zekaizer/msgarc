@@ -9,7 +9,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{Error, Result};
 
 /// Applied in order; the index of the last applied entry plus one is `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[include_str!("store/schema_v1.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("store/schema_v1.sql"),
+    include_str!("store/schema_v2.sql"),
+];
 
 /// `labels.id` is a bit position, and SQLite integers are signed.
 const MAX_LABELS: i64 = 63;
@@ -46,6 +49,8 @@ pub struct NewItem {
     pub attachments: Option<String>,
     /// JSON, plugin-specific.
     pub extra: Option<String>,
+    pub recipients: Vec<msgarc_protocol::Recipient>,
+    pub folder: Option<String>,
     pub label_mask: i64,
 }
 
@@ -124,11 +129,31 @@ pub struct PendingItem {
 }
 
 /// blake3 over the title and the text. The separator keeps `("ab", "c")` and `("a", "bc")` apart.
-pub fn content_hash(title: Option<&str>, text: &str) -> [u8; 32] {
+pub fn content_hash(
+    title: Option<&str>,
+    text: &str,
+    recipients: &[msgarc_protocol::Recipient],
+    folder: Option<&str>,
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(title.unwrap_or("").as_bytes());
     hasher.update(&[0]);
     hasher.update(text.as_bytes());
+    // Only when present, so that an item without them keeps the hash it was stored with.
+    if !recipients.is_empty() || folder.is_some() {
+        for recipient in recipients {
+            for part in [
+                Some(recipient.role.as_str()),
+                recipient.name.as_deref(),
+                recipient.address.as_deref(),
+            ] {
+                hasher.update(&[1]);
+                hasher.update(part.unwrap_or("").as_bytes());
+            }
+        }
+        hasher.update(&[2]);
+        hasher.update(folder.unwrap_or("").as_bytes());
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -474,7 +499,12 @@ impl Tx<'_> {
             params![source_id, item.container_id, item.container_name],
             |row| row.get(0),
         )?;
-        let hash = content_hash(item.title.as_deref(), &item.text);
+        let hash = content_hash(
+            item.title.as_deref(),
+            &item.text,
+            &item.recipients,
+            item.folder.as_deref(),
+        );
         let stored = self
             .tx
             .query_row(
@@ -497,8 +527,8 @@ impl Tx<'_> {
         let Some((id, old_hash, old_mask, deleted, old_container, old_ts)) = stored else {
             self.tx.execute(
                 "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
-                                    text, reply_to, attachments, extra, content_hash, ingested_at, label_mask)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                    text, reply_to, attachments, extra, content_hash, ingested_at, label_mask, folder)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     source_id,
                     container,
@@ -514,9 +544,11 @@ impl Tx<'_> {
                     item.extra,
                     hash.as_slice(),
                     now_ms,
-                    item.label_mask
+                    item.label_mask,
+                    item.folder
                 ],
             )?;
+            self.write_recipients(self.tx.last_insert_rowid(), &item.recipients)?;
             self.touch_container(container, item.ts_ms)?;
             return Ok(Upsert::Inserted);
         };
@@ -530,7 +562,7 @@ impl Tx<'_> {
             self.tx.execute(
                 "UPDATE items SET container_id = ?2, sender_id = ?3, sender_name = ?4, ts_ms = ?5, seq = ?6, title = ?7,
                                   text = ?8, reply_to = ?9, attachments = ?10, extra = ?11, content_hash = ?12,
-                                  label_mask = ?13, deleted_at = NULL, fts_version = NULL
+                                  label_mask = ?13, folder = ?14, deleted_at = NULL, fts_version = NULL
                  WHERE id = ?1",
                 params![
                     id,
@@ -545,9 +577,11 @@ impl Tx<'_> {
                     item.attachments,
                     item.extra,
                     hash.as_slice(),
-                    mask
+                    mask,
+                    item.folder
                 ],
             )?;
+            self.write_recipients(id, &item.recipients)?;
             // Chunks around the old position are stale as well as those around the new one.
             self.touch_container(old_container, old_ts)?;
             self.touch_container(container, item.ts_ms)?;
@@ -563,6 +597,25 @@ impl Tx<'_> {
         } else {
             Ok(Upsert::Unchanged)
         }
+    }
+
+    /// Replaces the recipients of an item.
+    fn write_recipients(&self, item: i64, recipients: &[msgarc_protocol::Recipient]) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM item_recipients WHERE item_id = ?1", [item])?;
+        let mut insert = self.tx.prepare_cached(
+            "INSERT INTO item_recipients (item_id, pos, role, name, address) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (pos, recipient) in recipients.iter().enumerate() {
+            insert.execute(params![
+                item,
+                pos as i64,
+                recipient.role.as_str(),
+                recipient.name,
+                recipient.address
+            ])?;
+        }
+        Ok(())
     }
 
     /// Raises `last_ts_ms` and lowers `dirty_from_ms` of a container to include `ts_ms`.
@@ -656,6 +709,8 @@ mod tests {
             reply_to: None,
             attachments: None,
             extra: None,
+            recipients: vec![],
+            folder: None,
             label_mask: 0,
         }
     }
@@ -678,7 +733,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 1);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 2);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -786,7 +841,7 @@ mod tests {
                 None,
                 1_000,
                 1_000,
-                content_hash(None, "주간회의 자료 공유합니다").to_vec()
+                content_hash(None, "주간회의 자료 공유합니다", &[], None).to_vec()
             )
         );
         assert_eq!(
@@ -922,6 +977,139 @@ mod tests {
             None
         );
         assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 1);
+    }
+
+    fn kim() -> msgarc_protocol::Recipient {
+        msgarc_protocol::Recipient {
+            role: msgarc_protocol::Role::To,
+            name: Some("Kim".into()),
+            address: Some("kim@example.com".into()),
+        }
+    }
+
+    fn recipients_of(
+        store: &Store,
+        src_item_id: &str,
+    ) -> Vec<(String, Option<String>, Option<String>)> {
+        store
+            .conn()
+            .prepare(
+                "SELECT r.role, r.name, r.address FROM item_recipients r JOIN items i ON i.id = r.item_id
+                 WHERE i.src_item_id = ?1 ORDER BY r.pos",
+            )
+            .unwrap()
+            .query_map([src_item_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_archive_of_schema_1_gains_recipients_and_folders_and_keeps_its_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                 INSERT INTO sources (id, name, kind, plugin, created_at) VALUES (1, 'work-mail', 'email', 'p', 0);
+                 INSERT INTO containers (id, source_id, src_container_id) VALUES (1, 1, 't1');
+                 INSERT INTO items (source_id, container_id, src_item_id, ts_ms, text, content_hash, ingested_at)
+                 VALUES (1, 1, 'm1', 0, '본문', x'00', 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 2);
+        assert_eq!(
+            one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
+            None
+        );
+        assert_eq!(
+            one::<i64>(&store, "SELECT count(*) FROM item_recipients"),
+            0
+        );
+    }
+
+    #[test]
+    fn a_mail_keeps_its_recipients_and_folder() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        let mut mail = item("m1", 5_000, "본문");
+        mail.recipients = vec![
+            kim(),
+            msgarc_protocol::Recipient {
+                role: msgarc_protocol::Role::Cc,
+                name: None,
+                address: Some("lee@example.com".into()),
+            },
+        ];
+        mail.folder = Some("Sent".into());
+        tx.upsert_item(source, &mail, 1, false).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            recipients_of(&store, "m1"),
+            [
+                (
+                    "to".into(),
+                    Some("Kim".into()),
+                    Some("kim@example.com".into())
+                ),
+                ("cc".into(), None, Some("lee@example.com".into()))
+            ]
+        );
+        assert_eq!(
+            one::<Option<String>>(&store, "SELECT folder FROM items"),
+            Some("Sent".into())
+        );
+    }
+
+    #[test]
+    fn recipients_and_a_folder_that_arrive_later_replace_the_stored_ones() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        let mut mail = item("m1", 5_000, "본문");
+        tx.upsert_item(source, &mail, 1, false).unwrap();
+        mail.recipients = vec![kim()];
+        mail.folder = Some("INBOX".into());
+        assert_eq!(
+            tx.upsert_item(source, &mail, 2, false).unwrap(),
+            Upsert::Updated,
+            "an ingest with --full fills mail stored before recipients were fields"
+        );
+        assert_eq!(
+            tx.upsert_item(source, &mail, 3, false).unwrap(),
+            Upsert::Unchanged
+        );
+        mail.recipients.clear();
+        assert_eq!(
+            tx.upsert_item(source, &mail, 4, false).unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+        assert!(recipients_of(&store, "m1").is_empty());
+        assert_eq!(
+            one::<Option<String>>(&store, "SELECT folder FROM items"),
+            Some("INBOX".into())
+        );
+    }
+
+    #[test]
+    fn an_item_without_recipients_or_folder_keeps_the_hash_it_had() {
+        assert_eq!(
+            content_hash(None, "주간회의", &[], None),
+            *blake3::hash("\0주간회의".as_bytes()).as_bytes(),
+            "a stored chat item is not rewritten by the next ingest"
+        );
+        assert_ne!(
+            content_hash(None, "주간회의", &[kim()], None),
+            content_hash(None, "주간회의", &[], None)
+        );
+        assert_ne!(
+            content_hash(None, "주간회의", &[], Some("Sent")),
+            content_hash(None, "주간회의", &[], None)
+        );
     }
 
     #[test]
