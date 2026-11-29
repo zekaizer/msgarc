@@ -247,6 +247,9 @@ pub struct Line {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub text: String,
+    /// The file names of the item's attachments; their content is not stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
     /// The item matched the search terms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hit: bool,
@@ -632,7 +635,7 @@ fn json_ids(ids: impl Iterator<Item = i64>) -> String {
 }
 
 /// The columns `ItemRow::read` takes, from `items i`.
-const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to";
+const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, i.attachments";
 
 /// The condition every query adds: not deleted, no blocked label, a visible source. ?1 is the JSON
 /// array of the visible source ids and ?2 the mask of blocked labels.
@@ -653,6 +656,14 @@ struct ItemRow {
     title: Option<String>,
     text: String,
     reply_to: Option<String>,
+    /// The names in the stored attachment list.
+    attachments: Vec<String>,
+}
+
+/// The part of a stored attachment that answers show.
+#[derive(Deserialize)]
+struct Attachment {
+    name: String,
 }
 
 impl ItemRow {
@@ -668,6 +679,20 @@ impl ItemRow {
             title: row.get(7)?,
             text: row.get(8)?,
             reply_to: row.get(9)?,
+            attachments: match row.get::<_, Option<String>>(10)? {
+                Some(json) => serde_json::from_str::<Vec<Attachment>>(&json)
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            10,
+                            rusqlite::types::Type::Text,
+                            e.into(),
+                        )
+                    })?
+                    .into_iter()
+                    .map(|attachment| attachment.name)
+                    .collect(),
+                None => Vec::new(),
+            },
         })
     }
 
@@ -861,6 +886,7 @@ impl Archive<'_> {
             truncated: cut_text || cut_sender || title.as_ref().is_some_and(|(_, cut)| *cut),
             title: title.map(|(title, _)| title),
             text,
+            attachments: row.attachments.clone(),
             hit,
         }
     }
@@ -1750,6 +1776,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(around.items[0].source_item_id, "r1:8812");
+    }
+
+    #[test]
+    fn a_line_names_the_attachments_of_its_item() {
+        let mut f = Fixture::new();
+        let mut mail = item("m1", THREAD, "27T09:05", "Park", "자료 첨부합니다");
+        mail.attachments = Some(
+            json!([{"name": "회의록.pdf", "mime": "application/pdf", "size": 1200}, {"name": "a.png"}])
+                .to_string(),
+        );
+        f.source(
+            "work-mail",
+            "email",
+            vec![mail, item("m2", THREAD, "27T09:06", "Kim", "확인")],
+            &[],
+        );
+        let found = f
+            .archive()
+            .search(&Allow::All, &SearchArgs::new("첨부"))
+            .unwrap();
+        let lines = &found.hits[0].lines;
+        assert_eq!(lines[0].attachments, ["회의록.pdf", "a.png"]);
+        assert!(lines[1].attachments.is_empty());
+        assert!(
+            !serde_json::to_string(&lines[1])
+                .unwrap()
+                .contains("attachments"),
+            "an item without attachments has no field"
+        );
     }
 
     #[test]
