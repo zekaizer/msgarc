@@ -5,7 +5,6 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::Result;
 use crate::store::Store;
-use crate::text::normalize;
 
 /// One chunk: where its vector is, and what the filters need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +35,8 @@ pub struct ChunkFilter<'a> {
     pub to: Option<i64>,
     /// Labels the scope blocks; a chunk with an item that has one is left out.
     pub deny: i64,
-    /// Normalized; a chunk needs an item whose sender contains it.
-    pub sender: Option<&'a str>,
+    /// A chunk needs an item that meets these.
+    pub item: crate::search::ItemMatch<'a>,
 }
 
 impl ChunkFilter<'_> {
@@ -166,8 +165,8 @@ impl VectorIndex {
             "SELECT count(*), sum(i.deleted_at IS NOT NULL OR (i.label_mask & ?2) != 0) FROM chunk_items ci
              JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
         )?;
-        let mut senders = conn.prepare_cached(
-            "SELECT coalesce(i.sender_name, '') FROM chunk_items ci JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
+        let mut members = conn.prepare_cached(
+            "SELECT i.id, i.sender_name, i.folder FROM chunk_items ci JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
         )?;
         // The index may be older than the archive: the embed stage re-chunks while searches run, and a
         // chunk id can come back for another chunk. Each candidate is judged as the chunk is now.
@@ -186,11 +185,23 @@ impl VectorIndex {
                 if items == 0 || blocked.unwrap_or(0) > 0 {
                     continue;
                 }
-                if let Some(wanted) = filter.sender {
-                    let names: Vec<String> = senders
-                        .query_map([entry.chunk_id], |row| row.get(0))?
+                if filter.item.is_set() {
+                    let items: Vec<(i64, Option<String>, Option<String>)> = members
+                        .query_map([entry.chunk_id], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?
                         .collect::<rusqlite::Result<_>>()?;
-                    if !names.iter().any(|name| normalize(name).contains(wanted)) {
+                    let mut any = false;
+                    for (id, sender, folder) in &items {
+                        if filter
+                            .item
+                            .holds(conn, *id, sender.as_deref(), folder.as_deref())?
+                        {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if !any {
                         continue;
                     }
                 }
@@ -264,7 +275,10 @@ pub fn agreement(store: &Store, index: &VectorIndex, query: &[f32]) -> Result<f6
         from: None,
         to: None,
         deny: 0,
-        sender: None,
+        item: crate::search::ItemMatch {
+            sender: None,
+            ..Default::default()
+        },
     };
     let mut hash_of = conn.prepare_cached("SELECT text_hash FROM chunks WHERE id = ?1")?;
     let mut found = std::collections::HashSet::new();
@@ -324,6 +338,8 @@ pub(crate) mod tests {
                 reply_to: None,
                 attachments: None,
                 extra: None,
+                recipients: vec![],
+                folder: None,
                 label_mask: if hide && i % 10 != 0 { 1 } else { 0 },
             };
             tx.upsert_item(source, &item, 0, false).unwrap();
@@ -361,7 +377,10 @@ pub(crate) mod tests {
             from: None,
             to: None,
             deny: 0,
-            sender: None,
+            item: crate::search::ItemMatch {
+                sender: None,
+                ..Default::default()
+            },
         }
     }
 
@@ -490,9 +509,12 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(ids.len(), 10);
         assert!(ids.iter().all(|id| (51..=60).contains(id)), "{ids:?}");
-        let sender = normalize("김");
+        let sender = crate::text::normalize("김");
         let only = ChunkFilter {
-            sender: Some(&sender),
+            item: crate::search::ItemMatch {
+                sender: Some(&sender),
+                ..Default::default()
+            },
             ..everything(&[1])
         };
         assert!(

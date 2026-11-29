@@ -66,12 +66,24 @@ CREATE TABLE items (
   ingested_at  INTEGER NOT NULL,
   fts_version  INTEGER,              -- NULL = not indexed
   label_mask   INTEGER NOT NULL DEFAULT 0,  -- labels on this item only
+  folder       TEXT,                 -- mail folder, such as 'Sent'; NULL for chat (schema 2)
   UNIQUE (source_id, src_item_id)
 );
 CREATE INDEX items_container_ts ON items (container_id, ts_ms, seq, id);
 CREATE INDEX items_reply ON items (source_id, reply_to) WHERE reply_to IS NOT NULL;
 CREATE INDEX items_ts ON items (ts_ms);
 CREATE INDEX items_pending_fts ON items (id) WHERE fts_version IS NULL;
+
+-- Schema 2 (ADR 0007): the recipients of a mail, in the order the plugin sent them.
+CREATE TABLE item_recipients (
+  item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  pos     INTEGER NOT NULL,
+  role    TEXT NOT NULL CHECK (role IN ('to', 'cc')),
+  name    TEXT,
+  address TEXT,
+  CHECK (name IS NOT NULL OR address IS NOT NULL),
+  PRIMARY KEY (item_id, pos)
+) WITHOUT ROWID;
 
 CREATE VIRTUAL TABLE items_fts USING fts5 (
   title,
@@ -149,7 +161,7 @@ WHERE i.deleted_at IS NULL;
 - `labels` and `label_mask`: each label name gets one bit position. `sources.label_mask` holds the labels the plugin declared for the whole source in `describe`. `items.label_mask` holds the labels attached to that item only. The `[[source]] labels` of the configuration are not stored in the DB; the daemon reads them from the configuration. The effective labels of an item are the union of these three. Chunks store no labels. Up to 63 labels can exist.
 - `containers.dirty_from_ms`: marks that the chunks from this timestamp onward must be rebuilt.
 - `containers.last_ts_ms`: the latest item timestamp seen in that container. When storing an item, the host only ever raises this value. The `containers` tool uses it to build a list ordered by recent activity.
-- `items.content_hash`: blake3 over the title (empty when there is none), one zero byte, and the text. It detects content changes on re-ingest. An item whose hash is unchanged keeps every stored field, including sender and time.
+- `items.content_hash`: blake3 over the title (empty when there is none), one zero byte, and the text, followed by the recipients and the folder when the item has any. An item without them keeps the hash it had before schema 2, and a mail that gains them on an ingest with `--full` is rewritten. It detects content changes on re-ingest. An item whose hash is unchanged keeps every stored field, including sender and time.
 - `items.seq`: the order within one timestamp. The order within a container is always determined by `(ts_ms, seq, id)`. This avoids relying on insertion order for sources that give only minute-resolution timestamps.
 - `items.reply_to`: the `src_item_id` of the parent item. If the parent is not in the archive, the link is left broken. Child lookups use the `items_reply` index.
 - `items.fts_version`: NULL means not indexed. A value different from the current tokenizer version means the item is due for re-indexing.

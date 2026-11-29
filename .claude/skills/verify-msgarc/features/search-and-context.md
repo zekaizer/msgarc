@@ -13,7 +13,7 @@ A user, or an LLM through MCP, finds stored messages by keyword (and by meaning,
 
 ## How to get to it (user POV)
 
-- Run `msgarc search QUERY [--limit N]` in a terminal. It sees every item.
+- Run `msgarc search QUERY [--limit N] [--any] [--source NAME] [--kind KIND] [--container ID] [--sender TEXT] [--from WHEN] [--to WHEN]` and `msgarc context ITEM_ID [--before N] [--after N] [--thread]` in a terminal. They see every item.
 - An MCP client that starts `msgarc mcp`, with protocol 2026-07-28 or 2025-11-25, calls the `search` and `context` tools.
 - An MCP client calls the same tools on the daemon's `/mcp` over HTTP with a scope's token.
 
@@ -23,8 +23,9 @@ Preconditions:
 
 - The baseline instance.
 
-- **CLI search.** Run `$V cli "$RUN" search-cli -- search 회의`. Exit 0; five lines, one per hit, each `time | container | sender | text`, with `[title] ` before the text of an item that has a title: `2026-11-28T09:00:00+09:00 | 회의록 공유 | Park | [회의록 공유] 지난 회의록 첨부합니다` is the `work-mail` item.
-- **MCP search, new protocol.** Run `$V mcp "$RUN" search-stdio-new stdio new <<< 'call search {"query": "회의"}'`. One `ok` line whose `hits` hold anchors 1, 2, 3 and 6; `semantic` is `disabled`. Each hit has `lines` with the items around it and `hit: true` on every line that matched, not only the anchor: the lines of anchor 3 are 1, 2, 3 (all `hit: true`) and 4.
+- **CLI search.** Run `$V cli "$RUN" search-cli -- search 회의`. Exit 0; five lines, one per hit, each `item id | time | container | sender | text`, with `[title] ` before the text of an item that has a title: `8 | 2026-11-28T09:00:00+09:00 | 회의록 공유 | Park | [회의록 공유] 지난 회의록 첨부합니다` is the `work-mail` item.
+- **CLI filters and context.** Run `$V cli "$RUN" search-cli-filters -- search 회의 --sender 홍 --container 1`, then `$V cli "$RUN" context-cli -- context 2 --thread`. The first prints the lines of items 1 and 3; the second the lines of items 1, 2 and 3 of `팀 채팅`, in time order.
+- **MCP search, new protocol.** Run `$V mcp "$RUN" search-stdio-new stdio new <<< 'call search {"query": "회의"}'`. One `ok` line whose `hits` hold anchors 1, 2, 3 and 6; `semantic` is `disabled`. Each hit has `lines` with the items around it and `hit: true` on every line that matched, not only the anchor: the lines of anchor 3 are 1, 2, 3 (all `hit: true`) and 4. Every line carries the seed id as `source_item_id`: item 1 is `c1`, item 6 `f1`.
 - **Context window.** Run `$V mcp "$RUN" context-window stdio new <<< 'call context {"item_id": 3, "before": 1, "after": 1}'`. `items` holds ids 2, 3, 4 of `팀 채팅`, in time order.
 - **Reply thread.** Run `$V mcp "$RUN" context-thread stdio new <<< 'call context {"item_id": 2, "thread": true}'`. `items` holds ids 1, 2, 3: the parent `c1`, the item itself and its reply `c3`. Item 4 is not part of the thread.
 - **Any mode.** Run `$V mcp "$RUN" search-any stdio new <<< 'call search {"query": "출장 저녁", "mode": "any"}'`. Anchors 4, 6 and 7; with `"mode": "all"` the hits are empty.

@@ -199,6 +199,16 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
             item.id
         )));
     }
+    if item
+        .recipients
+        .iter()
+        .any(|recipient| recipient.name.is_none() && recipient.address.is_none())
+    {
+        return Err(invalid(format!(
+            "item {:?}: a recipient needs a name or an address",
+            item.id
+        )));
+    }
     let attachments = (!item.attachments.is_empty()).then(|| {
         serde_json::to_string(&item.attachments).expect("attachments hold only strings and numbers")
     });
@@ -206,6 +216,8 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
         label_mask: tx.label_mask(&item.labels)?,
         attachments,
         extra: item.extra.as_ref().map(|extra| extra.to_string()),
+        recipients: item.recipients,
+        folder: item.folder,
         src_item_id: item.id,
         container_id: item.container.id,
         container_name: item.container.name,
@@ -427,7 +439,8 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mail = json!({"type": "item", "id": "m1", "container": {"id": "t1"}, "sender": {"name": "kim"},
             "ts": "2026-01-02T03:04:05.678Z", "seq": 7, "title": "주간 보고", "text": "본문", "reply_to": "m0",
-            "attachments": [{"name": "a.pdf", "mime": "application/pdf", "size": 10}], "extra": {"to": ["lee"]}});
+            "attachments": [{"name": "a.pdf", "mime": "application/pdf", "size": 10}], "extra": {"to": ["lee"]},
+            "recipients": [{"role": "to", "name": "Lee", "address": "lee@example.com"}], "folder": "INBOX"});
         ingest(&store, &Fake::new(vec![mail]));
         let row: (i64, i64, String, String, String, String, Option<String>) = store
             .conn()
@@ -451,6 +464,18 @@ mod tests {
             json!({"to": ["lee"]})
         );
         assert_eq!(row.6, None);
+        let (folder, recipient): (String, String) = store
+            .conn()
+            .query_row(
+                "SELECT folder, (SELECT role || ' ' || name || ' ' || address FROM item_recipients) FROM items",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (folder.as_str(), recipient.as_str()),
+            ("INBOX", "to Lee lee@example.com")
+        );
     }
 
     #[test]
@@ -633,6 +658,7 @@ mod tests {
             json!({"type": "item", "id": "x", "container": {"id": ""}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "labels": ["Not Valid"]}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "seq": i64::MIN}),
+            json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "recipients": [{"role": "to"}]}),
         ];
         for bad in bad_records {
             let store = Store::open_in_memory().unwrap();
@@ -646,6 +672,17 @@ mod tests {
                 ]),
             );
             assert!(report.error.is_some(), "{bad}");
+            if bad["recipients"][0]["role"] == "to" {
+                assert!(
+                    report
+                        .error
+                        .as_ref()
+                        .unwrap()
+                        .contains("a recipient needs a name or an address"),
+                    "{:?}",
+                    report.error
+                );
+            }
             assert_eq!(texts(&store), ["하나"], "{bad}");
             assert_eq!(last_job(&store).0, "failed");
         }

@@ -78,16 +78,17 @@ The access path determines the scope a request belongs to.
 | HTTP, with token | The scope that holds that token. If no scope matches, the request is rejected with 401 |
 | HTTP, without token | Rejected with 401. If the bind address is loopback and `mcp.http.anonymous_loopback_scope` is set, that scope |
 | stdio | `msgarc mcp --scope <name>`. If omitted, `mcp.stdio.default_scope` |
-| CLI commands such as `msgarc search` | Unrestricted |
+| CLI commands such as `msgarc search` and `msgarc context` | Unrestricted |
 
 - If `mcp.stdio.default_scope` is not set, or there is no `[[mcp.scope]]` at all, the host uses a scope with `allow_labels = []`. In a configuration that uses no labels, this default is the same as full visibility.
 - A scope name that is not in the configuration ends in an error.
+- `show_addresses = true` lets a scope see the addresses of mail recipients (R34). Without it, a line lists each recipient by role and name only, and the `recipient` filter matches names only, so that a request cannot test for an address either. The CLI sees them. The sender's address is never in an answer.
 - The MCP tools have no argument that selects a scope. The stdio scope is fixed by the launch arguments in the MCP client configuration, so the LLM cannot change the scope through a tool call.
 
 **How filtering works.** For each request, the host builds the bit set of labels that the scope blocks. A source whose source labels hit this set is excluded entirely. Items of the remaining sources are filtered with the condition `(items.label_mask & :deny) = 0`. Every query of the five tools applies this condition.
 
-- `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking.
-- The chunk decision is made at query time through `chunk_items`. Labels are not stored on chunks. Chunks are therefore not rebuilt when labels change.
+- `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking. Chunks end where labels change ([Chunking](embedding.md#chunking)), so such a chunk holds hidden items only.
+- The chunk decision is made at query time through `chunk_items`. Labels are not stored on chunks; a change of an item's labels marks its container, and the next embed stage chunks it again so that chunks still end where labels change.
 - `context`, `range`: hidden items are skipped. A hidden `item_id` gets the same error as a nonexistent id.
 - `sources`, `containers`: hidden sources, and containers with no visible item, are not listed. Counts and time spans are computed from visible items only.
 
@@ -121,6 +122,8 @@ There are five tools. Tool names and arguments do not change as source kinds are
 | `kind` | string array | all | Source kinds |
 | `container_id` | integer array | all | Ids returned by `containers` |
 | `sender` | string | none | Substring of the sender name. Case-insensitive |
+| `recipient` | string | none | Substring of the name of a mail recipient (`to` or `cc`), or of the address in a scope with `show_addresses`. Case-insensitive (R33, R34) |
+| `folder` | string | none | Substring of the mail folder, such as `sent`. Case-insensitive (R33) |
 | `from`, `to` | date or datetime | none | Time span. Interpreted by the common rules below |
 | `limit` | integer | 10 (max 50) | Number of hits to return |
 

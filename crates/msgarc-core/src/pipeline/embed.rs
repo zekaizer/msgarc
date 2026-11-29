@@ -492,7 +492,13 @@ mod tests {
         fn add(&self, items: &[(&str, &str, i64)]) {
             let tx = self.store.begin().unwrap();
             for (id, text, label_mask) in items {
-                let hour: i64 = id[1..].parse().unwrap();
+                // `h3` is the third hour of the day, `m3` its third minute.
+                let n: i64 = id[1..].parse().unwrap();
+                let at = if id.starts_with('m') {
+                    n * HOUR / 60
+                } else {
+                    n * HOUR
+                };
                 tx.upsert_item(
                     self.source,
                     &NewItem {
@@ -501,13 +507,15 @@ mod tests {
                         container_name: Some("가족방".to_string()),
                         sender_id: None,
                         sender_name: "홍길동".to_string(),
-                        ts_ms: DAY + hour * HOUR,
+                        ts_ms: DAY + at,
                         seq: None,
                         title: None,
                         text: text.to_string(),
                         reply_to: None,
                         attachments: None,
                         extra: None,
+                        recipients: vec![],
+                        folder: None,
                         label_mask: *label_mask,
                     },
                     0,
@@ -657,6 +665,25 @@ mod tests {
             "a source label of the configuration counts"
         );
         assert!(!labeled.sent().iter().any(|text| text.contains("라벨이")));
+    }
+
+    #[test]
+    fn r29_the_unlabeled_items_of_a_session_with_a_labeled_one_are_still_sent() {
+        let world = World::new();
+        let corp = world.corp();
+        world.add(&[
+            ("m1", "공개 회의", 0),
+            ("m2", "사내 보고서 마감", corp),
+            ("m3", "점심 메뉴", 0),
+        ]);
+        assert_eq!(world.run(EmbedOptions::default()).unwrap().embedded, 2);
+        let sent = world.sent();
+        assert!(
+            sent.iter().any(|text| text.contains("공개 회의"))
+                && sent.iter().any(|text| text.contains("점심 메뉴")),
+            "{sent:?}"
+        );
+        assert!(!sent.iter().any(|text| text.contains("보고서")), "{sent:?}");
     }
 
     #[test]
@@ -902,6 +929,8 @@ mod tests {
                 reply_to: None,
                 attachments: None,
                 extra: None,
+                recipients: vec![],
+                folder: None,
                 label_mask: 0,
             },
             0,
@@ -956,6 +985,8 @@ mod tests {
                 reply_to: None,
                 attachments: None,
                 extra: None,
+                recipients: vec![],
+                folder: None,
                 label_mask: 0,
             },
             0,

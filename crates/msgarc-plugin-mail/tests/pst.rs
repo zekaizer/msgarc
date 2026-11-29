@@ -88,6 +88,26 @@ fn r20_an_archive_is_read_into_threads_with_the_shared_mapping() {
     assert_eq!(reply["extra"]["mailbox"], "Sent Items");
     assert_eq!(reply["extra"]["to"], json!(["hong@example.com"]));
     assert_eq!(reply["extra"]["cc"], json!(["kim@example.com"]));
+    assert_eq!(reply["folder"], "Sent Items");
+    let recipients: Vec<(String, String)> = reply["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["role"].as_str().unwrap().to_string(),
+                r["address"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recipients,
+        [
+            ("to".to_string(), "hong@example.com".to_string()),
+            ("cc".to_string(), "kim@example.com".to_string())
+        ]
+    );
+    assert_eq!(reply["recipients"][0]["name"], "홍길동");
 
     let second = item(&run, "t3@example.com");
     assert_eq!(second["container"]["id"], "t1@example.com");
@@ -108,6 +128,11 @@ fn r20_an_archive_is_read_into_threads_with_the_shared_mapping() {
         html["text"]
     );
     assert_eq!(html["attachments"][0]["name"], "menu.pdf");
+    assert_eq!(
+        html["attachments"][0].get("mime"),
+        None,
+        "the attachment table holds no MIME type"
+    );
 }
 
 #[test]

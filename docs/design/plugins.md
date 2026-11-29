@@ -94,7 +94,7 @@ The rules for plugin authors are in [Writing a plugin](../../crates/msgarc-proto
 | Container | Chat room | Thread |
 | `title` | none | Subject |
 | `sender` | Sender | From |
-| Recipients | none | `extra.to`, `extra.cc` |
+| Recipients | none | `recipients`, also `extra.to`, `extra.cc` |
 | `reply_to` | Reply target | In-Reply-To |
 | Body | Short messages | Long bodies, including quoted replies |
 
@@ -107,7 +107,8 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | Same chat room, same mail thread | Container | `context`, `range`, the `container_id` filter |
 | Reply | `reply_to` | `thread` of `context` |
 | Thread inside a chat room (Slack style) | `reply_to` pointing at the first post of the thread | `thread` of `context` |
-| Mail folders and labels | `extra` | none |
+| Mail folders | `folder` | the `folder` filter of `search` |
+| Mail labels | `extra` | none |
 | Same person across sources | none | none |
 
 - Containers have one level. Chat rooms and mail threads sit on the same level.
@@ -235,11 +236,14 @@ labels = ["corp"]
 | `title` | `Subject` |
 | `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, and shorter when the item's line would still reach 8 MB, with a `log` record |
 | `attachments` | Name, MIME type and size of every attachment |
+| `recipients` | `To`, then `Cc`: each with its display name and its address in lower case, whichever the mail has; a name equal to the address is left out. PST takes them from the recipient table, the address from the SMTP address Outlook kept |
+| `folder` | The mailbox (IMAP), `INBOX` (POP3), or the folder path below the top of the file (PST), as `extra.mailbox` has it |
 | `extra` | `message_id`, `to`, `cc` (addresses), `mailbox`, and `headers`: the whole header block as sent, encoded words and all, with LF line ends, cut at 100,000 characters. For PST it is the copy of the internet headers that Outlook keeps, when the message has one |
 
 - Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The mail quoted is usually in the archive as an item of its own.
 - Mail deleted on the server stays in the archive: neither plugin writes `delete` records.
-- Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, at most 1,000 addresses in each of `to` and `cc`, at most 1,000 attachments with names of 255 characters.
+- Mail stored before the plugins sent `recipients` and `folder` ([ADR 0007](../adr/0007-mail-recipients-and-folder-as-protocol-fields.md)) gets them with `msgarc run --source NAME --full`. Each such mail is stored again and indexed again; its chunks keep their vectors, because the chunk text holds neither field.
+- Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, a recipient's name 200, at most 1,000 recipients in each of To and Cc, at most 1,000 attachments with names of 255 characters.
 - A time is written only when the host reads it as RFC 3339: a `Date` such as the 31st of February falls back to the next time in the order above.
 
 ## Remote execution (SSH)

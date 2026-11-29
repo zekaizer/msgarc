@@ -6,6 +6,7 @@ Chunking produces the unit of vector search. A single message is too short to ca
 
 - Within a container, items are read in `(ts_ms, seq, id)` order. A session is cut where the gap from the previous item exceeds `chunk.session_gap_minutes`.
 - A session longer than `chunk.max_chars` is split at item boundaries (`part_no` increments).
+- A chunk also ends where the label set changes from one item to the next, so a chunk holds items of one label set. A label that the endpoint (R29) or a scope (R26) refuses then hides only the chunks of its own items, not the unlabeled conversation around them. Ingest marks a container for re-chunking when the labels of one of its items change.
 - A single item that exceeds the limit (a long mail) is split at paragraph, line and sentence boundaries, and hard at the limit when a piece has none.
 - Deleted items are not put into chunks.
 - There is no overlap. Whether it is needed is decided by evaluation.
@@ -20,7 +21,7 @@ Kim Cheolsu: Got it
 
 - A line is `sender: text`, or `sender: [title] text` for an item with a title. The header's date is the local date of the first item.
 - A chunk is at most `max_chars` plus 200 characters long. The header cuts the source name to 40 characters and the container name to 100. Before each piece of a split item, the sender is cut to 40 characters and the title to `max_chars / 4`.
-- `text_hash` is the blake3 of `chunker_version` and the chunk text. The chunk text is not stored. To embed a chunk, the stage runs the same rules on the chunk's items and takes the piece whose hash is the stored one; this also finds the right piece of a split item.
+- `text_hash` is the blake3 of the text format version and the chunk text. The text format version changes only when the text built from the same items changes; `chunker_version` also changes when only the grouping rules change, and a chunk whose text stays the same then keeps its vector. The chunk text is not stored. To embed a chunk, the stage runs the same rules on the chunk's items and takes the piece whose hash is the stored one; this also finds the right piece of a split item.
 - Re-chunking: if a container's `dirty_from_ms` is T, the chunks from the start of the session that contains the item just before T through the end of the container are deleted and rebuilt, and then the mark is cleared. One container is one transaction. The session start is the first point, scanning backward from T, where the gap exceeds the limit.
 - Re-chunking changes the ids of chunk rows. A chunk with the same content has the same `text_hash` and reuses its vector. Nothing therefore depends on chunk ids.
 - A fingerprint of the chunking settings (`session_gap_minutes`, `max_chars`, `chunker_version`, the time zone) is kept in `meta`. When the fingerprint changes, the embed stage re-chunks every container. A chunk with the same content has the same `text_hash`, so its vector is not requested again.
@@ -123,7 +124,7 @@ Shared serving can swap the model under the same name. When vectors from differe
 ### Content sent to the endpoint (R29)
 
 - The embed stage sends chunk text to the endpoint, and search sends the search query.
-- `embed.allow_labels` follows the same rules as the scope's `allow_labels` (see [Scopes and labels](mcp.md#scopes-and-labels-r26)). The host does not send a chunk that contains even one item with a label that is not allowed. Such a chunk is found by keyword search only.
+- `embed.allow_labels` follows the same rules as the scope's `allow_labels` (see [Scopes and labels](mcp.md#scopes-and-labels-r26)). The host does not send a chunk that contains an item with a label that is not allowed. Such a chunk is found by keyword search only. Chunks end where labels change, so this withholds the labeled items, not their unlabeled neighbours.
 - Chunks of a source that is no longer in the configuration are not sent: its configuration labels are no longer known. Its vectors already stored stay.
 - The default `[]` sends only items without a label.
 - To keep private conversations from going to the shared server, label that source and do not list the label in `allow_labels`.

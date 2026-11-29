@@ -63,12 +63,53 @@ enum Command {
         #[arg(long)]
         wait: bool,
     },
-    /// Keyword search. Separate words with spaces; every word must match.
+    /// Search the archive: by keyword, and by meaning too when embedding is on. Separate words with
+    /// spaces; every word must match unless --any is given.
     Search {
         query: String,
         /// Hits to show, at most 50.
         #[arg(long, default_value_t = 10)]
         limit: u32,
+        /// Only this source; may be given several times.
+        #[arg(long, value_name = "NAME")]
+        source: Vec<String>,
+        /// Only this source kind, such as chat or email; may be given several times.
+        #[arg(long, value_name = "KIND")]
+        kind: Vec<String>,
+        /// Only this container id; may be given several times.
+        #[arg(long, value_name = "ID")]
+        container: Vec<i64>,
+        /// Only senders whose name contains this text.
+        #[arg(long, value_name = "TEXT")]
+        sender: Option<String>,
+        /// Only mails with a recipient whose name or address contains this text.
+        #[arg(long, value_name = "TEXT")]
+        recipient: Option<String>,
+        /// Only mails of a folder whose name contains this text.
+        #[arg(long, value_name = "TEXT")]
+        folder: Option<String>,
+        /// From this day (YYYY-MM-DD) or RFC 3339 time, inclusive.
+        #[arg(long, value_name = "WHEN")]
+        from: Option<String>,
+        /// Up to this day (YYYY-MM-DD, through its end) or RFC 3339 time, exclusive.
+        #[arg(long, value_name = "WHEN")]
+        to: Option<String>,
+        /// Match items that hold any of the words instead of all of them.
+        #[arg(long)]
+        any: bool,
+    },
+    /// Show the items around one item of its container, or its reply thread.
+    Context {
+        item_id: i64,
+        /// Items before it, 10 by default, at most 100.
+        #[arg(long)]
+        before: Option<u32>,
+        /// Items after it, 10 by default, at most 100.
+        #[arg(long)]
+        after: Option<u32>,
+        /// Show the reply ancestors and descendants instead.
+        #[arg(long)]
+        thread: bool,
     },
     /// Serve MCP on standard input and output, for an MCP client that starts it. Tool calls go to the
     /// daemon.
@@ -510,39 +551,63 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 ExitCode::SUCCESS
             }))
         }
-        Command::Search { query, limit } => {
+        Command::Search {
+            query,
+            limit,
+            source,
+            kind,
+            container,
+            sender,
+            recipient,
+            folder,
+            from,
+            to,
+            any,
+        } => {
             let mut args = query::SearchArgs::new(query);
             args.limit = Some(limit);
-            let request = Request::Query {
-                tool: query::Tool::Search,
-                args: serde_json::to_value(&args).expect("arguments serialize"),
-                scope: None,
-                via: control::Via::Cli,
+            args.source = (!source.is_empty()).then_some(query::OneOrMany::Many(source));
+            args.kind = (!kind.is_empty()).then_some(query::OneOrMany::Many(kind));
+            args.container_id =
+                (!container.is_empty()).then_some(query::OneOrMany::Many(container));
+            args.sender = sender;
+            args.recipient = recipient;
+            args.folder = folder;
+            args.from = from;
+            args.to = to;
+            if any {
+                args.mode = msgarc_core::search::Mode::Any;
+            }
+            ask(query::Tool::Search, &args, |result: query::SearchResult| {
+                print_hits(&result)
+            })
+        }
+        Command::Context {
+            item_id,
+            before,
+            after,
+            thread,
+        } => {
+            let args = query::ContextArgs {
+                item_id,
+                before,
+                after,
+                thread,
             };
-            let mut code = ExitCode::SUCCESS;
-            let sent = call(&request, &mut |answer| {
-                match answer {
-                    Answer::Ok {
-                        data: Data::Result { result },
-                        ..
-                    } => {
-                        let result: query::SearchResult = serde_json::from_value(result)
-                            .map_err(|e| Error::Config(format!("the daemon answered: {e}")))?;
-                        print_hits(&result)?;
+            ask(
+                query::Tool::Context,
+                &args,
+                |result: query::ContextResult| {
+                    let container = result.container.name.as_deref().unwrap_or_default();
+                    for line in &result.items {
+                        print_line(line, container)?;
                     }
-                    Answer::Error { error, .. } => {
-                        eprintln!("error: {}", error.message);
-                        code = if error.code == "bad_argument" {
-                            ExitCode::from(2)
-                        } else {
-                            ExitCode::FAILURE
-                        };
+                    if result.truncated {
+                        out!("(more items than fit in one answer)");
                     }
-                    _ => {}
-                }
-                Ok(())
-            })?;
-            Ok(sent.unwrap_or(code))
+                    Ok(())
+                },
+            )
         }
         Command::Token {
             command: TokenCommand::New { scope },
@@ -804,7 +869,46 @@ fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
     Ok(())
 }
 
-/// One line per hit: the item that matched, with its time, container and sender.
+/// Sends one unrestricted query to the daemon and hands its result to `print`. A bad argument exits
+/// with 2, any other error with 1.
+fn ask<A: serde::Serialize, R: serde::de::DeserializeOwned>(
+    tool: query::Tool,
+    args: &A,
+    mut print: impl FnMut(R) -> Result<(), Error>,
+) -> Result<ExitCode, Error> {
+    let request = Request::Query {
+        tool,
+        args: serde_json::to_value(args).expect("arguments serialize"),
+        scope: None,
+        via: control::Via::Cli,
+    };
+    let mut code = ExitCode::SUCCESS;
+    let sent = call(&request, &mut |answer| {
+        match answer {
+            Answer::Ok {
+                data: Data::Result { result },
+                ..
+            } => {
+                let result = serde_json::from_value(result)
+                    .map_err(|e| Error::Config(format!("the daemon answered: {e}")))?;
+                print(result)?;
+            }
+            Answer::Error { error, .. } => {
+                eprintln!("error: {}", error.message);
+                code = if error.code == "bad_argument" {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(sent.unwrap_or(code))
+}
+
+/// One line per hit: the item that matched, with its id, time, container and sender.
 fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     for hit in &result.hits {
         let Some(line) = hit
@@ -814,22 +918,27 @@ fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
         else {
             continue;
         };
-        let title = line
-            .title
-            .as_ref()
-            .map(|title| format!("[{title}] "))
-            .unwrap_or_default();
-        out!(
-            "{} | {} | {} | {title}{}",
-            line.ts,
-            hit.container.name.as_deref().unwrap_or_default(),
-            line.sender,
-            one_line(&line.text)
-        );
+        print_line(line, hit.container.name.as_deref().unwrap_or_default())?;
     }
     if result.truncated {
         out!("(more hits than fit in one answer)");
     }
+    Ok(())
+}
+
+fn print_line(line: &query::Line, container: &str) -> Result<(), Error> {
+    let title = line
+        .title
+        .as_ref()
+        .map(|title| format!("[{title}] "))
+        .unwrap_or_default();
+    out!(
+        "{} | {} | {container} | {} | {title}{}",
+        line.item_id,
+        line.ts,
+        line.sender,
+        one_line(&line.text)
+    );
     Ok(())
 }
 

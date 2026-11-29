@@ -81,6 +81,8 @@ The fields of `item`:
 | `title` | no | string | A mail subject |
 | `reply_to` | no | string | The `id` of the item this one answers |
 | `attachments` | no | array of `{name, mime, size}` | Metadata only; `name` is required, `size` is a number of bytes |
+| `recipients` | no | array of `{role, name, address}` | The people a mail went to. `role` is `to` or `cc`; at least one of `name` and `address` is present |
+| `folder` | no | string | The mail folder the item was read from, such as `Sent` or `Inbox/Projects` |
 | `extra` | no | object | Anything else. The host stores it unchanged |
 | `labels` | no | array of strings | Labels of this item, added to those of the source |
 
@@ -104,7 +106,7 @@ A run fails on a line that breaks the rules above, a record the host cannot acce
 
 **The cursor rule.** Before writing cursor C, write every item that a run started from C would not write. Then a run that dies at any line and starts again from the stored cursor loses nothing. Items committed after the last cursor arrive again in the next run; the host recognizes them, so nothing is stored twice. To avoid sending them again, write a cursor right before `done`.
 
-**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title or text changed. Otherwise the stored item stays as it is, and only new labels are added. Sending everything again is therefore safe, only slower.
+**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title, text, recipients or folder changed. Otherwise the stored item stays as it is, and only new labels are added. Sending everything again is therefore safe, only slower.
 
 **Labels are only added.** A label that a plugin stops declaring stays on the items that had it, until the user runs `msgarc run ingest --source NAME --reset-labels`. A plugin cannot make hidden items visible by dropping a label.
 

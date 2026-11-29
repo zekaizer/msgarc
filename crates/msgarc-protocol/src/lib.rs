@@ -80,6 +80,12 @@ pub struct Item<V> {
     pub reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// The people a mail was addressed or copied to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<Recipient>,
+    /// The mail folder the item was read from, such as `Sent` or `Inbox/Projects`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(default = "none", skip_serializing_if = "Option::is_none")]
     pub extra: Option<V>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -112,6 +118,32 @@ pub struct Attachment {
     pub mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+}
+
+/// One recipient; at least one of `name` and `address` is present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipient {
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    To,
+    Cc,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::To => "to",
+            Role::Cc => "cc",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +208,36 @@ mod tests {
         .unwrap();
         assert_eq!(describe.labels, ["corp"]);
         assert!(describe.capabilities.incremental && !describe.capabilities.deletes);
+    }
+
+    #[test]
+    fn a_mail_carries_its_recipients_and_folder() {
+        let Record::Item(item) = record(
+            r#"{"type": "item", "id": "m1", "container": {"id": "t1"}, "sender": {"name": "Park"}, "ts": "2026-11-28T09:00:00+09:00", "text": "", "recipients": [{"role": "to", "name": "Kim", "address": "kim@example.com"}, {"role": "cc", "address": "lee@example.com"}], "folder": "Sent"}"#,
+        )
+        .unwrap() else {
+            panic!("not an item")
+        };
+        assert_eq!(
+            item.recipients,
+            [
+                Recipient {
+                    role: Role::To,
+                    name: Some("Kim".into()),
+                    address: Some("kim@example.com".into())
+                },
+                Recipient {
+                    role: Role::Cc,
+                    name: None,
+                    address: Some("lee@example.com".into())
+                }
+            ]
+        );
+        assert_eq!(item.folder.as_deref(), Some("Sent"));
+        assert!(
+            record(r#"{"type": "item", "id": "m1", "container": {"id": "t1"}, "sender": {"name": "Park"}, "ts": "2026-11-28T09:00:00+09:00", "text": "", "recipients": [{"role": "bcc", "address": "x@example.com"}]}"#).is_err(),
+            "a role is to or cc"
+        );
     }
 
     #[test]
@@ -249,6 +311,8 @@ mod tests {
             title: None,
             reply_to: None,
             attachments: vec![],
+            recipients: vec![],
+            folder: None,
             extra: None::<Value>,
             labels: vec![],
         }));

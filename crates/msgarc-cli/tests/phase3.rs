@@ -266,6 +266,200 @@ fn a_missing_id_and_a_bad_argument_are_tool_errors() {
     assert!(error, "query is required");
 }
 
+/// A chat item of container `room` at `ts`, optionally a reply to `reply_to`.
+fn chat(
+    id: &str,
+    room: &str,
+    sender: &str,
+    ts: &str,
+    text: &str,
+    reply_to: Option<&str>,
+) -> String {
+    let mut item = json!({
+        "type": "item", "id": id, "container": {"id": room, "name": room},
+        "sender": {"id": sender, "name": sender}, "ts": ts, "text": text
+    });
+    if let Some(parent) = reply_to {
+        item["reply_to"] = json!(parent);
+    }
+    item.to_string()
+}
+
+/// Two rooms: `팀` (container 1) holds items 1, 2 and 3, item 2 replying to 1; `가족` (container 2)
+/// holds item 4, a day later.
+fn rooms() -> World {
+    let world = World::new();
+    world.write(
+        "a.jsonl",
+        &[
+            chat(
+                "a1",
+                "팀",
+                "홍길동",
+                "2026-11-27T19:30:00+09:00",
+                "주간회의 일정",
+                None,
+            ),
+            chat(
+                "a2",
+                "팀",
+                "김철수",
+                "2026-11-27T19:31:00+09:00",
+                "회의실은 어디",
+                Some("a1"),
+            ),
+            chat(
+                "a3",
+                "팀",
+                "홍길동",
+                "2026-11-27T19:40:00+09:00",
+                "저는 출장 갑니다",
+                None,
+            ),
+            chat(
+                "a4",
+                "가족",
+                "엄마",
+                "2026-11-28T20:00:00+09:00",
+                "회의 끝나면 저녁 먹자",
+                None,
+            ),
+        ],
+    );
+    world.msgarc(&["run"]).ok();
+    world
+}
+
+/// The item ids at the start of the output lines.
+fn ids(stdout: &str) -> Vec<i64> {
+    let mut ids: Vec<i64> = stdout
+        .lines()
+        .map(|line| line.split(" | ").next().unwrap().parse().expect(line))
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn cli_search_takes_the_filters_of_the_search_tool() {
+    let world = rooms();
+    let search = |args: &[&str]| {
+        let mut all = vec!["search"];
+        all.extend_from_slice(args);
+        ids(&world.msgarc(&all).ok().stdout)
+    };
+    assert_eq!(search(&["회의"]), [1, 2, 4]);
+    assert_eq!(search(&["회의", "--sender", "홍"]), [1]);
+    assert_eq!(search(&["회의", "--container", "2"]), [4]);
+    assert_eq!(
+        search(&["회의", "--container", "1", "--container", "2"]),
+        [1, 2, 4]
+    );
+    assert_eq!(search(&["회의", "--source", "chat-main"]), [1, 2, 4]);
+    assert_eq!(search(&["회의", "--source", "nope"]), Vec::<i64>::new());
+    assert_eq!(search(&["회의", "--kind", "email"]), Vec::<i64>::new());
+    assert_eq!(search(&["회의", "--from", "2026-11-28"]), [4]);
+    assert_eq!(search(&["회의", "--to", "2026-11-27"]), [1, 2]);
+    assert_eq!(search(&["출장 저녁"]), Vec::<i64>::new());
+    assert_eq!(search(&["출장 저녁", "--any"]), [3, 4]);
+    let bad = world.msgarc(&["search", "회의", "--from", "yesterday"]);
+    assert_eq!(bad.code, Some(2), "{}", bad.stderr);
+    assert!(bad.stderr.contains("yesterday"), "{}", bad.stderr);
+}
+
+#[test]
+fn r33_r34_mail_recipients_and_folders_reach_the_tools_and_addresses_only_where_allowed() {
+    let world = World::new();
+    world.configure_raw(&format!(
+        "{}\n[[mcp.scope]]\nname = 'names'\n\n[[mcp.scope]]\nname = 'addresses'\nshow_addresses = true\n",
+        world.source("work-mail", "", "kind = 'email'")
+    ));
+    let mut mail: Value = serde_json::from_str(&chat(
+        "m1",
+        "회의록 공유",
+        "Park",
+        "2026-11-28T09:00:00+09:00",
+        "회의록 보냅니다",
+        None,
+    ))
+    .unwrap();
+    mail["recipients"] = json!([
+        {"role": "to", "name": "Kim Minsu", "address": "kim@corp.example"},
+        {"role": "cc", "address": "lee@corp.example"}
+    ]);
+    mail["folder"] = json!("Sent Items");
+    let mut before = mail.clone();
+    before.as_object_mut().unwrap().remove("recipients");
+    before.as_object_mut().unwrap().remove("folder");
+    world.write("a.jsonl", &[before.to_string()]);
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.count("SELECT count(*) FROM item_recipients"), 0);
+    world.write("a.jsonl", &[mail.to_string()]);
+    world.msgarc(&["run", "--full"]).ok();
+    assert_eq!(world.items(), 1, "the mail is rewritten, not stored twice");
+
+    let line = |scope: &str, arguments: Value| {
+        let mut mcp = McpProcess::start(&world, &["--scope", scope]);
+        let answer = tool_json(&mcp.send(call(1, "search", arguments, Some(NEW))));
+        mcp.close();
+        answer["hits"]
+            .as_array()
+            .unwrap()
+            .first()
+            .map(|hit| hit["lines"][0].clone())
+    };
+    let named = line("names", json!({"query": "회의록"})).unwrap();
+    assert_eq!(named["folder"], "Sent Items");
+    assert_eq!(
+        named["recipients"],
+        json!([{"role": "to", "name": "Kim Minsu"}, {"role": "cc"}])
+    );
+    let addressed = line("addresses", json!({"query": "회의록"})).unwrap();
+    assert_eq!(addressed["recipients"][1]["address"], "lee@corp.example");
+    assert!(line("names", json!({"query": "회의록", "recipient": "lee@"})).is_none());
+    assert!(line("addresses", json!({"query": "회의록", "recipient": "lee@"})).is_some());
+    assert!(line("names", json!({"query": "회의록", "folder": "inbox"})).is_none());
+
+    let cli = world
+        .msgarc(&[
+            "search",
+            "회의록",
+            "--recipient",
+            "kim@corp",
+            "--folder",
+            "sent",
+        ])
+        .ok()
+        .stdout;
+    assert_eq!(cli.lines().count(), 1, "the CLI sees addresses: {cli}");
+}
+
+#[test]
+fn cli_context_reads_around_an_item_and_along_its_thread() {
+    let world = rooms();
+    let context = |args: &[&str]| {
+        let mut all = vec!["context"];
+        all.extend_from_slice(args);
+        world.msgarc(&all).ok().stdout
+    };
+    let window = context(&["2", "--before", "1", "--after", "1"]);
+    assert_eq!(ids(&window), [1, 2, 3]);
+    assert!(
+        window.lines().next().unwrap().contains("홍길동")
+            && window.contains("팀")
+            && window.contains("회의실은 어디"),
+        "{window}"
+    );
+    assert_eq!(ids(&context(&["2", "--before", "0", "--after", "0"])), [2]);
+    assert_eq!(ids(&context(&["2", "--thread"])), [1, 2]);
+    let missing = world.msgarc(&["context", "999"]).failed();
+    assert!(
+        missing.stderr.contains("there is no item with id 999"),
+        "{}",
+        missing.stderr
+    );
+}
+
 #[test]
 fn r26_stdio_gets_the_scope_of_its_arguments_or_the_default_scope() {
     let scopes = "[mcp.stdio]\ndefault_scope = 'cloud'\n[[mcp.scope]]\nname = 'cloud'\n[[mcp.scope]]\nname = 'internal'\nallow_labels = ['corp']\n";

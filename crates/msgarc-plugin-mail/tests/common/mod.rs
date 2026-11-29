@@ -584,7 +584,7 @@ Content-Type: text/plain; charset=utf-8
 
 pub const REPLY: &str = "Message-ID: <t2@example.com>
 From: Tester <tester@example.com>
-To: hong@example.com
+To: 홍길동 <hong@example.com>
 Cc: kim@example.com
 Subject: Re: 주간 회의 일정
 In-Reply-To: <t1@example.com>

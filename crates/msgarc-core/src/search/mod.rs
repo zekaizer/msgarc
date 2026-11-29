@@ -51,7 +51,7 @@ pub(crate) fn keyword_search(
     let exact = or_expr(terms.iter().filter(|term| term.must_contain.is_empty()));
     let conn = store.conn();
     let mut statement = conn.prepare_cached(
-        "SELECT i.id, i.title, i.text, i.sender_name, bm25(items_fts, 2.0, 1.0) AS score
+        "SELECT i.id, i.title, i.text, i.sender_name, bm25(items_fts, 2.0, 1.0) AS score, i.folder
          FROM items_fts
          JOIN items i ON i.id = items_fts.rowid
          WHERE items_fts MATCH ?1
@@ -78,8 +78,10 @@ pub(crate) fn keyword_search(
         let title: Option<String> = row.get(1)?;
         let text: String = row.get(2)?;
         let sender: Option<String> = row.get(3)?;
-        if let Some(wanted) = &filter.sender
-            && !normalize(sender.as_deref().unwrap_or("")).contains(wanted.as_str())
+        let folder: Option<String> = row.get(5)?;
+        if !filter
+            .item()
+            .holds(conn, id, sender.as_deref(), folder.as_deref())?
         {
             continue;
         }
@@ -111,6 +113,57 @@ pub(crate) fn keyword_search(
         }
     }
     Ok(hits)
+}
+
+/// The conditions on one item besides its source, container and time. Each part is normalized with
+/// `text::normalize` and matches a part of the field.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ItemMatch<'a> {
+    pub sender: Option<&'a str>,
+    /// Part of a recipient's name, or of an address where `addresses` is set.
+    pub recipient: Option<&'a str>,
+    pub folder: Option<&'a str>,
+    /// The request may see recipient addresses.
+    pub addresses: bool,
+}
+
+impl ItemMatch<'_> {
+    pub fn is_set(&self) -> bool {
+        self.sender.is_some() || self.recipient.is_some() || self.folder.is_some()
+    }
+
+    /// Whether the item `id`, with its sender name and folder, meets every condition.
+    pub fn holds(
+        &self,
+        conn: &rusqlite::Connection,
+        id: i64,
+        sender: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<bool> {
+        let part_of =
+            |wanted: &str, field: Option<&str>| normalize(field.unwrap_or("")).contains(wanted);
+        if self.sender.is_some_and(|wanted| !part_of(wanted, sender))
+            || self.folder.is_some_and(|wanted| !part_of(wanted, folder))
+        {
+            return Ok(false);
+        }
+        let Some(wanted) = self.recipient else {
+            return Ok(true);
+        };
+        let mut recipients =
+            conn.prepare_cached("SELECT name, address FROM item_recipients WHERE item_id = ?1")?;
+        let mut rows = recipients.query([id])?;
+        while let Some(row) = rows.next()? {
+            let name: Option<String> = row.get(0)?;
+            let address: Option<String> = row.get(1)?;
+            if part_of(wanted, name.as_deref())
+                || (self.addresses && part_of(wanted, address.as_deref()))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The FTS5 expression that requires at least one of `terms`; empty for none.
@@ -153,6 +206,8 @@ mod tests {
             reply_to: None,
             attachments: None,
             extra: None,
+            recipients: vec![],
+            folder: None,
             label_mask: 0,
         }
     }
@@ -188,6 +243,9 @@ mod tests {
             from: None,
             to: None,
             sender: None,
+            recipient: None,
+            folder: None,
+            addresses: false,
         };
         keyword_search(store, query, Mode::All, &filter, limit)
     }

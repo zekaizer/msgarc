@@ -8,6 +8,7 @@ Each MCP connection belongs to a scope, which decides which labeled items it can
 - `scope-http` does the same with the tokens of the two scopes over HTTP.
 - `scope-hidden-id` answers a hidden id exactly like a missing one.
 - `scope-unknown` refuses a scope name the configuration does not have.
+- `scope-addresses` shows recipient addresses only to a scope with `show_addresses`, and matches the `recipient` filter against them only there (R34).
 - `http-auth` refuses a request without a token or with an unknown one (401).
 - `http-guards` refuses any `Origin`, a foreign `Host` (403) and a body over 1 MB (413).
 - `token-new` prints a new token once with the hash line for the configuration.
@@ -29,8 +30,9 @@ Preconditions:
 - **Default stdio scope.** Run `$V mcp "$RUN" scope-stdio-cloud stdio new <<< 'call search {"query": "보고서"}'`. `hits` is empty.
 - **Named stdio scope.** Run `$V mcp "$RUN" scope-stdio-internal stdio new internal <<< 'call search {"query": "보고서"}'`. One hit, anchor 5.
 - **Hidden id.** Run `$V mcp "$RUN" scope-hidden-id stdio new` with the steps `call context {"item_id": 5}` and `call context {"item_id": 999}`. The answers are `tool-error there is no item with id 5` and `tool-error there is no item with id 999`: the same message with another number.
+- **Recipient addresses.** Run `$V mcp "$RUN" scope-addresses-internal stdio new internal` and `$V mcp "$RUN" scope-addresses-names stdio new corp-names`, each with the steps `call search {"query": "회의록"}` and `call search {"query": "회의록", "recipient": "lee@corp"}`. In `internal`, the line of item 8 has `folder: "Sent Items"` and `recipients` `[{"role": "to", "name": "Kim Minsu", "address": "kim@corp.example"}, {"role": "cc", "address": "lee@corp.example"}]`, and the second search finds item 8. In `corp-names`, `recipients` is `[{"role": "to", "name": "Kim Minsu"}, {"role": "cc"}]`, no `@` is in the answer, and the second search has no hits.
 - **Unknown scope.** Run `$V mcp "$RUN" scope-unknown stdio new nope <<< 'call sources {}'`. `tool-error there is no scope named "nope" in the configuration`.
-- **HTTP scopes.** Run `$V mcp "$RUN" scope-http-cloud http new cloud <<< 'call search {"query": "회의록"}'` and `$V mcp "$RUN" scope-http-internal http new internal <<< 'call search {"query": "회의록"}'`. `cloud` has no hits; `internal` has anchor 8 from `work-mail`.
+- **HTTP scopes.** Run `$V mcp "$RUN" scope-http-cloud http new cloud <<< 'call search {"query": "회의록"}'` and `$V mcp "$RUN" scope-http-internal http new internal <<< 'call search {"query": "회의록"}'`. `cloud` has no hits; `internal` has anchor 8 from `work-mail`, whose line carries `attachments: ["회의록-1126.pdf"]`.
 - **No or wrong token.** Run `$V mcp "$RUN" http-no-token http new none <<< 'list'` and `$V mcp "$RUN" http-wrong-token http new wrong-token <<< 'list'`. They print `http 401 a Bearer token is required` and `http 401 the token belongs to no scope`.
 - **Browser and host guards.** Run `$V mcp "$RUN" http-origin http new cloud --header 'Origin: http://localhost' <<< 'list'` and `$V mcp "$RUN" http-host http new cloud --header 'Host: evil.example' <<< 'list'`. They print `http 403 Forbidden: Origin header is not allowed` and `http 403 Forbidden: Host header is not allowed`.
 - **Large body.** Run `curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(. /tmp/msgarc-verify-$RUN/run.env; echo $CLOUD_TOKEN)" -H 'Content-Type: application/json' --data-binary @<(head -c 1100000 /dev/zero | tr '\0' 'a') "$(. /tmp/msgarc-verify-$RUN/run.env; echo $MCP_URL)" | tee "target/verify-msgarc/$RUN/http-large.txt"`. It prints `413`.
