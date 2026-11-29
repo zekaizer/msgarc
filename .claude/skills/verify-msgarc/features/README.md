@@ -6,7 +6,7 @@ This folder is the maintained source for verifying what msgarc users see. Read t
 
 - `RUN=$($V up)` started an instance of this run, and `$V doctor "$RUN"` prints only `ok` lines.
 - The archive holds the seed of `../seed/`. Item ids: `c1`…`c5` are 1…5, `f1` is 6, `f2` is 7, `m1` is 8. Container ids: `팀 채팅` is 1, `가족방` is 2, `회의록 공유` is 3.
-- Scopes: `cloud` allows no label and is the stdio default; `internal` allows `corp`. `c5` and all of `work-mail` (`m1`) are labeled `corp`.
+- Scopes: `cloud` allows no label and is the stdio default; `internal` allows `corp` and shows recipient addresses; `corp-names` allows `corp` and shows recipient names only. `c5` and all of `work-mail` (`m1`) are labeled `corp`.
 - The CLI sees everything; MCP sees its scope.
 - Never drive an instance that this run did not start.
 - The baseline has no `[embed]`: `search` answers `semantic: disabled`. [Semantic search](./semantic-search.md) needs an instance started with `VERIFY_EMBED_URL` and an endpoint the user runs.

@@ -91,7 +91,12 @@ $(echo "$cloud" | grep '^token_sha256')
 [[mcp.scope]]
 name = 'internal'
 allow_labels = ['corp']
+show_addresses = true
 $(echo "$internal" | grep '^token_sha256')
+
+[[mcp.scope]]
+name = 'corp-names'
+allow_labels = ['corp']
 
 $embed
 EOF

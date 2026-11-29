@@ -20,8 +20,8 @@ RUN=$(.claude/skills/verify-msgarc/verify.sh up)
 `up` builds the dev binaries (`cargo build --bins`; set `MSGARC_BIN_DIR` to use other ones), then creates the instance:
 
 - `/tmp/msgarc-verify-$RUN/` (mode 0700): the configuration, the seed input, the archive, the logs and the control socket. It lives in `/tmp` and not in `$TMPDIR`, because the socket path may not exceed 107 bytes.
-- Two sources from `seed/`. `chat-main` (kind `chat`) has 7 items in `팀 채팅` and `가족방`; `c5` is labeled `corp`, and `c1` ← `c2` ← `c3` is a reply chain. `work-mail` (kind `email`) has 1 item, and its plugin labels the whole source `corp`.
-- Two scopes. `cloud` allows no label and is the stdio default; `internal` allows `corp`. Each scope has a fresh HTTP token in `run.env` (`CLOUD_TOKEN`, `INTERNAL_TOKEN`). HTTP binds `127.0.0.1:0`, and the bound URL is recorded as `MCP_URL`.
+- Two sources from `seed/`. `chat-main` (kind `chat`) has 7 items in `팀 채팅` and `가족방`; `c5` is labeled `corp`, and `c1` ← `c2` ← `c3` is a reply chain. `work-mail` (kind `email`) has 1 item, sent to Kim Minsu with lee@corp.example copied, in the folder `Sent Items`, with one attachment, and its plugin labels the whole source `corp`.
+- Three scopes. `cloud` allows no label and is the stdio default; `internal` allows `corp` and shows recipient addresses; `corp-names` allows `corp` and shows recipient names only (stdio only). `cloud` and `internal` have a fresh HTTP token each in `run.env` (`CLOUD_TOKEN`, `INTERNAL_TOKEN`). HTTP binds `127.0.0.1:0`, and the bound URL is recorded as `MCP_URL`.
 - The daemon is started with `msgarc start`, and `msgarc run --wait` ingests and indexes the seed.
 - With `VERIFY_EMBED_URL` set to an OpenAI-compatible endpoint (`http://host:port/v1`), the configuration also gets `[embed]`, and the seed run embeds the chunks that no label blocks. `VERIFY_EMBED_MODEL` (default `qwen3-embedding-0.6b`) and `VERIFY_QUERY_PREFIX` (TOML basic-string content, default the Qwen3 question instruction) name the model. Without it there is no `[embed]`, and `search` answers `semantic: disabled` (R23).
 
