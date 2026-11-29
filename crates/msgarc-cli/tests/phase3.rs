@@ -368,6 +368,66 @@ fn cli_search_takes_the_filters_of_the_search_tool() {
 }
 
 #[test]
+fn r33_r34_mail_recipients_and_folders_reach_the_tools_and_addresses_only_where_allowed() {
+    let world = World::new();
+    world.configure_raw(&format!(
+        "{}\n[[mcp.scope]]\nname = 'names'\n\n[[mcp.scope]]\nname = 'addresses'\nshow_addresses = true\n",
+        world.source("work-mail", "", "kind = 'email'")
+    ));
+    let mut mail: Value = serde_json::from_str(&chat(
+        "m1",
+        "회의록 공유",
+        "Park",
+        "2026-11-28T09:00:00+09:00",
+        "회의록 보냅니다",
+        None,
+    ))
+    .unwrap();
+    mail["recipients"] = json!([
+        {"role": "to", "name": "Kim Minsu", "address": "kim@corp.example"},
+        {"role": "cc", "address": "lee@corp.example"}
+    ]);
+    mail["folder"] = json!("Sent Items");
+    world.write("a.jsonl", &[mail.to_string()]);
+    world.msgarc(&["run"]).ok();
+
+    let line = |scope: &str, arguments: Value| {
+        let mut mcp = McpProcess::start(&world, &["--scope", scope]);
+        let answer = tool_json(&mcp.send(call(1, "search", arguments, Some(NEW))));
+        mcp.close();
+        answer["hits"]
+            .as_array()
+            .unwrap()
+            .first()
+            .map(|hit| hit["lines"][0].clone())
+    };
+    let named = line("names", json!({"query": "회의록"})).unwrap();
+    assert_eq!(named["folder"], "Sent Items");
+    assert_eq!(
+        named["recipients"],
+        json!([{"role": "to", "name": "Kim Minsu"}, {"role": "cc"}])
+    );
+    let addressed = line("addresses", json!({"query": "회의록"})).unwrap();
+    assert_eq!(addressed["recipients"][1]["address"], "lee@corp.example");
+    assert!(line("names", json!({"query": "회의록", "recipient": "lee@"})).is_none());
+    assert!(line("addresses", json!({"query": "회의록", "recipient": "lee@"})).is_some());
+    assert!(line("names", json!({"query": "회의록", "folder": "inbox"})).is_none());
+
+    let cli = world
+        .msgarc(&[
+            "search",
+            "회의록",
+            "--recipient",
+            "kim@corp",
+            "--folder",
+            "sent",
+        ])
+        .ok()
+        .stdout;
+    assert_eq!(cli.lines().count(), 1, "the CLI sees addresses: {cli}");
+}
+
+#[test]
 fn cli_context_reads_around_an_item_and_along_its_thread() {
     let world = rooms();
     let context = |args: &[&str]| {

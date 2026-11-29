@@ -17,6 +17,8 @@ pub const MAX_QUERY_CHARS: usize = 1000;
 pub const MAX_QUERY_WORDS: usize = 32;
 /// An item body longer than this is cut and marked `truncated`.
 pub const MAX_TEXT_CHARS: usize = 4000;
+/// Recipients a line shows at most; a line with more is marked truncated.
+pub const MAX_RECIPIENTS: usize = 50;
 /// A response longer than this, as JSON, loses trailing entries and is marked `truncated`.
 pub const MAX_RESPONSE_CHARS: usize = 100_000;
 
@@ -119,6 +121,13 @@ pub struct SearchArgs {
     /// Part of the sender name, case-insensitive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
+    /// Part of the name of a mail's recipient (to or cc), case-insensitive; also of the address
+    /// where the scope shows addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    /// Part of the mail folder, such as `sent` or `inbox`, case-insensitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// `YYYY-MM-DD` (from the start of that day) or an RFC 3339 datetime (inclusive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -141,6 +150,8 @@ impl SearchArgs {
             kind: None,
             container_id: None,
             sender: None,
+            recipient: None,
+            folder: None,
             from: None,
             to: None,
             limit: None,
@@ -247,6 +258,12 @@ pub struct Line {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub text: String,
+    /// The people a mail went to. Addresses only where the scope shows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<LineRecipient>,
+    /// The mail folder the item was read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// The file names of the item's attachments; their content is not stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
@@ -256,6 +273,15 @@ pub struct Line {
     /// The text, the title or the sender was cut at `MAX_TEXT_CHARS` characters.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineRecipient {
+    pub role: msgarc_protocol::Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +395,8 @@ pub struct Archive<'a> {
     pub tz: TimeZone,
     /// Semantic search, when embedding is on.
     pub semantic: Option<&'a dyn SemanticSource>,
+    /// Lines show recipient addresses, and the recipient filter matches them.
+    pub addresses: bool,
 }
 
 /// What the semantic half of a search needs: the vector of the query and the index of the model.
@@ -501,8 +529,23 @@ pub(crate) struct ItemFilter {
     pub containers: Option<String>,
     pub from: Option<i64>,
     pub to: Option<i64>,
-    /// Normalized with `text::normalize`.
+    /// Normalized with `text::normalize`, as are `recipient` and `folder`.
     pub sender: Option<String>,
+    pub recipient: Option<String>,
+    pub folder: Option<String>,
+    /// The request may see recipient addresses.
+    pub addresses: bool,
+}
+
+impl ItemFilter {
+    pub(crate) fn item(&self) -> search::ItemMatch<'_> {
+        search::ItemMatch {
+            sender: self.sender.as_deref(),
+            recipient: self.recipient.as_deref(),
+            folder: self.folder.as_deref(),
+            addresses: self.addresses,
+        }
+    }
 }
 
 struct SourceInfo {
@@ -635,7 +678,7 @@ fn json_ids(ids: impl Iterator<Item = i64>) -> String {
 }
 
 /// The columns `ItemRow::read` takes, from `items i`.
-const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, i.attachments";
+const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, i.attachments, i.folder";
 
 /// The condition every query adds: not deleted, no blocked label, a visible source. ?1 is the JSON
 /// array of the visible source ids and ?2 the mask of blocked labels.
@@ -658,6 +701,7 @@ struct ItemRow {
     reply_to: Option<String>,
     /// The names in the stored attachment list.
     attachments: Vec<String>,
+    folder: Option<String>,
 }
 
 /// The part of a stored attachment that answers show.
@@ -693,6 +737,7 @@ impl ItemRow {
                     .collect(),
                 None => Vec::new(),
             },
+            folder: row.get(11)?,
         })
     }
 
@@ -874,21 +919,46 @@ impl Archive<'_> {
         ))
     }
 
-    fn line(&self, row: &ItemRow, hit: bool) -> Line {
+    fn line(&self, row: &ItemRow, hit: bool) -> QueryResult<Line> {
         let (text, cut_text) = cut(&row.text);
         let (sender, cut_sender) = cut(row.sender.as_deref().unwrap_or(""));
         let title = row.title.as_deref().map(cut);
-        Line {
+        let mut statement = self.store.conn().prepare_cached(
+            "SELECT role, name, address FROM item_recipients WHERE item_id = ?1 ORDER BY pos LIMIT ?2",
+        )?;
+        let mut recipients = statement
+            .query_map(params![row.id, MAX_RECIPIENTS as i64 + 1], |r| {
+                let role: String = r.get(0)?;
+                Ok(LineRecipient {
+                    // The schema admits to and cc only.
+                    role: if role == "cc" {
+                        msgarc_protocol::Role::Cc
+                    } else {
+                        msgarc_protocol::Role::To
+                    },
+                    name: r.get(1)?,
+                    address: if self.addresses { r.get(2)? } else { None },
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let cut_recipients = recipients.len() > MAX_RECIPIENTS;
+        recipients.truncate(MAX_RECIPIENTS);
+        Ok(Line {
             item_id: row.id,
             source_item_id: row.src_item_id.clone(),
             ts: self.ts(row.ts_ms),
             sender,
-            truncated: cut_text || cut_sender || title.as_ref().is_some_and(|(_, cut)| *cut),
+            truncated: cut_text
+                || cut_sender
+                || cut_recipients
+                || title.as_ref().is_some_and(|(_, cut)| *cut),
             title: title.map(|(title, _)| title),
             text,
+            recipients,
+            folder: row.folder.clone(),
             attachments: row.attachments.clone(),
             hit,
-        }
+        })
     }
 
     /// A visible item by id.
@@ -1043,6 +1113,9 @@ impl Archive<'_> {
             from,
             to,
             sender: args.sender.as_deref().map(crate::text::normalize),
+            recipient: args.recipient.as_deref().map(crate::text::normalize),
+            folder: args.folder.as_deref().map(crate::text::normalize),
+            addresses: self.addresses,
         };
         let limit = bounded(args.limit, 10, 1, 50);
 
@@ -1065,7 +1138,7 @@ impl Archive<'_> {
                         from,
                         to,
                         deny: visible.deny,
-                        sender: filter.sender.as_deref(),
+                        item: filter.item(),
                     };
                     // A failing semantic half leaves the keyword hits.
                     match index.search(self.store, &vector, &chunk_filter, CANDIDATES) {
@@ -1177,7 +1250,7 @@ impl Archive<'_> {
                 lines: rows
                     .iter()
                     .map(|line| self.line(line, matched.contains(&line.id)))
-                    .collect(),
+                    .collect::<QueryResult<_>>()?,
             });
         }
         let mut result = SearchResult {
@@ -1211,7 +1284,10 @@ impl Archive<'_> {
             items: Vec::new(),
             truncated: false,
         };
-        let mut lines: Vec<Line> = rows.iter().map(|row| self.line(row, false)).collect();
+        let mut lines: Vec<Line> = rows
+            .iter()
+            .map(|row| self.line(row, false))
+            .collect::<QueryResult<_>>()?;
         // Over the limit, the items farthest from the reference item go first.
         let budget = budget(&result);
         let sizes: Vec<usize> = lines.iter().map(|line| chars(line) + 1).collect();
@@ -1369,7 +1445,10 @@ impl Archive<'_> {
             next_cursor: None,
             truncated: false,
         };
-        let mut lines: Vec<Line> = rows.iter().map(|row| self.line(row, false)).collect();
+        let mut lines: Vec<Line> = rows
+            .iter()
+            .map(|row| self.line(row, false))
+            .collect::<QueryResult<_>>()?;
         let keep = fitting(&lines, budget(&result)).max(1).min(lines.len());
         result.truncated = keep < lines.len();
         lines.truncate(keep);
@@ -1587,6 +1666,7 @@ mod tests {
                 sources: &self.configured,
                 tz: KST,
                 semantic: None,
+                addresses: true,
             }
         }
 
@@ -1806,6 +1886,119 @@ mod tests {
                 .unwrap()
                 .contains("attachments"),
             "an item without attachments has no field"
+        );
+    }
+
+    fn to(name: Option<&str>, address: &str) -> msgarc_protocol::Recipient {
+        msgarc_protocol::Recipient {
+            role: msgarc_protocol::Role::To,
+            name: name.map(str::to_string),
+            address: Some(address.to_string()),
+        }
+    }
+
+    /// Two mails of one thread: `m1` sent to Kim with Lee copied, `m2` Kim's answer in the inbox.
+    fn mails() -> Fixture {
+        let mut f = Fixture::new();
+        let mut sent = item("m1", THREAD, "27T09:00", "Park", "회의 자료 보냅니다");
+        sent.recipients = vec![
+            to(Some("Kim Minsu"), "kim@corp.example"),
+            msgarc_protocol::Recipient {
+                role: msgarc_protocol::Role::Cc,
+                name: None,
+                address: Some("lee@corp.example".into()),
+            },
+        ];
+        sent.folder = Some("Sent Items".into());
+        let mut answer = item(
+            "m2",
+            THREAD,
+            "27T09:10",
+            "Kim Minsu",
+            "회의 자료 확인했습니다",
+        );
+        answer.recipients = vec![to(Some("Park"), "park@corp.example")];
+        answer.folder = Some("INBOX".into());
+        f.source("mail", "email", vec![sent, answer], &[]);
+        f
+    }
+
+    #[test]
+    fn r34_a_mail_line_shows_recipient_addresses_only_where_allowed() {
+        let f = mails();
+        let lines = |addresses: bool| {
+            let archive = Archive {
+                addresses,
+                ..f.archive()
+            };
+            let found = archive
+                .search(&Allow::All, &SearchArgs::new("보냅니다"))
+                .unwrap();
+            found.hits[0].lines.clone()
+        };
+        let shown = lines(true);
+        let sent = shown
+            .iter()
+            .find(|line| line.source_item_id == "m1")
+            .unwrap();
+        assert_eq!(sent.folder.as_deref(), Some("Sent Items"));
+        assert_eq!(
+            serde_json::to_value(&sent.recipients).unwrap(),
+            json!([
+                {"role": "to", "name": "Kim Minsu", "address": "kim@corp.example"},
+                {"role": "cc", "address": "lee@corp.example"}
+            ])
+        );
+        let hidden = lines(false);
+        let sent = hidden
+            .iter()
+            .find(|line| line.source_item_id == "m1")
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&sent.recipients).unwrap(),
+            json!([{"role": "to", "name": "Kim Minsu"}, {"role": "cc"}]),
+            "a copied recipient without a name still counts"
+        );
+        assert!(
+            !serde_json::to_string(&hidden).unwrap().contains('@'),
+            "{hidden:?}"
+        );
+    }
+
+    #[test]
+    fn r33_search_filters_by_recipient_and_folder() {
+        let f = mails();
+        let find = |addresses: bool, extra| {
+            let archive = Archive {
+                addresses,
+                ..f.archive()
+            };
+            let result = archive.search(&Allow::All, &with("회의", extra)).unwrap();
+            let mut names = f.names(result.hits.iter().map(|hit| hit.anchor_item_id));
+            names.sort();
+            names
+        };
+        assert_eq!(
+            find(true, json!({"recipient": "kim"})),
+            ["m1"],
+            "not the sender"
+        );
+        assert_eq!(find(true, json!({"recipient": "PARK"})), ["m2"]);
+        assert_eq!(find(true, json!({"recipient": "lee@corp"})), ["m1"]);
+        assert_eq!(
+            find(false, json!({"recipient": "lee@corp"})),
+            Vec::<String>::new(),
+            "an address that is not shown cannot be probed either"
+        );
+        assert_eq!(find(false, json!({"recipient": "kim"})), ["m1"]);
+        assert_eq!(find(true, json!({"folder": "sent"})), ["m1"]);
+        assert_eq!(
+            find(true, json!({"folder": "inbox", "recipient": "park"})),
+            ["m2"]
+        );
+        assert_eq!(
+            find(true, json!({"folder": "inbox", "recipient": "kim"})),
+            Vec::<String>::new()
         );
     }
 
@@ -2869,6 +3062,7 @@ mod hybrid_tests {
                 sources: &self.config.sources,
                 tz: KST,
                 semantic: Some(&self.source),
+                addresses: true,
             };
             archive
                 .search(allow, &serde_json::from_value(args).unwrap())
@@ -2894,6 +3088,36 @@ mod hybrid_tests {
             .iter()
             .map(|(a, b, c, d)| (a.as_str(), b.as_str(), *c, *d))
             .collect()
+    }
+
+    #[test]
+    fn r33_semantic_hits_meet_the_recipient_and_folder_filters() {
+        let items = [
+            plain("a", "아빠 정형외과 예약 화요일 4시로 바꿨어"),
+            plain("b", "주말에 저녁 같이 먹자"),
+        ];
+        let w = world(&of(&items));
+        w.store
+            .conn()
+            .execute_batch(
+                "UPDATE items SET folder = 'Sent' WHERE src_item_id = 'a';
+                 INSERT INTO item_recipients (item_id, pos, role, name)
+                 SELECT id, 0, 'to', '엄마' FROM items WHERE src_item_id = 'a';",
+            )
+            .unwrap();
+        let anchors = |args: serde_json::Value| -> Vec<String> {
+            w.search(&Allow::All, args)
+                .hits
+                .iter()
+                .map(|hit| w.text(hit.anchor_item_id))
+                .collect()
+        };
+        assert_eq!(
+            anchors(json!({"query": "병원 진료", "recipient": "엄마"})),
+            ["아빠 정형외과 예약 화요일 4시로 바꿨어"]
+        );
+        assert!(anchors(json!({"query": "병원 진료", "recipient": "아빠"})).is_empty());
+        assert!(anchors(json!({"query": "병원 진료", "folder": "inbox"})).is_empty());
     }
 
     #[test]

@@ -100,6 +100,8 @@ pub struct ScopeConfig {
     pub allow_labels: Vec<String>,
     /// SHA-256 of the scope's HTTP token. The token itself is never stored.
     pub token_sha256: Option<[u8; 32]>,
+    /// Answers show the addresses of mail recipients (R34); names only otherwise.
+    pub show_addresses: bool,
 }
 
 impl ScopeConfig {
@@ -281,6 +283,8 @@ struct RawScope {
     #[serde(default)]
     allow_labels: Vec<String>,
     token_sha256: Option<String>,
+    #[serde(default)]
+    show_addresses: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -615,6 +619,7 @@ fn mcp(raw: RawMcp) -> Result<McpConfig> {
             name,
             allow_labels: scope.allow_labels,
             token_sha256,
+            show_addresses: scope.show_addresses,
         });
     }
     let known = |key: &str, name: &Option<String>| match name {

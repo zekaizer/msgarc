@@ -82,6 +82,12 @@ enum Command {
         /// Only senders whose name contains this text.
         #[arg(long, value_name = "TEXT")]
         sender: Option<String>,
+        /// Only mails with a recipient whose name or address contains this text.
+        #[arg(long, value_name = "TEXT")]
+        recipient: Option<String>,
+        /// Only mails of a folder whose name contains this text.
+        #[arg(long, value_name = "TEXT")]
+        folder: Option<String>,
         /// From this day (YYYY-MM-DD) or RFC 3339 time, inclusive.
         #[arg(long, value_name = "WHEN")]
         from: Option<String>,
@@ -552,6 +558,8 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             kind,
             container,
             sender,
+            recipient,
+            folder,
             from,
             to,
             any,
@@ -563,6 +571,8 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             args.container_id =
                 (!container.is_empty()).then_some(query::OneOrMany::Many(container));
             args.sender = sender;
+            args.recipient = recipient;
+            args.folder = folder;
             args.from = from;
             args.to = to;
             if any {

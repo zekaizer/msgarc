@@ -178,14 +178,14 @@ impl Queries {
         &self,
         via: Via,
         scope: Option<&str>,
-    ) -> std::result::Result<(String, Allow), ErrorBody> {
+    ) -> std::result::Result<(String, Allow, bool), ErrorBody> {
         let named = |name: &str| {
             self.config
                 .mcp
                 .scopes
                 .iter()
                 .find(|scope| scope.name == name)
-                .map(|scope| (scope.name.clone(), Allow::of(scope)))
+                .map(|scope| (scope.name.clone(), Allow::of(scope), scope.show_addresses))
                 .ok_or_else(|| ErrorBody {
                     code: "unknown_scope".to_string(),
                     message: format!("there is no scope named {name:?} in the configuration"),
@@ -193,10 +193,10 @@ impl Queries {
         };
         match (scope, via) {
             (Some(name), _) => named(name),
-            (None, Via::Cli) => Ok(("(unrestricted)".to_string(), Allow::All)),
+            (None, Via::Cli) => Ok(("(unrestricted)".to_string(), Allow::All, true)),
             (None, _) => match &self.config.mcp.stdio_default_scope {
                 Some(name) => named(name),
-                None => Ok(("(default)".to_string(), Allow::Labels(Vec::new()))),
+                None => Ok(("(default)".to_string(), Allow::Labels(Vec::new()), false)),
             },
         }
     }
@@ -223,7 +223,7 @@ impl Queries {
                 tool.as_str()
             ));
         };
-        let (name, allow) = match self.resolve(via, scope) {
+        let (name, allow, addresses) = match self.resolve(via, scope) {
             Ok(resolved) => resolved,
             Err(error) => {
                 // A name that no scope has may hold any character; quoted, it stays on its line.
@@ -246,6 +246,7 @@ impl Queries {
                     semantic: semantic
                         .as_deref()
                         .map(|s| s as &dyn crate::query::SemanticSource),
+                    addresses,
                 };
                 archive.call(&allow, tool, args)
             })
@@ -288,7 +289,7 @@ impl Queries {
     ) -> std::result::Result<serde_json::Value, ErrorBody> {
         let mut scoped = Vec::new();
         for query in list {
-            let (_, allow) = self.resolve(Via::Cli, query.scope.as_deref())?;
+            let (_, allow, _) = self.resolve(Via::Cli, query.scope.as_deref())?;
             scoped.push((query, allow));
         }
         let config = self.config.clone();
@@ -305,6 +306,8 @@ impl Queries {
                         semantic: semantic
                             .as_deref()
                             .map(|s| s as &dyn crate::query::SemanticSource),
+                        // An evaluation scores rankings and returns no line.
+                        addresses: false,
                     };
                     let mut questions = Vec::new();
                     let mut skipped = Vec::new();

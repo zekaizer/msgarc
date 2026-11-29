@@ -39,6 +39,7 @@ Weights and a reranker model are not included. If the evaluation query set (U3) 
 
 - `anchor_item_id` is an item that can be passed as is to the `context` tool (see [Tools](mcp.md#tools)).
 - Every line carries `source_item_id`, the `id` the plugin gave the item (a mail's Message-ID). `item_id` is a row of this archive and changes when the archive is built again; `source` with `source_item_id` does not, so a citation names those. The `search` tool description says so. Lines of `context` and `range` carry the same fields.
+- A mail line carries `folder` and `recipients`, each `{role, name, address}` with `role` `to` or `cc`; `address` only in a scope with `show_addresses` (R34). A line lists at most 50 recipients and carries `truncated: true` when it had more.
 - A line carries `attachments`, the file names of the item's attachments, when it has any. Attachment content is not stored (D11).
 - A line carries `title` when the item has one, `hit: true` when the item itself matched, and `truncated: true` when its text was cut at 4,000 characters. An answer that lost trailing hits to the size limit carries `truncated: true`.
 - `semantic` is `disabled` when embedding is off or the request sets `semantic: false`, `unavailable` when the query vector cannot be had within `query_timeout_ms`, the model is marked as changed, or the embed stage has not run yet, and `ok` otherwise.
