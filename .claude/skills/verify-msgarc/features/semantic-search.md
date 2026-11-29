@@ -32,13 +32,13 @@ Preconditions:
 - **Endpoint check.** Run `$V cli "$RUN" sem-embed-check -- embed check`. Exit 0 after two and a half minutes on the CPU server; `dimension: 1024`, `input read to its end: 5482 characters`, `batch limit: 256 or more`, `reproducibility: cosine 0.9996 ...` and `ok: chunks of 1400 characters with their header fit`.
 - **Evaluation.** Write `target/verify-msgarc/$RUN/sem-questions.jsonl` with the two lines `{"id": "p1", "type": "paraphrase", "search": {"query": "식구들과 식사 약속"}, "relevant": [{"source": "chat-main", "id": "f2"}], "scope": "cloud"}` and `{"id": "k1", "type": "keyword", "search": {"query": "대회의실"}, "relevant": [{"source": "chat-main", "id": "c3"}], "scope": "cloud"}`, then run `$V cli "$RUN" sem-eval -- eval --queries "$PWD/target/verify-msgarc/$RUN/sem-questions.jsonl"`. In the table, `paraphrase keyword` has lines recall `0.000` and `paraphrase semantic` `1.000`; `keyword semantic` has `0.000`, because `c3` sits in the unsent `팀 채팅` chunk; `all hybrid` has `1.000`. The last line is `vector index: the int8 scan with f32 rescoring holds 1.000 of the exact top 10, over 2 query vectors`.
 - **Embed again.** Run `$V cli "$RUN" sem-reembed -- run embed --reembed --wait`. Exit 0, `embed: 1 chunks`, after two minutes on the CPU server (it measures the input length again); the `sem-paraphrase` search still answers `semantic: ok`.
-- **Audit.** Run `$V logs "$RUN"`. `audit.log` has `via=cli scope=(per question) tool=eval results=2` besides the search lines; no line holds a query.
+- **Audit.** Run `$V logs "$RUN"`. `audit.log` has `via=cli scope=(per question) tool=eval results=2` (the number of questions) besides the search lines; no line holds a query.
 - **Cleanup.** Run `$V down "$RUN"`.
 
 ## Gotchas
 
 - The seed has one vector. Every query's semantic ranking therefore holds the `가족방` chunk, `분기 실적 문서` included. The proof of meaning is the paraphrase hit against the empty keyword answer, not the ranking of unrelated queries.
-- `embed.allow_labels` is `[]` in the configuration `up` writes, so `c1`…`c4` are never found by meaning, in any scope: their chunk holds `c5`. `internal` still finds `c5` by keyword.
-- A run against an endpoint that does not answer ends `embed: failed, 0 chunks embedded: ...`, and `up` then removes the instance and keeps `up.txt` and `daemon.log`. Check the endpoint with `curl` first.
+- The `[embed]` that `up` writes has no `allow_labels`, which defaults to `[]`. `c1`…`c4` are therefore never found by meaning, in any scope: their chunk holds `c5`. `internal` still finds `c5` by keyword.
+- A run against an endpoint that does not answer ends `embed: failed, 0 chunks embedded: ...`, and `up` then removes the instance and keeps `up.txt`, `audit.log` and `daemon.log`. Check the endpoint with `curl` first.
 - Proving a changed model (R30) needs another model served under the same name, and an endpoint that goes away mid-run needs control of the server; neither is in this map. `crates/msgarc-cli/tests/phase4.rs` covers both with a fake endpoint.
 - On a CPU server, `embed check` and `--reembed` take minutes, and so can `up`. Run one instance for this feature and drive the steps on it in order.

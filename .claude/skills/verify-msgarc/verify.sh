@@ -26,6 +26,11 @@ load() {
 
 msgarc() { "$BIN/msgarc" "$@"; }
 
+# The commit the binaries come from; edits under this skill folder do not change them.
+build_rev() {
+  echo "$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD -- . ":(exclude)${SKILL_DIR#"$REPO"/}" || echo -dirty)"
+}
+
 status_value() { msgarc status 2>/dev/null | sed -n "s/^$1//p" | head -1; }
 
 cmd_up() {
@@ -96,7 +101,7 @@ EOF
     echo "CLOUD_TOKEN='$(echo "$cloud" | sed -n 's/^token: //p')'"
     echo "INTERNAL_TOKEN='$(echo "$internal" | sed -n 's/^token: //p')'"
     echo "EMBED_URL='${VERIFY_EMBED_URL:-}'"
-    echo "BUILD_REV='$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD || echo -dirty)'"
+    echo "BUILD_REV='$(build_rev)'"
   } > "$ROOT/run.env"
   load "$RUN"
   msgarc start > "$EVIDENCE/up.txt" || die "the daemon did not start; see $ROOT/data/logs/daemon.log"
@@ -121,7 +126,7 @@ cmd_doctor() {
   check "the daemon answers at $MSGARC_CONTROL" 'msgarc status >/dev/null 2>&1'
   check "it is the daemon this run started (pid $DAEMON_PID)" '[ "$(status_value "daemon: running, pid ")" = "$DAEMON_PID" ]'
   check "MCP HTTP is at $MCP_URL" '[ "$(status_value "mcp: ")" = "$MCP_URL" ]'
-  check "the binary was built from $BUILD_REV" '[ "$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD || echo -dirty)" = "$BUILD_REV" ]'
+  check "the binary was built from $BUILD_REV" '[ "$(build_rev)" = "$BUILD_REV" ]'
   if [ -n "${EMBED_URL:-}" ]; then
     check "the embed stage ran and left no chunk without a vector" 'status_value "embed: " | grep -q ", 0 chunks without a vector"'
     check "semantic search is not marked unavailable" '! msgarc status 2>/dev/null | grep -q "semantic search is unavailable"'

@@ -23,8 +23,8 @@ Preconditions:
 - **Status.** Run `$V cli "$RUN" life-status -- status`. Exit 0; lines `daemon: running, pid <DAEMON_PID of run.env>`, `mcp: http://127.0.0.1:<port>/mcp`, `running: nothing`, and `last:` lines.
 - **Start again.** Run `$V cli "$RUN" life-start-again -- start`. Exit 0; `the daemon is already running`.
 - **Stop.** Run `$V cli "$RUN" life-stop -- stop`. Exit 0; `daemon stopped`. Then `kill -0 <DAEMON_PID>` fails within a few seconds.
-- **No daemon.** Run `$V cli "$RUN" life-no-daemon-status -- status` and `$V cli "$RUN" life-no-daemon-search -- search 회의`. Both exit 3; stderr says `the daemon is not running` and names this run's socket.
-- **Clean stop in the log.** Run `$V logs "$RUN"`; `daemon.log` ends with `stop requested` and `daemon stopped`.
+- **No daemon.** Run `$V cli "$RUN" life-no-daemon-status -- status`, `$V cli "$RUN" life-no-daemon-search -- search 회의`, `$V cli "$RUN" life-no-daemon-run -- run --wait` and `$V cli "$RUN" life-no-daemon-stop -- stop`. All four exit 3 with empty stdout; stderr is `the daemon is not running (/tmp/msgarc-verify-$RUN/c.sock); start it with \`msgarc start\``, with no `error:` prefix.
+- **Clean stop in the log.** Run `$V logs "$RUN"`; the last two lines of `daemon.log` are `<time> stop requested` and `<time> daemon stopped`.
 - **Cleanup.** Run `$V down "$RUN"`.
 
 ## Gotchas

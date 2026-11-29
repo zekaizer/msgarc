@@ -37,7 +37,7 @@ Several runs can exist at once. Each has its own folder, socket, port and archiv
 .claude/skills/verify-msgarc/verify.sh doctor "$RUN"
 ```
 
-It is read-only. It checks that the folder is private, the daemon answers at this run's socket with the pid that `up` recorded, `status` shows the recorded MCP URL, the binary was built from the current commit (`-dirty` included), and the archive holds the 8 seed items. With an endpoint, it also checks that `status` shows `0 chunks without a vector` and no `semantic search is unavailable` warning. Run it first, and again whenever something looks off. Any `FAIL` line means: run `down` and start a new instance; do not drive this one.
+It is read-only. It checks that the folder is private, the daemon answers at this run's socket with the pid that `up` recorded, `status` shows the recorded MCP URL, the binary was built from the current commit (`-dirty` included; edits under this skill folder do not count), and the archive holds the 8 seed items. With an endpoint, it also checks that `status` shows `0 chunks without a vector` and no `semantic search is unavailable` warning. Run it first, and again whenever something looks off. Any `FAIL` line means: run `down` and start a new instance; do not drive this one.
 
 ## Drive
 
@@ -66,7 +66,7 @@ Each step prints one line, which is also saved in `<name>.out`:
 - `rpc-error <json>`: a JSON-RPC error.
 - `http <status> <body>`: a non-200 HTTP answer.
 
-The full exchange is in `<name>.mcp.txt`.
+The full exchange is in `<name>.mcp.txt`. Over HTTP it also records each response header whose name starts with `Mcp-` as a `<< header Name: value` line before the body.
 
 The daemon itself can be inspected read-only with the CLI (`cli "$RUN" status -- status`). The archive is a SQLite file at `/tmp/msgarc-verify-$RUN/data/archive.db`. Read it with `python3 -I -c 'import sqlite3, sys; ...'` and open it as `file:<path>?mode=ro`; a `sqlite3` CLI may not be installed, and the daemon must stay the only writer.
 
