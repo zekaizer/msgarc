@@ -1,7 +1,7 @@
 name: Release
 
 # Builds msgarc for the two supported platforms when a GitHub release is published and attaches the
-# archives to it. Asset names carry no version, so `releases/latest/download/<asset>` always resolves.
+# archives to it. Asset names carry no version; `releases/latest/download/<asset>` skips pre-releases.
 # Run by hand with a tag, it builds that tag's source again and replaces the release's archives: the
 # way to finish a release whose build failed for a reason outside the source, without moving its tag.
 on:

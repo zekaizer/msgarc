@@ -75,6 +75,7 @@ Phases 0 to 4 are done ([Phase 0 results](docs/design/phase0-results.md)). Phase
 
 ## Documentation
 
+- [Quickstart](docs/quickstart.md): install, search a sample, connect Claude Code, add a mail account.
 - [Requirements](docs/requirements.md): what msgarc must do, open decisions, risks.
 - [Plugin protocol](crates/msgarc-protocol/PROTOCOL.md): the contract for writing a source plugin. `msgarc plugin protocol` prints it.
 - [Design overview](docs/design/overview.md): architecture, subcommands, configuration, and links to the per-topic design files (storage, plugins, indexing, embedding, search, daemon, MCP, security, testing).
