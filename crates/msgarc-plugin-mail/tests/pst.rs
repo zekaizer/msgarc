@@ -108,6 +108,11 @@ fn r20_an_archive_is_read_into_threads_with_the_shared_mapping() {
         html["text"]
     );
     assert_eq!(html["attachments"][0]["name"], "menu.pdf");
+    assert_eq!(
+        html["attachments"][0].get("mime"),
+        None,
+        "the attachment table holds no MIME type"
+    );
 }
 
 #[test]

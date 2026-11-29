@@ -54,7 +54,6 @@ mod tag {
     pub const CONTAINER_CLASS: u16 = 0x3613;
     pub const ATTACH_FILENAME: u16 = 0x3704;
     pub const ATTACH_LONG_FILENAME: u16 = 0x3707;
-    pub const ATTACH_MIME_TAG: u16 = 0x370E;
     pub const SMTP_ADDRESS: u16 = 0x39FE;
     pub const INTERNET_CPID: u16 = 0x3FDE;
     pub const MESSAGE_CODEPAGE: u16 = 0x3FFD;
@@ -597,9 +596,10 @@ fn attachments(
                 .or_else(|| row.get(&tag::ATTACH_FILENAME))
                 .cloned()
                 .unwrap_or_else(|| "attachment".to_string());
-            let mime = row.get(&tag::ATTACH_MIME_TAG).cloned();
             let size = row.get(&tag::ATTACH_SIZE).and_then(|s| s.parse().ok());
-            (name, mime, size)
+            // The attachment table has no MIME column; the attachment object has, but opening it
+            // reads the attachment's data.
+            (name, None, size)
         })
         .collect()
 }
