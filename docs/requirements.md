@@ -41,9 +41,9 @@ The design that implements these requirements is in [design/overview.md](design/
 
 Traceability:
 
-- P1 → G1 → R4, R5, R6, R7, R8, R17
+- P1 → G1 → R4, R5, R6, R7, R8, R17, R33
 - P1 → G2 → R1, R2, R10, R11, R12, R16, NFR1
-- P2 → G3 → R26, R27, R28, R29, IC5, IC6
+- P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
 Whether this set actually solves P1 depends on search quality, and the criterion for that (U3) does not exist yet. All features can be implemented and "cannot find it" can still remain.
 
@@ -112,6 +112,8 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R29 | IF a chunk contains an item with a label that the embedding endpoint is not allowed to receive THEN the system SHALL not send that chunk to the endpoint. | Should | After ingesting a source with a disallowed label, the requests of the embed stage do not contain its content. The items are still found by keyword search. | G3 | To confirm |
 | R30 | IF the endpoint's model changes so that the same input yields a different vector THEN the system SHALL stop semantic search and show the reason in the status. | Should | After the fake endpoint's vectors are changed, `semantic` in the search response is `unavailable` and `status` shows the reason. | R5, C6 | To confirm |
 | R32 | IF the configured chunk length exceeds the input length the embedding endpoint can use THEN the system SHALL not start embedding and SHALL report the reason. | Should | Running the embed stage against a fake endpoint that silently truncates input at N characters, with a chunk length above N, leaves the stage failed and zero vectors stored. | R5, C6 | Proposed |
+| R33 | WHEN a recipient or a folder condition is given THEN the system SHALL return only the mail items whose recipients or folder contain it. | Should | Searching with a recipient name returns the mails addressed or copied to that person and no others; searching with a folder returns only the mails of that folder. | owner, D8 | Proposed |
+| R34 | The system SHALL include recipient addresses in an MCP response only for a scope whose configuration allows them. | Should | The same mail looked up in a scope without the setting carries recipient names and no address, and a recipient filter by address finds nothing there; in a scope with it the addresses are present. | owner, P2 | Proposed |
 
 Notes:
 
