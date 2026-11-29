@@ -37,7 +37,7 @@ Several runs can exist at once. Each has its own folder, socket, port and archiv
 .claude/skills/verify-msgarc/verify.sh doctor "$RUN"
 ```
 
-It is read-only. It checks that the folder is private, the daemon answers at this run's socket with the pid that `up` recorded, `status` shows the recorded MCP URL, the binary was built from the current commit (`-dirty` included), and the archive holds the 8 seed items. With an endpoint, it also checks that `status` shows `0 chunks without a vector` and no `semantic search is unavailable` warning. Run it first, and again whenever something looks off. Any `FAIL` line means: run `down` and start a new instance; do not drive this one.
+It is read-only. It checks that the folder is private, the daemon answers at this run's socket with the pid that `up` recorded, `status` shows the recorded MCP URL, the binary was built from the current commit (`-dirty` included; edits under this skill folder do not count), and the archive holds the 8 seed items. With an endpoint, it also checks that `status` shows `0 chunks without a vector` and no `semantic search is unavailable` warning. Run it first, and again whenever something looks off. Any `FAIL` line means: run `down` and start a new instance; do not drive this one.
 
 ## Drive
 
