@@ -30,7 +30,7 @@ Weights and a reranker model are not included. If the evaluation query set (U3) 
       "ts_start": "2026-11-27T19:30:00+09:00",
       "ts_end": "2026-11-27T19:41:00+09:00",
       "lines": [
-        {"item_id": 48213, "ts": "2026-11-27T19:35:00+09:00", "sender": "Hong Gildong", "text": "Sharing the weekly meeting materials", "hit": true}
+        {"item_id": 48213, "source_item_id": "r1:8812", "ts": "2026-11-27T19:35:00+09:00", "sender": "Hong Gildong", "text": "Sharing the weekly meeting materials", "hit": true}
       ]
     }
   ]
@@ -38,6 +38,7 @@ Weights and a reranker model are not included. If the evaluation query set (U3) 
 ```
 
 - `anchor_item_id` is an item that can be passed as is to the `context` tool (see [Tools](mcp.md#tools)).
+- Every line carries `source_item_id`, the `id` the plugin gave the item (a mail's Message-ID). `item_id` is a row of this archive and changes when the archive is built again; `source` with `source_item_id` does not, so a citation names those. The `search` tool description says so. Lines of `context` and `range` carry the same fields.
 - A line carries `title` when the item has one, `hit: true` when the item itself matched, and `truncated: true` when its text was cut at 4,000 characters. An answer that lost trailing hits to the size limit carries `truncated: true`.
 - `semantic` is `disabled` when embedding is off or the request sets `semantic: false`, `unavailable` when the query vector cannot be had within `query_timeout_ms`, the model is marked as changed, or the embed stage has not run yet, and `ok` otherwise.
 - A keyword item counts as the first chunk (lowest `part_no`) that holds it and has no hidden or deleted item; otherwise it is a unit of its own. The lines of a chunk unit are the chunk's items, with `hit` on the keyword matches; there is no per-chunk line limit beyond the 4,000 characters of each field and the 100,000 of the answer.

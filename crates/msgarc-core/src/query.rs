@@ -239,6 +239,9 @@ impl Tool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub item_id: i64,
+    /// The id the source gave the item, such as a mail's Message-ID: it stays the same when the
+    /// archive is built again, so a citation can name it.
+    pub source_item_id: String,
     pub ts: String,
     pub sender: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -852,6 +855,7 @@ impl Archive<'_> {
         let title = row.title.as_deref().map(cut);
         Line {
             item_id: row.id,
+            source_item_id: row.src_item_id.clone(),
             ts: self.ts(row.ts_ms),
             sender,
             truncated: cut_text || cut_sender || title.as_ref().is_some_and(|(_, cut)| *cut),
@@ -1714,6 +1718,38 @@ mod tests {
             serde_json::from_value::<SearchArgs>(json!({"query": "a", "scope": "all"})).is_err()
         );
         assert!(serde_json::from_value::<ContextArgs>(json!({"item_id": "7"})).is_err());
+    }
+
+    #[test]
+    fn a_line_carries_the_id_the_source_gave_the_item() {
+        let mut f = Fixture::new();
+        f.source(
+            "chat-main",
+            "chat",
+            vec![item(
+                "r1:8812",
+                FAMILY,
+                "27T09:05",
+                "홍길동",
+                "주간회의 자료",
+            )],
+            &[],
+        );
+        let a = f.archive();
+        let found = a.search(&Allow::All, &SearchArgs::new("주간회의")).unwrap();
+        assert_eq!(found.hits[0].lines[0].source_item_id, "r1:8812");
+        let around = a
+            .context(
+                &Allow::All,
+                &ContextArgs {
+                    item_id: f.id("r1:8812"),
+                    before: None,
+                    after: None,
+                    thread: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(around.items[0].source_item_id, "r1:8812");
     }
 
     #[test]
