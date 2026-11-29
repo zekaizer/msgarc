@@ -87,7 +87,7 @@ The access path determines the scope a request belongs to.
 **How filtering works.** For each request, the host builds the bit set of labels that the scope blocks. A source whose source labels hit this set is excluded entirely. Items of the remaining sources are filtered with the condition `(items.label_mask & :deny) = 0`. Every query of the five tools applies this condition.
 
 - `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking. Chunks end where labels change ([Chunking](embedding.md#chunking)), so such a chunk holds hidden items only.
-- The chunk decision is made at query time through `chunk_items`. Labels are not stored on chunks. Chunks are therefore not rebuilt when labels change.
+- The chunk decision is made at query time through `chunk_items`. Labels are not stored on chunks; a change of an item's labels marks its container, and the next embed stage chunks it again so that chunks still end where labels change.
 - `context`, `range`: hidden items are skipped. A hidden `item_id` gets the same error as a nonexistent id.
 - `sources`, `containers`: hidden sources, and containers with no visible item, are not listed. Counts and time spans are computed from visible items only.
 
