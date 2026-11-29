@@ -1,1 +1,1 @@
-{"type": "item", "id": "m1", "container": {"id": "thread-1", "name": "회의록 공유"}, "sender": {"name": "Park"}, "ts": "2026-11-28T09:00:00+09:00", "text": "지난 회의록 첨부합니다", "title": "회의록 공유"}
+{"type": "item", "id": "m1", "container": {"id": "thread-1", "name": "회의록 공유"}, "sender": {"name": "Park"}, "ts": "2026-11-28T09:00:00+09:00", "text": "지난 회의록 첨부합니다", "title": "회의록 공유", "attachments": [{"name": "회의록-1126.pdf", "mime": "application/pdf", "size": 48213}]}
