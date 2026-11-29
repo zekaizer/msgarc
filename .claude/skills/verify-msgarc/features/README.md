@@ -10,6 +10,7 @@ This folder is the maintained source for verifying what msgarc users see. Read t
 - The CLI sees everything; MCP sees its scope.
 - Never drive an instance that this run did not start.
 - The baseline has no `[embed]`: `search` answers `semantic: disabled`. [Semantic search](./semantic-search.md) needs an instance started with `VERIFY_EMBED_URL` and an endpoint the user runs.
+- The baseline reads its seed with `msgarc-plugin-jsonl`. [Mail sources](./mail-sources.md) needs an instance started with `VERIFY_MAIL=imap`, `pop3` or `pst`, which has its own seed and ids.
 
 ## Driving conventions
 
@@ -42,4 +43,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Browse the archive](./browse.md): `sources`, `containers` and `range` with cursors.
 - [Scopes, tokens and the audit log](./scopes-tokens-audit.md): what each scope sees, HTTP authentication and refusals, the audit lines.
 - [Semantic search and the embed stage](./semantic-search.md): chunking and embedding, `semantic: ok` and fused hits, `embed check`, `eval`, `--reembed`. It needs an embedding endpoint and an instance of its own.
+- [Mail sources](./mail-sources.md): the IMAP, POP3 and PST plugins: what a mail becomes, recipients and folders by scope, the next run, what the plugins send to the server, misconfigured sources, `--stats`. It needs an instance of its own per plugin.
 - [Daemon lifecycle](./daemon-lifecycle.md): `status`, `stop`, exit code 3 without a daemon. It ends the instance.

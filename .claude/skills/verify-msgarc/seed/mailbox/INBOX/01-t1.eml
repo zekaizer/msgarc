@@ -1,0 +1,8 @@
+Message-ID: <t1@example.com>
+From: 홍길동 <Hong@example.com>
+To: tester@example.com
+Subject: 주간 회의 일정
+Date: Thu, 26 Nov 2026 10:00:00 +0900
+Content-Type: text/plain; charset=utf-8
+
+이번 주 회의는 목요일 3시입니다.

@@ -1,0 +1,14 @@
+Message-ID: <t2@example.com>
+From: Tester <tester@example.com>
+To: 홍길동 <hong@example.com>
+Cc: kim@example.com
+Subject: Re: 주간 회의 일정
+In-Reply-To: <t1@example.com>
+References: <t1@example.com>
+Date: Thu, 26 Nov 2026 10:30:00 +0900
+Content-Type: text/plain; charset=utf-8
+
+참석하겠습니다.
+
+2026년 11월 26일 (목) 오전 10:00, 홍길동 <hong@example.com>님이 작성:
+> 이번 주 회의는 목요일 3시입니다.

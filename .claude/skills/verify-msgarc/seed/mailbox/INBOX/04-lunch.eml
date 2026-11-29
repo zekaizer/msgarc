@@ -1,0 +1,17 @@
+From: lunch@example.com
+To: tester@example.com
+Subject: 점심 투표
+Date: Fri, 27 Nov 2026 11:30:00 +0900
+Content-Type: multipart/mixed; boundary="b1"
+
+--b1
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>점심 <b>메뉴</b> 투표</p></body></html>
+--b1
+Content-Type: application/pdf; name="menu.pdf"
+Content-Disposition: attachment; filename="menu.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b1--

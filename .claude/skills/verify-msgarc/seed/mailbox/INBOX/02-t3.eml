@@ -1,0 +1,14 @@
+Message-ID: <t3@example.com>
+From: 홍길동 <hong@example.com>
+To: tester@example.com
+Subject: RE: Re: 주간 회의 일정
+In-Reply-To: <t2@example.com>
+References: <t1@example.com> <t2@example.com>
+Date: Thu, 26 Nov 2026 11:00:00 +0900
+Content-Type: text/plain; charset=utf-8
+
+감사합니다.
+
+-----Original Message-----
+From: Tester
+참석하겠습니다.
