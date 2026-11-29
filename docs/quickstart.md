@@ -1,0 +1,247 @@
+# Quickstart
+
+This guide takes you from a download to Claude Code searching your own mail. It has five steps:
+
+1. Install msgarc and its plugins.
+2. Ingest a small sample and search it from the CLI.
+3. Connect Claude Code.
+4. Add your mail account.
+5. Keep the archive up to date on its own.
+
+Steps 1 to 3 need no account and take a few minutes. The commands are given for Linux (bash) and Windows 11 (PowerShell).
+
+## 1. Install
+
+Each release has one archive per platform. It holds `msgarc` and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`. Every executable runs on its own and needs no runtime.
+
+`msgarc` goes on your `PATH`. The plugins go into the `plugins` folder of the data folder, where the configuration below refers to them by a path relative to that folder. A plugin name without a path would be looked up in `PATH` instead, and on Linux the daemon started at logon by systemd does not see `~/.local/bin` there.
+
+Take the newest version from the [releases page](https://github.com/zekaizer/msgarc/releases). Releases `0.0.z` are published as pre-releases, and GitHub's `releases/latest` links skip pre-releases, so the commands below name the version.
+
+**Linux**
+
+```bash
+VERSION=v0.0.1
+```
+
+```bash
+curl -LO "https://github.com/zekaizer/msgarc/releases/download/$VERSION/msgarc-x86_64-unknown-linux-musl.tar.gz"
+```
+
+```bash
+curl -LO "https://github.com/zekaizer/msgarc/releases/download/$VERSION/msgarc-x86_64-unknown-linux-musl.tar.gz.sha256"
+```
+
+```bash
+sha256sum -c msgarc-x86_64-unknown-linux-musl.tar.gz.sha256 && tar -xzf msgarc-x86_64-unknown-linux-musl.tar.gz
+```
+
+```bash
+install -D -m 755 msgarc-x86_64-unknown-linux-musl/msgarc ~/.local/bin/msgarc
+```
+
+```bash
+install -d -m 700 ~/.local/share/msgarc ~/.local/share/msgarc/plugins && install -m 755 msgarc-x86_64-unknown-linux-musl/msgarc-plugin-* ~/.local/share/msgarc/plugins/
+```
+
+The data folder is created with mode 700 because the daemon warns about an archive that other users can read.
+
+**Windows 11**
+
+```powershell
+$version = "v0.0.1"
+$asset = "msgarc-x86_64-pc-windows-msvc.zip"
+$base = "https://github.com/zekaizer/msgarc/releases/download/$version"
+Invoke-WebRequest "$base/$asset" -OutFile $asset
+Invoke-WebRequest "$base/$asset.sha256" -OutFile "$asset.sha256"
+if ((Get-FileHash $asset -Algorithm SHA256).Hash.ToLower() -ne (Get-Content "$asset.sha256").Split()[0]) { throw "checksum mismatch" }
+Expand-Archive $asset -DestinationPath .
+```
+
+```powershell
+$bin = "$env:LOCALAPPDATA\Programs\msgarc"
+$plugins = "$env:LOCALAPPDATA\msgarc\plugins"
+New-Item -ItemType Directory -Force $bin, $plugins | Out-Null
+Copy-Item msgarc-x86_64-pc-windows-msvc\msgarc.exe $bin
+Copy-Item msgarc-x86_64-pc-windows-msvc\msgarc-plugin-*.exe $plugins
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$bin", "User")
+```
+
+Open a new terminal so that the new `PATH` applies, then check the installation:
+
+```bash
+msgarc --version
+```
+
+## 2. Try it on a sample
+
+`msgarc-plugin-jsonl` reads `*.jsonl` files whose lines are items of the [plugin protocol](../crates/msgarc-protocol/PROTOCOL.md). It lets you see the whole path before you connect a real account.
+
+Create a folder `msgarc-sample` in your home folder and save this as `msgarc-sample/chat.jsonl` in UTF-8:
+
+```json
+{"type": "item", "id": "s1", "container": {"id": "team", "name": "Team chat"}, "sender": {"name": "Kim Minsu"}, "ts": "2026-11-23T09:12:00+09:00", "text": "주간회의는 화요일 오전 10시로 옮깁니다"}
+{"type": "item", "id": "s2", "container": {"id": "team", "name": "Team chat"}, "sender": {"name": "Park Jiyoung"}, "ts": "2026-11-23T09:14:00+09:00", "text": "네, 회의실은 3층 대회의실로 잡겠습니다", "reply_to": "s1"}
+{"type": "item", "id": "s3", "container": {"id": "team", "name": "Team chat"}, "sender": {"name": "Kim Minsu"}, "ts": "2026-11-24T18:40:00+09:00", "text": "배포 일정은 다음 주 목요일로 확정"}
+{"type": "item", "id": "s4", "container": {"id": "family", "name": "Family"}, "sender": {"name": "Lee Sora"}, "ts": "2026-11-25T20:05:00+09:00", "text": "토요일 저녁 7시에 식당 예약했어"}
+```
+
+Create the configuration file. It lives in `~/.config/msgarc/config.toml` on Linux and in `%APPDATA%\msgarc\config.toml` on Windows. On Linux, create it empty so that only you can read it, then open it in an editor; the daemon warns about a configuration that other users can read.
+
+```bash
+install -d -m 700 ~/.config/msgarc && install -m 600 /dev/null ~/.config/msgarc/config.toml
+```
+
+**Linux**
+
+```toml
+[[source]]
+name   = "sample"
+plugin = "plugins/msgarc-plugin-jsonl"
+
+[source.config]
+path = "/home/me/msgarc-sample"
+```
+
+**Windows 11**
+
+```toml
+[[source]]
+name   = "sample"
+plugin = "plugins/msgarc-plugin-jsonl.exe"
+
+[source.config]
+path = 'C:\Users\me\msgarc-sample'
+```
+
+Replace `me` with your user name. `[source.config]` goes to the plugin exactly as written, so write an absolute path there: msgarc expands `${VAR}` only in its own path settings, such as `plugin`. On Windows, write a path in single quotes so that its backslashes stay as they are.
+
+A source's `name` is its identity in the archive: a renamed source is ingested again from the beginning, under the new name. Choose names you will keep.
+
+Start the daemon, ingest and index the sample, and wait for the run to finish:
+
+```bash
+msgarc start
+```
+
+```bash
+msgarc run --wait
+```
+
+```bash
+msgarc status
+```
+
+Search it. A search term of two or more syllables matches anywhere inside a word, so `회의` finds both `주간회의는` and `대회의실로`:
+
+```bash
+msgarc search 회의
+```
+
+Each line starts with the item id. Show the conversation around a hit, or its reply thread:
+
+```bash
+msgarc context 1 --after 2
+```
+
+```bash
+msgarc context 2 --thread
+```
+
+## 3. Connect Claude Code
+
+Claude Code starts `msgarc mcp` and talks to it over stdio; `msgarc mcp` forwards each tool call to the running daemon.
+
+```bash
+claude mcp add --scope user msgarc -- msgarc mcp
+```
+
+Start a new Claude Code session and ask, for example, "Search my message archive for when the weekly meeting is." Claude Code calls the `search` tool, then `context` around the hit, and answers with the room, the sender and the time of the messages it used.
+
+Two things decide what Claude Code sees:
+
+- **Labels and scopes.** A source can carry a label such as `corp`, and every MCP connection belongs to a scope that lists the labels it may see. Without any `[[mcp.scope]]`, a connection sees only unlabeled items. If results reach a cloud model, label what must not leave your machine before you ingest it. See [Scopes and labels](design/mcp.md#scopes-and-labels-r26).
+- **The daemon.** The tools answer only while the daemon runs. If it does not, a tool call returns "daemon is not running, `msgarc start` required".
+
+To serve the tools over HTTP instead, for a client that cannot start a process, see [Bind and authentication](design/mcp.md#bind-and-authentication-r18-r19). Every HTTP request needs a token from `msgarc token new --scope NAME`.
+
+## 4. Add your mail
+
+`msgarc-plugin-imap` reads a mail account over IMAP. It only reads: it opens each mailbox read-only and leaves the `\Seen` flags alone. By default it reads `INBOX` and the mailbox the server marks as sent mail.
+
+Add the account to the configuration, next to the sample source. On Windows the plugin is `plugins/msgarc-plugin-imap.exe`.
+
+```toml
+[[source]]
+name   = "mail"
+plugin = "plugins/msgarc-plugin-imap"
+env    = ["MSGARC_IMAP_PASSWORD"]
+
+[source.config]
+host         = "imap.example.com"
+user         = "me@example.com"
+password_env = "MSGARC_IMAP_PASSWORD"
+```
+
+The password never goes into the configuration. The plugin reads it from the environment variable named in `password_env`, and the daemon passes on only the variables listed in `env`. The daemon itself must therefore have the variable:
+
+- **From a shell:** set it in the shell that runs `msgarc start`.
+- **Linux with autostart (step 5):** the systemd service does not see your shell's variables. Put `MSGARC_IMAP_PASSWORD=...` in a file only you can read, such as `~/.config/msgarc/secrets.env` with mode 600, and add it to the service with `systemctl --user edit msgarc`:
+
+  ```ini
+  [Service]
+  EnvironmentFile=%h/.config/msgarc/secrets.env
+  ```
+
+- **Windows:** set it as a user environment variable, which processes started at logon inherit: `[Environment]::SetEnvironmentVariable("MSGARC_IMAP_PASSWORD", "...", "User")`.
+
+Many providers require an app password for IMAP instead of the account password.
+
+The daemon reads the configuration only when it starts. Restart it and ingest the new source:
+
+```bash
+msgarc stop
+```
+
+```bash
+msgarc start
+```
+
+```bash
+msgarc run --source mail --wait
+```
+
+The first run reads the whole account; later runs fetch only new mail. `msgarc status` shows the result of each source's last run.
+
+Other mail sources work the same way: `msgarc-plugin-pop3` for a POP3 maildrop and `msgarc-plugin-pst` for archived Outlook PST files. Their keys are in [Mail plugins](design/plugins.md#mail-plugins).
+
+## 5. Keep it up to date
+
+A schedule runs the stages every day, and a run that was missed while the machine was off runs at the next start. Add one to the configuration:
+
+```toml
+[[schedule]]
+name   = "nightly"
+at     = ["02:30"]
+stages = ["ingest", "index"]
+```
+
+Then restart the daemon (`msgarc stop`, `msgarc start`) and start it at every logon:
+
+```bash
+msgarc autostart enable
+```
+
+On Linux this installs a systemd user service, which runs while you are logged in. To keep it running without a login session, run the `loginctl enable-linger` command that `autostart enable` prints. On Windows it adds `msgarc start` to your user's Run registry key.
+
+## Next steps
+
+- **Semantic search.** With an OpenAI-compatible embedding endpoint, `search` also finds messages that say the same thing in other words. Add `[embed]` and the `embed` stage, and check the endpoint with `msgarc embed check`. See [Embedding](design/embedding.md).
+- **The full configuration.** Every key is in [Configuration file](design/overview.md#configuration-file), and every subcommand in [Subcommands](design/overview.md#subcommands).
+- **Your own source.** Any program that speaks the [plugin protocol](../crates/msgarc-protocol/PROTOCOL.md) on stdin and stdout can be a source.
+
+## When something goes wrong
+
+- Exit code 3 means the daemon is not running. Start it with `msgarc start`.
+- The daemon writes what it did, and why a run failed, to `logs/daemon.log` in the data folder: `~/.local/share/msgarc` on Linux, `%LOCALAPPDATA%\msgarc` on Windows.
+- `msgarc plugin list` shows the path each plugin resolved to, and `msgarc plugin check NAME` checks that a source's plugin answers.
