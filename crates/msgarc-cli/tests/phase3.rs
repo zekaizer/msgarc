@@ -388,8 +388,15 @@ fn r33_r34_mail_recipients_and_folders_reach_the_tools_and_addresses_only_where_
         {"role": "cc", "address": "lee@corp.example"}
     ]);
     mail["folder"] = json!("Sent Items");
-    world.write("a.jsonl", &[mail.to_string()]);
+    let mut before = mail.clone();
+    before.as_object_mut().unwrap().remove("recipients");
+    before.as_object_mut().unwrap().remove("folder");
+    world.write("a.jsonl", &[before.to_string()]);
     world.msgarc(&["run"]).ok();
+    assert_eq!(world.count("SELECT count(*) FROM item_recipients"), 0);
+    world.write("a.jsonl", &[mail.to_string()]);
+    world.msgarc(&["run", "--full"]).ok();
+    assert_eq!(world.items(), 1, "the mail is rewritten, not stored twice");
 
     let line = |scope: &str, arguments: Value| {
         let mut mcp = McpProcess::start(&world, &["--scope", scope]);
