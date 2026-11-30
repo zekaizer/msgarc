@@ -532,3 +532,51 @@ fn a_damaged_copy_is_replaced_when_the_mail_is_read_again() {
         "no partial file is left"
     );
 }
+
+#[test]
+fn a_large_original_is_sent_in_lines_of_bounded_size() {
+    use base64::Engine;
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let body: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    let mail = format!(
+        "Message-ID: <big@example.com>\nFrom: a@example.com\nDate: Fri, 27 Nov 2026 11:30:00 +0900\n\
+         Content-Type: multipart/mixed; boundary=\"b1\"\n\n--b1\nContent-Type: text/plain\n\nbody\n--b1\n\
+         Content-Type: application/octet-stream; name=\"big.bin\"\nContent-Disposition: attachment; filename=\"big.bin\"\n\
+         Content-Transfer-Encoding: base64\n\n{}\n--b1--\n",
+        body.join("\n")
+    );
+    let server = server();
+    server.add("INBOX", &mail);
+    let state = tempfile::tempdir().unwrap();
+    let config = server.config();
+    let run = plugin_in(state.path(), "fetch", &config, &Value::Null, None);
+    assert!(run.success, "{}", run.stderr);
+    let hash = run.items()[0]["attachments"][0]["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+
+    let answer = plugin_in(
+        state.path(),
+        "attachment",
+        &config,
+        &Value::Null,
+        Some(&hash),
+    );
+    assert!(data(&answer) == bytes);
+    let lines: Vec<usize> = answer
+        .records
+        .iter()
+        .filter(|record| record["type"] == "data")
+        .map(|record| record["base64"].as_str().unwrap().len())
+        .collect();
+    // The host holds a few lines at a time; a line is what bounds its memory.
+    assert!(lines.iter().all(|len| *len <= 65_536), "{lines:?}");
+    assert!(lines.len() >= 7, "{lines:?}");
+}

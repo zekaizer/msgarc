@@ -128,7 +128,7 @@ The host sends `attachment` with one `ref` when the user asks for an original. T
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `data` | `base64` | The next bytes, in standard base64 with padding. A line stays within the 8 MB limit; send a large file as several lines |
+| `data` | `base64` | The next bytes, in standard base64 with padding. Send a file as lines of about 64 KB of base64: the host holds a few lines in memory at a time, whatever the size of the file. A line may not exceed the 8 MB limit |
 | `error` | `code`, `msg` | The original cannot be handed out, and the answer ends here, without `done`. `code` is `gone` when it no longer exists and `unavailable` when it cannot be reached now |
 | `done` | | The original is complete |
 

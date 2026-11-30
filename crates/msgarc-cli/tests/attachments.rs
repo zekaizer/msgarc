@@ -314,7 +314,7 @@ fn an_empty_original_and_one_of_several_data_lines_arrive_whole() {
     let world = World::new();
     let files = world.input().join("files");
     std::fs::create_dir_all(&files).unwrap();
-    // More than two data lines of the plugin, and not a multiple of their size.
+    // Many data lines of the plugin, and not a multiple of their size.
     let large: Vec<u8> = (0..7 * 1024 * 1024 + 5).map(|i| (i % 251) as u8).collect();
     std::fs::write(files.join("large.bin"), &large).unwrap();
     std::fs::write(files.join("empty.txt"), b"").unwrap();
@@ -443,4 +443,35 @@ fn a_plugin_that_hands_out_no_originals_is_not_asked() {
         "{}",
         refused.stderr
     );
+}
+
+#[test]
+fn the_jsonl_plugin_sends_an_original_in_lines_of_bounded_size() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(dir.path().join("big.bin"), &bytes).unwrap();
+    let request = json!({"protocol": 1, "op": "attachment", "source": "s", "cursor": null,
+                         "state_dir": dir.path(), "config": {"path": dir.path()}, "ref": "big.bin"});
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-jsonl"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let records: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.last().unwrap(), &json!({"type": "done"}));
+    let lines: Vec<usize> = records
+        .iter()
+        .filter(|record| record["type"] == "data")
+        .map(|record| record["base64"].as_str().unwrap().len())
+        .collect();
+    assert!(lines.iter().all(|len| *len <= 65_536), "{lines:?}");
+    assert!(lines.len() >= 7, "{lines:?}");
 }

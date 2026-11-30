@@ -246,8 +246,10 @@ impl<'a> ProcessPlugin<'a> {
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(&request_line);
         });
-        // The bound gives back-pressure: a plugin cannot outrun the database by more than this many lines.
-        let (sender, receiver) = mpsc::sync_channel(64);
+        // The bound gives back-pressure: a plugin cannot outrun the database by more than this many
+        // lines. A line of an original may be 8 MB, so only one waits while another is written.
+        let ahead = if op == Op::Attachment { 1 } else { 64 };
+        let (sender, receiver) = mpsc::sync_channel(ahead);
         let reader = std::thread::spawn(move || {
             let mut stdout = BufReader::new(stdout);
             loop {

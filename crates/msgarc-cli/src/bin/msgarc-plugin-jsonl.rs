@@ -123,8 +123,9 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// The bytes of one `data` line. A multiple of three, so that only the last line is padded.
-const DATA_BYTES: usize = 3 * 1024 * 1024;
+/// The bytes of one `data` line: 64 KiB of base64. The host holds a few lines at a time, so the
+/// line is what bounds its memory. A multiple of three, so that only the last line is padded.
+const DATA_BYTES: usize = 48 * 1024;
 
 /// Answers `attachment` with the file that `ref` names below the source's folder.
 fn attachment(request: &Request<Value>, out: &mut Output) -> Result<(), String> {
