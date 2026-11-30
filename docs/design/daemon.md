@@ -29,19 +29,23 @@
 - Every run is recorded in `job_runs`. This is the verification evidence for R11 and R14.
 - On a stop request, the job runner sets a cancel flag. The ingest stage sees it between records and also while a plugin writes nothing; it ends the plugin and discards what came after the last cursor, which arrives again in the next run. The index stage sees it between batches. The run is recorded as `cancelled`, and the stages not yet started are skipped (R15). Queued jobs are dropped, and a client that waits for one gets the error "the daemon stopped before the job started". A client that waits for the running job gets its report, marked as cancelled. The daemon exits after the runner has stopped and the open connections have sent their answers, or after three seconds.
 
-## Scheduler (R11, R16, NFR1)
+## Scheduler (R11, R16, R40, NFR1)
 
+- A schedule entry is due either at times of the day (`at`) or at an interval (`every_minutes`). It sets exactly one of the two.
 - For each schedule entry, the scheduler computes the most recent scheduled time before now (`due`).
 - If `done_due_at < due`, the entry runs. On success, `done_due_at = due`.
 - On failure, only `last_attempt_at` is updated and the entry is retried after `retry_after_minutes`. When the next `due` arrives, the scheduler moves on to that one.
 - The loop wakes at intervals of at most 60 seconds and re-reads the wall clock. After the PC resumes from sleep or the clock changes, a missed schedule is picked up right away.
 - Schedules missed while the daemon was down are caught up at the next startup by the same rule. However many were missed, the entry runs once.
 - `at` takes `HH:MM` or `HH:MM:SS` in local time. A time that a clock change skips runs once, right after the gap; a repeated time runs at its first occurrence.
+- `every_minutes` takes a number of minutes, 1 or more. The entry is due at every multiple of that length counted from 1970-01-01 00:00 UTC, so 15 means :00, :15, :30 and :45 of every hour, and the times do not depend on when the daemon started or on the time zone. The rules above apply unchanged: an interval that passed while the PC slept or the daemon was down runs once, and a failed run is retried after `retry_after_minutes` or at the next multiple, whichever comes first.
+- `source` names one source, and the ingest stage of the entry then reads only that source (R40). Without it the entry ingests every enabled source. An entry with `source` lists `ingest` in `stages`. An entry whose source is disabled does not run and `status` does not show it; the log says so at startup.
+- The job runner runs one job at a time, so an entry that comes due while another job runs waits for it. An entry has at most one job queued or running: intervals that pass in the meantime do not pile up.
 - The attempt is recorded before the work and the completed time after a successful run, both in `schedule_state`. A run counts as failed when any source failed, so a retry runs the whole entry again.
 - `embed` in `stages` is accepted and left out until the embed stage exists (R23). An entry that lists only `embed` is ignored, with a line in the log, and `status` does not show it.
 - The daemon does not wake the PC. If the PC is asleep at the scheduled time, the entry runs after it wakes. Whether this breaks the verification of NFR1 depends on U5 (overnight power state). If needed, a wake timer in Task Scheduler is set up separately.
 - When a schedule entry is first registered, `done_due_at` is set to the current `due`. The entry does not run right after registration; it runs from the next scheduled time. To run immediately, use `msgarc run`.
-- D7: the default configuration puts all three stages in one schedule entry. To run ingest and index more often, add `[[schedule]]` entries.
+- D7: the default configuration puts all three stages in one schedule entry. To run ingest and index more often, or one source at an interval of its own, add `[[schedule]]` entries.
 
 ## Control channel (R13-R15, IC3)
 

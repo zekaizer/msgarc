@@ -42,7 +42,7 @@ The design that implements these requirements is in [design/overview.md](design/
 Traceability:
 
 - P1 → G1 → R4, R5, R6, R7, R8, R17, R33
-- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, NFR1
+- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
 Whether this set actually solves P1 depends on search quality, and the criterion for that (U3) does not exist yet. All features can be implemented and "cannot find it" can still remain.
@@ -119,6 +119,7 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R37 | WHEN the user removes the items that meet conditions THEN the system SHALL drop their text, sender, recipients and attachments from the archive and from every search, and SHALL not store such an item again when its source sends it. | Should | After a removal by sender, a search for a word of those items finds nothing, the stored rows hold no text, and a full re-ingest of the source leaves both as they are. | owner, G2 | Proposed |
 | R38 | WHEN the user removes the originals of attachments THEN the system SHALL have the plugin delete each original that the plugin owns and that no remaining attachment of the source needs, SHALL keep the items, and SHALL never delete a file of the user's. | Should | After a removal, the plugin's copy of an original that only the selected attachments had is gone, one that another item still has is there, a file in the source's own folder is untouched, and the items are still found. | owner, D11 | Proposed |
 | R39 | IF a removal is interrupted, or a plugin cannot delete, THEN the system SHALL finish deleting the originals on a later run without removing anything else. | Should | With a plugin that fails, the removal is recorded and the originals stay listed; once the plugin answers, the next ingest of the source deletes exactly those. | R10 | Proposed |
+| R40 | WHERE a schedule entry sets an interval, WHEN a multiple of the interval arrives THEN the system SHALL run the entry's stages, and WHERE the entry names a source, SHALL ingest that source only. | Should | With two sources and an entry for one of them every 15 minutes, a run record of that source appears at each quarter of an hour and none of the other source. | owner, G2 | Proposed |
 
 Notes:
 
@@ -204,7 +205,7 @@ Proposed exclusions, pending approval:
 | D3 | Embedding model | After evaluation | With shared serving, the serving side decides. With local serving, choose by evaluation only if a choice exists |
 | D5 | Behavior of stdio MCP search when the daemon is not running | Design | The daemon is required; fail with a clear error |
 | D6 | How autostart is registered | Start of work | Windows 11: the current user's Run registry key. Linux: a systemd user service. A Task Scheduler logon trigger is not the default: there is a reported case of `schtasks` requiring elevation to register one (not verified) |
-| D7 | Run interval of ingest and keyword indexing | Start of work | The same scheduled time as embedding |
+| D7 | Run interval of ingest and keyword indexing | Owner, 2026-11-30 | By default the same scheduled time as embedding. A schedule entry may instead set an interval and name one source, so that each source is read as often as it needs (R40) |
 | D8 | Which email source | Owner, 2026-11-28 | IMAP, through the plugin `msgarc-plugin-imap` ([ADR 0004](adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)); POP3 as a second reference, through `msgarc-plugin-pop3` ([ADR 0005](adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)); archived Outlook mail from PST files, through `msgarc-plugin-pst` ([ADR 0006](adr/0006-pst-plugin-on-outlook-pst-with-pstsmith-fixtures.md)) |
 | D9 | Default bind address | Start of work | `127.0.0.1` |
 | D11 | Backup range for attachments | Owner, 2026-11-30 | The metadata of every attachment in the archive; the originals where the source plugin keeps them ([ADR 0008](adr/0008-plugins-keep-attachment-originals.md)). The content of an attachment is not indexed |

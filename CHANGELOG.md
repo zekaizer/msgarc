@@ -10,6 +10,7 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 - `msgarc attachment list|find|get|check`: list and find attachments by conditions on their items and files, write an original to a file after checking it against the item, and report originals that are gone, unreachable or changed.
 - Plugin protocol: the optional attachment fields `stored`, `ref`, `hash`, `inline` and `content_id`, the capabilities `attachments` and `discard`, and the requests `attachment` and `discard`. The protocol number stays 1.
 - `msgarc prune items|attachments` removes items, or the originals of attachments, for good ([ADR 0009](docs/adr/0009-the-user-removes-items-and-originals.md)): by conditions, with a reason, and with `--dry-run`. What was removed does not come back when its source sends it again. `msgarc usage` shows what holds the attachments and their bytes, and `msgarc compact` returns the space of removed rows to the file system.
+- `[[schedule]]` entries take `every_minutes` instead of `at`, to run at an interval, and `source`, to ingest one source only, so that each source is read as often as it needs.
 
 ### Changed
 

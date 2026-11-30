@@ -28,7 +28,7 @@ Documents:
 | Control channel | Local-only channel + JSON Lines. Named pipe on Win11, Unix domain socket on Linux | R13-R15, IC3 | Proposed |
 | stdio MCP | A thin client that attaches to the daemon. The daemon is required | C5, IC2, D5 | Proposed |
 | MCP protocol version | Based on 2026-07-28. Legacy clients are also accepted, without sessions | C5, C7, IC2 | Fixed, needs verification |
-| Schedule | Built into the daemon, daily at configured times, missed runs are made up | R11, R16 | Proposed |
+| Schedule | Built into the daemon, daily at configured times or at an interval, for all sources or one, missed runs are made up | R11, R16, R40 | Proposed |
 | Storage | Single SQLite file, canonical data separated from derived indexes | C2, R9 | Fixed + Proposed |
 | Paths | Every path setting accepts UNC paths. If the DB is on the network, it is opened with an exclusive lock | R25, R9 | Proposed, needs verification |
 | Platforms | The daemon runs on Win11 and Linux. Everything that differs by platform lives in one place, the `platform` module | C3 | Fixed + Proposed |
@@ -190,6 +190,12 @@ name   = "nightly"
 at     = ["02:30"]                        # local time, daily
 stages = ["ingest", "index", "embed"]
 retry_after_minutes = 30
+
+[[schedule]]
+name          = "chat-poll"
+every_minutes = 15                        # instead of at: every 15 minutes, counted from the hour
+source        = "chat-main"               # optional; ingest only this source
+stages        = ["ingest", "index"]
 
 [[source]]
 name    = "chat-main"                     # instance name, unique

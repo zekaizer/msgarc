@@ -230,6 +230,16 @@ at     = ["02:30"]
 stages = ["ingest", "index"]
 ```
 
+A source that should be read more often gets an entry of its own, with an interval instead of times of the day:
+
+```toml
+[[schedule]]
+name          = "mail-poll"
+every_minutes = 15
+source        = "mail"
+stages        = ["ingest", "index"]
+```
+
 A daemon started at logon does not see the variables of your shell, so the password has to be stored where that daemon gets it. Then `msgarc autostart enable` registers the daemon to start at every logon.
 
 **Linux**

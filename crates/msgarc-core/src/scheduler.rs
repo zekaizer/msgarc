@@ -7,20 +7,36 @@ use jiff::Timestamp;
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
 
+use crate::config::When;
 use crate::store::ScheduleState;
 
-/// The latest instant at or before `now` at which one of `times` occurred in `tz`.
-pub fn latest_due(times: &[Time], tz: &TimeZone, now: Timestamp) -> Option<Timestamp> {
-    candidates(times, tz, now, -2..=0)
-        .filter(|due| *due <= now)
-        .max()
+/// The latest instant at or before `now` at which `when` was due. Local times are read in `tz`.
+pub fn latest_due(when: &When, tz: &TimeZone, now: Timestamp) -> Option<Timestamp> {
+    match when {
+        When::At(times) => candidates(times, tz, now, -2..=0)
+            .filter(|due| *due <= now)
+            .max(),
+        When::Every(every) => multiple(*every, now, 0),
+    }
 }
 
-/// The earliest instant after `now` at which one of `times` occurs in `tz`.
-pub fn next_due(times: &[Time], tz: &TimeZone, now: Timestamp) -> Option<Timestamp> {
-    candidates(times, tz, now, 0..=2)
-        .filter(|due| *due > now)
-        .min()
+/// The earliest instant after `now` at which `when` is due. Local times are read in `tz`.
+pub fn next_due(when: &When, tz: &TimeZone, now: Timestamp) -> Option<Timestamp> {
+    match when {
+        When::At(times) => candidates(times, tz, now, 0..=2)
+            .filter(|due| *due > now)
+            .min(),
+        When::Every(every) => multiple(*every, now, 1),
+    }
+}
+
+/// The latest multiple of `every` since the Unix epoch at or before `now`, moved `steps` multiples
+/// on. None for a length under a millisecond.
+fn multiple(every: Duration, now: Timestamp, steps: i64) -> Option<Timestamp> {
+    let every = i64::try_from(every.as_millis()).ok()?;
+    let now = now.as_millisecond();
+    let latest = now - now.checked_rem_euclid(every)?;
+    Timestamp::from_millisecond(latest.checked_add(every.checked_mul(steps)?)?).ok()
 }
 
 /// Each of `times` on the local dates around `now`. A time that a clock change skips falls on the
@@ -92,14 +108,14 @@ fn retry_at(state: ScheduleState, due: Timestamp, retry_after: Duration) -> Opti
 /// retry wait after a failed attempt, whichever comes first.
 pub fn next_wake(
     state: Option<ScheduleState>,
-    times: &[Time],
+    when: &When,
     tz: &TimeZone,
     now: Timestamp,
     retry_after: Duration,
 ) -> Option<Timestamp> {
-    let next = next_due(times, tz, now);
+    let next = next_due(when, tz, now);
     let retry = state
-        .zip(latest_due(times, tz, now))
+        .zip(latest_due(when, tz, now))
         .and_then(|(state, due)| {
             let undone = state
                 .done_due_at
@@ -117,6 +133,8 @@ pub fn next_wake(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use jiff::tz::Offset;
 
     use super::*;
@@ -133,8 +151,13 @@ mod tests {
         at(text).as_millisecond()
     }
 
-    const NIGHTLY: [Time; 1] = [Time::constant(2, 30, 0, 0)];
-    const TWICE: [Time; 2] = [Time::constant(13, 0, 0, 0), Time::constant(2, 30, 0, 0)];
+    static NIGHTLY: LazyLock<When> = LazyLock::new(|| When::At(vec![Time::constant(2, 30, 0, 0)]));
+    static TWICE: LazyLock<When> = LazyLock::new(|| {
+        When::At(vec![
+            Time::constant(13, 0, 0, 0),
+            Time::constant(2, 30, 0, 0),
+        ])
+    });
     const RETRY: Duration = Duration::from_secs(30 * 60);
 
     #[test]
@@ -175,8 +198,8 @@ mod tests {
             next_due(&NIGHTLY, &tz, exact),
             Some(at("2026-11-28T17:30:00Z"))
         );
-        assert_eq!(latest_due(&[], &tz, now), None);
-        assert_eq!(next_due(&[], &tz, now), None);
+        assert_eq!(latest_due(&When::At(vec![]), &tz, now), None);
+        assert_eq!(next_due(&When::At(vec![]), &tz, now), None);
     }
 
     #[test]
@@ -189,6 +212,134 @@ mod tests {
         assert_eq!(
             next_due(&NIGHTLY, &tz, due),
             Some(at("2026-03-09T06:30:00Z"))
+        );
+    }
+
+    const QUARTER: When = When::Every(Duration::from_secs(15 * 60));
+
+    #[test]
+    fn an_interval_is_due_at_its_multiples_since_the_epoch() {
+        // An interval does not read the time zone.
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let now = at("2026-11-28T01:07:30Z");
+        assert_eq!(
+            latest_due(&QUARTER, &tz, now),
+            Some(at("2026-11-28T01:00:00Z"))
+        );
+        assert_eq!(
+            next_due(&QUARTER, &tz, now),
+            Some(at("2026-11-28T01:15:00Z"))
+        );
+        // Exactly on a multiple it is due, and the next one is an interval later.
+        let exact = at("2026-11-28T01:15:00Z");
+        assert_eq!(latest_due(&QUARTER, &tz, exact), Some(exact));
+        assert_eq!(
+            next_due(&QUARTER, &tz, exact),
+            Some(at("2026-11-28T01:30:00Z"))
+        );
+        // A length that does not divide the day keeps counting across midnight.
+        let seven_hours = When::Every(Duration::from_secs(7 * 3600));
+        assert_eq!(
+            latest_due(&seven_hours, &tz, at("1970-01-02T05:00:00Z")),
+            Some(at("1970-01-02T04:00:00Z"))
+        );
+        assert_eq!(
+            next_due(&seven_hours, &tz, at("1970-01-02T05:00:00Z")),
+            Some(at("1970-01-02T11:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn an_interval_under_a_millisecond_is_never_due() {
+        let now = at("2026-11-28T01:07:30Z");
+        for every in [Duration::ZERO, Duration::from_micros(999)] {
+            let when = When::Every(every);
+            assert_eq!(latest_due(&when, &seoul(), now), None);
+            assert_eq!(next_due(&when, &seoul(), now), None);
+            assert_eq!(next_wake(None, &when, &seoul(), now, RETRY), None);
+        }
+    }
+
+    #[test]
+    fn an_interval_runs_once_per_multiple_and_once_for_all_it_missed() {
+        let tz = seoul();
+        let registered = ScheduleState {
+            done_due_at: Some(ms("2026-11-28T01:00:00Z")),
+            last_attempt_at: None,
+        };
+        let before = at("2026-11-28T01:14:59Z");
+        assert_eq!(
+            decide(
+                Some(registered),
+                latest_due(&QUARTER, &tz, before),
+                before,
+                RETRY
+            ),
+            Decision::Wait
+        );
+        let after = at("2026-11-28T01:15:01Z");
+        assert_eq!(
+            decide(
+                Some(registered),
+                latest_due(&QUARTER, &tz, after),
+                after,
+                RETRY
+            ),
+            Decision::Run {
+                due: at("2026-11-28T01:15:00Z")
+            }
+        );
+        // Down for a day: 96 multiples passed, one run.
+        let late = at("2026-11-29T01:20:00Z");
+        assert_eq!(
+            decide(
+                Some(registered),
+                latest_due(&QUARTER, &tz, late),
+                late,
+                RETRY
+            ),
+            Decision::Run {
+                due: at("2026-11-29T01:15:00Z")
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_interval_run_is_tried_again_at_the_retry_or_the_next_multiple_whichever_is_first() {
+        let tz = seoul();
+        let failed = ScheduleState {
+            done_due_at: Some(ms("2026-11-28T01:00:00Z")),
+            last_attempt_at: Some(ms("2026-11-28T01:15:05Z")),
+        };
+        let now = at("2026-11-28T01:16:00Z");
+        // The retry wait of 30 minutes is longer than the interval: the next multiple comes first.
+        assert_eq!(
+            next_wake(Some(failed), &QUARTER, &tz, now, RETRY),
+            Some(at("2026-11-28T01:30:00Z"))
+        );
+        let next = at("2026-11-28T01:30:01Z");
+        assert_eq!(
+            decide(Some(failed), latest_due(&QUARTER, &tz, next), next, RETRY),
+            Decision::Run {
+                due: at("2026-11-28T01:30:00Z")
+            }
+        );
+        // A retry wait shorter than the interval: the retry comes first.
+        let short = Duration::from_secs(5 * 60);
+        assert_eq!(
+            next_wake(Some(failed), &QUARTER, &tz, now, short),
+            Some(at("2026-11-28T01:20:05Z"))
+        );
+        assert_eq!(
+            decide(Some(failed), latest_due(&QUARTER, &tz, now), now, short),
+            Decision::Wait
+        );
+        let retry = at("2026-11-28T01:20:05Z");
+        assert_eq!(
+            decide(Some(failed), latest_due(&QUARTER, &tz, retry), retry, short),
+            Decision::Run {
+                due: at("2026-11-28T01:15:00Z")
+            }
         );
     }
 

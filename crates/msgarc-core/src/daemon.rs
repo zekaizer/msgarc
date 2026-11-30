@@ -933,11 +933,18 @@ fn serve_until_stopped(
     let tz = jiff::tz::TimeZone::system();
     let mut schedule = HashMap::new();
     for entry in config.schedules.iter() {
+        if !config.runs(entry) {
+            log.line(&format!(
+                "schedule {:?} is left out: its source {:?} is disabled",
+                entry.name, entry.source
+            ));
+            continue;
+        }
         let state = match store.schedule_state(&entry.name)? {
             Some(state) => state,
             None => {
-                let done =
-                    scheduler::latest_due(&entry.at, &tz, now).map(jiff::Timestamp::as_millisecond);
+                let done = scheduler::latest_due(&entry.when, &tz, now)
+                    .map(jiff::Timestamp::as_millisecond);
                 let state = ScheduleState {
                     done_due_at: done,
                     last_attempt_at: None,
@@ -1204,7 +1211,7 @@ async fn schedule_loop(
         let mut wake = now
             .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
             .unwrap_or(now);
-        for entry in config.schedules.iter() {
+        for entry in config.schedules.iter().filter(|entry| config.runs(entry)) {
             let state = shared
                 .schedule
                 .lock()
@@ -1219,7 +1226,7 @@ async fn schedule_loop(
             if !busy
                 && let Decision::Run { due } = scheduler::decide(
                     state,
-                    scheduler::latest_due(&entry.at, &tz, now),
+                    scheduler::latest_due(&entry.when, &tz, now),
                     now,
                     entry.retry_after,
                 )
@@ -1228,7 +1235,7 @@ async fn schedule_loop(
                 let trigger = if first { "catchup" } else { "schedule" };
                 let options = RunOptions {
                     stages: entry.stages.clone(),
-                    source: None,
+                    source: entry.source.clone(),
                     ingest: IngestOptions::default(),
                     embed: Default::default(),
                 };
@@ -1251,7 +1258,8 @@ async fn schedule_loop(
                     entry.name
                 ));
             }
-            if let Some(next) = scheduler::next_wake(state, &entry.at, &tz, now, entry.retry_after)
+            if let Some(next) =
+                scheduler::next_wake(state, &entry.when, &tz, now, entry.retry_after)
             {
                 wake = wake.min(next);
             }
@@ -1635,10 +1643,11 @@ async fn status(
     let next = config
         .schedules
         .iter()
+        .filter(|entry| config.runs(entry))
         .filter_map(|entry| {
             let at = scheduler::next_wake(
                 schedule.get(&entry.name).copied(),
-                &entry.at,
+                &entry.when,
                 &tz,
                 now,
                 entry.retry_after,
@@ -1674,7 +1683,7 @@ mod tests {
 
     use super::*;
     use crate::clock::ManualClock;
-    use crate::config::{ScheduleConfig, SourceConfig};
+    use crate::config::{ScheduleConfig, SourceConfig, When};
     use crate::control::{Request, send_at};
 
     static DAEMONS: AtomicUsize = AtomicUsize::new(0);
@@ -1717,10 +1726,25 @@ mod tests {
     fn entry(name: &str, stages: Vec<Stage>) -> ScheduleConfig {
         ScheduleConfig {
             name: name.to_string(),
-            at: vec![Time::constant(12, 0, 0, 0)],
+            when: When::At(vec![Time::constant(12, 0, 0, 0)]),
+            source: None,
             stages,
             retry_after: Duration::from_secs(30 * 60),
         }
+    }
+
+    fn every(name: &str, minutes: u64, source: Option<&str>, stages: Vec<Stage>) -> ScheduleConfig {
+        ScheduleConfig {
+            name: name.to_string(),
+            when: When::Every(Duration::from_secs(minutes * 60)),
+            source: source.map(str::to_string),
+            stages,
+            retry_after: Duration::from_secs(30 * 60),
+        }
+    }
+
+    fn utc(text: &str) -> Timestamp {
+        text.parse().unwrap()
     }
 
     impl Fixture {
@@ -1762,8 +1786,12 @@ mod tests {
 
         /// A source whose plugin does not exist, so that every ingest fails.
         fn failing_source(&self) -> SourceConfig {
+            self.failing_source_named("broken")
+        }
+
+        fn failing_source_named(&self, name: &str) -> SourceConfig {
             SourceConfig {
-                name: "broken".to_string(),
+                name: name.to_string(),
                 plugin: PathBuf::from(self.config.data_dir.parent().unwrap())
                     .join("no-such-plugin"),
                 args: vec![],
@@ -1959,5 +1987,122 @@ mod tests {
         daemon.wait_for(failed, 2);
         daemon.stop();
         assert_eq!(daemon.done_due_at("nightly"), undone);
+    }
+
+    #[test]
+    fn an_interval_entry_runs_once_per_multiple_and_once_for_those_it_missed() {
+        let mut daemon = Fixture::new(
+            vec![every("poll", 15, None, vec![Stage::Index])],
+            vec![],
+            utc("2026-11-28T01:07:00Z"),
+        );
+        daemon.start();
+        // A new entry is done up to the latest multiple and waits for the next one.
+        assert_eq!(
+            daemon.done_due_at("poll"),
+            Some(utc("2026-11-28T01:00:00Z").as_millisecond())
+        );
+        assert_eq!(daemon.count(INDEX_RUNS), 0);
+
+        daemon.clock.set(utc("2026-11-28T01:15:01Z"));
+        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'", 1);
+        assert_eq!(
+            daemon.done_due_at("poll"),
+            Some(utc("2026-11-28T01:15:00Z").as_millisecond())
+        );
+
+        // Asleep over three multiples: one run, for the latest of them.
+        daemon.clock.set(utc("2026-11-28T02:05:00Z"));
+        daemon.wait_for(
+            "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
+            2,
+        );
+        daemon.stop();
+        assert_eq!(daemon.count(INDEX_RUNS), 2);
+        assert_eq!(
+            daemon.done_due_at("poll"),
+            Some(utc("2026-11-28T02:00:00Z").as_millisecond())
+        );
+    }
+
+    #[test]
+    fn an_entry_with_a_source_ingests_only_that_source() {
+        let mut daemon = Fixture::new(
+            vec![every(
+                "poll",
+                15,
+                Some("mail"),
+                vec![Stage::Ingest, Stage::Index],
+            )],
+            vec![],
+            utc("2026-11-28T01:07:00Z"),
+        );
+        daemon.config.sources = vec![
+            daemon.failing_source_named("chat"),
+            daemon.failing_source_named("mail"),
+        ];
+        daemon.start();
+
+        daemon.clock.set(utc("2026-11-28T01:15:01Z"));
+        // The index stage follows the ingest of every selected source, failed or not.
+        daemon.wait_for(
+            "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
+            1,
+        );
+        daemon.stop();
+        assert_eq!(
+            daemon.count("SELECT count(*) FROM job_runs WHERE stage = 'ingest'"),
+            1,
+            "one of the two sources"
+        );
+    }
+
+    #[test]
+    fn an_entry_whose_source_is_disabled_does_not_run() {
+        let mut daemon = Fixture::new(
+            vec![
+                every("poll", 15, Some("mail"), vec![Stage::Ingest]),
+                every("index", 15, None, vec![Stage::Index]),
+            ],
+            vec![],
+            utc("2026-11-28T01:07:00Z"),
+        );
+        let mut mail = daemon.failing_source_named("mail");
+        mail.enabled = false;
+        daemon.config.sources = vec![mail];
+        daemon.start();
+
+        // The scheduler looks at the entries in order, so "poll" was looked at when "index" ran.
+        daemon.clock.set(utc("2026-11-28T01:15:01Z"));
+        daemon.wait_for(
+            "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
+            1,
+        );
+        let mut next = vec![];
+        send_at(daemon.address.clone(), &Request::Status, &mut |answer| {
+            if let Answer::Ok {
+                data: Data::Status(status),
+                ..
+            } = answer
+            {
+                next = status.next;
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            next,
+            [NextLine {
+                entry: "index".to_string(),
+                at: crate::control::local_time(utc("2026-11-28T01:30:00Z").as_millisecond()),
+            }],
+            "status shows the entries that run"
+        );
+        daemon.stop();
+        assert_eq!(daemon.count("SELECT count(*) FROM job_runs"), 1);
+        assert_eq!(
+            daemon.count("SELECT count(*) FROM schedule_state WHERE entry = 'poll'"),
+            0,
+            "not registered either"
+        );
     }
 }

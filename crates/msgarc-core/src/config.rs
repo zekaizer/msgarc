@@ -119,15 +119,37 @@ pub struct AuditConfig {
     pub log_queries: bool,
 }
 
-/// A `[[schedule]]` entry: run `stages` every day at each local time in `at`.
+/// When a `[[schedule]]` entry is due.
+#[derive(Debug, Clone, PartialEq)]
+pub enum When {
+    /// Every day at each of these local times (`at`).
+    At(Vec<jiff::civil::Time>),
+    /// At every multiple of this length counted from the Unix epoch (`every_minutes`).
+    Every(Duration),
+}
+
+/// A `[[schedule]]` entry: run `stages` whenever `when` is due.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleConfig {
     /// Identifies the entry in `schedule_state`; a renamed entry is a new one.
     pub name: String,
-    pub at: Vec<jiff::civil::Time>,
+    pub when: When,
+    /// Ingest only this source; None ingests every enabled source.
+    pub source: Option<String>,
     /// In pipeline order. `embed` does nothing while embedding is off (R23).
     pub stages: Vec<Stage>,
     pub retry_after: Duration,
+}
+
+impl Config {
+    /// False for an entry whose `source` is disabled: the scheduler leaves it out.
+    pub fn runs(&self, entry: &ScheduleConfig) -> bool {
+        entry.source.as_ref().is_none_or(|name| {
+            self.sources
+                .iter()
+                .any(|source| &source.name == name && source.enabled)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,7 +320,9 @@ struct RawAudit {
 #[serde(deny_unknown_fields)]
 struct RawSchedule {
     name: String,
-    at: Vec<String>,
+    at: Option<Vec<String>>,
+    every_minutes: Option<f64>,
+    source: Option<String>,
     #[serde(default = "all_stages")]
     stages: Vec<String>,
     #[serde(default = "default_retry_after_minutes")]
@@ -461,7 +485,7 @@ impl Config {
         }
         let mut schedules: Vec<ScheduleConfig> = Vec::new();
         for entry in raw.schedule {
-            schedules.push(schedule(entry, &schedules)?);
+            schedules.push(schedule(entry, &schedules, &sources)?);
         }
         Ok(Config {
             file: None,
@@ -684,7 +708,11 @@ fn sha256_hex(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn schedule(raw: RawSchedule, earlier: &[ScheduleConfig]) -> Result<ScheduleConfig> {
+fn schedule(
+    raw: RawSchedule,
+    earlier: &[ScheduleConfig],
+    sources: &[SourceConfig],
+) -> Result<ScheduleConfig> {
     let name = raw.name;
     if name.is_empty() {
         return Err(Error::Config(
@@ -695,17 +723,35 @@ fn schedule(raw: RawSchedule, earlier: &[ScheduleConfig]) -> Result<ScheduleConf
     if earlier.iter().any(|other| other.name == name) {
         return Err(fail("the name is used more than once".to_string()));
     }
-    if raw.at.is_empty() {
-        return Err(fail("at must list at least one time".to_string()));
-    }
-    let at = raw
-        .at
-        .iter()
-        .map(|text| {
-            local_time(text)
-                .ok_or_else(|| fail(format!("{text:?} is not a time of day (HH:MM or HH:MM:SS)")))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let when = match (&raw.at, raw.every_minutes) {
+        (Some(at), None) => {
+            if at.is_empty() {
+                return Err(fail("at must list at least one time".to_string()));
+            }
+            let times = at
+                .iter()
+                .map(|text| {
+                    local_time(text).ok_or_else(|| {
+                        fail(format!("{text:?} is not a time of day (HH:MM or HH:MM:SS)"))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            When::At(times)
+        }
+        (None, Some(minutes)) => Duration::try_from_secs_f64(minutes * 60.0)
+            .ok()
+            .filter(|every| *every >= Duration::from_secs(60))
+            .filter(|every| i64::try_from(every.as_millis()).is_ok())
+            .map(When::Every)
+            .ok_or_else(|| {
+                fail("every_minutes must be a number of minutes, 1 or more".to_string())
+            })?,
+        _ => {
+            return Err(fail(
+                "exactly one of at or every_minutes must be set".to_string(),
+            ));
+        }
+    };
     let mut stages = Vec::new();
     for stage in &raw.stages {
         match stage.as_str() {
@@ -724,6 +770,16 @@ fn schedule(raw: RawSchedule, earlier: &[ScheduleConfig]) -> Result<ScheduleConf
     }
     stages.sort_by_key(|stage| *stage as u8);
     stages.dedup();
+    if let Some(source) = &raw.source {
+        if !sources.iter().any(|known| &known.name == source) {
+            return Err(fail(format!("there is no source named {source:?}")));
+        }
+        if !stages.contains(&Stage::Ingest) {
+            return Err(fail(
+                "source is set, so stages must list ingest".to_string(),
+            ));
+        }
+    }
     let retry_after = Duration::try_from_secs_f64(raw.retry_after_minutes * 60.0)
         .ok()
         .filter(|retry| !retry.is_zero())
@@ -732,7 +788,8 @@ fn schedule(raw: RawSchedule, earlier: &[ScheduleConfig]) -> Result<ScheduleConf
         })?;
     Ok(ScheduleConfig {
         name,
-        at,
+        when,
+        source: raw.source,
         stages,
         retry_after,
     })
@@ -1049,12 +1106,13 @@ nested = {{ on = true, names = ['a'] }}
         let nightly = &config.schedules[0];
         assert_eq!(nightly.name, "nightly");
         assert_eq!(
-            nightly.at,
-            [
+            nightly.when,
+            When::At(vec![
                 jiff::civil::Time::constant(2, 30, 0, 0),
                 jiff::civil::Time::constant(13, 5, 9, 0)
-            ]
+            ])
         );
+        assert_eq!(nightly.source, None);
         assert_eq!(
             nightly.stages,
             [Stage::Ingest, Stage::Index, Stage::Embed],
@@ -1068,6 +1126,51 @@ nested = {{ on = true, names = ['a'] }}
             parse(BASE).unwrap().schedules.is_empty(),
             "no entry, no schedule"
         );
+    }
+
+    #[test]
+    fn a_schedule_entry_with_an_interval_and_a_source() {
+        let text = format!(
+            "{BASE}[[source]]\nname = 'mail'\nplugin = '/p'\n[[schedule]]\nname = 'poll'\nevery_minutes = 15\nsource = 'mail'\nstages = ['ingest', 'index']\n[[schedule]]\nname = 'often'\nevery_minutes = 1.5\n"
+        );
+        let config = parse(&text).unwrap();
+        let poll = &config.schedules[0];
+        assert_eq!(poll.when, When::Every(Duration::from_secs(15 * 60)));
+        assert_eq!(poll.source.as_deref(), Some("mail"));
+        assert_eq!(poll.stages, [Stage::Ingest, Stage::Index]);
+        let often = &config.schedules[1];
+        assert_eq!(often.when, When::Every(Duration::from_secs(90)));
+        assert_eq!(often.source, None, "every enabled source");
+    }
+
+    #[test]
+    fn interval_and_source_mistakes_are_reported() {
+        let entry = |keys: &str| {
+            format!(
+                "{BASE}[[source]]\nname = 'mail'\nplugin = '/p'\n[[schedule]]\nname = 'n'\n{keys}\n"
+            )
+        };
+        for (keys, expected) in [
+            ("stages = ['index']", "at or every_minutes"),
+            ("at = ['02:30']\nevery_minutes = 15", "at or every_minutes"),
+            ("every_minutes = 0", "every_minutes"),
+            ("every_minutes = 0.5", "every_minutes"),
+            ("every_minutes = -5", "every_minutes"),
+            ("every_minutes = nan", "every_minutes"),
+            ("every_minutes = inf", "every_minutes"),
+            ("every_minutes = 1e17", "every_minutes"),
+            ("every_minutes = 1e300", "every_minutes"),
+            ("every_minutes = 15\nsource = 'chat'", "chat"),
+            (
+                "every_minutes = 15\nsource = 'mail'\nstages = ['index']",
+                "ingest",
+            ),
+        ] {
+            let message = config_error(&entry(keys));
+            assert!(message.contains(expected), "{keys}: {message}");
+        }
+        // The smallest interval is one minute.
+        assert!(parse(&entry("every_minutes = 1")).is_ok());
     }
 
     #[test]
