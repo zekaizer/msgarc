@@ -53,9 +53,12 @@ enum Command {
         /// Ignore the stored cursor and ingest from the beginning.
         #[arg(long)]
         full: bool,
-        /// Replace the labels that plugins attached with what this ingest declares.
+        /// Replace the restrictions that plugins attached with what this ingest declares.
         #[arg(long)]
-        reset_labels: bool,
+        reset_restrictions: bool,
+        /// Have the plugins give every stored item its category again.
+        #[arg(long)]
+        reannotate: bool,
         /// Delete the vectors of the current embedding model and embed everything again.
         #[arg(long)]
         reembed: bool,
@@ -88,6 +91,10 @@ enum Command {
         /// Only mails of a folder whose name contains this text.
         #[arg(long, value_name = "TEXT")]
         folder: Option<String>,
+        /// Only items of this category: none, auto, noise, or a class with a name such as
+        /// auto/gerrit; may be given several times. Without it: everything but noise.
+        #[arg(long, value_name = "CATEGORY")]
+        category: Vec<String>,
         /// From this day (YYYY-MM-DD) or RFC 3339 time, inclusive.
         #[arg(long, value_name = "WHEN")]
         from: Option<String>,
@@ -363,7 +370,7 @@ enum PluginCommand {
     List,
     /// Call `describe` on the plugin of a source and show its answer.
     Check { name: String },
-    /// Print the contract a plugin has to keep (protocol version 1).
+    /// Print the contract a plugin has to keep (protocol version 2).
     Protocol,
 }
 
@@ -691,7 +698,8 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             stages,
             source,
             full,
-            reset_labels,
+            reset_restrictions,
+            reannotate,
             reembed,
             wait,
         } => {
@@ -707,7 +715,8 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 stages,
                 source,
                 full,
-                reset_labels,
+                reset_restrictions,
+                reannotate,
                 reembed,
                 wait,
             };
@@ -866,11 +875,13 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             sender,
             recipient,
             folder,
+            category,
             from,
             to,
             any,
         } => {
             let mut args = query::SearchArgs::new(query);
+            args.category = (!category.is_empty()).then_some(query::OneOrMany::Many(category));
             args.limit = Some(limit);
             args.source = (!source.is_empty()).then_some(query::OneOrMany::Many(source));
             args.kind = (!kind.is_empty()).then_some(query::OneOrMany::Many(kind));
@@ -918,7 +929,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Token {
             command: TokenCommand::New { scope },
         } => {
-            if !msgarc_core::config::is_label_name(&scope) {
+            if !msgarc_core::config::is_restriction_name(&scope) {
                 eprintln!(
                     "error: {scope:?} is not a scope name (at most 32 lowercase letters, digits, - and _)"
                 );
@@ -1085,7 +1096,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             let describe = ProcessPlugin::for_source(&config, source)?.describe()?;
             out!("plugin {} (protocol {})", describe.name, describe.protocol);
             out!("kind {}", describe.kind);
-            out!("labels {}", describe.labels.join(" "));
+            out!("restrictions {}", describe.restrictions.join(" "));
             out!(
                 "incremental {} deletes {}",
                 describe.capabilities.incremental,
@@ -1396,8 +1407,13 @@ fn print_line(line: &query::Line, container: &str) -> Result<(), Error> {
         .as_ref()
         .map(|title| format!("[{title}] "))
         .unwrap_or_default();
+    let category = line
+        .category
+        .as_ref()
+        .map(|category| format!("({category}) "))
+        .unwrap_or_default();
     out!(
-        "{} | {} | {container} | {} | {title}{}",
+        "{} | {} | {container} | {} | {category}{title}{}",
         line.item_id,
         line.ts,
         line.sender,

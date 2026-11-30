@@ -11,8 +11,8 @@ pub enum Error {
     Db(rusqlite::Error),
     /// A plugin failed or broke its contract.
     Plugin(crate::plugin::PluginError),
-    /// The archive cannot hold more than 63 distinct labels.
-    TooManyLabels,
+    /// The archive cannot hold more than 63 distinct restrictions.
+    TooManyRestrictions,
     /// Another process holds the lock of the archive at this path.
     InUse(std::path::PathBuf),
     /// The job was asked to stop.
@@ -28,7 +28,7 @@ impl fmt::Display for Error {
             Error::Io(context, source) => write!(f, "{context}: {source}"),
             Error::Db(source) => write!(f, "database: {source}"),
             Error::Plugin(error) => write!(f, "{error}"),
-            Error::TooManyLabels => write!(f, "more than 63 labels"),
+            Error::TooManyRestrictions => write!(f, "more than 63 restrictions"),
             Error::Cancelled => write!(f, "cancelled"),
             Error::Embed(message) => write!(f, "embed: {message}"),
             Error::InUse(path) => {
@@ -45,7 +45,7 @@ impl std::error::Error for Error {
             Error::Db(source) => Some(source),
             Error::Config(_)
             | Error::Plugin(_)
-            | Error::TooManyLabels
+            | Error::TooManyRestrictions
             | Error::InUse(_)
             | Error::Cancelled
             | Error::Embed(_) => None,

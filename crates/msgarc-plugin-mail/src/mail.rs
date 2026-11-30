@@ -1,4 +1,4 @@
-//! One mail as one item of protocol v1 (`docs/design/plugins.md`, "The mapping of a mail to an item").
+//! One mail as one item of protocol v2 (`docs/design/plugins.md`, "The mapping of a mail to an item").
 
 use mail_parser::{AddressList, DateTime, MessageParser, TextList};
 use msgarc_protocol::{Attachment, Container, Item, Recipient, Role, Sender, Stored};
@@ -219,7 +219,8 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         recipients,
         folder: Some(first(&parts.folder, MAX_NAME_CHARS)).filter(|folder| !folder.is_empty()),
         extra: Some(Value::Object(extra)),
-        labels: Vec::new(),
+        restrictions: Vec::new(),
+        category: None,
     };
     // The body gives way until the line fits; the other fields are bounded above.
     while line_len(&item) >= msgarc_protocol::MAX_LINE_BYTES && !item.text.is_empty() {

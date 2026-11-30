@@ -595,7 +595,7 @@ fn spawn_in(
     reference: Option<&str>,
     env: &[(&str, &str)],
 ) -> Run {
-    let mut request = json!({"protocol": 1, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
+    let mut request = json!({"protocol": 2, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
     if let Some(reference) = reference {
         // `discard` takes hashes, separated by commas here; `attachment` takes one ref.
         if op == "discard" {
@@ -627,7 +627,62 @@ fn spawn_in(
     }
 }
 
+/// Runs the plugin `name` (`imap`, `pop3` or `pst`) with the request `annotate` and `items` as the
+/// stored items that follow the request line. It needs no server and no password.
+pub fn annotate(name: &str, config: &Value, items: &[Value]) -> Run {
+    let exe = match name {
+        "imap" => env!("CARGO_BIN_EXE_msgarc-plugin-imap"),
+        "pop3" => env!("CARGO_BIN_EXE_msgarc-plugin-pop3"),
+        "pst" => env!("CARGO_BIN_EXE_msgarc-plugin-pst"),
+        other => panic!("no plugin {other}"),
+    };
+    let state = tempfile::tempdir().unwrap();
+    let request = json!({"protocol": 2, "op": "annotate", "source": "mail", "cursor": null, "state_dir": state.path(), "config": config});
+    let mut child = Command::new(exe)
+        .env_remove(PASSWORD_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{request}").unwrap();
+    for item in items {
+        writeln!(stdin, "{item}").unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    Run {
+        records: stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+            .collect(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        success: output.status.success(),
+    }
+}
+
+/// A stored mail as the host hands it to `annotate`, with `headers` in `extra`.
+pub fn stored(id: &str, headers: &str) -> Value {
+    json!({"type": "item", "id": id, "container": {"id": id}, "sender": {"id": "a@example.com", "name": "A"},
+           "ts": "2026-11-27T01:00:00Z", "text": "본문", "title": "제목", "folder": "INBOX",
+           "extra": {"headers": headers}})
+}
+
 // Synthetic mails that both plugins read.
+
+/// A notice of a review system.
+pub const REVIEW: &str = "Message-ID: <g1@example.com>
+From: Kim (Code Review) <review@example.com>
+To: tester@example.com
+Subject: Change in msgarc[main]: fix the scheduler
+Date: Thu, 26 Nov 2026 11:00:00 +0900
+X-Gerrit-MessageType: newpatchset
+Content-Type: text/plain; charset=utf-8
+
+Kim has uploaded patch set 2.
+";
 
 pub const FIRST: &str = "Message-ID: <t1@example.com>
 From: 홍길동 <Hong@example.com>

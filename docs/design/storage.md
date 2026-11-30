@@ -20,7 +20,7 @@ CREATE TABLE meta (
   value TEXT NOT NULL
 ) WITHOUT ROWID;
 
-CREATE TABLE labels (
+CREATE TABLE restrictions (
   id   INTEGER PRIMARY KEY CHECK (id BETWEEN 0 AND 62),  -- bit position in a mask
   name TEXT NOT NULL UNIQUE
 );
@@ -31,8 +31,9 @@ CREATE TABLE sources (
   kind       TEXT NOT NULL,          -- 'chat' | 'email' | ...
   plugin     TEXT NOT NULL,
   cursor     TEXT,                   -- opaque JSON owned by the plugin
-  label_mask INTEGER NOT NULL DEFAULT 0,  -- labels the plugin declared in describe
-  created_at INTEGER NOT NULL
+  restriction_mask INTEGER NOT NULL DEFAULT 0,  -- restrictions the plugin declared in describe
+  created_at INTEGER NOT NULL,
+  annotator  TEXT                    -- the plugin's annotator of the items' categories (schema 5)
 );
 
 CREATE TABLE containers (
@@ -64,8 +65,10 @@ CREATE TABLE items (
   deleted_at   INTEGER,
   ingested_at  INTEGER NOT NULL,
   fts_version  INTEGER,              -- NULL = not indexed
-  label_mask   INTEGER NOT NULL DEFAULT 0,  -- labels on this item only
+  restriction_mask   INTEGER NOT NULL DEFAULT 0,  -- restrictions on this item only
   folder       TEXT,                 -- mail folder, such as 'Sent'; NULL for chat (schema 2)
+  category      TEXT,                -- 'noise' | 'auto'; NULL = a message between people (schema 5)
+  category_name TEXT,                -- the plugin's name within the class, such as 'gerrit'
   UNIQUE (source_id, src_item_id)
 );
 CREATE INDEX items_container_ts ON items (container_id, ts_ms, seq, id);
@@ -183,8 +186,10 @@ WHERE i.deleted_at IS NULL;
 ## Column notes
 
 - `sources.cursor`: opaque JSON given by the plugin. The host does not interpret it.
+- `items.category` and `items.category_name`: what the item is ([Categories](plugins.md#categories)). Both are NULL or both are set. `v_items.category` shows them as `class/name`. They are not part of `content_hash`: an item that arrives again with the same content and another category keeps its index row, and its container is chunked again.
+- `sources.annotator`: the `annotator` that the plugin's `describe` answered when the categories of the source's items were last stated in full. When `describe` answers another one, the host replays the stored items.
 - `sources.plugin`, `sources.kind`: the name and kind that `describe` answered when the source was first created. If either differs in a later run, the host refuses the ingest.
-- `labels` and `label_mask`: each label name gets one bit position. `sources.label_mask` holds the labels the plugin declared for the whole source in `describe`. `items.label_mask` holds the labels attached to that item only. The `[[source]] labels` of the configuration are not stored in the DB; the daemon reads them from the configuration. The effective labels of an item are the union of these three. Chunks store no labels. Up to 63 labels can exist.
+- `restrictions` and `restriction_mask`: each restriction name gets one bit position. `sources.restriction_mask` holds the restrictions the plugin declared for the whole source in `describe`. `items.restriction_mask` holds the restrictions attached to that item only. The `[[source]] restrictions` of the configuration are not stored in the DB; the daemon reads them from the configuration. The effective restrictions of an item are the union of these three. Chunks store no restrictions. Up to 63 restrictions can exist.
 - `containers.dirty_from_ms`: marks that the chunks from this timestamp onward must be rebuilt.
 - `containers.last_ts_ms`: the latest item timestamp seen in that container. When storing an item, the host only ever raises this value. The `containers` tool uses it to build a list ordered by recent activity.
 - `items.content_hash`: blake3 over the title (empty when there is none), one zero byte, and the text, followed by the recipients and the folder when the item has any. An item without them keeps the hash it had before schema 2, and a mail that gains them on an ingest with `--full` is rewritten. It detects content changes on re-ingest. An item whose hash is unchanged keeps every stored field, including sender and time.
@@ -204,16 +209,16 @@ WHERE i.deleted_at IS NULL;
 - `trusted_schema=OFF` and defensive mode are turned on. Read connections also get `query_only=ON`.
 - The daemon holds one write connection (dedicated to the job runner) and a pool of four read-only connections with `query_only=ON` (for the query operations). A read connection refuses a schema version other than the one the build knows; the write connection migrates first. rusqlite is a synchronous API, so calls are wrapped in `spawn_blocking` under tokio.
 - If the DB is on a network path, only one connection is kept and it is opened with `locking_mode=EXCLUSIVE`. The reason and the cost are in [Paths](overview.md#paths-r25).
-- Writes are one transaction per batch. Cancellation is checked only between batches, so the loss on a forced termination is the one batch that was in progress (R10).
+- Writes are one transaction per batch. The index and embed stages check for cancellation between batches; ingest checks between records and while the plugin is silent, so the loss on a forced termination is the one batch that was in progress (R10).
 
 ## Migrations
 
 - The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts.
-- Derived index versions are kept in `meta` (`tokenizer_version`, `chunker_version`). If one differs from the constant in the code, only that index is rebuilt.
+- Derived index versions are kept in `meta`: `tokenizer_version`, and `chunk_fingerprint`, which holds the chunker version with the chunk settings. If one differs from what the code and the configuration give, only that index is rebuilt.
 
 ## Querying with the sqlite3 CLI (R9, IC1)
 
-- SQLite 3.43 or later is required (`contentless_delete`). A lower CLI version cannot open `items_fts`; the other tables are assumed to open (not verified).
+- SQLite 3.43 or later is required (`contentless_delete`). A lower CLI version cannot open `items_fts`; the other tables and `v_items` open (measured with 3.40.1, [Phase 0](phase0-results.md)).
 - The view `v_items` is provided for human reading.
 - Open the DB with `-readonly`. Editing `items` directly makes it diverge from the derived indexes.
 

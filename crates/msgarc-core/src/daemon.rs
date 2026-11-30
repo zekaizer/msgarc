@@ -173,7 +173,7 @@ struct Queries {
 
 impl Queries {
     /// The scope a request gets: its own when it names one, everything for the CLI, and the default
-    /// scope of stdio MCP, which allows no label when the configuration names none.
+    /// scope of stdio MCP, which allows no restriction when the configuration names none.
     fn resolve(
         &self,
         via: Via,
@@ -196,7 +196,11 @@ impl Queries {
             (None, Via::Cli) => Ok(("(unrestricted)".to_string(), Allow::All, true)),
             (None, _) => match &self.config.mcp.stdio_default_scope {
                 Some(name) => named(name),
-                None => Ok(("(default)".to_string(), Allow::Labels(Vec::new()), false)),
+                None => Ok((
+                    "(default)".to_string(),
+                    Allow::Restrictions(Vec::new()),
+                    false,
+                )),
             },
         }
     }
@@ -1426,7 +1430,8 @@ async fn serve(
             stages,
             source,
             full,
-            reset_labels,
+            reset_restrictions,
+            reannotate,
             reembed,
             wait,
         } => {
@@ -1454,10 +1459,10 @@ async fn serve(
                 connection.finish().await;
                 return;
             }
-            if reset_labels {
-                // Labels that a run resets can make hidden items visible.
+            if reset_restrictions {
+                // Restrictions that a run resets can make hidden items visible.
                 queries.audit.line(&format!(
-                    "via=cli run reset_labels source={}",
+                    "via=cli run reset_restrictions source={}",
                     source.as_deref().unwrap_or("*")
                 ));
             }
@@ -1467,7 +1472,11 @@ async fn serve(
             let options = RunOptions {
                 stages,
                 source,
-                ingest: IngestOptions { full, reset_labels },
+                ingest: IngestOptions {
+                    full,
+                    reset_restrictions,
+                    reannotate,
+                },
                 embed: pipeline::embed::EmbedOptions { reembed },
             };
             let (sender, mut receiver) = mpsc::unbounded_channel();
@@ -1795,7 +1804,7 @@ mod tests {
                 plugin: PathBuf::from(self.config.data_dir.parent().unwrap())
                     .join("no-such-plugin"),
                 args: vec![],
-                labels: vec![],
+                restrictions: vec![],
                 enabled: true,
                 idle_timeout: Duration::from_secs(60),
                 state_dir: None,

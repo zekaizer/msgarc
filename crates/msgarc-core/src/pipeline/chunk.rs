@@ -13,7 +13,7 @@ use crate::config::ChunkConfig;
 use crate::store::Store;
 
 /// Changing the chunk rules requires a new value; every container is then chunked again.
-pub const CHUNKER_VERSION: i64 = 3;
+pub const CHUNKER_VERSION: i64 = 4;
 
 /// Changing how a chunk's text is built from its items requires a new value; every vector is then
 /// requested again. A change of the rules that group items alone keeps it, so that a chunk whose
@@ -28,7 +28,9 @@ pub struct Line {
     pub sender: String,
     pub title: Option<String>,
     pub text: String,
-    pub label_mask: i64,
+    pub restriction_mask: i64,
+    /// `class/name`; None for a message between people.
+    pub category: Option<String>,
 }
 
 /// One chunk to store.
@@ -169,12 +171,12 @@ pub fn plan(
             }
             continue;
         }
-        // The newline between two lines counts as one character. A chunk holds items of one label
-        // set, so that a label the endpoint or a scope refuses hides only its own items.
-        if open
-            .last()
-            .is_some_and(|(last, _)| last.label_mask != line.label_mask)
-            || (!open.is_empty() && open_chars + 1 + chars > max)
+        // The newline between two lines counts as one character. A chunk holds items of one restriction
+        // set, so that a restriction the endpoint or a scope refuses hides only its own items, and of
+        // one category, so that a search by category is exact for chunks too.
+        if open.last().is_some_and(|(last, _)| {
+            last.restriction_mask != line.restriction_mask || last.category != line.category
+        }) || (!open.is_empty() && open_chars + 1 + chars > max)
         {
             flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
         }
@@ -215,11 +217,13 @@ pub fn fingerprint(config: &ChunkConfig, tz: &TimeZone) -> String {
     )
 }
 
-/// The live items of a container from `from_ms` on, in container order.
+/// The live items of a container from `from_ms` on that go into chunks, in container order: all but
+/// those of the class `noise`.
 pub fn lines(store: &Store, container: i64, from_ms: i64) -> Result<Vec<Line>> {
     let mut statement = store.conn().prepare_cached(
-        "SELECT id, ts_ms, coalesce(sender_name, ''), title, text, label_mask FROM items
-         WHERE container_id = ?1 AND deleted_at IS NULL AND ts_ms >= ?2
+        "SELECT id, ts_ms, coalesce(sender_name, ''), title, text, restriction_mask,
+                category || '/' || category_name FROM items
+         WHERE container_id = ?1 AND deleted_at IS NULL AND category IS NOT 'noise' AND ts_ms >= ?2
          ORDER BY ts_ms, seq, id",
     )?;
     let rows = statement.query_map(params![container, from_ms], |row| {
@@ -229,16 +233,19 @@ pub fn lines(store: &Store, container: i64, from_ms: i64) -> Result<Vec<Line>> {
             sender: row.get(2)?,
             title: row.get(3)?,
             text: row.get(4)?,
-            label_mask: row.get(5)?,
+            restriction_mask: row.get(5)?,
+            category: row.get(6)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The start of the session that holds the last live item before `ts_ms`; None when there is none.
+/// The start of the session that holds the last item before `ts_ms` that goes into chunks; None when
+/// there is none.
 fn session_start(store: &Store, container: i64, ts_ms: i64, gap_ms: i64) -> Result<Option<i64>> {
     let mut statement = store.conn().prepare_cached(
-        "SELECT ts_ms FROM items WHERE container_id = ?1 AND deleted_at IS NULL AND ts_ms < ?2
+        "SELECT ts_ms FROM items
+         WHERE container_id = ?1 AND deleted_at IS NULL AND category IS NOT 'noise' AND ts_ms < ?2
          ORDER BY ts_ms DESC, seq DESC, id DESC",
     )?;
     let mut rows = statement.query(params![container, ts_ms])?;
@@ -332,7 +339,8 @@ pub fn chunk_lines(store: &Store, chunk: i64) -> Result<Option<(String, String, 
         return Ok(None);
     };
     let mut statement = store.conn().prepare_cached(
-        "SELECT i.id, i.ts_ms, coalesce(i.sender_name, ''), i.title, i.text, i.label_mask FROM chunk_items ci
+        "SELECT i.id, i.ts_ms, coalesce(i.sender_name, ''), i.title, i.text, i.restriction_mask,
+                i.category || '/' || i.category_name FROM chunk_items ci
          JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1 ORDER BY i.ts_ms, i.seq, i.id",
     )?;
     let lines = statement
@@ -343,7 +351,8 @@ pub fn chunk_lines(store: &Store, chunk: i64) -> Result<Option<(String, String, 
                 sender: row.get(2)?,
                 title: row.get(3)?,
                 text: row.get(4)?,
-                label_mask: row.get(5)?,
+                restriction_mask: row.get(5)?,
+                category: row.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -369,7 +378,8 @@ mod tests {
             sender: "홍길동".to_string(),
             title: None,
             text: text.to_string(),
-            label_mask: 0,
+            restriction_mask: 0,
+            category: None,
         }
     }
 
@@ -408,15 +418,15 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_labels_ends_a_chunk() {
+    fn a_change_of_restrictions_ends_a_chunk() {
         let mut lines: Vec<Line> = (1..=5).map(|i| line(i, i, "회의")).collect();
-        lines[2].label_mask = 1;
+        lines[2].restriction_mask = 1;
         let plans = plan("s", "c", &lines, &settings(30, 1200), &KST);
         let items: Vec<Vec<i64>> = plans.iter().map(|p| p.items.clone()).collect();
         assert_eq!(
             items,
             [vec![1, 2], vec![3], vec![4, 5]],
-            "a labeled item does not keep its unlabeled neighbours from the endpoint"
+            "a restricted item does not keep its unrestricted neighbours from the endpoint"
         );
         assert_eq!(
             plans.iter().map(|p| p.part_no).collect::<Vec<_>>(),
@@ -580,7 +590,8 @@ mod tests {
             extra: None,
             recipients: vec![],
             folder: None,
-            label_mask: 0,
+            restriction_mask: 0,
+            category: None,
         }
     }
 
@@ -612,6 +623,117 @@ mod tests {
 
     fn rechunked(store: &Store, config: &ChunkConfig) -> usize {
         rechunk(store, config, &KST, &|| false).unwrap()
+    }
+
+    #[test]
+    fn a_change_of_category_ends_a_chunk() {
+        let mut lines: Vec<Line> = (1..=6).map(|i| line(i, i, "회의")).collect();
+        lines[2].category = Some("auto/bot".to_string());
+        lines[4].category = Some("auto/ticket".to_string());
+        lines[5].category = Some("auto/gerrit".to_string());
+        let plans = plan("s", "c", &lines, &settings(30, 1200), &KST);
+        let items: Vec<Vec<i64>> = plans.iter().map(|p| p.items.clone()).collect();
+        assert_eq!(
+            items,
+            [vec![1, 2], vec![3], vec![4], vec![5], vec![6]],
+            "a chunk has one category, name and all"
+        );
+    }
+
+    fn categorize(store: &Store, source: i64, id: &str, category: Option<&str>) {
+        let tx = store.begin().unwrap();
+        assert!(tx.set_category(source, id, category).unwrap());
+        tx.commit().unwrap();
+    }
+
+    fn chunked(store: &Store) -> Vec<Vec<String>> {
+        chunks(store).into_iter().map(|chunk| chunk.1).collect()
+    }
+
+    #[test]
+    fn noise_is_in_no_chunk_and_neither_ends_nor_extends_a_session() {
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "fake", 0)
+            .unwrap()
+            .id;
+        let config = settings(30, 1200);
+        let mut joined = item("n1", 5, "님이 들어왔습니다");
+        joined.category = Some("noise/system".to_string());
+        // Between c and d lie 40 minutes; the noise in the middle does not make them one session.
+        let mut alarm = item("n2", 120, "빌드 실패");
+        alarm.category = Some("noise/ci".to_string());
+        add(
+            &store,
+            source,
+            &[
+                item("a", 0, "하나"),
+                joined,
+                item("b", 10, "둘"),
+                item("c", 100, "셋"),
+                alarm,
+                item("d", 140, "넷"),
+            ],
+        );
+        rechunked(&store, &config);
+        assert_eq!(chunked(&store), [vec!["a", "b"], vec!["c"], vec!["d"]]);
+
+        // A category that changes chunks the container again, around the item only.
+        let before = chunks(&store);
+        categorize(&store, source, "b", Some("noise/spam"));
+        assert_eq!(rechunked(&store, &config), 1);
+        assert_eq!(chunked(&store), [vec!["a"], vec!["c"], vec!["d"]]);
+        categorize(&store, source, "n2", None);
+        assert_eq!(rechunked(&store, &config), 1);
+        assert_eq!(chunked(&store), [vec!["a"], vec!["c", "n2", "d"]]);
+        assert_eq!(
+            chunks(&store)[0].0,
+            before[0].0,
+            "the session before the change is left alone"
+        );
+        // Every item of a container may be noise.
+        for id in ["a", "c", "n2", "d"] {
+            categorize(&store, source, id, Some("noise/bulk"));
+        }
+        rechunked(&store, &config);
+        assert!(chunks(&store).is_empty());
+    }
+
+    #[test]
+    fn a_stored_chunk_ends_where_the_category_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "fake", 0)
+            .unwrap()
+            .id;
+        let config = settings(30, 1200);
+        let mut bot = item("b", 1, "배포 완료");
+        bot.category = Some("auto/bot".to_string());
+        add(
+            &store,
+            source,
+            &[item("a", 0, "배포할게"), bot, item("c", 2, "확인")],
+        );
+        rechunked(&store, &config);
+        assert_eq!(chunked(&store), [vec!["a"], vec!["b"], vec!["c"]]);
+        // Every chunk gives its text again from its items.
+        for (chunk, _) in chunks(&store) {
+            let (source, container, lines) = chunk_lines(&store, chunk).unwrap().unwrap();
+            let hash: Vec<u8> = store
+                .conn()
+                .query_row(
+                    "SELECT text_hash FROM chunks WHERE id = ?1",
+                    [chunk],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let plans = plan(&source, &container, &lines, &config, &KST);
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].hash.as_slice(), hash);
+        }
+        categorize(&store, source, "b", None);
+        rechunked(&store, &config);
+        assert_eq!(chunked(&store), [vec!["a", "b", "c"]]);
     }
 
     #[test]

@@ -353,7 +353,7 @@ fn an_empty_original_and_one_of_several_data_lines_arrive_whole() {
 /// A plugin whose `attachment` answer breaks the contract in the way its `ref` names.
 const BROKEN: &str = r#"
 if request["op"] == "describe":
-    print(json.dumps({"protocol": 1, "name": "script", "kind": "chat", "capabilities": {"attachments": request["config"].get("hands_out", True)}}))
+    print(json.dumps({"protocol": 2, "name": "script", "kind": "chat", "capabilities": {"attachments": request["config"].get("hands_out", True)}}))
 elif request["op"] == "fetch":
     refs = ["after-done", "not-base64", "no-done", "exits", "two-errors", "unknown-type"]
     print(json.dumps({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00+09:00", "text": "t",
@@ -451,7 +451,7 @@ fn the_jsonl_plugin_sends_an_original_in_lines_of_bounded_size() {
     let dir = tempfile::tempdir().unwrap();
     let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(dir.path().join("big.bin"), &bytes).unwrap();
-    let request = json!({"protocol": 1, "op": "attachment", "source": "s", "cursor": null,
+    let request = json!({"protocol": 2, "op": "attachment", "source": "s", "cursor": null,
                          "state_dir": dir.path(), "config": {"path": dir.path()}, "ref": "big.bin"});
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-jsonl"))
         .stdin(std::process::Stdio::piped())

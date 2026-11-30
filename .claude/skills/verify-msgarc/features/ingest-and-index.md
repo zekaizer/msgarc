@@ -38,4 +38,4 @@ Preconditions:
 - Without `[embed]`, `msgarc run --wait` skips the embed stage without a word; only a named `embed` stage or `--reembed` is refused.
 - Progress lines such as `ingest chat-main: 1` go to stderr; the report lines go to stdout.
 - `--full` re-reads the input but stores no duplicates; the item count is the proof, not the `items` line of the report.
-- `--reset-labels` changes what scopes see and writes an audit line; do not use it in this feature, or run [Scopes, tokens and the audit log](./scopes-tokens-audit.md) on a new instance afterwards.
+- `--reset-restrictions` changes what scopes see and writes an audit line; do not use it in this feature, or run [Scopes, tokens and the audit log](./scopes-tokens-audit.md) on a new instance afterwards.

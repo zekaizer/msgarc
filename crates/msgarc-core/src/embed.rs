@@ -633,7 +633,7 @@ pub(crate) mod tests {
             timeout: Duration::from_secs(10),
             query_timeout: Duration::from_secs(10),
             index_idle: Duration::from_secs(600),
-            allow_labels: vec![],
+            clearances: vec![],
         }
     }
 

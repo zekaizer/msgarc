@@ -2,7 +2,7 @@
 
 use super::{Job, Progress};
 use crate::clock::Clock;
-use crate::config::is_label_name;
+use crate::config::is_restriction_name;
 use crate::plugin::{Describe, Item, Plugin, PluginError, Record, Value};
 use crate::store::{JobStatus, NewItem, SourceRow, Stage, Store, Tx, Upsert};
 use crate::{Error, Result};
@@ -11,8 +11,10 @@ use crate::{Error, Result};
 pub struct IngestOptions {
     /// Ignore the stored cursor for this run.
     pub full: bool,
-    /// Replace the labels that plugins attached with what this run declares, instead of only adding.
-    pub reset_labels: bool,
+    /// Replace the restrictions that plugins attached with what this run declares, instead of only adding.
+    pub reset_restrictions: bool,
+    /// Have the plugin give every stored item its category again, whatever its `annotator` says.
+    pub reannotate: bool,
 }
 
 /// How a run ended. A plugin failure is a result, not an error: it is recorded and other sources go on.
@@ -82,6 +84,7 @@ fn run(
     job.check()?;
     let describe = plugin.describe()?;
     check_describe(&describe)?;
+    let new = known.is_none();
     let source = match known {
         Some(source) if source.plugin == describe.name && source.kind == describe.kind => source,
         Some(source) => {
@@ -99,10 +102,10 @@ fn run(
     };
 
     let tx = store.begin()?;
-    tx.set_source_labels(
+    tx.set_source_restrictions(
         source.id,
-        tx.label_mask(&describe.labels)?,
-        options.reset_labels,
+        tx.restriction_mask(&describe.restrictions)?,
+        options.reset_restrictions,
     )?;
     tx.commit()?;
 
@@ -125,7 +128,7 @@ fn run(
             Record::Item(item) => {
                 let item = new_item(open, *item)?;
                 let stored =
-                    open.upsert_item(source.id, &item, clock.now_ms(), options.reset_labels)?;
+                    open.upsert_item(source.id, &item, clock.now_ms(), options.reset_restrictions)?;
                 // An item the user removed is not stored again, so it is not counted (ADR 0009).
                 if stored != Upsert::Removed {
                     pending += 1;
@@ -155,8 +158,72 @@ fn run(
         .expect("a transaction is open after the last record")
         .commit()?;
     *committed += pending;
+
+    // After the fetch, so that rules that fail on a stored item do not keep new items out.
+    if options.reannotate && !describe.capabilities.annotate {
+        return Err(invalid(
+            "the plugin does not answer annotate, so it cannot give stored items their category again"
+                .to_string(),
+        ));
+    }
+    let replay = options.reannotate || (!new && describe.annotator != source.annotator);
+    if describe.capabilities.annotate && replay {
+        annotate(store, source.id, plugin, job)?;
+    }
+    if describe.annotator != source.annotator {
+        let tx = store.begin()?;
+        tx.set_annotator(source.id, describe.annotator.as_deref())?;
+        tx.commit()?;
+    }
     Ok(())
 }
+
+/// Has the plugin state the category of every stored item of the source, and stores what changed.
+/// A page of items is committed as a whole.
+fn annotate(store: &Store, source_id: i64, plugin: &dyn Plugin, job: &Job<'_>) -> Result<()> {
+    let mut after = 0;
+    loop {
+        job.check()?;
+        // No transaction stays open while the plugin runs.
+        let page = store
+            .begin()?
+            .stored_items(source_id, after, ANNOTATE_PAGE_BYTES)?;
+        let Some((last, _)) = page.last() else {
+            return Ok(());
+        };
+        after = *last;
+        let items: Vec<Item> = page.into_iter().map(|(_, item)| item).collect();
+        let answers = plugin.annotate(&items)?;
+        if answers.len() != items.len() {
+            return Err(Error::Plugin(PluginError::Annotate(format!(
+                "the plugin answered {} of {} items",
+                answers.len(),
+                items.len()
+            ))));
+        }
+        let tx = store.begin()?;
+        for (item, category) in items.iter().zip(&answers) {
+            check_category(&item.id, category.as_deref())?;
+            tx.set_category(source_id, &item.id, category.as_deref())?;
+        }
+        tx.commit()?;
+    }
+}
+
+fn check_category(id: &str, category: Option<&str>) -> Result<()> {
+    match category {
+        Some(category) if msgarc_protocol::category_parts(category).is_none() => {
+            Err(invalid(format!(
+                "item {id:?}: {category:?} is not a category (noise/NAME or auto/NAME, the name at most 32 lowercase letters, digits, - and _)"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The stored items of one `annotate` call, as the bytes of their records. A call holds at least
+/// one item.
+const ANNOTATE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The longest `ref` of an attachment (`PROTOCOL.md`).
 const MAX_REF_CHARS: usize = 2_000;
@@ -167,9 +234,13 @@ fn check_describe(describe: &Describe) -> Result<()> {
             "name and kind must not be empty".to_string(),
         )));
     }
-    match describe.labels.iter().find(|label| !is_label_name(label)) {
-        Some(label) => Err(Error::Plugin(PluginError::Describe(format!(
-            "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _)"
+    match describe
+        .restrictions
+        .iter()
+        .find(|restriction| !is_restriction_name(restriction))
+    {
+        Some(restriction) => Err(Error::Plugin(PluginError::Describe(format!(
+            "{restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _)"
         )))),
         None => Ok(()),
     }
@@ -200,12 +271,17 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
             i64::MIN
         )));
     }
-    if let Some(label) = item.labels.iter().find(|label| !is_label_name(label)) {
+    if let Some(restriction) = item
+        .restrictions
+        .iter()
+        .find(|restriction| !is_restriction_name(restriction))
+    {
         return Err(invalid(format!(
-            "item {:?}: {label:?} is not a label name (at most 32 lowercase letters, digits, - and _)",
+            "item {:?}: {restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _)",
             item.id
         )));
     }
+    check_category(&item.id, item.category.as_deref())?;
     if item
         .recipients
         .iter()
@@ -246,7 +322,8 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
         }
     }
     Ok(NewItem {
-        label_mask: tx.label_mask(&item.labels)?,
+        restriction_mask: tx.restriction_mask(&item.restrictions)?,
+        category: item.category,
         attachments,
         extra: item.extra.as_ref().map(|extra| extra.to_string()),
         recipients: item.recipients,
@@ -283,25 +360,51 @@ mod tests {
         }
     }
 
+    type Rule = Box<dyn Fn(&crate::plugin::Item) -> Option<String>>;
+
     /// A plugin that replays records. `fail` makes it end like a process that exits with code 3.
     struct Fake {
         describe: Describe,
         records: Vec<Value>,
         fail: bool,
         cursors_seen: RefCell<Vec<Option<Value>>>,
+        /// The category of a stored item, as `annotate` answers it.
+        rule: Option<Rule>,
+        /// The ids of the items of each `annotate` call.
+        annotated: RefCell<Vec<Vec<String>>>,
+        /// The `annotate` call, counted from 0, that fails.
+        annotate_fails_at: Option<usize>,
+        /// `annotate` answers one item less than it was given.
+        answers_short: bool,
     }
 
     impl Fake {
         fn new(records: Vec<Value>) -> Fake {
             Fake {
                 describe: serde_json::from_value(
-                    json!({"protocol": 1, "name": "fake", "kind": "chat"}),
+                    json!({"protocol": 2, "name": "fake", "kind": "chat"}),
                 )
                 .unwrap(),
                 records,
                 fail: false,
                 cursors_seen: RefCell::new(Vec::new()),
+                rule: None,
+                annotated: RefCell::new(Vec::new()),
+                annotate_fails_at: None,
+                answers_short: false,
             }
+        }
+
+        /// A plugin that answers `annotate` by `rule` and names its rules `annotator`.
+        fn annotating(
+            mut self,
+            annotator: Option<&str>,
+            rule: impl Fn(&crate::plugin::Item) -> Option<String> + 'static,
+        ) -> Fake {
+            self.describe.capabilities.annotate = true;
+            self.describe.annotator = annotator.map(str::to_string);
+            self.rule = Some(Box::new(rule));
+            self
         }
 
         fn failing(records: Vec<Value>) -> Fake {
@@ -311,8 +414,8 @@ mod tests {
             }
         }
 
-        fn labels(mut self, labels: &[&str]) -> Fake {
-            self.describe.labels = labels.iter().map(|l| l.to_string()).collect();
+        fn restrictions(mut self, restrictions: &[&str]) -> Fake {
+            self.describe.restrictions = restrictions.iter().map(|l| l.to_string()).collect();
             self
         }
     }
@@ -351,6 +454,303 @@ mod tests {
         fn discard(&self, _hashes: &[String]) -> Result<u64> {
             unreachable!("ingest discards through the queue")
         }
+
+        fn annotate(&self, items: &[crate::plugin::Item]) -> Result<Vec<Option<String>>> {
+            let call = self.annotated.borrow().len();
+            self.annotated
+                .borrow_mut()
+                .push(items.iter().map(|item| item.id.clone()).collect());
+            if self.annotate_fails_at == Some(call) {
+                return Err(Error::Plugin(PluginError::Exit(Some(3))));
+            }
+            let rule = self.rule.as_ref().expect("the test gave a rule");
+            let mut answers: Vec<_> = items.iter().map(rule).collect();
+            if self.answers_short {
+                answers.pop();
+            }
+            Ok(answers)
+        }
+    }
+
+    fn ingest_with(store: &Store, plugin: &Fake, options: IngestOptions) -> IngestReport {
+        ingest_source(
+            store,
+            &FixedClock(1_000),
+            "chat-main",
+            plugin,
+            options,
+            &Job::cli(),
+        )
+        .unwrap()
+    }
+
+    /// The category of every stored item, by its id.
+    fn categories(store: &Store) -> Vec<(String, Option<String>)> {
+        let mut statement = store
+            .conn()
+            .prepare("SELECT src_item_id, category || '/' || category_name FROM items ORDER BY id")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn with_category(id: &str, text: &str, category: &str) -> Value {
+        let mut record = item(id, text);
+        record["category"] = json!(category);
+        record
+    }
+
+    fn by_id(pairs: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+        pairs
+            .iter()
+            .map(|(id, category)| (id.to_string(), category.map(str::to_string)))
+            .collect()
+    }
+
+    fn annotator_of(store: &Store) -> Option<String> {
+        store.source("chat-main").unwrap().unwrap().annotator
+    }
+
+    #[test]
+    fn an_item_keeps_the_category_its_record_states() {
+        let store = Store::open_in_memory().unwrap();
+        let plugin = Fake::new(vec![
+            item("1", "점심 뭐 먹지"),
+            with_category("2", "patch set 2", "auto/gerrit"),
+            with_category("3", "당첨되셨습니다", "noise/spam"),
+        ]);
+        assert_eq!(ingest(&store, &plugin).error, None);
+        assert_eq!(
+            categories(&store),
+            by_id(&[
+                ("1", None),
+                ("2", Some("auto/gerrit")),
+                ("3", Some("noise/spam"))
+            ])
+        );
+        // The record states the category anew every time: none replaces one.
+        let again = Fake::new(vec![
+            with_category("1", "점심 뭐 먹지", "auto/bot"),
+            item("2", "patch set 2"),
+        ]);
+        assert_eq!(ingest(&store, &again).error, None);
+        assert_eq!(
+            categories(&store),
+            by_id(&[
+                ("1", Some("auto/bot")),
+                ("2", None),
+                ("3", Some("noise/spam"))
+            ])
+        );
+    }
+
+    #[test]
+    fn a_category_the_host_cannot_accept_fails_the_run() {
+        for category in [
+            "junk/spam",
+            "noise",
+            "noise/",
+            "/spam",
+            "noise/Spam",
+            "noise/a/b",
+            "noise/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "",
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let plugin = Fake::new(vec![
+                item("1", "kept by the cursor"),
+                cursor(1),
+                with_category("2", "refused", category),
+            ]);
+            let report = ingest(&store, &plugin);
+            let error = report.error.expect(category);
+            assert!(error.contains("item \"2\""), "{category}: {error}");
+            assert!(error.contains("category"), "{category}: {error}");
+            assert!(!error.contains("refused"), "no item text in an error");
+            assert_eq!(texts(&store), ["kept by the cursor"], "{category}");
+        }
+        // The longest name.
+        let store = Store::open_in_memory().unwrap();
+        let longest = format!("auto/{}", "a".repeat(32));
+        let plugin = Fake::new(vec![with_category("1", "t", &longest)]);
+        assert_eq!(ingest(&store, &plugin).error, None);
+    }
+
+    fn review_rule(item: &crate::plugin::Item) -> Option<String> {
+        item.text
+            .contains("patch set")
+            .then(|| "auto/gerrit".to_string())
+    }
+
+    #[test]
+    fn another_annotator_gives_the_stored_items_their_category_again() {
+        let store = Store::open_in_memory().unwrap();
+        // The first run of a source: its items carry the categories of these rules already.
+        let first = Fake::new(vec![
+            item("1", "점심 뭐 먹지"),
+            item("2", "patch set 2 uploaded"),
+            with_category("3", "빌드 실패", "noise/ci"),
+            cursor(3),
+        ])
+        .annotating(Some("rules-1"), |_| {
+            unreachable!("a new source is not replayed")
+        });
+        assert_eq!(ingest(&store, &first).error, None);
+        assert_eq!(annotator_of(&store).as_deref(), Some("rules-1"));
+        assert!(first.annotated.borrow().is_empty());
+        store
+            .conn()
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+
+        // The rules changed: every stored item is asked about, and the answer replaces what it had.
+        let second =
+            Fake::new(vec![item("4", "새 메시지")]).annotating(Some("rules-2"), review_rule);
+        assert_eq!(ingest(&store, &second).error, None);
+        assert_eq!(*second.annotated.borrow(), [["1", "2", "3", "4"]]);
+        assert_eq!(
+            categories(&store),
+            by_id(&[
+                ("1", None),
+                ("2", Some("auto/gerrit")),
+                ("3", None),
+                ("4", None)
+            ])
+        );
+        assert_eq!(annotator_of(&store).as_deref(), Some("rules-2"));
+        assert!(
+            count(&store, "SELECT dirty_from_ms IS NOT NULL FROM containers") == 1,
+            "a changed category chunks the container again"
+        );
+
+        // The same rules again: nothing is asked.
+        let third = Fake::new(vec![]).annotating(Some("rules-2"), |_| unreachable!("same rules"));
+        assert_eq!(ingest(&store, &third).error, None);
+        assert!(third.annotated.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_replay_hands_the_plugin_the_record_it_wrote() {
+        let store = Store::open_in_memory().unwrap();
+        let record = json!({"type": "item", "id": "m1", "container": {"id": "t1", "name": "주간 보고"},
+            "sender": {"id": "kim@example.com", "name": "Kim"}, "ts": "2026-11-27T19:35:00+09:00",
+            "text": "본문", "title": "주간 보고", "folder": "INBOX", "restrictions": ["corp"],
+            "recipients": [{"role": "to", "name": "Lee"}],
+            "extra": {"headers": "X-Gerrit-MessageType: newpatchset"}, "category": "noise/bulk"});
+        assert_eq!(ingest(&store, &Fake::new(vec![record.clone()])).error, None);
+
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let keep = seen.clone();
+        let plugin = Fake::new(vec![]).annotating(Some("rules-1"), move |item| {
+            keep.borrow_mut().push(serde_json::to_value(item).unwrap());
+            item.category.clone()
+        });
+        assert_eq!(ingest(&store, &plugin).error, None);
+        let mut expected = record;
+        expected.as_object_mut().unwrap().remove("type");
+        expected["ts"] = json!("2026-11-27T10:35:00Z");
+        assert_eq!(*seen.borrow(), [expected]);
+        assert_eq!(categories(&store), by_id(&[("m1", Some("noise/bulk"))]));
+    }
+
+    #[test]
+    fn reannotate_asks_whatever_the_annotator_says() {
+        let store = Store::open_in_memory().unwrap();
+        let rules = || Fake::new(vec![item("1", "patch set 1")]).annotating(None, review_rule);
+        assert_eq!(ingest(&store, &rules()).error, None);
+        let plain = rules();
+        assert_eq!(ingest(&store, &plain).error, None);
+        assert!(
+            plain.annotated.borrow().is_empty(),
+            "no annotator, no change"
+        );
+        store
+            .conn()
+            .execute("UPDATE items SET category = NULL, category_name = NULL", [])
+            .unwrap();
+
+        let asked = Fake::new(vec![]).annotating(None, review_rule);
+        let options = IngestOptions {
+            reannotate: true,
+            ..Default::default()
+        };
+        assert_eq!(ingest_with(&store, &asked, options).error, None);
+        assert_eq!(*asked.annotated.borrow(), [["1"]]);
+        assert_eq!(categories(&store), by_id(&[("1", Some("auto/gerrit"))]));
+
+        // A plugin that cannot do it says so instead of doing nothing.
+        let error = ingest_with(&store, &Fake::new(vec![]), options)
+            .error
+            .unwrap();
+        assert!(error.contains("annotate"), "{error}");
+    }
+
+    #[test]
+    fn a_replay_that_fails_starts_again_with_the_next_run() {
+        let store = Store::open_in_memory().unwrap();
+        // Two items that do not fit one page.
+        let big = "patch set ".repeat(ANNOTATE_PAGE_BYTES / 10 / 2 + 1);
+        let first = Fake::new(vec![item("1", &big), item("2", &big), cursor(2)]);
+        assert_eq!(ingest(&store, &first).error, None);
+
+        let mut failing = Fake::new(vec![item("3", "arrives all the same"), cursor(3)])
+            .annotating(Some("rules-1"), review_rule);
+        failing.annotate_fails_at = Some(1);
+        let report = ingest(&store, &failing);
+        assert!(report.error.is_some());
+        assert_eq!(report.items, 1, "what was fetched stays");
+        assert_eq!(*failing.annotated.borrow(), [vec!["1"], vec!["2", "3"]]);
+        assert_eq!(annotator_of(&store), None, "the replay is not done");
+        assert_eq!(
+            categories(&store),
+            by_id(&[("1", Some("auto/gerrit")), ("2", None), ("3", None)]),
+            "a finished page is kept"
+        );
+
+        let whole = Fake::new(vec![]).annotating(Some("rules-1"), review_rule);
+        assert_eq!(ingest(&store, &whole).error, None);
+        assert_eq!(
+            *whole.annotated.borrow(),
+            [vec!["1"], vec!["2", "3"]],
+            "from the first item again"
+        );
+        assert_eq!(annotator_of(&store).as_deref(), Some("rules-1"));
+        assert_eq!(
+            categories(&store),
+            by_id(&[
+                ("1", Some("auto/gerrit")),
+                ("2", Some("auto/gerrit")),
+                ("3", None)
+            ])
+        );
+    }
+
+    #[test]
+    fn an_annotate_answer_the_host_cannot_accept_fails_the_run_and_changes_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        let first = Fake::new(vec![
+            with_category("1", "a", "noise/spam"),
+            with_category("2", "b", "noise/spam"),
+        ]);
+        assert_eq!(ingest(&store, &first).error, None);
+        let unchanged = by_id(&[("1", Some("noise/spam")), ("2", Some("noise/spam"))]);
+
+        let unknown = Fake::new(vec![]).annotating(Some("rules-1"), |item| {
+            Some(if item.id == "1" { "auto/bot" } else { "junk/x" }.to_string())
+        });
+        let error = ingest(&store, &unknown).error.unwrap();
+        assert!(error.contains("item \"2\""), "{error}");
+        assert_eq!(categories(&store), unchanged, "a page is all or nothing");
+        assert_eq!(annotator_of(&store), None);
+
+        let mut short = Fake::new(vec![]).annotating(Some("rules-1"), |_| None);
+        short.answers_short = true;
+        let error = ingest(&store, &short).error.unwrap();
+        assert!(error.contains("1 of 2"), "{error}");
+        assert_eq!(categories(&store), unchanged);
     }
 
     fn item(id: &str, text: &str) -> Value {
@@ -773,7 +1173,7 @@ mod tests {
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00", "text": ""}),
             json!({"type": "item", "id": "", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
             json!({"type": "item", "id": "x", "container": {"id": ""}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
-            json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "labels": ["Not Valid"]}),
+            json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "restrictions": ["Not Valid"]}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "seq": i64::MIN}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "recipients": [{"role": "to"}]}),
         ];
@@ -840,28 +1240,34 @@ mod tests {
     }
 
     #[test]
-    fn labels_of_the_source_and_of_items_are_stored_and_only_added() {
+    fn restrictions_of_the_source_and_of_items_are_stored_and_only_added() {
         let store = Store::open_in_memory().unwrap();
         let mut private = item("1", "하나");
-        private["labels"] = json!(["hr"]);
+        private["restrictions"] = json!(["hr"]);
         ingest(
             &store,
-            &Fake::new(vec![private, item("2", "둘")]).labels(&["corp"]),
+            &Fake::new(vec![private, item("2", "둘")]).restrictions(&["corp"]),
         );
-        let corp = count(&store, "SELECT 1 << id FROM labels WHERE name = 'corp'");
-        let hr = count(&store, "SELECT 1 << id FROM labels WHERE name = 'hr'");
-        assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, corp);
+        let corp = count(
+            &store,
+            "SELECT 1 << id FROM restrictions WHERE name = 'corp'",
+        );
+        let hr = count(&store, "SELECT 1 << id FROM restrictions WHERE name = 'hr'");
+        assert_eq!(
+            store.source("chat-main").unwrap().unwrap().restriction_mask,
+            corp
+        );
         assert_eq!(
             count(
                 &store,
-                "SELECT label_mask FROM items WHERE src_item_id = '1'"
+                "SELECT restriction_mask FROM items WHERE src_item_id = '1'"
             ),
             hr
         );
         assert_eq!(
             count(
                 &store,
-                "SELECT label_mask FROM items WHERE src_item_id = '2'"
+                "SELECT restriction_mask FROM items WHERE src_item_id = '2'"
             ),
             0
         );
@@ -869,20 +1275,20 @@ mod tests {
         let dropped = Fake::new(vec![item("1", "하나"), item("2", "둘")]);
         ingest(&store, &dropped);
         assert_eq!(
-            store.source("chat-main").unwrap().unwrap().label_mask,
+            store.source("chat-main").unwrap().unwrap().restriction_mask,
             corp,
-            "a dropped declaration keeps the label"
+            "a dropped declaration keeps the restriction"
         );
         assert_eq!(
             count(
                 &store,
-                "SELECT label_mask FROM items WHERE src_item_id = '1'"
+                "SELECT restriction_mask FROM items WHERE src_item_id = '1'"
             ),
             hr
         );
 
         let reset = IngestOptions {
-            reset_labels: true,
+            reset_restrictions: true,
             ..IngestOptions::default()
         };
         ingest_source(
@@ -894,11 +1300,14 @@ mod tests {
             &Job::cli(),
         )
         .unwrap();
-        assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, 0);
+        assert_eq!(
+            store.source("chat-main").unwrap().unwrap().restriction_mask,
+            0
+        );
         assert_eq!(
             count(
                 &store,
-                "SELECT label_mask FROM items WHERE src_item_id = '1'"
+                "SELECT restriction_mask FROM items WHERE src_item_id = '1'"
             ),
             0
         );
@@ -910,8 +1319,8 @@ mod tests {
         for (field, value) in [
             ("name", json!("")),
             ("kind", json!("")),
-            ("labels", json!(["BAD"])),
-            ("labels", json!(["a".repeat(33)])),
+            ("restrictions", json!(["BAD"])),
+            ("restrictions", json!(["a".repeat(33)])),
         ] {
             let mut plugin = Fake::new(vec![item("1", "하나")]);
             let mut describe = serde_json::to_value(&plugin.describe).unwrap();
@@ -969,26 +1378,26 @@ mod tests {
     }
 
     #[test]
-    fn the_sixty_fourth_label_fails_the_run_and_keeps_what_was_committed() {
+    fn the_sixty_fourth_restriction_fails_the_run_and_keeps_what_was_committed() {
         let store = Store::open_in_memory().unwrap();
         let mut records = Vec::new();
         for i in 0..63 {
-            let mut labeled = item(&format!("{i}"), "라벨");
-            labeled["labels"] = json!([format!("l{i}")]);
-            records.push(labeled);
+            let mut restricted = item(&format!("{i}"), "라벨");
+            restricted["restrictions"] = json!([format!("l{i}")]);
+            records.push(restricted);
         }
         records.push(cursor(63));
         let mut one_more = item("63", "넘침");
-        one_more["labels"] = json!(["l63"]);
+        one_more["restrictions"] = json!(["l63"]);
         records.push(one_more);
         let report = ingest(&store, &Fake::new(records));
         assert!(
-            report.error.as_deref().unwrap().contains("63 labels"),
+            report.error.as_deref().unwrap().contains("63 restrictions"),
             "{report:?}"
         );
         assert_eq!(report.items, 63);
         assert_eq!(count(&store, "SELECT count(*) FROM items"), 63);
-        assert_eq!(count(&store, "SELECT count(*) FROM labels"), 63);
+        assert_eq!(count(&store, "SELECT count(*) FROM restrictions"), 63);
     }
 
     #[test]

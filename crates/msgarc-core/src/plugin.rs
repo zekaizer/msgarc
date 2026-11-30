@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use msgarc_protocol::{MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request};
+use msgarc_protocol::{Annotation, MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request};
 
 use crate::config::{Config, SourceConfig};
 use crate::{Error, Result, platform};
@@ -39,6 +39,8 @@ pub enum PluginError {
     Describe(String),
     /// The answer to `attachment` broke its rules.
     Attachment(String),
+    /// The answer to `annotate` broke its rules.
+    Annotate(String),
 }
 
 impl fmt::Display for PluginError {
@@ -55,6 +57,7 @@ impl fmt::Display for PluginError {
             PluginError::Idle(limit) => write!(f, "no output for {} seconds", limit.as_secs_f64()),
             PluginError::Describe(reason) => write!(f, "describe: {reason}"),
             PluginError::Attachment(reason) => write!(f, "attachment: {reason}"),
+            PluginError::Annotate(reason) => write!(f, "annotate: {reason}"),
         }
     }
 }
@@ -86,6 +89,9 @@ pub trait Plugin {
     /// Has the plugin delete its owned originals with these hashes. Returns the bytes it freed;
     /// an original it no longer had counts as none.
     fn discard(&self, hashes: &[String]) -> Result<u64>;
+
+    /// The category the plugin gives each of `items` now, in their order; None for none.
+    fn annotate(&self, items: &[Item]) -> Result<Vec<Option<String>>>;
 }
 
 /// A plugin that is an executable, started once per call.
@@ -201,6 +207,19 @@ impl<'a> ProcessPlugin<'a> {
         hashes: &[String],
         on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
+        self.exchange_with(op, cursor, reference, hashes, Vec::new(), on_line)
+    }
+
+    /// `exchange`, with `input` written to the plugin after the request line.
+    fn exchange_with(
+        &self,
+        op: Op,
+        cursor: Option<&Value>,
+        reference: Option<&str>,
+        hashes: &[String],
+        input: Vec<u8>,
+        on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
+    ) -> Result<()> {
         let request = Request {
             protocol: PROTOCOL_VERSION,
             op,
@@ -214,6 +233,7 @@ impl<'a> ProcessPlugin<'a> {
         let mut request_line =
             serde_json::to_vec(&request).expect("a request has only string keys");
         request_line.push(b'\n');
+        request_line.extend(input);
 
         self.check_program()?;
         let mut command = Command::new(&self.program);
@@ -311,6 +331,18 @@ impl<'a> ProcessPlugin<'a> {
     }
 }
 
+/// Refuses a line that names `labels`, as protocol 1 called restrictions - ignoring the field as an
+/// unknown one would show the items it hides.
+fn refuse_labels(number: u64, line: &str) -> Result<()> {
+    let named = line.contains("\"labels\"")
+        && serde_json::from_str::<Value>(line).is_ok_and(|value| value.get("labels").is_some());
+    if named {
+        let reason = "the field labels is called restrictions since protocol 2".to_string();
+        return Err(Error::Plugin(PluginError::Line { number, reason }));
+    }
+    Ok(())
+}
+
 /// How often a call that waits for the plugin looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
@@ -380,6 +412,7 @@ impl Plugin for ProcessPlugin<'_> {
                 let reason = "describe is answered with one line".to_string();
                 return Err(Error::Plugin(PluginError::Line { number, reason }));
             }
+            refuse_labels(number, line)?;
             let parsed: Describe = serde_json::from_str(line).map_err(|e| {
                 Error::Plugin(PluginError::Line {
                     number,
@@ -408,6 +441,7 @@ impl Plugin for ProcessPlugin<'_> {
             if done {
                 return Err(Error::Plugin(PluginError::AfterDone));
             }
+            refuse_labels(number, line)?;
             let record: Record = serde_json::from_str(line).map_err(|e| {
                 Error::Plugin(PluginError::Line {
                     number,
@@ -479,6 +513,43 @@ impl Plugin for ProcessPlugin<'_> {
             Ok(())
         })?;
         answer.ok_or_else(|| Error::Plugin(PluginError::Attachment("no answer to discard".into())))
+    }
+
+    fn annotate(&self, items: &[Item]) -> Result<Vec<Option<String>>> {
+        let mut input = Vec::new();
+        for item in items {
+            serde_json::to_writer(&mut input, &Record::Item(Box::new(item.clone())))
+                .expect("an item has only string keys");
+            input.push(b'\n');
+        }
+        let mut answers = Vec::with_capacity(items.len());
+        let mut done = false;
+        self.exchange_with(Op::Annotate, None, None, &[], input, &mut |number, line| {
+            let broken = |reason: String| Error::Plugin(PluginError::Line { number, reason });
+            if done {
+                return Err(Error::Plugin(PluginError::AfterDone));
+            }
+            match serde_json::from_str(line).map_err(|e| broken(e.to_string()))? {
+                Annotation::Done => done = true,
+                Annotation::Category { id, category } => {
+                    let asked = items.get(answers.len()).ok_or_else(|| {
+                        broken("an answer for an item that was not asked about".to_string())
+                    })?;
+                    if asked.id != id {
+                        return Err(broken(format!(
+                            "the answers are not in the order of the items: {id:?} where {:?} is due",
+                            asked.id
+                        )));
+                    }
+                    answers.push(category);
+                }
+            }
+            Ok(())
+        })?;
+        if !done {
+            return Err(Error::Plugin(PluginError::NoDone));
+        }
+        Ok(answers)
     }
 }
 

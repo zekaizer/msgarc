@@ -6,9 +6,10 @@ Chunking produces the unit of vector search. A single message is too short to ca
 
 - Within a container, items are read in `(ts_ms, seq, id)` order. A session is cut where the gap from the previous item exceeds `chunk.session_gap_minutes`.
 - A session longer than `chunk.max_chars` is split at item boundaries (`part_no` increments).
-- A chunk also ends where the label set changes from one item to the next, so a chunk holds items of one label set. A label that the endpoint (R29) or a scope (R26) refuses then hides only the chunks of its own items, not the unlabeled conversation around them. Ingest marks a container for re-chunking when the labels of one of its items change.
+- A chunk also ends where the restriction set changes from one item to the next, so a chunk holds items of one restriction set. A restriction that the endpoint (R29) or a scope (R26) refuses then hides only the chunks of its own items, not the unrestricted conversation around them. Ingest marks a container for re-chunking when the restrictions of one of its items change.
 - A single item that exceeds the limit (a long mail) is split at paragraph, line and sentence boundaries, and hard at the limit when a piece has none.
-- Deleted items are not put into chunks.
+- A chunk also ends where the category changes from one item to the next ([ADR 0010](../adr/0010-items-carry-a-category-that-plugins-assign-from-the-record.md)), so a chunk holds items of one category, its name included. A search restricted by category is then exact for chunks as it is for items. Ingest marks a container for re-chunking when the category of one of its items changes; a chunk whose text stays the same keeps its vector.
+- Deleted items are not put into chunks, and neither are items of the class `noise`: nothing of them is embedded, and they are found by keyword only. The gap between two items is measured between the items that go into chunks, so a `noise` item neither ends a session nor holds one together.
 - There is no overlap. Whether it is needed is decided by evaluation.
 
 The chunk text (the embedding input) has the following format.
@@ -65,7 +66,7 @@ max_runtime_minutes = 0                            # 0: run until done
 timeout_seconds     = 60                           # per document request
 query_timeout_ms    = 3000                         # per search; keyword results are returned on a miss
 index_idle_minutes  = 10                           # drop the in-memory index after this long without semantic search
-allow_labels        = []                           # labels that may be sent to this endpoint
+clearances        = []                           # restrictions that may be sent to this endpoint
 ```
 
 ### Embedder contract
@@ -124,12 +125,12 @@ Shared serving can swap the model under the same name. When vectors from differe
 ### Content sent to the endpoint (R29)
 
 - The embed stage sends chunk text to the endpoint, and search sends the search query.
-- `embed.allow_labels` follows the same rules as the scope's `allow_labels` (see [Scopes and labels](mcp.md#scopes-and-labels-r26)). The host does not send a chunk that contains an item with a label that is not allowed. Such a chunk is found by keyword search only. Chunks end where labels change, so this withholds the labeled items, not their unlabeled neighbours.
-- Chunks of a source that is no longer in the configuration are not sent: its configuration labels are no longer known. Its vectors already stored stay.
-- The default `[]` sends only items without a label.
-- To keep private conversations from going to the shared server, label that source and do not list the label in `allow_labels`.
-- There is one endpoint. Routing to different endpoints by label is not supported.
-- Content already sent cannot be taken back. Adding a label later blocks only the transfers after that.
+- `embed.clearances` follows the same rules as the scope's `clearances` (see [Scopes and restrictions](mcp.md#scopes-and-restrictions-r26)). The host does not send a chunk that contains an item with a restriction that is not allowed. Such a chunk is found by keyword search only. Chunks end where restrictions change, so this withholds the restricted items, not their unrestricted neighbours.
+- Chunks of a source that is no longer in the configuration are not sent: its configuration restrictions are no longer known. Its vectors already stored stay.
+- The default `[]` sends only items without a restriction.
+- To keep private conversations from going to the shared server, put a restriction on that source and do not list it in `clearances`.
+- There is one endpoint. Routing to different endpoints by restriction is not supported.
+- Content already sent cannot be taken back. Adding a restriction later blocks only the transfers after that.
 
 ### Embed stage behavior
 

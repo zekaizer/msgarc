@@ -1,5 +1,5 @@
 //! The PST source plugin (R20, ADR 0006): reads archived Outlook mail from PST files in place and
-//! writes it as items of protocol v1. `msgarc-plugin-pst --stats FILE...` counts what the files
+//! writes it as items of protocol v2. `msgarc-plugin-pst --stats FILE...` counts what the files
 //! hold without showing any of it. The keys of `[source.config]` and the cursor are described in
 //! `docs/design/plugins.md`, "Mail plugins".
 
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use encoding_rs::Encoding;
+use msgarc_plugin_mail::category::{Rule, Rules};
 use msgarc_plugin_mail::{CURSOR_EVERY, log, mail, request, write};
 use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record};
 use outlook_pst::ltp::prop_context::PropertyValue;
@@ -68,7 +69,13 @@ struct Config {
     #[serde(default)]
     include_deleted: bool,
     #[serde(default)]
-    labels: Vec<String>,
+    restrictions: Vec<String>,
+    /// Rules that give a mail its category; they come before the built-in ones.
+    #[serde(default)]
+    categories: Vec<Rule>,
+    /// Whether the built-in rules apply to a mail that no rule of `categories` matches.
+    #[serde(default = "yes")]
+    default_categories: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +96,10 @@ struct Position {
     done: bool,
 }
 
+fn yes() -> bool {
+    true
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = if args.first().map(String::as_str) == Some("--stats") {
@@ -106,6 +117,8 @@ fn run() -> Result<(), String> {
     let request = request()?;
     let config: Config = serde_json::from_value(request.config)
         .map_err(|e| format!("[source.config] is not valid: {e}"))?;
+    let rules = Rules::new(config.categories.clone(), config.default_categories)
+        .map_err(|e| format!("[source.config] is not valid: {e}"))?;
     let mut out = std::io::stdout().lock();
     match request.op {
         Op::Describe => {
@@ -113,13 +126,15 @@ fn run() -> Result<(), String> {
                 protocol: PROTOCOL_VERSION,
                 name: "pst".to_string(),
                 kind: "email".to_string(),
-                labels: config.labels,
+                restrictions: config.restrictions,
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: false,
                     attachments: false,
                     discard: false,
+                    annotate: true,
                 },
+                annotator: Some(rules.annotator()),
             };
             write(&mut out, &describe)
         }
@@ -135,13 +150,14 @@ fn run() -> Result<(), String> {
             };
             cursor.v = CURSOR_VERSION;
             for file in files(&config.paths)? {
-                fetch_file(&file, &config, &mut cursor, &mut out)?;
+                fetch_file(&file, &config, &rules, &mut cursor, &mut out)?;
             }
             write(&mut out, &Record::<Value>::Done)
         }
         Op::Attachment | Op::Discard => {
             Err("this plugin keeps no originals of attachments".to_string())
         }
+        Op::Annotate => msgarc_plugin_mail::annotate(&rules, &mut out),
     }
 }
 
@@ -265,6 +281,7 @@ fn walk(
 fn fetch_file(
     file: &Path,
     config: &Config,
+    rules: &Rules,
     cursor: &mut Cursor,
     out: &mut impl Write,
 ) -> Result<(), String> {
@@ -318,7 +335,7 @@ fn fetch_file(
                         "warn",
                         &format!("a message in {name} has no time; skipped"),
                     )?,
-                    Some((item, cut, rtf_only)) => {
+                    Some((mut item, cut, rtf_only)) => {
                         if cut {
                             log(out, "warn", &format!("a body in {name} was cut"))?;
                         }
@@ -331,6 +348,7 @@ fn fetch_file(
                                 ),
                             )?;
                         }
+                        item.category = rules.category(&item);
                         write(out, &Record::Item(Box::new(item)))?;
                     }
                 },

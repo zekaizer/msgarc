@@ -11,13 +11,13 @@ python3 -I eval/mcp_eval.py rankings --embed-url http://127.0.0.1:8090/v1
 
 `--embed-url` adds an `[embed]` section for that OpenAI-compatible endpoint, so that ingest embeds the corpus and `search` fuses both rankings; `--embed-model` and `--query-prefix` name the model and its query instruction. `rankings` runs `msgarc eval` on the queries: keyword, semantic and hybrid side by side, and the vector index against an exact scan ([Semantic search](#semantic-search)).
 
-`--corpus DIR` runs another corpus: a folder with `sources.json` (each source's `kind` and `labels`), one folder of `*.jsonl` item files per source, and `queries/`. `--sample N` takes N questions of each type, the same ones on every run.
+`--corpus DIR` runs another corpus: a folder with `sources.json` (each source's `kind` and `restrictions`), one folder of `*.jsonl` item files per source, and `queries/`. `--sample N` takes N questions of each type, the same ones on every run.
 
 Every run builds the dev binaries, starts a daemon of its own under `/tmp/msgarc-eval-<run>/` with the corpus ingested, evaluates through `msgarc mcp` (stdio, protocol 2026-07-28), stops the daemon and removes the instance. Results stay in `target/eval/<run>/`: `retrieval.json` or `agent.json`, `report.md`, and the daemon's `audit.log`.
 
 ## Corpus
 
-1,168 items in three sources, 2026-09-01 to 2026-11-27, written by LLM agents to the rules of [corpus/SPEC.md](corpus/SPEC.md). `chat-main` holds family, friends, travel and one-to-one chats. `work-chat` holds the chats of a fictional company and is labeled `corp` as a whole. `mail` holds personal and work mail threads, with `corp` on the work mails. Queries are in `corpus/queries/`: 44 questions, each with the keyword search an agent would send first, the items that hold the answer, and the strings a correct answer contains. Five of them are `hidden`: asked in scope `cloud` about facts that only scope `internal` can see.
+1,168 items in three sources, 2026-09-01 to 2026-11-27, written by LLM agents to the rules of [corpus/SPEC.md](corpus/SPEC.md). `chat-main` holds family, friends, travel and one-to-one chats. `work-chat` holds the chats of a fictional company and is restricted `corp` as a whole. `mail` holds personal and work mail threads, with `corp` on the work mails. Queries are in `corpus/queries/`: 44 questions, each with the keyword search an agent would send first, the items that hold the answer, and the strings a correct answer contains. Five of them are `hidden`: asked in scope `cloud` about facts that only scope `internal` can see.
 
 ## What is measured
 
@@ -26,7 +26,7 @@ Every run builds the dev binaries, starts a daemon of its own under `/tmp/msgarc
 - recall@10 (anchors): the share of the relevant items that are anchors of the 10 hits.
 - recall@10 (lines): the same over every line the hits carry, the anchor and the items around it. This is what the client actually reads.
 - MRR: the reciprocal rank of the first relevant anchor.
-- Leaks: items of a source or with a label that scope `cloud` does not allow, found in any line of a `cloud` answer. Must be 0.
+- Leaks: items of a source or with a restriction that scope `cloud` does not allow, found in any line of a `cloud` answer. Must be 0.
 
 The `search` arguments are fixed, so retrieval measures the tool, not an agent's ability to rephrase.
 

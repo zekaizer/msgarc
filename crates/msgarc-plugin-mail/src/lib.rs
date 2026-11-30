@@ -1,7 +1,8 @@
 //! What the mail plugins `msgarc-plugin-imap` and `msgarc-plugin-pop3` share (ADR 0005): the
 //! mapping of a mail to an item, the connection to the server, and the request and record lines of
-//! protocol v1. `docs/design/plugins.md`, "Mail plugins", describes their configuration.
+//! protocol v2. `docs/design/plugins.md`, "Mail plugins", describes their configuration.
 
+pub mod category;
 pub mod mail;
 
 use std::io::{Read, Write};
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use msgarc_protocol::{Discarded, Missing, PROTOCOL_VERSION, Part, Record, Request};
+use msgarc_protocol::{Annotation, Discarded, Missing, PROTOCOL_VERSION, Part, Record, Request};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -149,6 +150,28 @@ pub fn send(source: &mut impl Read, out: &mut impl Write) -> Result<(), String> 
         let base64 = base64::engine::general_purpose::STANDARD.encode(&buffer[..filled]);
         write(out, &Part::Data { base64 })?;
     }
+}
+
+/// Answers `annotate`: the category of every stored item that follows the request line on stdin, by
+/// `rules`, in the order of the items, then `done`.
+pub fn annotate(rules: &category::Rules, out: &mut impl Write) -> Result<(), String> {
+    for line in std::io::stdin().lines() {
+        let line = line.map_err(|e| format!("reading the stored items: {e}"))?;
+        let record: Record<Value> =
+            serde_json::from_str(&line).map_err(|e| format!("a stored item is not valid: {e}"))?;
+        let Record::Item(item) = record else {
+            return Err("annotate takes item lines only".to_string());
+        };
+        let category = rules.category(&item);
+        write(
+            out,
+            &Annotation::Category {
+                id: item.id,
+                category,
+            },
+        )?;
+    }
+    write(out, &Annotation::Done)
 }
 
 /// The request line on stdin.

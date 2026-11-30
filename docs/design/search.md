@@ -2,8 +2,8 @@
 
 ## Procedure
 
-1. Turn the filters (source, source kind, container, sender, time range) into conditions (R7, IC4). Deleted items are always excluded. Items with a label that the scope does not allow are also always excluded (R26).
-2. Run keyword search and semantic search at the same time.
+1. Turn the filters (source, source kind, container, sender, time range) into conditions (R7, IC4). Deleted items are always excluded. Items with a restriction that the scope does not allow are also always excluded (R26). Without a `category` argument, items of the class `noise` are excluded too; with one, only the categories it names are searched (R43). A chunk has one category, so the condition is the same for both halves: a chunk made before the category of one of its items changed is judged by its items and left out when one of them does not meet it.
+2. Run keyword search and semantic search, one after the other.
    - Keyword: [Query translation](indexing.md#query-translation) → `items_fts` MATCH → top 100 items by BM25. Chunks are not used.
    - Semantic: runs only when embedding is turned on. The query vector is looked up in the cache and, if absent, requested from the endpoint. With that vector, the top 100 chunks are obtained following the order in [Vector index](embedding.md#vector-index).
    - If the query vector is not obtained within `query_timeout_ms`, the response uses keyword results only and sets `semantic` to `unavailable`.

@@ -25,8 +25,8 @@ The design that implements these requirements is in [design/overview.md](design/
 - Source: where items come from, such as a messenger account or a mail account.
 - Source kind: the type of a source, such as `chat` or `email`.
 - Host: msgarc itself, as opposed to a source plugin.
-- Label: a sensitivity mark on a source or an item.
-- Scope: the set of labels one MCP connection is allowed to see.
+- Restriction: a sensitivity mark on a source or an item.
+- Scope: the set of restrictions one MCP connection is allowed to see.
 - Shared serving: an embedding endpoint that someone else operates and that other users share, as opposed to local serving on the user's own machine.
 
 ## 1. Problems and goals
@@ -41,8 +41,8 @@ The design that implements these requirements is in [design/overview.md](design/
 
 Traceability:
 
-- P1 → G1 → R4, R5, R6, R7, R8, R17, R33
-- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, NFR1
+- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43
+- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, R41, R42, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
 Whether this set actually solves P1 depends on search quality, and the criterion for that (U3) does not exist yet. All features can be implemented and "cannot find it" can still remain.
@@ -106,10 +106,10 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R23 | WHERE embedding is disabled, the system SHALL provide ingest, index, keyword search, context lookup and the MCP tools without an embedding endpoint. | Should | With embedding disabled, the tests for R1-R4 and R6-R8 pass and the embedding endpoint is not called. | owner | Proposed |
 | R24 | WHEN an item is given THEN the system SHALL return the ancestor and descendant items connected to it by reply relations. | Should | Looking up the middle item of a three-level reply chain returns both ancestors and descendants. | owner | Proposed |
 | R25 | The system SHALL accept Windows UNC paths in every path entry of the configuration exactly as it accepts drive paths. | Must | With the plugin input folder, the plugin executable, the data folder and the DB each placed on a UNC path, ingest and search work. | owner | Proposed |
-| R26 | IF an item carries a label that the scope does not allow THEN the system SHALL not include that item in any MCP tool response of that scope. | Should | An item labeled `corp` is absent from the responses of all five tools in a scope that does not allow `corp`, and present in a scope that does. | P2, owner | To confirm |
+| R26 | IF an item carries a restriction that the scope does not allow THEN the system SHALL not include that item in any MCP tool response of that scope. | Should | An item restricted `corp` is absent from the responses of all five tools in a scope that does not allow `corp`, and present in a scope that does. | P2, owner | To confirm |
 | R27 | The system SHALL record, for every query request over MCP and the CLI, the time, connection path, scope, tool and result count, without item bodies. | Should | Each query leaves one line, and the line contains no item body. Authentication failures are also recorded. | G3 | Proposed |
-| R28 | IF a plugin declares fewer labels than before THEN the system SHALL keep the labels already attached until the user explicitly instructs otherwise. | Should | Re-ingesting with a plugin whose label declaration was removed keeps the items hidden in the narrower scope. After the explicit instruction they are visible. | G3 | Proposed |
-| R29 | IF a chunk contains an item with a label that the embedding endpoint is not allowed to receive THEN the system SHALL not send that chunk to the endpoint. | Should | After ingesting a source with a disallowed label, the requests of the embed stage do not contain its content. The items are still found by keyword search. | G3 | To confirm |
+| R28 | IF a plugin declares fewer restrictions than before THEN the system SHALL keep the restrictions already attached until the user explicitly instructs otherwise. | Should | Re-ingesting with a plugin whose restriction declaration was removed keeps the items hidden in the narrower scope. After the explicit instruction they are visible. | G3 | Proposed |
+| R29 | IF a chunk contains an item with a restriction that the embedding endpoint is not allowed to receive THEN the system SHALL not send that chunk to the endpoint. | Should | After ingesting a source with a disallowed restriction, the requests of the embed stage do not contain its content. The items are still found by keyword search. | G3 | To confirm |
 | R30 | IF the endpoint's model changes so that the same input yields a different vector THEN the system SHALL stop semantic search and show the reason in the status. | Should | After the fake endpoint's vectors are changed, `semantic` in the search response is `unavailable` and `status` shows the reason. | R5, C6 | To confirm |
 | R32 | IF the configured chunk length exceeds the input length the embedding endpoint can use THEN the system SHALL not start embedding and SHALL report the reason. | Should | Running the embed stage against a fake endpoint that silently truncates input at N characters, with a chunk length above N, leaves the stage failed and zero vectors stored. | R5, C6 | Proposed |
 | R33 | WHEN a recipient or a folder condition is given THEN the system SHALL return only the mail items whose recipients or folder contain it. | Should | Searching with a recipient name returns the mails addressed or copied to that person and no others; searching with a folder returns only the mails of that folder. | owner, D8 | Proposed |
@@ -120,6 +120,9 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R38 | WHEN the user removes the originals of attachments THEN the system SHALL have the plugin delete each original that the plugin owns and that no remaining attachment of the source needs, SHALL keep the items, and SHALL never delete a file of the user's. | Should | After a removal, the plugin's copy of an original that only the selected attachments had is gone, one that another item still has is there, a file in the source's own folder is untouched, and the items are still found. | owner, D11 | Proposed |
 | R39 | IF a removal is interrupted, or a plugin cannot delete, THEN the system SHALL finish deleting the originals on a later run without removing anything else. | Should | With a plugin that fails, the removal is recorded and the originals stay listed; once the plugin answers, the next ingest of the source deletes exactly those. | R10 | Proposed |
 | R40 | WHERE a schedule entry sets an interval, WHEN a multiple of the interval arrives THEN the system SHALL run the entry's stages, and WHERE the entry names a source, SHALL ingest that source only. | Should | With two sources and an entry for one of them every 15 minutes, a run record of that source appears at each quarter of an hour and none of the other source. | owner, G2 | Proposed |
+| R41 | The system SHALL keep for every item the category its source plugin states, a class of the system with a name of the plugin, or none, and SHALL replace it when the plugin states another one for that item. | Should | An item whose record carries `auto/gerrit` is stored with it; the same item sent again with another category, or with none, is stored with that. A class the system does not know fails the run. | owner | Proposed |
+| R42 | WHEN the rules by which a plugin states categories change THEN the system SHALL have the plugin state the category of every stored item of its source again, without reading the source. | Should | After the rules of a plugin's configuration change, the next ingest gives items stored before the categories of the new rules, with the source unreachable. An interrupted replay completes on a later run. | owner, R10 | Proposed |
+| R43 | The system SHALL leave items of the class `noise` out of a search unless the request names it, and SHALL restrict a search to the categories a request names, for keyword and for semantic search alike. | Should | A search for a word of a `noise` item finds it only when the request names `noise`; a request for `auto/gerrit` finds no other item, by keyword and by meaning. | owner, R7 | Proposed |
 
 Notes:
 
@@ -132,9 +135,10 @@ Notes:
 - R5 and R26, additional verification: in a scope where 90% of the chunks are hidden, a correct item with different wording among the visible chunks still appears in the results. Semantic results do not shrink because many chunks are hidden.
 - R12-R15 and IC3 are verified on each of the two platforms.
 - R24 covers only reply relations between items inside a container. Chat rooms and mail threads are containers and are covered by R3, R6 and R7.
+- R41 to R43: a category says what an item is and is no boundary; who may see an item is decided by restrictions alone (R26). R42 reaches as far as the stored record does: a rule that needs a field the record does not hold applies to old items only after a full re-ingest.
 - R25 applies to the daemon and plugins that run on Windows. Path entries of a Linux daemon are POSIX paths.
 - R25 conflicts with R9 when the DB is on a UNC share: SQLite must then be opened with an exclusive lock, and `sqlite3` cannot open the DB while the daemon runs. The basis is the SQLite WAL documentation. Whether to keep the DB local or accept this limit is the owner's decision. Details are in [Paths](design/overview.md#paths-r25).
-- R28 and plugin declarations: a plugin's declaration counts as the user's intent (see IC5). R28 follows declarations that add labels as they are and requires an explicit instruction only for declarations that remove them. Exposing hidden material through a mistake during a plugin update is judged more costly than giving one more instruction. This judgment is to be confirmed.
+- R28 and plugin declarations: a plugin's declaration counts as the user's intent (see IC5). R28 follows declarations that add restrictions as they are and requires an explicit instruction only for declarations that remove them. Exposing hidden material through a mistake during a plugin update is judged more costly than giving one more instruction. This judgment is to be confirmed.
 - R32, reason: the serving side chooses the model, so the input limit is not known in advance. If the server silently truncates input over the limit, the tail of the chunk drops out of search and no error reveals it.
 - Remote plugin execution is not a separate requirement. It follows from R21 and NFR2; the method is in [Remote execution (SSH)](design/plugins.md#remote-execution-ssh).
 
@@ -166,9 +170,9 @@ Notes:
   - The host passes the previous cursor and a per-source state folder in the request. The host stores a cursor and the items received before it in one transaction. Verifies: R1, R2, R10. (Proposed)
   - Requests and records are UTF-8. Before ingest the host checks the protocol version and the source identity with `describe`. (Proposed)
   - Optional for an attachment: who keeps its original (`stored`), the plugin's own `ref` to it, its `hash`, and whether it is shown inside the body. A plugin with the capability `attachments` hands an original out on request. Verifies: R35, R36. (Proposed)
-  - Optional labels: for the whole source (`labels` in `describe`) and for one item (`labels` in `item`). Configuration can also attach labels to a source. The host merges them. Verifies: R26.
-  - The user chooses and configures plugins, so a plugin's declaration is the user's intent. Plugin labels and configuration labels therefore carry the same weight. The plugin marks sensitivity; filtering is the host's job.
-- IC6. An MCP connection belongs to exactly one scope. HTTP gets its scope only from a token (anonymous loopback, when enabled, gets the scope named in the configuration); stdio gets it from a launch argument or, when that is omitted, from `mcp.stdio.default_scope`. A connection with no scope sees only unlabeled items. The host does not store the token itself; only its hash is in the configuration. Verifies: R26.
+  - Optional restrictions: for the whole source (`restrictions` in `describe`) and for one item (`restrictions` in `item`). Configuration can also attach restrictions to a source. The host merges them. Verifies: R26.
+  - The user chooses and configures plugins, so a plugin's declaration is the user's intent. Plugin restrictions and configuration restrictions therefore carry the same weight. The plugin marks sensitivity; filtering is the host's job.
+- IC6. An MCP connection belongs to exactly one scope. HTTP gets its scope only from a token (anonymous loopback, when enabled, gets the scope named in the configuration); stdio gets it from a launch argument or, when that is omitted, from `mcp.stdio.default_scope`. A connection with no scope sees only unrestricted items. The host does not store the token itself; only its hash is in the configuration. Verifies: R26.
 - IC7. The host sends the embedding endpoint a model name and an array of strings and receives an array of vectors in the same order. The host adds the query and document prefixes and normalizes the vectors it receives. Verifies: R5, R11.
 
 ## 6. Constraints
@@ -211,7 +215,7 @@ Proposed exclusions, pending approval:
 | D11 | Backup range for attachments | Owner, 2026-11-30 | The metadata of every attachment in the archive; the originals where the source plugin keeps them ([ADR 0008](adr/0008-plugins-keep-attachment-originals.md)). The content of an attachment is not indexed |
 | D12 | Plugin transfer format and language restrictions | Design | A separate executable + JSON Lines, no language restriction |
 | D13 | Whether to rely on scopes or on an isolated deployment | Owner | Single-account deployment (prevents mistakes) or isolated deployment (a boundary) |
-| D14 | Which source's bodies go to which endpoint | Owner | All to shared serving, all to local serving, or restricted by label (R29) |
+| D14 | Which source's bodies go to which endpoint | Owner | All to shared serving, all to local serving, or restricted by restriction (R29) |
 
 ## 9. Unverified items
 
@@ -221,7 +225,7 @@ Proposed exclusions, pending approval:
 - U5. Whether the PC is on at the scheduled time. If it sleeps, the scheduled run slips until it wakes and the verification of NFR1 can fail. How to resolve: check the power settings.
 - U6. The `sqlite3` version of the Linux distribution. Below 3.43, querying the FTS table drops out of the verification of R9. How to resolve: run `sqlite3 --version` once.
 - U7. The shared serving's embedding model name, API format, authentication method, input length limit and rate limit. How to resolve: check the endpoint's documentation or make one call. **Highest priority on the embedding side.** If the API is OpenAI-compatible, A5 holds and the design stands. Otherwise A5 is rejected and the host needs one more dedicated client.
-- U8. Which client will attach to scopes other than the unlabeled-only scope (`cloud` in the example configuration), and which protocol version it speaks. How to resolve: check its documentation when the client is chosen. This is why legacy clients are still accepted.
+- U8. Which client will attach to scopes other than the unrestricted-only scope (`cloud` in the example configuration), and which protocol version it speaks. How to resolve: check its documentation when the client is chosen. This is why legacy clients are still accepted.
 
 ## 10. Risks
 
@@ -232,7 +236,7 @@ Proposed exclusions, pending approval:
 | RISK4 (U1) | The conversation volume is not verified, so the numbers for NFR1 and NFR3 are empty. | Accepted |
 | RISK5 (U2) | Whether the local serving machine can serve a candidate model is not verified. Query embedding during the day is an endpoint call and works whenever the endpoint responds. | Accepted |
 | RISK6 (D12) | The plugin transfer format is decided in the design. | Accepted |
-| RISK7 | Within one account a scope is not a security boundary. A process with the same user's rights can run with a different scope or read the DB directly with `sqlite3`; this remains as long as R9 is kept. A boundary exists only when the credentials that can see a label and the DB file are not in the client's account. Placing the daemon on another machine or under another account achieves that with no new feature. The user decides which deployment to use (D13). | To confirm |
+| RISK7 | Within one account a scope is not a security boundary. A process with the same user's rights can run with a different scope or read the DB directly with `sqlite3`; this remains as long as R9 is kept. A boundary exists only when the credentials that can see a restriction and the DB file are not in the client's account. Placing the daemon on another machine or under another account achieves that with no new feature. The user decides which deployment to use (D13). | To confirm |
 | RISK8 | Plugins run with the user's rights and without a sandbox. A malicious plugin can read the user's files. Accepted on the premise that plugins are code the user chose. | Proposed |
 | RISK9 | Instructions embedded in archived content can steer an LLM that reads the results. The host's tools only read and cannot change the scope, so damage through the host is limited to exposure within the allowed scope. The host cannot prevent misuse of other tools the LLM has. | Proposed |
 | RISK10 | Plain HTTP opened beyond loopback exposes the token and content to eavesdropping. Remote access uses stdio over SSH. | Proposed |

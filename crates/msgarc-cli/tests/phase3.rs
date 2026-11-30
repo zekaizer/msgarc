@@ -123,13 +123,13 @@ fn legacy_handshake(mcp: &mut McpProcess) {
     mcp.notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 }
 
-fn labeled(id: &str, text: &str, labels: &[&str]) -> String {
+fn restricted(id: &str, text: &str, restrictions: &[&str]) -> String {
     let mut item: Value = serde_json::from_str(&common::item(id, text)).unwrap();
-    item["labels"] = json!(labels);
+    item["restrictions"] = json!(restrictions);
     item.to_string()
 }
 
-/// A world with three items, one of them labeled `corp`, ingested and indexed.
+/// A world with three items, one of them restricted `corp`, ingested and indexed.
 fn archive(mcp_keys: &str) -> World {
     let world = World::new();
     world.configure_raw(&format!(
@@ -141,7 +141,7 @@ fn archive(mcp_keys: &str) -> World {
         &[
             item("1", "내일 회의를 3시에 합시다"),
             item("2", "주간회의 자료 공유합니다"),
-            labeled("3", "회의 보고서 마감", &["corp"]),
+            restricted("3", "회의 보고서 마감", &["corp"]),
         ],
     );
     world.msgarc(&["run"]).ok();
@@ -237,7 +237,7 @@ fn r8_ic2_stdio_legacy_protocol_search_then_context() {
     assert_eq!(
         range["items"].as_array().unwrap().len(),
         2,
-        "the item labeled corp is hidden in the default scope"
+        "the item restricted corp is hidden in the default scope"
     );
 }
 
@@ -462,7 +462,7 @@ fn cli_context_reads_around_an_item_and_along_its_thread() {
 
 #[test]
 fn r26_stdio_gets_the_scope_of_its_arguments_or_the_default_scope() {
-    let scopes = "[mcp.stdio]\ndefault_scope = 'cloud'\n[[mcp.scope]]\nname = 'cloud'\n[[mcp.scope]]\nname = 'internal'\nallow_labels = ['corp']\n";
+    let scopes = "[mcp.stdio]\ndefault_scope = 'cloud'\n[[mcp.scope]]\nname = 'cloud'\n[[mcp.scope]]\nname = 'internal'\nclearances = ['corp']\n";
     let world = archive(scopes);
     let hits = |args: &[&str]| {
         let mut mcp = McpProcess::start(&world, args);
@@ -508,12 +508,12 @@ fn d5_stdio_without_a_daemon_answers_with_a_tool_error() {
 const CLOUD_TOKEN: &str = "test-token-cloud";
 const INTERNAL_TOKEN: &str = "test-token-internal";
 
-/// HTTP on `bind` with two scopes: `cloud` sees unlabeled items, `internal` also those labeled corp.
+/// HTTP on `bind` with two scopes: `cloud` sees unrestricted items, `internal` also those restricted corp.
 fn http_scopes(bind: &str, extra: &str) -> String {
     format!(
         "[mcp.http]\nbind = '{bind}'\n{extra}\n\
          [[mcp.scope]]\nname = 'cloud'\ntoken_sha256 = '62433ba50d49799e4e55526fc11e2710d8992d30492736c7a18b98a8b11775ff'\n\
-         [[mcp.scope]]\nname = 'internal'\nallow_labels = ['corp']\ntoken_sha256 = '9fb242fc1899b514b8f540f48c42b240a6408a3d0f44c2ad13aff71ae7d62ee5'\n"
+         [[mcp.scope]]\nname = 'internal'\nclearances = ['corp']\ntoken_sha256 = '9fb242fc1899b514b8f540f48c42b240a6408a3d0f44c2ad13aff71ae7d62ee5'\n"
     )
 }
 
@@ -890,7 +890,9 @@ fn r27_every_lookup_and_refusal_leaves_one_line_without_bodies_or_queries() {
     let list = request(1, "tools/list", json!({}), Some(NEW));
     assert_eq!(mcp_post(&address, None, &list, &[]).status, 401);
     assert_eq!(mcp_post(&address, Some("wrong"), &list, &[]).status, 401);
-    world.msgarc(&["run", "ingest", "--reset-labels"]).ok();
+    world
+        .msgarc(&["run", "ingest", "--reset-restrictions"])
+        .ok();
 
     let log = audit_log(&world);
     let lines: Vec<&str> = log.lines().collect();
@@ -935,7 +937,7 @@ fn r27_every_lookup_and_refusal_leaves_one_line_without_bodies_or_queries() {
         "{log}"
     );
     assert!(has(&["via=http", "refused", "unknown token"]), "{log}");
-    assert!(has(&["reset_labels", "source=*"]), "{log}");
+    assert!(has(&["reset_restrictions", "source=*"]), "{log}");
     assert!(
         !log.contains("주간회의"),
         "neither bodies nor queries: {log}"

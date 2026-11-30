@@ -19,7 +19,10 @@ pub enum Request {
         #[serde(default)]
         full: bool,
         #[serde(default)]
-        reset_labels: bool,
+        reset_restrictions: bool,
+        /// Have the plugins give every stored item its category again.
+        #[serde(default)]
+        reannotate: bool,
         /// Delete the vectors of the current embedding model and build them again.
         #[serde(default)]
         reembed: bool,
@@ -502,7 +505,8 @@ mod tests {
                 stages: vec![StageName::Ingest],
                 source: None,
                 full: false,
-                reset_labels: false,
+                reset_restrictions: false,
+                reannotate: false,
                 reembed: false,
                 wait: true
             }

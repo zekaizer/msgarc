@@ -12,17 +12,17 @@ This document first defines who can do what, and then sets defaults and limits t
 | Another machine on the network | Connect to an open HTTP port, eavesdrop on plaintext | 256-bit token. stdio over SSH is recommended for remote access | If plaintext HTTP is opened to the LAN, the token and body can be eavesdropped |
 | Process with the same user privileges | Read the DB file, run `msgarc search`, change `--scope`, remove items with `msgarc prune` | None within a single account. A removal is written to the audit log | Everything. Only an isolated deployment prevents it |
 | Instructions embedded in archived item bodies, read by an agent that has a shell | Steer the agent into `msgarc prune`, which cannot be undone | `prune` refuses to run without a condition and a reason, and records what it removed. No MCP tool removes anything | The removal itself. Set the agent to ask before it runs `msgarc prune` |
-| Faulty or malicious plugin | Run anything with the user's privileges | Pinned executable path, minimal environment variables, output limit, labels are only added | There is no sandbox |
-| Supply chain | Tamper with a dependency crate | Lock file, vulnerability checks | Compromise of an upstream repository |
-| Embedding endpoint | Sees the item bodies and search queries it receives | The host sends only to the address in the configuration. Chunks containing a label that `embed.allow_labels` does not allow are not sent | Logging and retention on the server side. The host cannot control it |
+| Faulty or malicious plugin | Run anything with the user's privileges | Pinned executable path, minimal environment variables, output limit, restrictions are only added | There is no sandbox |
+| Supply chain | Tamper with a dependency crate | Lock file | Compromise of an upstream repository |
+| Embedding endpoint | Sees the item bodies and search queries it receives | The host sends only to the address in the configuration. Chunks containing a restriction that `embed.clearances` does not allow are not sent | Logging and retention on the server side. The host cannot control it |
 
 An LLM agent that uses a shell is a process with the same user privileges. For an agent running in the same account as the daemon, a scope is only a guard against mistakes.
 
 ## Isolated deployment
 
-The boundary of a label holds only when one condition is met: the credentials that can see that label, and the DB file, must not be in the account where the client runs.
+The boundary of a restriction holds only when one condition is met: the credentials that can see that restriction, and the DB file, must not be in the account where the client runs.
 
-| Deployment | Protection level of hidden labels |
+| Deployment | Protection level of hidden restrictions |
 |---|---|
 | The daemon and the client are in one account on one machine | Guard against mistakes. A client that uses a shell bypasses it |
 | The daemon is on another machine or in another account, and the client side holds only narrow-scope credentials | The boundary holds |
@@ -61,12 +61,14 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 
 ## Plugin execution
 
-- When the host reads the configuration, it resolves `plugin` to an absolute path and pins it. The PATH lookup happens only once, at this point. The pinned path appears in `msgarc plugin list` and in the logs.
+- When the host reads the configuration, it resolves `plugin` to an absolute path and pins it. The PATH lookup happens only once, at this point. The pinned path appears in `msgarc plugin list`.
 - On Linux, if another user can change the executable or the folder that holds it, by the rule of [File permissions](#file-permissions), the host does not start it and the ingest of that source fails with the reason. The executable is judged after symbolic links are followed. The folders are the one the configuration names and, when the executable is a link, the one that holds its final target. Folders further up are not checked.
 - The host passes a selected set of environment variables to the plugin. The default list is `PATH`, the home directory, the temporary directory, the locale and `PYTHONUTF8`. Additional variables are named in `env` in the source configuration.
 - Values emitted by a plugin enter SQL only as bound parameters.
-- Labels are only ever added automatically. If a plugin reduces its declaration, labels already attached remain. To reduce them, use `msgarc run ingest --source <name> --reset-labels`. This prevents an accident where a declaration is dropped during a plugin update and hidden items become exposed.
-- Labels in the configuration are values the user edits directly. When the daemon restarts, both additions and removals are applied as written.
+- Restrictions are only ever added automatically. If a plugin reduces its declaration, restrictions already attached remain. To reduce them, use `msgarc run ingest --source <name> --reset-restrictions`. This prevents an accident where a declaration is dropped during a plugin update and hidden items become exposed.
+- A category is no boundary. A plugin can state any category for its items and change it at will, so a category must never decide who sees an item; restrictions do that. The worst a wrong category does is keep an item out of a search that does not name `noise`.
+- With `annotate` a plugin receives the stored items of its own source again, bodies included. They are what that plugin wrote; a plugin that runs on another machine receives them over its `ssh` connection.
+- Restrictions in the configuration are values the user edits directly. When the daemon restarts, both additions and removals are applied as written.
 - For remote execution, the `ssh` arguments in the configuration include `-T`, `BatchMode=yes` and `StrictHostKeyChecking=yes`, so that an unknown host key is not accepted automatically. The host adds no `ssh` options of its own.
 - There is no sandbox that confines plugins. A plugin has to read source files and credentials, and it is code the user chose.
 
@@ -87,7 +89,8 @@ The numbers are Proposed values.
 | Target | Limit | When exceeded |
 |---|---|---|
 | One line of plugin output | 8MB | Ingest fails |
-| Label name | 32 characters | Ingest fails |
+| Restriction name | 32 characters | Ingest fails |
+| Category | One of the host's classes, and a name of 32 characters | Ingest fails |
 | Search query | 1,000 characters, 32 words | Tool error |
 | Item body, title and sender, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated` |
 | Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |
@@ -99,13 +102,13 @@ The numbers are Proposed values.
 
 - For every query request, the daemon writes one line to `<data folder>/logs/audit.log`. It records the time, the access path, the scope, the tool and the result count.
 - Item bodies are not recorded. Search queries are recorded only when `audit.log_queries = true`.
-- Authentication failures and `--reset-labels` runs are recorded as well.
+- Authentication failures and `--reset-restrictions` runs are recorded as well.
 - A removal leaves `via=cli scope=(unrestricted) tool=prune_items|prune_attachments|prune_dry_run items=<n> attachments=<n> originals=<n> freed=<bytes> reason="<text>"`, written before the answer, so that a client that went away still leaves it. `usage` leaves `tool=usage results=<groups>`.
 - The attachment commands leave a line each: `via=cli scope=(unrestricted) tool=attachment_find|attachment_get|attachment_check results=<count>`, or `error=<code>`. No file name is recorded.
-- A line is `<time> via=<cli|stdio|http> scope=<name> tool=<tool> results=<count>`, or `error=<code>` in place of `results`. The CLI's scope is `(unrestricted)`, and stdio without a configured default scope is `(default)`. A refused request is `via=http refused="<status> <reason>" peer=<address>`; at most 60 of them are written in a 60-second window counted from its first refusal, and when some went unlogged, the first line of the next window carries `unlogged_before=<count>`. A reset is `via=cli run reset_labels source=<name or *>`, and `msgarc eval` is `via=cli scope=(per question) tool=eval results=<questions>`. With `log_queries`, a search line ends with `query=<the query as a JSON string>`.
+- A line is `<time> via=<cli|stdio|http> scope=<name> tool=<tool> results=<count>`, or `error=<code>` in place of `results`. The CLI's scope is `(unrestricted)`, and stdio without a configured default scope is `(default)`. A refused request is `via=http refused="<status> <reason>" peer=<address>`; at most 60 of them are written in a 60-second window counted from its first refusal, and when some went unlogged, the first line of the next window carries `unlogged_before=<count>`. A reset is `via=cli run reset_restrictions source=<name or *>`, and `msgarc eval` is `via=cli scope=(per question) tool=eval results=<questions>`. With `log_queries`, a search line ends with `query=<the query as a JSON string>`.
 - If a wide-scope request arrives from an unexpected access path, the configuration or the placement of credentials is wrong. This log is how that is found.
 
 ## Supply chain
 
-- `Cargo.lock` is committed, and CI checks vulnerability advisories and licenses with `cargo deny`.
+- `Cargo.lock` is committed. No check of vulnerability advisories or licenses runs in CI yet.
 - The host does not download model files. The provenance and integrity of the model are managed by the serving side.

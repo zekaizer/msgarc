@@ -17,7 +17,7 @@
 - A source's `name` is its identifier. If the name changes, the host treats it as a new source and ingests from the beginning. The same items are then stored twice, under the old name and the new name. Do not rename sources.
 - Removing a source from the configuration or setting `enabled = false` only stops ingest. Items already stored remain and are searchable.
 - A schedule entry's `name` is also an identifier. If the name changes, it is registered as a new entry.
-- Source labels and scopes in the configuration take effect as soon as the daemon restarts. No re-ingest is needed. Labels declared by a plugin take effect at the next ingest.
+- Source restrictions and scopes in the configuration take effect as soon as the daemon restarts. No re-ingest is needed. Restrictions declared by a plugin take effect at the next ingest.
 
 ## Job runner
 
@@ -26,7 +26,8 @@
 - `msgarc prune` and `msgarc compact` are jobs as well ([ADR 0009](../adr/0009-the-user-removes-items-and-originals.md)): they write the archive, so they wait for a running job and no ingest runs beside them. A removal commits what it removed together with the list of originals to discard, then asks the plugins. After removing items it runs the index stage, so that their words leave the index at once. After every ingest of a source the runner sends that source's list again, which also deletes what a plugin kept again of removed mail.
 - Only one job runs at a time. A request whose stages, source and flags equal those of a queued or running job joins that job and gets its result. Stages are idempotent, so the result is the same.
 - Each stage finds its own unprocessed rows, so re-running is the recovery wherever a run was interrupted (R10).
-- Every run is recorded in `job_runs`. This is the verification evidence for R11 and R14.
+- Every run of a stage is recorded in `job_runs`. This is the verification evidence for R11 and R14. `prune` and `compact` are jobs without a row there: they leave lines in the daemon log, and `prune` in the audit log.
+- The ingest of a source ends with the replay of its stored items when the rules of its plugin changed, or when the run has `--reannotate` ([Categories](plugins.md#categories)). The replay belongs to the run of that source: when it fails, the run is recorded as failed, what was fetched stays, and the next run replays from the start.
 - On a stop request, the job runner sets a cancel flag. The ingest stage sees it between records and also while a plugin writes nothing; it ends the plugin and discards what came after the last cursor, which arrives again in the next run. The index stage sees it between batches. The run is recorded as `cancelled`, and the stages not yet started are skipped (R15). Queued jobs are dropped, and a client that waits for one gets the error "the daemon stopped before the job started". A client that waits for the running job gets its report, marked as cancelled. The daemon exits after the runner has stopped and the open connections have sent their answers, or after three seconds.
 
 ## Scheduler (R11, R16, R40, NFR1)
@@ -42,7 +43,7 @@
 - `source` names one source, and the ingest stage of the entry then reads only that source (R40). Without it the entry ingests every enabled source. An entry with `source` lists `ingest` in `stages`. An entry whose source is disabled does not run and `status` does not show it; the log says so at startup.
 - The job runner runs one job at a time, so an entry that comes due while another job runs waits for it. An entry has at most one job queued or running: intervals that pass in the meantime do not pile up.
 - The attempt is recorded before the work and the completed time after a successful run, both in `schedule_state`. A run counts as failed when any source failed, so a retry runs the whole entry again.
-- `embed` in `stages` is accepted and left out until the embed stage exists (R23). An entry that lists only `embed` is ignored, with a line in the log, and `status` does not show it.
+- `embed` in `stages` runs the embed stage. Without `[embed]` the stage is skipped (R23): an entry that lists only `embed` still comes due, does nothing and counts as done.
 - The daemon does not wake the PC. If the PC is asleep at the scheduled time, the entry runs after it wakes. Whether this breaks the verification of NFR1 depends on U5 (overnight power state). If needed, a wake timer in Task Scheduler is set up separately.
 - When a schedule entry is first registered, `done_due_at` is set to the current `due`. The entry does not run right after registration; it runs from the next scheduled time. To run immediately, use `msgarc run`.
 - D7: the default configuration puts all three stages in one schedule entry. To run ingest and index more often, or one source at an interval of its own, add `[[schedule]]` entries.
@@ -59,16 +60,20 @@
 
 ```json
 {"op": "status"}
-{"ok": true, "data": {"pid": 4242, "http": {"address": "127.0.0.1:8765"}, "embed": {"model_id": "qwen3-embedding-0.6b/1024/3f9a", "remaining": 4200, "per_minute": 36.0}, "running": {"stage": "embed", "done": 1200, "total": 5400}, "queued": 0, "last": [{"stage": "ingest", "status": "ok", "finished_at": "2026-11-27T02:31:10+09:00"}], "next": [{"entry": "nightly", "at": "2026-11-28T02:30:00+09:00"}]}}
+{"ok": true, "data": {"pid": 4242, "http": {"address": "127.0.0.1:7801"}, "embed": {"model_id": "qwen3-embedding-0.6b/1024/3f9a", "remaining": 4200, "per_minute": 36.0}, "running": {"stage": "embed", "done": 1200, "total": 5400}, "queued": 0, "last": [{"stage": "ingest", "trigger": "schedule", "status": "ok", "finished_at": "2026-11-27T02:31:10+09:00"}], "next": [{"entry": "nightly", "at": "2026-11-28T02:30:00+09:00"}]}}
 ```
 
 | op | Arguments | Purpose |
 |---|---|---|
 | `status` | - | R13 |
-| `run` | `stages`, `source`, `full`, `reset_labels`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line. The error codes are `unknown_source` for a source that is missing or disabled and `embedding_off` for the `embed` stage or `reembed` without `[embed]`; a run of all stages without `[embed]` skips the embed stage |
+| `run` | `stages`, `source`, `full`, `reset_restrictions`, `reannotate`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line. The error codes are `unknown_source` for a source that is missing or disabled and `embedding_off` for the `embed` stage or `reembed` without `[embed]`; a run of all stages without `[embed]` skips the embed stage |
 | `stop` | - | R15 |
 | `eval` | `queries`: the questions of an evaluation set, in the format of `eval/corpus/queries/` | `msgarc eval`. The keyword, semantic and hybrid rankings of each question in its scope, and the vector index against an exact scan |
 | `query` | `tool` (`search`, `context`, `range`, `sources` or `containers`), `args` as the [MCP tool](mcp.md#tools) takes them, `scope`, `via` (`cli` or `stdio`) | CLI search, stdio MCP. Without `scope`, `cli` sees everything and `stdio` gets `mcp.stdio.default_scope`. The answer is `{"ok": true, "data": {"result": ...}}`; the error codes are `bad_argument`, `not_found`, `unknown_scope` and `failed` |
+| `prune` | `request`: what to remove, items or originals, with the conditions, the reason and whether it is a dry run | `msgarc prune` (R37, R38). Answered when the removal ended |
+| `usage` | `selector`, `by`, `limit` | `msgarc usage`: the attachments of the selected items by group |
+| `compact` | - | `msgarc compact` |
+| `attachment` | `command`: list, find, get or check | `msgarc attachment` (R35, R36). Only the CLI asks |
 
 - An error response is `{"ok": false, "error": {"code": "...", "message": "..."}}`.
 - If the CLI fails to connect to the control channel, it prints "the daemon is not running (<address>); start it with `msgarc start`" and exits with exit code 3 (IC3).

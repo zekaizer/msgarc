@@ -36,7 +36,7 @@ def main(source, out):
     os.makedirs(os.path.join(out, "locomo"), exist_ok=True)
     os.makedirs(os.path.join(out, "queries"), exist_ok=True)
     with open(os.path.join(out, "sources.json"), "w") as f:
-        json.dump({"locomo": {"kind": "chat", "labels": []}}, f, indent=1)
+        json.dump({"locomo": {"kind": "chat", "restrictions": []}}, f, indent=1)
     turns = queries = skipped = 0
     for sample in samples:
         sample_id = sample["sample_id"]

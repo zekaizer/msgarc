@@ -227,9 +227,9 @@ fn plugin_format_violations_fail_the_run_and_unknown_fields_do_not() {
         assert_eq!(world.dump().len(), 1, "{what}");
     }
 
-    world.configure("", "describe_protocol = 2");
+    world.configure("", "describe_protocol = 1");
     std::fs::remove_file(world.input().join("b.jsonl")).unwrap();
-    assert_run_fails(&world, "protocol 2", 1);
+    assert_run_fails(&world, "protocol 1", 1);
 
     world.configure("", "");
     let mut extended: serde_json::Value = serde_json::from_str(&item("2", "둘")).unwrap();
@@ -508,13 +508,13 @@ fn plugin_list_and_check() {
             .stderr
             .contains("nobody")
     );
-    world.configure("", "describe_protocol = 2");
+    world.configure("", "describe_protocol = 1");
     assert!(
         world
             .msgarc(&["plugin", "check", "chat-main"])
             .failed()
             .stderr
-            .contains("protocol 2")
+            .contains("protocol 1")
     );
 }
 
@@ -573,7 +573,7 @@ fn plugin_isolation_a_plugin_sees_only_the_allowed_environment() {
         r#"import json, os, sys
 request = json.loads(sys.stdin.readline())
 if request["op"] == "describe":
-    print(json.dumps({"protocol": 1, "name": "env-script", "kind": "chat"}))
+    print(json.dumps({"protocol": 2, "name": "env-script", "kind": "chat"}))
 else:
     print(json.dumps({"type": "item", "id": "env", "container": {"id": "c"}, "sender": {"name": "n"},
                       "ts": "2026-11-27T19:35:00+09:00", "text": " ".join(sorted(os.environ))}))
@@ -642,7 +642,7 @@ fn r21_a_script_becomes_a_source_through_configuration_alone() {
         r#"import json, sys
 request = json.loads(sys.stdin.readline())
 if request["op"] == "describe":
-    print(json.dumps({"protocol": 1, "name": "export-script", "kind": "chat"}))
+    print(json.dumps({"protocol": 2, "name": "export-script", "kind": "chat"}))
 else:
     for i in range(3):
         print(json.dumps({"type": "item", "id": str(i), "container": {"id": request["config"]["room"]},
@@ -812,7 +812,7 @@ fn stderr_and_log_records_go_to_the_log_file_of_the_source() {
 fn the_state_folder_is_created_and_is_the_working_directory_unless_the_configuration_names_one() {
     let world = World::new();
     let body = r#"if request["op"] == "describe":
-    print(json.dumps({"protocol": 1, "name": "script", "kind": "chat"}))
+    print(json.dumps({"protocol": 2, "name": "script", "kind": "chat"}))
     sys.exit(0)
 text = json.dumps({"cwd": os.getcwd(), "state_dir": request["state_dir"], "source": request["source"]})
 print(json.dumps({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00+09:00", "text": text}))
@@ -1072,25 +1072,67 @@ fn jsonl_a_last_line_that_is_still_being_written_waits_for_the_next_run() {
 }
 
 #[test]
-fn jsonl_labels_reach_the_archive() {
+fn jsonl_restrictions_reach_the_archive() {
     let world = World::new();
-    world.configure("", "labels = ['corp']");
-    let mut labeled: serde_json::Value = serde_json::from_str(&item("1", "하나")).unwrap();
-    labeled["labels"] = serde_json::json!(["hr"]);
-    world.write("a.jsonl", &[labeled.to_string(), item("2", "둘")]);
+    world.configure("", "restrictions = ['corp']");
+    let mut restricted: serde_json::Value = serde_json::from_str(&item("1", "하나")).unwrap();
+    restricted["restrictions"] = serde_json::json!(["hr"]);
+    world.write("a.jsonl", &[restricted.to_string(), item("2", "둘")]);
     world.msgarc(&["run"]).ok();
     assert_eq!(
-        world.count("SELECT label_mask FROM sources"),
-        world.count("SELECT 1 << id FROM labels WHERE name = 'corp'")
+        world.count("SELECT restriction_mask FROM sources"),
+        world.count("SELECT 1 << id FROM restrictions WHERE name = 'corp'")
     );
     assert_eq!(
-        world.count("SELECT label_mask FROM items WHERE src_item_id = '1'"),
-        world.count("SELECT 1 << id FROM labels WHERE name = 'hr'")
+        world.count("SELECT restriction_mask FROM items WHERE src_item_id = '1'"),
+        world.count("SELECT 1 << id FROM restrictions WHERE name = 'hr'")
     );
     assert_eq!(
-        world.count("SELECT label_mask FROM items WHERE src_item_id = '2'"),
+        world.count("SELECT restriction_mask FROM items WHERE src_item_id = '2'"),
         0
     );
+}
+
+#[test]
+fn the_name_restrictions_had_in_protocol_1_is_refused_wherever_it_would_be_ignored() {
+    // An item that still says `labels`: ignoring the field would show what it hides.
+    let world = World::new();
+    world.configure("", "");
+    let mut old: serde_json::Value = serde_json::from_str(&item("2", "둘")).unwrap();
+    old["labels"] = serde_json::json!(["corp"]);
+    world.write("a.jsonl", &[item("1", "하나")]);
+    world.msgarc(&["run", "--wait"]).ok();
+    world.write("b.jsonl", &[old.to_string()]);
+    assert_run_fails(&world, "restrictions", 1);
+    // The word inside a text is no field.
+    let quoted = item("2", r#"the field \"labels\" is gone"#);
+    world.write("b.jsonl", &[quoted]);
+    world.msgarc(&["run", "--wait"]).ok();
+    assert_eq!(world.items(), 2);
+
+    // The key of the plugin, and the keys of the host.
+    let world = World::new();
+    world.configure("", "labels = ['corp']");
+    world.write("a.jsonl", &[item("1", "하나")]);
+    assert_run_fails(&world, "exited with code 1", 0);
+    let said = std::fs::read_to_string(world.data().join("logs/plugin-chat-main.log")).unwrap();
+    assert!(said.contains("restrictions"), "{said}");
+    for old_key in [
+        world.source("chat-main", "labels = ['corp']", ""),
+        format!(
+            "{}[[mcp.scope]]\nname = 'cloud'\nallow_labels = []\n",
+            world.source("chat-main", "", "")
+        ),
+    ] {
+        world.stop_daemon();
+        world.configure_raw(&old_key);
+        let refused = world.msgarc(&["start"]).failed();
+        assert!(
+            refused.stderr.contains("labels"),
+            "the configuration is refused by name: {}",
+            refused.stderr
+        );
+    }
 }
 
 #[test]
@@ -1103,5 +1145,5 @@ fn the_plugin_contract_is_printed_without_a_configuration() {
         printed, source,
         "the binary carries the document of the repository"
     );
-    assert!(printed.starts_with("# msgarc plugin protocol, version 1"));
+    assert!(printed.starts_with("# msgarc plugin protocol, version 2"));
 }

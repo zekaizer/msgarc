@@ -102,7 +102,7 @@ def validate():
 
 
 def visible_in_cloud(source, item):
-    return HIDDEN_FROM_CLOUD not in SOURCES[source]["labels"] and HIDDEN_FROM_CLOUD not in item.get("labels", [])
+    return HIDDEN_FROM_CLOUD not in SOURCES[source]["restrictions"] and HIDDEN_FROM_CLOUD not in item.get("restrictions", [])
 
 
 class Instance:
@@ -135,18 +135,18 @@ class Instance:
         for name, spec in SOURCES.items():
             sources += (
                 f"[[source]]\nname = '{name}'\nplugin = '{self.bin}/msgarc-plugin-jsonl'\n[source.config]\n"
-                f"path = '{CORPUS}/{name}'\nkind = '{spec['kind']}'\nlabels = {json.dumps(spec['labels'])}\n\n"
+                f"path = '{CORPUS}/{name}'\nkind = '{spec['kind']}'\nrestrictions = {json.dumps(spec['restrictions'])}\n\n"
             )
         embed = ""
         if self.embed:
             url, model, prefix = self.embed
             embed = (f"[embed]\nbase_url = '{url}'\nmodel = '{model}'\nquery_prefix = {json.dumps(prefix)}\n"
-                     "batch_size = 16\ntimeout_seconds = 600\nquery_timeout_ms = 30000\nallow_labels = ['*']\n\n")
+                     "batch_size = 16\ntimeout_seconds = 600\nquery_timeout_ms = 30000\nclearances = ['*']\n\n")
         config = (
             f"[storage]\ndata_dir = '{self.root}/data'\n\n{sources}{embed}"
             "[mcp.stdio]\ndefault_scope = 'cloud'\n\n"
             "[[mcp.scope]]\nname = 'cloud'\n\n"
-            "[[mcp.scope]]\nname = 'internal'\nallow_labels = ['corp']\n"
+            "[[mcp.scope]]\nname = 'internal'\nclearances = ['corp']\n"
         )
         path = f"{self.root}/config/msgarc/config.toml"
         with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:

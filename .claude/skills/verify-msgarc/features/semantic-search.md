@@ -1,10 +1,10 @@
 # Semantic search and the embed stage
 
-With `[embed]` in the configuration, `msgarc run` adds the embed stage: it chunks the conversations, sends the chunks that `embed.allow_labels` allows to an OpenAI-compatible endpoint, and stores their vectors. `search` then fuses the keyword and semantic rankings, so a question in other words finds the conversation. `msgarc embed check` measures an endpoint, `msgarc eval` scores the three rankings, and `msgarc run embed --reembed` builds the vectors again.
+With `[embed]` in the configuration, `msgarc run` adds the embed stage: it chunks the conversations, sends the chunks that `embed.clearances` allows to an OpenAI-compatible endpoint, and stores their vectors. `search` then fuses the keyword and semantic rankings, so a question in other words finds the conversation. `msgarc embed check` measures an endpoint, `msgarc eval` scores the three rankings, and `msgarc run embed --reembed` builds the vectors again.
 
 ## Sub-features
 
-- `embed-stage` chunks the seed, ending a chunk where the labels change, and embeds only the chunks with no label that `embed.allow_labels` blocks (R29).
+- `embed-stage` chunks the seed, ending a chunk where the restrictions change, and embeds only the chunks with no restriction that `embed.clearances` blocks (R29).
 - `embed-status` shows the model, the chunks without a vector and the last run's rate in `status`.
 - `semantic-hit` finds a chunk that shares no word with the query, `matched: ["semantic"]`, and reports `semantic: ok`.
 - `semantic-off` gives keyword hits only and `semantic: disabled` with `"semantic": false`.
@@ -38,7 +38,7 @@ Preconditions:
 ## Gotchas
 
 - The seed has two vectors. Every query's semantic ranking therefore holds both sent chunks, whatever the query. The proof of meaning is the paraphrase hit at the top against the empty keyword answer, not the ranking of unrelated queries.
-- The `[embed]` that `up` writes has no `allow_labels`, which defaults to `[]`. `c5` is therefore never found by meaning, in any scope; `internal` still finds it by keyword.
+- The `[embed]` that `up` writes has no `clearances`, which defaults to `[]`. `c5` is therefore never found by meaning, in any scope; `internal` still finds it by keyword.
 - A run against an endpoint that does not answer ends `embed: failed, 0 chunks embedded: ...`, and `up` then removes the instance and keeps `up.txt`, `audit.log` and `daemon.log`. Check the endpoint with `curl` first.
 - Proving a changed model (R30) needs another model served under the same name, and an endpoint that goes away mid-run needs control of the server; neither is in this map. `crates/msgarc-cli/tests/phase4.rs` covers both with a fake endpoint.
 - On a CPU server, `embed check` and `--reembed` take minutes, and so can `up`. Run one instance for this feature and drive the steps on it in order.
