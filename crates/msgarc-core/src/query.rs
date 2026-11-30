@@ -130,6 +130,11 @@ pub struct SearchArgs {
     /// Part of the mail folder, such as `sent` or `inbox`, case-insensitive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// What the items are: `none` for messages between people, a class (`auto` for what a machine
+    /// sent, `noise` for what nobody looks up again), or a class with a name such as `auto/gerrit`.
+    /// An item of any one of them matches. Without it: everything but `noise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<OneOrMany<String>>,
     /// `YYYY-MM-DD` (from the start of that day) or an RFC 3339 datetime (inclusive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -154,6 +159,7 @@ impl SearchArgs {
             sender: None,
             recipient: None,
             folder: None,
+            category: None,
             from: None,
             to: None,
             limit: None,
@@ -266,6 +272,9 @@ pub struct Line {
     /// The mail folder the item was read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// What the item is, as `class/name`, where it is not a message between people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     /// The file names of the item's attachments; their content is not stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
@@ -535,8 +544,28 @@ pub(crate) struct ItemFilter {
     pub sender: Option<String>,
     pub recipient: Option<String>,
     pub folder: Option<String>,
+    /// JSON array of the categories the request wants, as `search::category_sql` takes it.
+    pub categories: String,
     /// The request may see recipient addresses.
     pub addresses: bool,
+}
+
+/// The `category` argument as a JSON array: `none`, a class, or `class/name`.
+fn categories(wanted: Option<&OneOrMany<String>>) -> QueryResult<String> {
+    let Some(wanted) = wanted else {
+        return Ok(search::DEFAULT_CATEGORIES.to_string());
+    };
+    let wanted = wanted.to_vec();
+    if let Some(bad) = wanted.iter().find(|category| {
+        *category != "none"
+            && !msgarc_protocol::CATEGORY_CLASSES.contains(&category.as_str())
+            && msgarc_protocol::category_parts(category).is_none()
+    }) {
+        return Err(QueryError::BadArgument(format!(
+            "{bad:?} is not a category: none, noise, auto, or a class with a name such as auto/gerrit"
+        )));
+    }
+    Ok(serde_json::to_string(&wanted).expect("strings serialize"))
 }
 
 impl ItemFilter {
@@ -686,7 +715,8 @@ fn json_ids(ids: impl Iterator<Item = i64>) -> String {
 
 /// The columns `ItemRow::read` takes, from `items i`.
 const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, \
-     (SELECT json_group_array(name) FROM (SELECT name FROM item_attachments WHERE item_id = i.id ORDER BY pos)), i.folder";
+     (SELECT json_group_array(name) FROM (SELECT name FROM item_attachments WHERE item_id = i.id ORDER BY pos)), i.folder, \
+     i.category || '/' || i.category_name";
 
 /// The condition every query adds: not deleted, no blocked restriction, a visible source. ?1 is the JSON
 /// array of the visible source ids and ?2 the mask of blocked restrictions.
@@ -736,6 +766,8 @@ struct ItemRow {
     /// The names of the attachments, in their order.
     attachments: Vec<String>,
     folder: Option<String>,
+    /// `class/name`.
+    category: Option<String>,
 }
 
 impl ItemRow {
@@ -755,6 +787,7 @@ impl ItemRow {
                 rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, e.into())
             })?,
             folder: row.get(11)?,
+            category: row.get(12)?,
         })
     }
 
@@ -951,6 +984,7 @@ impl Archive<'_> {
             text,
             recipients,
             folder: row.folder.clone(),
+            category: row.category.clone(),
             attachments: row.attachments.clone(),
             hit,
         })
@@ -1110,6 +1144,7 @@ impl Archive<'_> {
             sender: args.sender.as_deref().map(crate::text::normalize),
             recipient: args.recipient.as_deref().map(crate::text::normalize),
             folder: args.folder.as_deref().map(crate::text::normalize),
+            categories: categories(args.category.as_ref())?,
             addresses: self.addresses,
         };
         let limit = bounded(args.limit, 10, 1, 50);
@@ -1133,6 +1168,7 @@ impl Archive<'_> {
                         from,
                         to,
                         deny: visible.deny,
+                        categories: &filter.categories,
                         item: filter.item(),
                     };
                     // A failing semantic half leaves the keyword hits.
@@ -1961,6 +1997,92 @@ mod tests {
         assert!(
             !serde_json::to_string(&hidden).unwrap().contains('@'),
             "{hidden:?}"
+        );
+    }
+
+    /// Three mails with the word 회의: one between people, one of a review system, one unwanted.
+    fn categorized() -> Fixture {
+        let mut f = Fixture::new();
+        let person = item("m1", THREAD, "27T09:00", "Park", "회의 자료 보냅니다");
+        let mut review = item("m2", THREAD, "27T09:10", "Gerrit", "회의 안건 patch set 2");
+        review.category = Some("auto/gerrit".into());
+        let mut spam = item("m3", THREAD, "27T09:20", "Lotto", "회의 없이 당첨");
+        spam.category = Some("noise/spam".into());
+        f.source("mail", "email", vec![person, review, spam], &[]);
+        f
+    }
+
+    #[test]
+    fn r43_search_leaves_noise_out_unless_the_request_names_it() {
+        let f = categorized();
+        let find = |extra| {
+            let result = f
+                .archive()
+                .search(&Allow::All, &with("회의", extra))
+                .unwrap();
+            let mut names = f.names(result.hits.iter().map(|hit| hit.anchor_item_id));
+            names.sort();
+            names
+        };
+        assert_eq!(find(json!({})), ["m1", "m2"], "everything but noise");
+        assert_eq!(find(json!({"category": "none"})), ["m1"]);
+        assert_eq!(find(json!({"category": "auto"})), ["m2"]);
+        assert_eq!(find(json!({"category": ["auto/gerrit"]})), ["m2"]);
+        assert_eq!(
+            find(json!({"category": "auto/ticket"})),
+            Vec::<String>::new()
+        );
+        assert_eq!(find(json!({"category": "noise"})), ["m3"]);
+        assert_eq!(
+            find(json!({"category": ["noise/spam", "none"]})),
+            ["m1", "m3"]
+        );
+        assert_eq!(
+            find(json!({"category": ["none", "auto", "noise"]})),
+            ["m1", "m2", "m3"]
+        );
+        for bad in ["junk", "noise/", "Auto", "auto/Gerrit", "", "none/x"] {
+            let refused = f
+                .archive()
+                .search(&Allow::All, &with("회의", json!({"category": bad})));
+            assert!(
+                matches!(refused, Err(QueryError::BadArgument(_))),
+                "{bad:?}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_says_its_category_and_the_lines_around_a_hit_are_all_shown() {
+        let f = categorized();
+        let result = f
+            .archive()
+            .search(&Allow::All, &with("자료", json!({})))
+            .unwrap();
+        let shown: Vec<(&str, Option<&str>, bool)> = result.hits[0]
+            .lines
+            .iter()
+            .map(|line| {
+                (
+                    line.source_item_id.as_str(),
+                    line.category.as_deref(),
+                    line.hit,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("m1", None, true),
+                ("m2", Some("auto/gerrit"), false),
+                ("m3", Some("noise/spam"), false)
+            ],
+            "noise is no hit, and is shown where it stands"
+        );
+        assert_eq!(
+            serde_json::to_value(&result.hits[0].lines[0]).unwrap()["category"],
+            json!(null),
+            "absent for a message between people"
         );
     }
 
@@ -3093,6 +3215,52 @@ mod hybrid_tests {
             .iter()
             .map(|(a, b, c, d)| (a.as_str(), b.as_str(), *c, *d))
             .collect()
+    }
+
+    #[test]
+    fn r43_semantic_hits_meet_the_category_of_the_request() {
+        let items = [
+            plain("a", "아빠 정형외과 예약 화요일 4시로 바꿨어"),
+            plain("b", "주말에 저녁 같이 먹자"),
+        ];
+        let w = world(&of(&items));
+        // Whether the chunk of `a` answers a search by meaning.
+        let found = |category: Option<&str>| -> bool {
+            let mut args = json!({"query": "병원 진료"});
+            if let Some(category) = category {
+                args["category"] = json!(category);
+            }
+            w.search(&Allow::All, args)
+                .hits
+                .iter()
+                .any(|hit| w.text(hit.anchor_item_id) == items[0].1)
+        };
+        let set = |class: &str, name: &str| {
+            w.store
+                .conn()
+                .execute(
+                    "UPDATE items SET category = ?1, category_name = ?2 WHERE src_item_id = 'a'",
+                    [class, name],
+                )
+                .unwrap();
+        };
+        assert!(found(None));
+        assert!(found(Some("none")));
+        assert!(!found(Some("auto")));
+
+        set("auto", "calendar");
+        assert!(found(None));
+        assert!(found(Some("auto/calendar")));
+        assert!(!found(Some("auto/ticket")));
+        assert!(!found(Some("none")));
+
+        // A chunk made before its item became noise is left out until it is chunked again.
+        set("noise", "spam");
+        assert!(!found(None));
+        assert!(
+            found(Some("noise")),
+            "only a request that names noise sees it"
+        );
     }
 
     #[test]

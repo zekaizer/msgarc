@@ -91,6 +91,10 @@ enum Command {
         /// Only mails of a folder whose name contains this text.
         #[arg(long, value_name = "TEXT")]
         folder: Option<String>,
+        /// Only items of this category: none, auto, noise, or a class with a name such as
+        /// auto/gerrit; may be given several times. Without it: everything but noise.
+        #[arg(long, value_name = "CATEGORY")]
+        category: Vec<String>,
         /// From this day (YYYY-MM-DD) or RFC 3339 time, inclusive.
         #[arg(long, value_name = "WHEN")]
         from: Option<String>,
@@ -871,11 +875,13 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             sender,
             recipient,
             folder,
+            category,
             from,
             to,
             any,
         } => {
             let mut args = query::SearchArgs::new(query);
+            args.category = (!category.is_empty()).then_some(query::OneOrMany::Many(category));
             args.limit = Some(limit);
             args.source = (!source.is_empty()).then_some(query::OneOrMany::Many(source));
             args.kind = (!kind.is_empty()).then_some(query::OneOrMany::Many(kind));
@@ -1401,8 +1407,13 @@ fn print_line(line: &query::Line, container: &str) -> Result<(), Error> {
         .as_ref()
         .map(|title| format!("[{title}] "))
         .unwrap_or_default();
+    let category = line
+        .category
+        .as_ref()
+        .map(|category| format!("({category}) "))
+        .unwrap_or_default();
     out!(
-        "{} | {} | {container} | {} | {title}{}",
+        "{} | {} | {container} | {} | {category}{title}{}",
         line.item_id,
         line.ts,
         line.sender,

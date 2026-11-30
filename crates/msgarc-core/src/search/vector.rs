@@ -35,6 +35,9 @@ pub struct ChunkFilter<'a> {
     pub to: Option<i64>,
     /// Restrictions the scope blocks; a chunk with an item that has one is left out.
     pub deny: i64,
+    /// The categories the request wants, as `search::category_sql` takes them; a chunk with an item
+    /// of another one is left out.
+    pub categories: &'a str,
     /// A chunk needs an item that meets these.
     pub item: crate::search::ItemMatch<'a>,
 }
@@ -161,10 +164,12 @@ impl VectorIndex {
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.chunk_id.cmp(&b.1.chunk_id)));
 
         let conn = store.conn();
-        let mut check = conn.prepare_cached(
-            "SELECT count(*), sum(i.deleted_at IS NOT NULL OR (i.restriction_mask & ?2) != 0) FROM chunk_items ci
-             JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
-        )?;
+        // A chunk has one category; one made before a category changed is judged by its items.
+        let mut check = conn.prepare_cached(&format!(
+            "SELECT count(*), sum(i.deleted_at IS NOT NULL OR (i.restriction_mask & ?2) != 0 OR NOT {})
+             FROM chunk_items ci JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
+            crate::search::category_sql(3)
+        ))?;
         let mut members = conn.prepare_cached(
             "SELECT i.id, i.sender_name, i.folder FROM chunk_items ci JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
         )?;
@@ -178,10 +183,10 @@ impl VectorIndex {
         let mut passed = Vec::new();
         for window in scored.chunks(CANDIDATES) {
             for (_, entry) in window {
-                let (items, blocked): (i64, Option<i64>) = check
-                    .query_row(params![entry.chunk_id, filter.deny], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })?;
+                let (items, blocked): (i64, Option<i64>) = check.query_row(
+                    params![entry.chunk_id, filter.deny, filter.categories],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
                 if items == 0 || blocked.unwrap_or(0) > 0 {
                     continue;
                 }
@@ -275,6 +280,7 @@ pub fn agreement(store: &Store, index: &VectorIndex, query: &[f32]) -> Result<f6
         from: None,
         to: None,
         deny: 0,
+        categories: crate::search::EVERY_CATEGORY,
         item: crate::search::ItemMatch {
             sender: None,
             ..Default::default()
@@ -378,6 +384,7 @@ pub(crate) mod tests {
             from: None,
             to: None,
             deny: 0,
+            categories: crate::search::DEFAULT_CATEGORIES,
             item: crate::search::ItemMatch {
                 sender: None,
                 ..Default::default()
@@ -473,6 +480,7 @@ pub(crate) mod tests {
         let index = VectorIndex::load(&store, "m").unwrap();
         let filter = ChunkFilter {
             deny: !0,
+            categories: crate::search::DEFAULT_CATEGORIES,
             ..everything(&[1])
         };
         let found = index

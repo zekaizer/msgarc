@@ -30,6 +30,22 @@ pub struct KeywordHit {
     pub score: f64,
 }
 
+/// The categories of a search whose request names none: everything but `noise`. A JSON array, as
+/// `category_sql` takes it.
+pub(crate) const DEFAULT_CATEGORIES: &str = r#"["none","auto"]"#;
+
+/// Every category, for a scan that leaves nothing out.
+pub(crate) const EVERY_CATEGORY: &str = r#"["none","auto","noise"]"#;
+
+/// The condition that the item `i` has one of the categories in the JSON array bound to parameter
+/// `param`: `none`, a class, or `class/name`. Never NULL - a caller may negate it.
+pub(crate) fn category_sql(param: usize) -> String {
+    format!(
+        "(coalesce(i.category, 'none') IN (SELECT value FROM json_each(?{param}))
+          OR coalesce(i.category || '/' || i.category_name, '') IN (SELECT value FROM json_each(?{param})))"
+    )
+}
+
 /// The visible items that `filter` selects and the terms of `query` match, best match first.
 pub(crate) fn keyword_search(
     store: &Store,
@@ -50,7 +66,7 @@ pub(crate) fn keyword_search(
     // matched, which only the index can tell.
     let exact = or_expr(terms.iter().filter(|term| term.must_contain.is_empty()));
     let conn = store.conn();
-    let mut statement = conn.prepare_cached(
+    let mut statement = conn.prepare_cached(&format!(
         "SELECT i.id, i.title, i.text, i.sender_name, bm25(items_fts, 2.0, 1.0) AS score, i.folder
          FROM items_fts
          JOIN items i ON i.id = items_fts.rowid
@@ -61,15 +77,18 @@ pub(crate) fn keyword_search(
            AND (?4 IS NULL OR i.container_id IN (SELECT value FROM json_each(?4)))
            AND (?5 IS NULL OR i.ts_ms >= ?5)
            AND (?6 IS NULL OR i.ts_ms < ?6)
+           AND {}
          ORDER BY score, i.id",
-    )?;
+        category_sql(7)
+    ))?;
     let mut rows = statement.query(rusqlite::params![
         expr,
         filter.deny,
         filter.sources,
         filter.containers,
         filter.from,
-        filter.to
+        filter.to,
+        filter.categories
     ])?;
     let mut hits = Vec::new();
     while hits.len() < limit {
@@ -246,6 +265,7 @@ mod tests {
             sender: None,
             recipient: None,
             folder: None,
+            categories: DEFAULT_CATEGORIES.to_string(),
             addresses: false,
         };
         keyword_search(store, query, Mode::All, &filter, limit)
