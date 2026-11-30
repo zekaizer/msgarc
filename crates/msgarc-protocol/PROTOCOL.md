@@ -1,4 +1,4 @@
-# msgarc plugin protocol, version 1
+# msgarc plugin protocol, version 2
 
 A source plugin turns one source, such as the export files of a messenger, into records that msgarc stores and indexes. This document is the whole contract between a plugin and the msgarc host. `msgarc plugin protocol` prints it.
 
@@ -23,12 +23,12 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 ## The request
 
 ```json
-{"protocol": 1, "op": "fetch", "source": "chat-main", "cursor": null, "state_dir": "/home/me/.local/share/msgarc/plugin-state/chat-main", "config": {"path": "/home/me/exports/chat"}}
+{"protocol": 2, "op": "fetch", "source": "chat-main", "cursor": null, "state_dir": "/home/me/.local/share/msgarc/plugin-state/chat-main", "config": {"path": "/home/me/exports/chat"}}
 ```
 
 | Field | Meaning |
 |---|---|
-| `protocol` | Always `1` for this version |
+| `protocol` | Always `2` for this version |
 | `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, for one with `discard` also `discard`, and for one with `annotate` also `annotate` |
 | `source` | The name of the source in the configuration |
 | `cursor` | The `value` of the last cursor the host committed for this source, unchanged. `null` on the first run and on a full re-ingest |
@@ -42,15 +42,15 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 One line.
 
 ```json
-{"protocol": 1, "name": "jsonl", "kind": "chat", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false}}
+{"protocol": 2, "name": "jsonl", "kind": "chat", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false}}
 ```
 
 | Field | Required | Meaning |
 |---|---|---|
-| `protocol` | yes | `1`. The host refuses any other number |
+| `protocol` | yes | `2`. The host refuses any other number |
 | `name` | yes | The name of the plugin. It must not be empty |
 | `kind` | yes | The kind of source, such as `chat` or `email`. It must not be empty |
-| `labels` | no | Labels that every item of the source carries. Default `[]` |
+| `restrictions` | no | Restrictions that every item of the source carries. Default `[]` |
 | `capabilities.incremental` | no | Whether `fetch` honors the cursor. Default `false` |
 | `capabilities.deletes` | no | Whether the plugin emits `delete` records. Default `false` |
 | `capabilities.attachments` | no | Whether the plugin answers `attachment`. Default `false` |
@@ -90,10 +90,10 @@ The fields of `item`:
 | `recipients` | no | array of `{role, name, address}` | The people a mail went to. `role` is `to` or `cc`; at least one of `name` and `address` is present |
 | `folder` | no | string | The mail folder the item was read from, such as `Sent` or `Inbox/Projects` |
 | `extra` | no | object | Anything else. The host stores it unchanged |
-| `labels` | no | array of strings | Labels of this item, added to those of the source |
+| `restrictions` | no | array of strings | Restrictions of this item, added to those of the source |
 | `category` | no | string | What the item is, as `class/name`; see [Categories](#categories). Absent: a message between people |
 
-A label name is made of lowercase ASCII letters, digits, `-` and `_`.
+A restriction name is made of lowercase ASCII letters, digits, `-` and `_`.
 
 ```json
 {"type": "item", "id": "r1:8812", "container": {"id": "r1", "name": "가족방"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00", "text": "주간회의 자료 공유합니다"}
@@ -191,13 +191,13 @@ The host sends `annotate` to give stored items their category again: when `annot
 - When the plugin wrote `done`, closed stdout and exited with code 0, it commits what came after the last cursor and keeps the last cursor.
 - On any failure it discards what came after the last commit. What was committed stays.
 
-A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` without an offset, a label name with other characters, a category of an unknown class), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
+A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` without an offset, a restriction name with other characters, a category of an unknown class), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
 
 **The cursor rule.** Before writing cursor C, write every item that a run started from C would not write. Then a run that dies at any line and starts again from the stored cursor loses nothing. Items committed after the last cursor arrive again in the next run; the host recognizes them, so nothing is stored twice. To avoid sending them again, write a cursor right before `done`.
 
-**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title, text, recipients or folder changed. Otherwise the stored item stays as it is; only new labels are added and the category is replaced. Sending everything again is therefore safe, only slower.
+**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title, text, recipients or folder changed. Otherwise the stored item stays as it is; only new restrictions are added and the category is replaced. Sending everything again is therefore safe, only slower.
 
-**Labels are only added.** A label that a plugin stops declaring stays on the items that had it, until the user runs `msgarc run ingest --source NAME --reset-labels`. A plugin cannot make hidden items visible by dropping a label.
+**Restrictions are only added.** A restriction that a plugin stops declaring stays on the items that had it, until the user runs `msgarc run ingest --source NAME --reset-restrictions`. A plugin cannot make hidden items visible by dropping a restriction.
 
 **Deletes.** The host deletes only the items that a `delete` record names. An item that a later run no longer writes stays in the archive. A deleted item that arrives again as an `item` comes back.
 
@@ -228,8 +228,10 @@ The host starts the plugin with a short list of environment variables: the searc
 
 ## Running on another machine
 
-A plugin can run on another machine when the configured `plugin` is `ssh` and `args` hold the ssh options, the host and the remote command. The protocol does not change. Use `ssh -T`: a terminal alters the bytes. Environment variables set by the host do not reach the remote plugin, so it must set its own output encoding. `--full` and `--reset-labels` work the same way.
+A plugin can run on another machine when the configured `plugin` is `ssh` and `args` hold the ssh options, the host and the remote command. The protocol does not change. Use `ssh -T`: a terminal alters the bytes. Environment variables set by the host do not reach the remote plugin, so it must set its own output encoding. `--full` and `--reset-restrictions` work the same way.
 
 ## Versions
+
+Version 2 names the restrictions of a source and of an item `restrictions`; version 1 called them `labels`. The host refuses a plugin that answers `1`, and any line that carries a field `labels`: ignored, it would show the items it hides.
 
 A change that an existing plugin cannot satisfy gets a new protocol number. New optional fields do not: the host ignores fields it does not know, and a plugin should do the same with the request.

@@ -56,7 +56,7 @@ pub(crate) fn keyword_search(
          JOIN items i ON i.id = items_fts.rowid
          WHERE items_fts MATCH ?1
            AND i.deleted_at IS NULL
-           AND (i.label_mask & ?2) = 0
+           AND (i.restriction_mask & ?2) = 0
            AND i.source_id IN (SELECT value FROM json_each(?3))
            AND (?4 IS NULL OR i.container_id IN (SELECT value FROM json_each(?4)))
            AND (?5 IS NULL OR i.ts_ms >= ?5)
@@ -208,7 +208,7 @@ mod tests {
             extra: None,
             recipients: vec![],
             folder: None,
-            label_mask: 0,
+            restriction_mask: 0,
             category: None,
         }
     }

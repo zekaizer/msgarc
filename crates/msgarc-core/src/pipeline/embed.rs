@@ -307,11 +307,11 @@ fn isolate(embedder: &Embedder, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>>
 /// The chunks whose items may all be sent to the endpoint (R29) and whose text has no vector of
 /// `model_id`, one per text, the most recent first.
 pub fn pending(store: &Store, config: &Config, model_id: &str) -> Result<Vec<(i64, [u8; 32])>> {
-    let allow = Allow::of_labels(
+    let allow = Allow::of_restrictions(
         config
             .embed
             .as_ref()
-            .map_or(&[][..], |embed| &embed.allow_labels),
+            .map_or(&[][..], |embed| &embed.clearances),
     );
     let (deny, sources) = allowed(store, &config.sources, &allow)?;
     let mut statement = store.conn().prepare(
@@ -319,7 +319,7 @@ pub fn pending(store: &Store, config: &Config, model_id: &str) -> Result<Vec<(i6
          WHERE c.source_id IN (SELECT value FROM json_each(?1))
            AND NOT EXISTS (SELECT 1 FROM vecs v WHERE v.text_hash = k.text_hash AND v.model_id = ?2)
            AND NOT EXISTS (SELECT 1 FROM chunk_items ci JOIN items i ON i.id = ci.item_id
-                           WHERE ci.chunk_id = k.id AND (i.label_mask & ?3) != 0)
+                           WHERE ci.chunk_id = k.id AND (i.restriction_mask & ?3) != 0)
          ORDER BY k.ts_end DESC, k.id DESC",
     )?;
     let sources = serde_json::to_string(&sources).expect("integers serialize");
@@ -491,7 +491,7 @@ mod tests {
         /// One item per hour, so that each is a session and a chunk of its own.
         fn add(&self, items: &[(&str, &str, i64)]) {
             let tx = self.store.begin().unwrap();
-            for (id, text, label_mask) in items {
+            for (id, text, restriction_mask) in items {
                 // `h3` is the third hour of the day, `m3` its third minute.
                 let n: i64 = id[1..].parse().unwrap();
                 let at = if id.starts_with('m') {
@@ -516,7 +516,7 @@ mod tests {
                         extra: None,
                         recipients: vec![],
                         folder: None,
-                        label_mask: *label_mask,
+                        restriction_mask: *restriction_mask,
                         category: None,
                     },
                     0,
@@ -579,7 +579,7 @@ mod tests {
 
         fn corp(&self) -> i64 {
             let tx = self.store.begin().unwrap();
-            let mask = tx.label_mask(&["corp".to_string()]).unwrap();
+            let mask = tx.restriction_mask(&["corp".to_string()]).unwrap();
             tx.commit().unwrap();
             mask
         }
@@ -637,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn r29_a_chunk_with_a_label_the_endpoint_may_not_receive_is_not_sent() {
+    fn r29_a_chunk_with_a_restriction_the_endpoint_may_not_receive_is_not_sent() {
         let mut world = World::new();
         let corp = world.corp();
         world.add(&[("h1", "공개 회의", 0), ("h2", "사내 보고서 마감", corp)]);
@@ -649,7 +649,7 @@ mod tests {
         );
         assert_eq!(world.count("SELECT count(*) FROM vecs"), 1);
 
-        world.config.embed.as_mut().unwrap().allow_labels = vec!["corp".to_string()];
+        world.config.embed.as_mut().unwrap().clearances = vec!["corp".to_string()];
         assert_eq!(
             world.run(EmbedOptions::default()).unwrap().embedded,
             1,
@@ -657,19 +657,19 @@ mod tests {
         );
         assert!(world.sent().iter().any(|text| text.contains("보고서")));
 
-        let mut labeled = World::new();
-        labeled.add(&[("h1", "설정에서 라벨이 붙은 소스", 0)]);
-        labeled.config.sources = vec![source_config("chat-main", &["hr"])];
+        let mut restricted = World::new();
+        restricted.add(&[("h1", "설정에서 라벨이 붙은 소스", 0)]);
+        restricted.config.sources = vec![source_config("chat-main", &["hr"])];
         assert_eq!(
-            labeled.run(EmbedOptions::default()).unwrap().embedded,
+            restricted.run(EmbedOptions::default()).unwrap().embedded,
             0,
-            "a source label of the configuration counts"
+            "a source restriction of the configuration counts"
         );
-        assert!(!labeled.sent().iter().any(|text| text.contains("라벨이")));
+        assert!(!restricted.sent().iter().any(|text| text.contains("라벨이")));
     }
 
     #[test]
-    fn r29_the_unlabeled_items_of_a_session_with_a_labeled_one_are_still_sent() {
+    fn r29_the_unrestricted_items_of_a_session_with_a_restricted_one_are_still_sent() {
         let world = World::new();
         let corp = world.corp();
         world.add(&[
@@ -696,7 +696,7 @@ mod tests {
         assert_eq!((report.embedded, report.remaining), (0, 0));
         assert!(
             !world.sent().iter().any(|text| text.contains("빠진")),
-            "its configuration labels are unknown: {:?}",
+            "its configuration restrictions are unknown: {:?}",
             world.sent()
         );
     }
@@ -932,7 +932,7 @@ mod tests {
                 extra: None,
                 recipients: vec![],
                 folder: None,
-                label_mask: 0,
+                restriction_mask: 0,
                 category: None,
             },
             0,
@@ -989,7 +989,7 @@ mod tests {
                 extra: None,
                 recipients: vec![],
                 folder: None,
-                label_mask: 0,
+                restriction_mask: 0,
                 category: None,
             },
             0,

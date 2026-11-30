@@ -2,7 +2,7 @@
 
 ## Procedure
 
-1. Turn the filters (source, source kind, container, sender, time range) into conditions (R7, IC4). Deleted items are always excluded. Items with a label that the scope does not allow are also always excluded (R26).
+1. Turn the filters (source, source kind, container, sender, time range) into conditions (R7, IC4). Deleted items are always excluded. Items with a restriction that the scope does not allow are also always excluded (R26).
 2. Run keyword search and semantic search at the same time.
    - Keyword: [Query translation](indexing.md#query-translation) → `items_fts` MATCH → top 100 items by BM25. Chunks are not used.
    - Semantic: runs only when embedding is turned on. The query vector is looked up in the cache and, if absent, requested from the endpoint. With that vector, the top 100 chunks are obtained following the order in [Vector index](embedding.md#vector-index).

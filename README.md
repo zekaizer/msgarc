@@ -44,7 +44,7 @@ flowchart LR
 - **Optional semantic search.** Embeddings come from an OpenAI-compatible endpoint that you configure, on your own machine or on a shared server. msgarc never loads a model itself. Keyword and vector rankings are fused with reciprocal rank fusion. With embedding turned off, everything else still works.
 - **MCP server.** stdio and Streamable HTTP expose the same five read-only tools: `search`, `context`, `range`, `sources`, `containers`.
 - **Daemon and CLI.** One daemon owns the database, runs ingest, index and embed on a daily schedule, and catches up on runs it missed. `msgarc start`, `status`, `run` and `stop` control it.
-- **Scopes and labels.** A source or an item can carry a label such as `corp`. Every MCP connection belongs to a scope that lists the labels it may see, so a client that forwards results to a cloud model can be limited to unlabeled items.
+- **Scopes and restrictions.** A source or an item can carry a restriction such as `corp`. Every MCP connection belongs to a scope that lists the restrictions it is cleared for, so a client that forwards results to a cloud model can be limited to unrestricted items.
 
 ## What it is not
 
@@ -56,7 +56,7 @@ flowchart LR
 ## Privacy
 
 - Ingest and index do not send message content to any machine other than the ones you configure.
-- Embedding sends chunk text only to the endpoint named in the configuration, and labels can keep chosen sources out of it.
+- Embedding sends chunk text only to the endpoint named in the configuration, and restrictions can keep chosen sources out of it.
 - HTTP access requires a token unless you explicitly enable anonymous loopback.
 - Every query is recorded in an audit log that contains no message content.
 
@@ -67,7 +67,7 @@ flowchart LR
 | 0 | Spikes: MCP SDK over stdio and HTTP, control channel on both platforms, autostart, UNC paths, remote plugins over SSH |
 | 1 | Storage, text normalization, plugin protocol, reference JSON Lines plugin, ingest, FTS index |
 | 2 | Daemon, control channel, scheduler, `start` / `stop` / `status` / `run`, autostart |
-| 3 | MCP over HTTP and stdio, keyword search and context tools, authentication, scopes and labels, audit log |
+| 3 | MCP over HTTP and stdio, keyword search and context tools, authentication, scopes and restrictions, audit log |
 | 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
 | 5 | The first real source plugins: mail over IMAP and POP3, and Outlook PST archives. A messenger plugin follows |
 

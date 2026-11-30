@@ -1,5 +1,5 @@
 //! The IMAP source plugin (R20, ADR 0004): reads the mail of an account's mailboxes over IMAP and
-//! writes it as items of protocol v1. The keys of `[source.config]`, the mapping of a mail to an item
+//! writes it as items of protocol v2. The keys of `[source.config]`, the mapping of a mail to an item
 //! and the cursor are described in `docs/design/plugins.md`, "IMAP plugin".
 
 use std::collections::BTreeMap;
@@ -28,7 +28,7 @@ struct Config {
     password_env: String,
     mailboxes: Option<Vec<String>>,
     #[serde(default)]
-    labels: Vec<String>,
+    restrictions: Vec<String>,
     #[serde(default = "default_timeout")]
     timeout_seconds: u64,
     /// Whether the originals of attachments are kept in the state folder.
@@ -84,7 +84,7 @@ fn run() -> Result<(), String> {
                 protocol: PROTOCOL_VERSION,
                 name: "imap".to_string(),
                 kind: "email".to_string(),
-                labels: config.labels,
+                restrictions: config.restrictions,
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: false,

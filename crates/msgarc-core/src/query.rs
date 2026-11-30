@@ -57,22 +57,24 @@ impl From<crate::Error> for QueryError {
 
 pub type QueryResult<T> = std::result::Result<T, QueryError>;
 
-/// The labels a request may see: everything for the CLI, the scope's `allow_labels` over MCP.
+/// The restrictions a request may see: everything for the CLI, the scope's `clearances` over MCP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Allow {
     All,
-    Labels(Vec<String>),
+    Restrictions(Vec<String>),
 }
 
 impl Allow {
     pub fn of(scope: &ScopeConfig) -> Allow {
-        Allow::of_labels(&scope.allow_labels)
+        Allow::of_restrictions(&scope.clearances)
     }
 
-    fn allows(&self, label: &str) -> bool {
+    fn allows(&self, restriction: &str) -> bool {
         match self {
             Allow::All => true,
-            Allow::Labels(labels) => labels.iter().any(|allowed| allowed == label),
+            Allow::Restrictions(restrictions) => {
+                restrictions.iter().any(|allowed| allowed == restriction)
+            }
         }
     }
 }
@@ -387,7 +389,7 @@ pub struct ContainerSummary {
     pub ts_end: String,
 }
 
-/// The archive as the query operations see it: a connection, the configured sources (whose labels
+/// The archive as the query operations see it: a connection, the configured sources (whose restrictions
 /// are not stored) and the time zone for dates without an offset and for returned timestamps.
 pub struct Archive<'a> {
     pub store: &'a Store,
@@ -521,7 +523,7 @@ enum Unit {
 
 /// The filter of a keyword search, in the form its SQL takes.
 pub(crate) struct ItemFilter {
-    /// Labels the scope blocks, as a mask of `labels.id` bits.
+    /// Restrictions the scope blocks, as a mask of `restrictions.id` bits.
     pub deny: i64,
     /// JSON array of the ids of the visible sources the request selects.
     pub sources: String,
@@ -557,7 +559,7 @@ struct SourceInfo {
 /// What a scope may see of the archive at the time of one request.
 struct Visible {
     deny: i64,
-    /// Sources that no source label of the scope's blocked set marks, by name.
+    /// Sources that no source restriction of the scope's blocked set marks, by name.
     sources: Vec<SourceInfo>,
 }
 
@@ -596,16 +598,16 @@ impl Visible {
     }
 }
 
-/// What `allow` may see of the archive now: the mask of blocked label bits, which holds every bit
-/// that names no allowed label, and the sources that no source label of the plugin or the
+/// What `allow` may see of the archive now: the mask of blocked restriction bits, which holds every bit
+/// that names no allowed restriction, and the sources that no source restriction of the plugin or the
 /// configuration hides.
 fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::Result<Visible> {
     let conn = store.conn();
-    // Every bit that names no allowed label is blocked, so a label created after this read is too.
+    // Every bit that names no allowed restriction is blocked, so a restriction created after this read is too.
     let mut deny = 0;
     if allow != &Allow::All {
         let mut allowed = 0i64;
-        let mut statement = conn.prepare_cached("SELECT id, name FROM labels")?;
+        let mut statement = conn.prepare_cached("SELECT id, name FROM restrictions")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -618,7 +620,7 @@ fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::
         deny = !allowed;
     }
     let mut statement =
-        conn.prepare_cached("SELECT id, name, kind, label_mask FROM sources ORDER BY name")?;
+        conn.prepare_cached("SELECT id, name, kind, restriction_mask FROM sources ORDER BY name")?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -630,11 +632,16 @@ fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::
     let mut sources = Vec::new();
     for row in rows {
         let (id, name, kind, mask) = row?;
-        // Labels of the configuration are not stored; they apply to every item of the source.
+        // Restrictions of the configuration are not stored; they apply to every item of the source.
         let configured = configured
             .iter()
             .find(|source| source.name == name)
-            .is_some_and(|source| source.labels.iter().any(|label| !allow.allows(label)));
+            .is_some_and(|source| {
+                source
+                    .restrictions
+                    .iter()
+                    .any(|restriction| !allow.allows(restriction))
+            });
         if mask & deny == 0 && !configured {
             sources.push(SourceInfo { id, name, kind });
         }
@@ -642,9 +649,9 @@ fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::
     Ok(Visible { deny, sources })
 }
 
-/// The mask of blocked label bits and the ids of the configured sources `allow` may see; for the
-/// embed stage, which sends only what `embed.allow_labels` allows (R29). A source gone from the
-/// configuration is left out: its configuration labels are no longer known.
+/// The mask of blocked restriction bits and the ids of the configured sources `allow` may see; for the
+/// embed stage, which sends only what `embed.clearances` allows (R29). A source gone from the
+/// configuration is left out: its configuration restrictions are no longer known.
 pub(crate) fn allowed(
     store: &Store,
     configured: &[SourceConfig],
@@ -662,13 +669,13 @@ pub(crate) fn allowed(
     ))
 }
 
-/// Allows the labels of a list in which `*` allows every label, like a scope's `allow_labels`.
+/// Allows the restrictions of a list in which `*` allows every restriction, like a scope's `clearances`.
 impl Allow {
-    pub fn of_labels(labels: &[String]) -> Allow {
-        if labels.iter().any(|label| label == "*") {
+    pub fn of_restrictions(restrictions: &[String]) -> Allow {
+        if restrictions.iter().any(|restriction| restriction == "*") {
             Allow::All
         } else {
-            Allow::Labels(labels.to_vec())
+            Allow::Restrictions(restrictions.to_vec())
         }
     }
 }
@@ -681,9 +688,9 @@ fn json_ids(ids: impl Iterator<Item = i64>) -> String {
 const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, \
      (SELECT json_group_array(name) FROM (SELECT name FROM item_attachments WHERE item_id = i.id ORDER BY pos)), i.folder";
 
-/// The condition every query adds: not deleted, no blocked label, a visible source. ?1 is the JSON
-/// array of the visible source ids and ?2 the mask of blocked labels.
-const VISIBLE: &str = "i.deleted_at IS NULL AND (i.label_mask & ?2) = 0 AND i.source_id IN (SELECT value FROM json_each(?1))";
+/// The condition every query adds: not deleted, no blocked restriction, a visible source. ?1 is the JSON
+/// array of the visible source ids and ?2 the mask of blocked restrictions.
+const VISIBLE: &str = "i.deleted_at IS NULL AND (i.restriction_mask & ?2) = 0 AND i.source_id IN (SELECT value FROM json_each(?1))";
 
 /// A `from` or `to` argument as epoch milliseconds. A date alone stands for the start of that day,
 /// or for the end of it when `end` is set.
@@ -970,7 +977,7 @@ impl Archive<'_> {
                 "SELECT k.id FROM chunk_items ci JOIN chunks k ON k.id = ci.chunk_id
                  WHERE ci.item_id = ?1 AND NOT EXISTS (
                      SELECT 1 FROM chunk_items o JOIN items i ON i.id = o.item_id
-                     WHERE o.chunk_id = k.id AND (i.deleted_at IS NOT NULL OR (i.label_mask & ?2) != 0))
+                     WHERE o.chunk_id = k.id AND (i.deleted_at IS NOT NULL OR (i.restriction_mask & ?2) != 0))
                  ORDER BY k.part_no, k.id LIMIT 1",
             )?
             .query_row(params![item, deny], |row| row.get(0))
@@ -1605,7 +1612,7 @@ mod tests {
             extra: None,
             recipients: vec![],
             folder: None,
-            label_mask: 0,
+            restriction_mask: 0,
             category: None,
         }
     }
@@ -1623,19 +1630,22 @@ mod tests {
             }
         }
 
-        /// Adds a source with `items`, labeling each item whose id is in `labeled` with its label.
+        /// Adds a source with `items`, restricting each item whose id is in `restricted` with its restriction.
         fn source(
             &mut self,
             name: &str,
             kind: &str,
             items: Vec<NewItem>,
-            labeled: &[(&str, &str)],
+            restricted: &[(&str, &str)],
         ) -> i64 {
             let source = self.store.create_source(name, kind, "fake", 0).unwrap().id;
             let tx = self.store.begin().unwrap();
             for mut item in items {
-                if let Some((_, label)) = labeled.iter().find(|(id, _)| *id == item.src_item_id) {
-                    item.label_mask = tx.label_mask(&[label.to_string()]).unwrap();
+                if let Some((_, restriction)) =
+                    restricted.iter().find(|(id, _)| *id == item.src_item_id)
+                {
+                    item.restriction_mask =
+                        tx.restriction_mask(&[restriction.to_string()]).unwrap();
                 }
                 tx.upsert_item(source, &item, 0, false).unwrap();
             }
@@ -1643,9 +1653,9 @@ mod tests {
             source
         }
 
-        fn configure(&mut self, name: &str, labels: &[&str]) {
+        fn configure(&mut self, name: &str, restrictions: &[&str]) {
             self.configured
-                .push(crate::config::tests::source(name, labels));
+                .push(crate::config::tests::source(name, restrictions));
         }
 
         fn archive(&self) -> Archive<'_> {
@@ -1701,7 +1711,7 @@ mod tests {
     const THREAD: (&str, &str) = ("thread-1", "Re: 회의");
 
     /// Two chat containers whose items interleave in time, a mail thread with replies, a source whose
-    /// configuration labels it `hr`, a source whose plugin labels it `corp`, and a deleted item.
+    /// configuration restrictions it `hr`, a source whose plugin restrictions it `corp`, and a deleted item.
     fn archive() -> Fixture {
         let mut f = Fixture::new();
         f.source(
@@ -1767,18 +1777,18 @@ mod tests {
             &[],
         );
         let tx = f.store.begin().unwrap();
-        let corp = tx.label_mask(&["corp".to_string()]).unwrap();
-        tx.set_source_labels(vendor, corp, false).unwrap();
+        let corp = tx.restriction_mask(&["corp".to_string()]).unwrap();
+        tx.set_source_restrictions(vendor, corp, false).unwrap();
         tx.commit().unwrap();
         f
     }
 
     fn none() -> Allow {
-        Allow::Labels(vec![])
+        Allow::Restrictions(vec![])
     }
 
-    fn labels(names: &[&str]) -> Allow {
-        Allow::Labels(names.iter().map(|n| n.to_string()).collect())
+    fn restrictions(names: &[&str]) -> Allow {
+        Allow::Restrictions(names.iter().map(|n| n.to_string()).collect())
     }
 
     fn search_args(query: &str) -> SearchArgs {
@@ -2449,26 +2459,26 @@ mod tests {
     }
 
     #[test]
-    fn r26_a_scope_sees_no_item_with_a_label_it_does_not_allow() {
+    fn r26_a_scope_sees_no_item_with_a_restriction_it_does_not_allow() {
         let f = archive();
         let a = f.archive();
         let restricted = none();
         assert_eq!(
             found(&f, &restricted, &search_args("회의")),
             ["f1", "f3", "f5", "m1", "m3", "w1"],
-            "s1: its source is labeled in the configuration; v1: its source is labeled by the plugin"
+            "s1: its source is restricted in the configuration; v1: its source is restricted by the plugin"
         );
         assert_eq!(
             found(&f, &restricted, &search_args("보고서")),
             Vec::<String>::new(),
-            "w2 is labeled corp"
+            "w2 is restricted corp"
         );
         assert_eq!(
-            found(&f, &labels(&["corp"]), &search_args("보고서")),
+            found(&f, &restrictions(&["corp"]), &search_args("보고서")),
             ["w2"]
         );
         assert_eq!(
-            found(&f, &labels(&["corp", "hr"]), &search_args("회의")).len(),
+            found(&f, &restrictions(&["corp", "hr"]), &search_args("회의")).len(),
             8
         );
         assert_eq!(found(&f, &Allow::All, &search_args("회의")).len(), 8);
@@ -2568,7 +2578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_label_that_a_scope_does_not_name_is_blocked_even_when_it_is_new() {
+    fn a_restriction_that_a_scope_does_not_name_is_blocked_even_when_it_is_new() {
         let mut f = archive();
         f.source(
             "later",
@@ -2576,23 +2586,28 @@ mod tests {
             vec![item("n1", ("n", "새방"), "27T09:00", "x", "회의 새 라벨")],
             &[("n1", "new")],
         );
-        assert!(!found(&f, &labels(&["corp"]), &search_args("회의")).contains(&"n1".to_string()));
+        assert!(
+            !found(&f, &restrictions(&["corp"]), &search_args("회의")).contains(&"n1".to_string())
+        );
         assert!(found(&f, &Allow::All, &search_args("회의")).contains(&"n1".to_string()));
     }
 
     #[test]
-    fn a_label_bit_the_scope_has_not_seen_named_is_blocked() {
-        // A label that an ingest commits while a request runs has a bit the request did not read.
+    fn a_restriction_bit_the_scope_has_not_seen_named_is_blocked() {
+        // A restriction that an ingest commits while a request runs has a bit the request did not read.
         let mut f = Fixture::new();
         let mut unnamed = item("u", FAMILY, "27T09:00", "x", "회의 새 라벨");
-        unnamed.label_mask = 1 << 40;
+        unnamed.restriction_mask = 1 << 40;
         f.source(
             "chat",
             "chat",
             vec![unnamed, item("p", FAMILY, "27T09:01", "x", "회의")],
             &[],
         );
-        assert_eq!(found(&f, &labels(&["corp"]), &search_args("회의")), ["p"]);
+        assert_eq!(
+            found(&f, &restrictions(&["corp"]), &search_args("회의")),
+            ["p"]
+        );
         assert_eq!(found(&f, &none(), &search_args("회의")), ["p"]);
         assert_eq!(found(&f, &Allow::All, &search_args("회의")), ["p", "u"]);
     }
@@ -2973,9 +2988,9 @@ mod hybrid_tests {
             .unwrap()
             .id;
         let tx = store.begin().unwrap();
-        let corp = tx.label_mask(&["corp".to_string()]).unwrap();
+        let corp = tx.restriction_mask(&["corp".to_string()]).unwrap();
         let mut ts = DAY;
-        for (id, text, labeled, with_next) in items {
+        for (id, text, restricted, with_next) in items {
             tx.upsert_item(
                 source,
                 &NewItem {
@@ -2993,7 +3008,7 @@ mod hybrid_tests {
                     extra: None,
                     recipients: vec![],
                     folder: None,
-                    label_mask: if *labeled { corp } else { 0 },
+                    restriction_mask: if *restricted { corp } else { 0 },
                     category: None,
                 },
                 0,
@@ -3013,7 +3028,7 @@ mod hybrid_tests {
             mcp: Default::default(),
             audit: Default::default(),
             embed: Some(EmbedConfig {
-                allow_labels: vec!["*".into()],
+                clearances: vec!["*".into()],
                 ..settings.clone()
             }),
             chunk: ChunkConfig {
@@ -3218,7 +3233,7 @@ mod hybrid_tests {
             plain("c", "저녁 뭐 먹지"),
         ];
         let w = world(&of(&items));
-        let restricted = w.search(&Allow::Labels(vec![]), json!({"query": "진료"}));
+        let restricted = w.search(&Allow::Restrictions(vec![]), json!({"query": "진료"}));
         assert!(
             restricted.hits.iter().all(|hit| hit
                 .lines
@@ -3231,7 +3246,7 @@ mod hybrid_tests {
                 w.text(hit.anchor_item_id) == "정형외과 예약함"
                     && hit.matched == [Matched::Semantic]
             }),
-            "a chunk ends where labels change, so the hidden item has a chunk of its own: {restricted:?}"
+            "a chunk ends where restrictions change, so the hidden item has a chunk of its own: {restricted:?}"
         );
         let everything = w.search(&Allow::All, json!({"query": "진료"}));
         assert!(everything.hits.iter().any(|hit| {

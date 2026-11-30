@@ -1,5 +1,5 @@
 //! The PST source plugin (R20, ADR 0006): reads archived Outlook mail from PST files in place and
-//! writes it as items of protocol v1. `msgarc-plugin-pst --stats FILE...` counts what the files
+//! writes it as items of protocol v2. `msgarc-plugin-pst --stats FILE...` counts what the files
 //! hold without showing any of it. The keys of `[source.config]` and the cursor are described in
 //! `docs/design/plugins.md`, "Mail plugins".
 
@@ -68,7 +68,7 @@ struct Config {
     #[serde(default)]
     include_deleted: bool,
     #[serde(default)]
-    labels: Vec<String>,
+    restrictions: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -113,7 +113,7 @@ fn run() -> Result<(), String> {
                 protocol: PROTOCOL_VERSION,
                 name: "pst".to_string(),
                 kind: "email".to_string(),
-                labels: config.labels,
+                restrictions: config.restrictions,
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: false,

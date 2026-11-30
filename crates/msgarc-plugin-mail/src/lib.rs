@@ -1,6 +1,6 @@
 //! What the mail plugins `msgarc-plugin-imap` and `msgarc-plugin-pop3` share (ADR 0005): the
 //! mapping of a mail to an item, the connection to the server, and the request and record lines of
-//! protocol v1. `docs/design/plugins.md`, "Mail plugins", describes their configuration.
+//! protocol v2. `docs/design/plugins.md`, "Mail plugins", describes their configuration.
 
 pub mod mail;
 

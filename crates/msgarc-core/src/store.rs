@@ -15,10 +15,11 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v3.sql"),
     include_str!("store/schema_v4.sql"),
     include_str!("store/schema_v5.sql"),
+    include_str!("store/schema_v6.sql"),
 ];
 
-/// `labels.id` is a bit position, and SQLite integers are signed.
-const MAX_LABELS: i64 = 63;
+/// `restrictions.id` is a bit position, and SQLite integers are signed.
+const MAX_RESTRICTIONS: i64 = 63;
 
 pub struct Store {
     conn: Connection,
@@ -32,7 +33,7 @@ pub struct SourceRow {
     pub plugin: String,
     /// Opaque JSON owned by the plugin.
     pub cursor: Option<String>,
-    pub label_mask: i64,
+    pub restriction_mask: i64,
     /// The `annotator` whose rules the categories of the items come from.
     pub annotator: Option<String>,
 }
@@ -63,7 +64,7 @@ pub struct NewItem {
     pub extra: Option<String>,
     pub recipients: Vec<msgarc_protocol::Recipient>,
     pub folder: Option<String>,
-    pub label_mask: i64,
+    pub restriction_mask: i64,
     /// `class/name`, already checked with `msgarc_protocol::category_parts`.
     pub category: Option<String>,
 }
@@ -75,8 +76,8 @@ pub enum Upsert {
     Updated,
     /// Only the category changed. The container is due for chunking.
     Recategorized,
-    /// Only the labels changed.
-    Relabeled,
+    /// Only the restrictions changed.
+    Restricted,
     /// Only the attachments changed. The text is as indexed.
     Reattached,
     /// The user removed this item (ADR 0009); what the source sent was not stored.
@@ -309,7 +310,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, kind, plugin, cursor, label_mask, annotator FROM sources WHERE name = ?1",
+                "SELECT id, name, kind, plugin, cursor, restriction_mask, annotator FROM sources WHERE name = ?1",
                 [name],
                 |row| {
                     Ok(SourceRow {
@@ -318,7 +319,7 @@ impl Store {
                         kind: row.get(2)?,
                         plugin: row.get(3)?,
                         cursor: row.get(4)?,
-                        label_mask: row.get(5)?,
+                        restriction_mask: row.get(5)?,
                         annotator: row.get(6)?,
                     })
                 },
@@ -343,7 +344,7 @@ impl Store {
             kind: kind.to_string(),
             plugin: plugin.to_string(),
             cursor: None,
-            label_mask: 0,
+            restriction_mask: 0,
             annotator: None,
         })
     }
@@ -491,28 +492,30 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// The bit mask of the given label names. A name seen for the first time gets the next free bit.
-    pub fn label_mask(&self, names: &[String]) -> Result<i64> {
+    /// The bit mask of the given restriction names. A name seen for the first time gets the next free bit.
+    pub fn restriction_mask(&self, names: &[String]) -> Result<i64> {
         let mut mask = 0;
         for name in names {
             let known: Option<i64> = self
                 .tx
-                .query_row("SELECT id FROM labels WHERE name = ?1", [name], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT id FROM restrictions WHERE name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
                 .optional()?;
             let bit = match known {
                 Some(bit) => bit,
                 None => {
-                    // Labels are never removed, so the ids are dense and the count is the next free bit.
+                    // Restrictions are never removed, so the ids are dense and the count is the next free bit.
                     let next: i64 =
                         self.tx
-                            .query_row("SELECT count(*) FROM labels", [], |row| row.get(0))?;
-                    if next >= MAX_LABELS {
-                        return Err(Error::TooManyLabels);
+                            .query_row("SELECT count(*) FROM restrictions", [], |row| row.get(0))?;
+                    if next >= MAX_RESTRICTIONS {
+                        return Err(Error::TooManyRestrictions);
                     }
                     self.tx.execute(
-                        "INSERT INTO labels (id, name) VALUES (?1, ?2)",
+                        "INSERT INTO restrictions (id, name) VALUES (?1, ?2)",
                         params![next, name],
                     )?;
                     next
@@ -523,10 +526,10 @@ impl Tx<'_> {
         Ok(mask)
     }
 
-    /// Adds the labels a plugin declared for the whole source, or replaces them when `reset` is set.
-    pub fn set_source_labels(&self, source_id: i64, mask: i64, reset: bool) -> Result<()> {
+    /// Adds the restrictions a plugin declared for the whole source, or replaces them when `reset` is set.
+    pub fn set_source_restrictions(&self, source_id: i64, mask: i64, reset: bool) -> Result<()> {
         self.tx.execute(
-            "UPDATE sources SET label_mask = CASE WHEN ?3 THEN ?2 ELSE label_mask | ?2 END WHERE id = ?1",
+            "UPDATE sources SET restriction_mask = CASE WHEN ?3 THEN ?2 ELSE restriction_mask | ?2 END WHERE id = ?1",
             params![source_id, mask, reset],
         )?;
         Ok(())
@@ -581,7 +584,7 @@ impl Tx<'_> {
     ) -> Result<Vec<(i64, StoredItem)>> {
         let mut select = self.tx.prepare_cached(
             "SELECT i.id, i.src_item_id, c.src_container_id, c.name, i.sender_id, coalesce(i.sender_name, ''),
-                    i.ts_ms, i.seq, i.title, i.text, i.reply_to, i.extra, i.folder, i.label_mask,
+                    i.ts_ms, i.seq, i.title, i.text, i.reply_to, i.extra, i.folder, i.restriction_mask,
                     i.category || '/' || i.category_name
              FROM items i JOIN containers c ON c.id = i.container_id
              WHERE i.source_id = ?1 AND i.id > ?2 AND i.deleted_at IS NULL ORDER BY i.id",
@@ -589,9 +592,9 @@ impl Tx<'_> {
         let mut recipients = self.tx.prepare_cached(
             "SELECT role, name, address FROM item_recipients WHERE item_id = ?1 ORDER BY pos",
         )?;
-        let mut labels = self
+        let mut restrictions = self
             .tx
-            .prepare_cached("SELECT name FROM labels WHERE (?1 >> id) & 1 ORDER BY id")?;
+            .prepare_cached("SELECT name FROM restrictions WHERE (?1 >> id) & 1 ORDER BY id")?;
         let mut rows = select.query(params![source_id, after])?;
         let mut page = Vec::new();
         let mut bytes = 0usize;
@@ -635,7 +638,7 @@ impl Tx<'_> {
                 folder: row.get(12)?,
                 // The host wrote this text from a JSON value.
                 extra: extra.and_then(|text| serde_json::from_str(&text).ok()),
-                labels: labels
+                restrictions: restrictions
                     .query_map([row.get::<_, i64>(13)?], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?,
                 category: row.get(14)?,
@@ -662,14 +665,14 @@ impl Tx<'_> {
 
     /// Stores an item under `(source_id, src_item_id)`.
     ///
-    /// An item whose content hash is unchanged keeps every stored field; labels are only added unless
-    /// `reset_labels` is set. A changed or revived item is overwritten and becomes due for re-indexing.
+    /// An item whose content hash is unchanged keeps every stored field; restrictions are only added unless
+    /// `reset_restrictions` is set. A changed or revived item is overwritten and becomes due for re-indexing.
     pub fn upsert_item(
         &self,
         source_id: i64,
         item: &NewItem,
         now_ms: i64,
-        reset_labels: bool,
+        reset_restrictions: bool,
     ) -> Result<Upsert> {
         let container: i64 = self.tx.query_row(
             "INSERT INTO containers (source_id, src_container_id, name) VALUES (?1, ?2, ?3)
@@ -690,7 +693,7 @@ impl Tx<'_> {
         let stored = self
             .tx
             .query_row(
-                "SELECT id, content_hash, label_mask, deleted_at IS NOT NULL, container_id, ts_ms,
+                "SELECT id, content_hash, restriction_mask, deleted_at IS NOT NULL, container_id, ts_ms,
                         removed_at IS NOT NULL, category || '/' || category_name
                  FROM items WHERE source_id = ?1 AND src_item_id = ?2",
                 params![source_id, item.src_item_id],
@@ -715,7 +718,7 @@ impl Tx<'_> {
         else {
             self.tx.execute(
                 "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
-                                    text, reply_to, extra, content_hash, ingested_at, label_mask, folder,
+                                    text, reply_to, extra, content_hash, ingested_at, restriction_mask, folder,
                                     category, category_name)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
@@ -732,7 +735,7 @@ impl Tx<'_> {
                     item.extra,
                     hash.as_slice(),
                     now_ms,
-                    item.label_mask,
+                    item.restriction_mask,
                     item.folder,
                     class,
                     name
@@ -761,16 +764,16 @@ impl Tx<'_> {
             }
             return Ok(Upsert::Removed);
         }
-        let mask = if reset_labels {
-            item.label_mask
+        let mask = if reset_restrictions {
+            item.restriction_mask
         } else {
-            old_mask | item.label_mask
+            old_mask | item.restriction_mask
         };
         if deleted || old_hash != hash {
             self.tx.execute(
                 "UPDATE items SET container_id = ?2, sender_id = ?3, sender_name = ?4, ts_ms = ?5, seq = ?6, title = ?7,
                                   text = ?8, reply_to = ?9, extra = ?10, content_hash = ?11,
-                                  label_mask = ?12, folder = ?13, category = ?14, category_name = ?15,
+                                  restriction_mask = ?12, folder = ?13, category = ?14, category_name = ?15,
                                   deleted_at = NULL, fts_version = NULL
                  WHERE id = ?1",
                 params![
@@ -800,20 +803,20 @@ impl Tx<'_> {
         } else {
             // Neither the index nor a chunk holds an attachment, so a new list leaves both alone.
             let reattached = self.settle_attachments(source_id, id, &item.attachments)?;
-            let relabeled = mask != old_mask;
+            let restricted = mask != old_mask;
             let recategorized = old_category != item.category;
-            if relabeled || recategorized {
+            if restricted || recategorized {
                 self.tx.execute(
-                    "UPDATE items SET label_mask = ?2, category = ?3, category_name = ?4 WHERE id = ?1",
+                    "UPDATE items SET restriction_mask = ?2, category = ?3, category_name = ?4 WHERE id = ?1",
                     params![id, mask, class, name],
                 )?;
-                // Chunks end where labels or the category change.
+                // Chunks end where restrictions or the category change.
                 self.touch_container(old_container, old_ts)?;
             }
             if recategorized {
                 Ok(Upsert::Recategorized)
-            } else if relabeled {
-                Ok(Upsert::Relabeled)
+            } else if restricted {
+                Ok(Upsert::Restricted)
             } else if reattached {
                 Ok(Upsert::Reattached)
             } else {
@@ -1197,7 +1200,7 @@ mod tests {
             extra: None,
             recipients: vec![],
             folder: None,
-            label_mask: 0,
+            restriction_mask: 0,
             category: None,
         }
     }
@@ -1220,12 +1223,12 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 5);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
                 &store,
-                "SELECT count(*) FROM sqlite_master WHERE name IN ('meta','labels','sources','containers','items',
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('meta','restrictions','sources','containers','items',
                  'items_fts','chunks','chunk_items','vecs','job_runs','schedule_state','v_items')",
             );
             assert_eq!(tables, 12);
@@ -1507,7 +1510,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 5);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -1585,7 +1588,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 5);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
         assert_eq!(
             attachment_rows(&store),
             [
@@ -2337,8 +2340,8 @@ mod tests {
         full.extra = Some(r#"{"headers":"X-Test: 1"}"#.to_string());
         full.recipients = vec![kim()];
         full.folder = Some("INBOX".to_string());
-        full.label_mask = tx
-            .label_mask(&["corp".to_string(), "hr".to_string()])
+        full.restriction_mask = tx
+            .restriction_mask(&["corp".to_string(), "hr".to_string()])
             .unwrap();
         full.category = Some("auto/ticket".to_string());
         tx.upsert_item(source, &full, 1, false).unwrap();
@@ -2390,7 +2393,7 @@ mod tests {
                 "recipients": [serde_json::to_value(kim()).unwrap()],
                 "folder": "INBOX",
                 "extra": {"headers": "X-Test: 1"},
-                "labels": ["corp", "hr"],
+                "restrictions": ["corp", "hr"],
                 "category": "auto/ticket",
             })
         );
@@ -2448,7 +2451,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 5);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
         assert_eq!(category_of(&store, "m1"), (None, None));
         assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
         assert_eq!(
@@ -2459,82 +2462,121 @@ mod tests {
     }
 
     #[test]
-    fn a_relabeled_item_marks_its_container_for_chunking() {
+    fn an_archive_of_schema_5_keeps_its_labels_as_restrictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for schema in &MIGRATIONS[..5] {
+                conn.execute_batch(schema).unwrap();
+            }
+            conn.execute_batch(
+                "PRAGMA user_version = 5;
+                 INSERT INTO labels (id, name) VALUES (0, 'corp'), (1, 'hr');
+                 INSERT INTO sources (id, name, kind, plugin, created_at, label_mask) VALUES (1, 's', 'chat', 'jsonl', 1, 1);
+                 INSERT INTO containers (id, source_id, src_container_id, name) VALUES (1, 1, 'r', 'room');
+                 INSERT INTO items (source_id, container_id, src_item_id, sender_name, ts_ms, text, content_hash, ingested_at, label_mask)
+                 VALUES (1, 1, 'm1', 'kim', 1000, 'kept', x'00', 1, 2);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
+        assert_eq!(store.source("s").unwrap().unwrap().restriction_mask, 1);
+        assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 2);
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.restriction_mask(&["hr".to_string(), "corp".to_string()])
+                .unwrap(),
+            3,
+            "the names keep their bits"
+        );
+        assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
+    }
+
+    #[test]
+    fn a_restricted_item_marks_its_container_for_chunking() {
         let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
-        let mut labeled = item("m1", 5_000, "text");
-        tx.upsert_item(source, &labeled, 1, false).unwrap();
+        let mut restricted = item("m1", 5_000, "text");
+        tx.upsert_item(source, &restricted, 1, false).unwrap();
         tx.tx
             .execute("UPDATE containers SET dirty_from_ms = NULL", [])
             .unwrap();
-        labeled.label_mask = tx.label_mask(&["corp".to_string()]).unwrap();
+        restricted.restriction_mask = tx.restriction_mask(&["corp".to_string()]).unwrap();
         assert_eq!(
-            tx.upsert_item(source, &labeled, 2, false).unwrap(),
-            Upsert::Relabeled
+            tx.upsert_item(source, &restricted, 2, false).unwrap(),
+            Upsert::Restricted
         );
         tx.commit().unwrap();
         assert_eq!(
             one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
             Some(5_000),
-            "chunks end where labels change"
+            "chunks end where restrictions change"
         );
     }
 
     #[test]
-    fn labels_get_bits_and_are_only_added_unless_reset() {
+    fn restrictions_get_bits_and_are_only_added_unless_reset() {
         let (store, source) = store_with_source();
         let tx = store.begin().unwrap();
-        let corp = tx.label_mask(&["corp".to_string()]).unwrap();
+        let corp = tx.restriction_mask(&["corp".to_string()]).unwrap();
         let both = tx
-            .label_mask(&["hr".to_string(), "corp".to_string()])
+            .restriction_mask(&["hr".to_string(), "corp".to_string()])
             .unwrap();
         assert_eq!(corp, 1);
         assert_eq!(both, 3);
-        assert_eq!(tx.label_mask(&[]).unwrap(), 0);
+        assert_eq!(tx.restriction_mask(&[]).unwrap(), 0);
 
-        let mut labeled = item("m1", 1, "text");
-        labeled.label_mask = corp;
-        tx.upsert_item(source, &labeled, 1, false).unwrap();
-        labeled.label_mask = both;
+        let mut restricted = item("m1", 1, "text");
+        restricted.restriction_mask = corp;
+        tx.upsert_item(source, &restricted, 1, false).unwrap();
+        restricted.restriction_mask = both;
         assert_eq!(
-            tx.upsert_item(source, &labeled, 2, false).unwrap(),
-            Upsert::Relabeled
+            tx.upsert_item(source, &restricted, 2, false).unwrap(),
+            Upsert::Restricted
         );
-        labeled.label_mask = 0;
+        restricted.restriction_mask = 0;
         assert_eq!(
-            tx.upsert_item(source, &labeled, 3, false).unwrap(),
+            tx.upsert_item(source, &restricted, 3, false).unwrap(),
             Upsert::Unchanged,
-            "labels are not removed"
+            "restrictions are not removed"
         );
         tx.commit().unwrap();
-        assert_eq!(one::<i64>(&store, "SELECT label_mask FROM items"), 3);
+        assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 3);
 
         let tx = store.begin().unwrap();
         assert_eq!(
-            tx.upsert_item(source, &labeled, 4, true).unwrap(),
-            Upsert::Relabeled
+            tx.upsert_item(source, &restricted, 4, true).unwrap(),
+            Upsert::Restricted
         );
-        tx.set_source_labels(source, corp, false).unwrap();
-        tx.set_source_labels(source, 2, false).unwrap();
+        tx.set_source_restrictions(source, corp, false).unwrap();
+        tx.set_source_restrictions(source, 2, false).unwrap();
         tx.commit().unwrap();
-        assert_eq!(one::<i64>(&store, "SELECT label_mask FROM items"), 0);
-        assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, 3);
+        assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 0);
+        assert_eq!(
+            store.source("chat-main").unwrap().unwrap().restriction_mask,
+            3
+        );
 
         let tx = store.begin().unwrap();
-        tx.set_source_labels(source, 2, true).unwrap();
+        tx.set_source_restrictions(source, 2, true).unwrap();
         tx.commit().unwrap();
-        assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, 2);
+        assert_eq!(
+            store.source("chat-main").unwrap().unwrap().restriction_mask,
+            2
+        );
     }
 
     #[test]
-    fn the_sixty_fourth_label_is_refused() {
+    fn the_sixty_fourth_restriction_is_refused() {
         let store = Store::open_in_memory().unwrap();
         let tx = store.begin().unwrap();
         let names: Vec<String> = (0..63).map(|i| format!("l{i}")).collect();
-        assert_eq!(tx.label_mask(&names).unwrap(), i64::MAX);
+        assert_eq!(tx.restriction_mask(&names).unwrap(), i64::MAX);
         assert!(matches!(
-            tx.label_mask(&["one-more".to_string()]),
-            Err(Error::TooManyLabels)
+            tx.restriction_mask(&["one-more".to_string()]),
+            Err(Error::TooManyRestrictions)
         ));
     }
 

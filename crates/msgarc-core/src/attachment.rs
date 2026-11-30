@@ -682,7 +682,7 @@ mod tests {
             extra: None,
             recipients: vec![],
             folder: Some(if id == "m3" { "Promotions" } else { "INBOX" }.to_string()),
-            label_mask: 0,
+            restriction_mask: 0,
             category: None,
         }
     }

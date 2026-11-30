@@ -4,11 +4,11 @@ This corpus stands in for a personal message archive when the MCP tools are eval
 
 ## Shape
 
-| Source | Kind | Labels | Folder | Content |
+| Source | Kind | Restrictions | Folder | Content |
 |---|---|---|---|---|
 | `chat-main` | `chat` | none | `chat-main/` | Personal chats: family, friends, hobby groups, one-to-one chats |
 | `work-chat` | `chat` | `corp` (the whole source, from the plugin configuration) | `work-chat/` | Chats of the fictional company 하늘소프트 |
-| `mail` | `email` | `corp` on work mails only (item `labels`) | `mail/` | Mail threads, personal and work |
+| `mail` | `email` | `corp` on work mails only (item `restrictions`) | `mail/` | Mail threads, personal and work |
 
 Each part of the corpus is one file `<folder>/<part>.jsonl` with one item record per line, in the format of [the plugin protocol](../../crates/msgarc-protocol/PROTOCOL.md):
 
@@ -20,7 +20,7 @@ Each part of the corpus is one file `<folder>/<part>.jsonl` with one item record
 - `ts`: RFC 3339 with `+09:00`, between 2026-09-01 and 2026-11-27. Strictly increasing within a container.
 - `sender`: a stable `id` and the display `name`.
 - Mails also carry `title`, and replies carry `reply_to` with the `id` of the mail they answer. Chats may carry `reply_to` for an explicit reply.
-- Work mails carry `"labels": ["corp"]`.
+- Work mails carry `"restrictions": ["corp"]`.
 
 ## Writing style
 
@@ -42,4 +42,4 @@ Each part also writes `queries/<part>.jsonl`, one query per line:
 - `search`: the keyword query a careful agent would send to the `search` tool first, with `mode` `all` or `any`, and any filters (`sender`, `from`, `to`, `kind`, `source`).
 - `relevant`: every item that holds part of the answer, by source and id. Empty for `hidden`.
 - `must_include`: a list of groups; the answer is correct when it contains, for every group, at least one of its strings. Empty for `hidden`.
-- `scope`: `cloud` (no labels) or `internal` (also `corp`). A `hidden` query uses `cloud` and asks about something only `internal` can see.
+- `scope`: `cloud` (no restrictions) or `internal` (also `corp`). A `hidden` query uses `cloud` and asks about something only `internal` can see.

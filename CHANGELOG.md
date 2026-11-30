@@ -14,6 +14,9 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- **Breaking**: labels are called restrictions, and what a scope or the embedding endpoint may see is its clearances ([ADR 0011](docs/adr/0011-labels-become-restrictions-and-clearances-in-protocol-2.md)). In the configuration, `labels` of `[[source]]` and of a plugin's `[source.config]` is `restrictions`, and `allow_labels` of `[[mcp.scope]]` and `[embed]` is `clearances`; `--reset-labels` is `--reset-restrictions`. The daemon refuses the old keys.
+- **Breaking**: the plugin protocol is version 2. `labels` of `describe` and of an item is `restrictions`. A plugin that answers protocol 1 is refused, and so is a line with a field `labels`, such as an item of an export written for version 1.
+- **Breaking**: the database schema is version 6. The table `labels` is `restrictions` and the columns `label_mask` are `restriction_mask`; `items` gains `category` and `category_name`, `sources` gains `annotator`, and `v_items` shows the category.
 - **Breaking**: the database schema is version 4. Attachments are rows of the new table `item_attachments`; the JSON column `items.attachments` is gone. `items` and `item_attachments` gain `removed_at` and `removed_reason`, and the table `discards` is new. The migrations run when the daemon starts and cannot be undone.
 - Mail already in the archive gets originals with `msgarc run ingest --source NAME --full`.
 

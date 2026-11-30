@@ -51,8 +51,8 @@ pub struct EmbedConfig {
     pub query_timeout: Duration,
     /// The in-memory vector index is dropped after this long without a semantic search.
     pub index_idle: Duration,
-    /// Labels whose items may be sent to the endpoint (R29); `*` allows every label.
-    pub allow_labels: Vec<String>,
+    /// Restrictions whose items may be sent to the endpoint (R29); `*` allows every restriction.
+    pub clearances: Vec<String>,
 }
 
 /// The `[chunk]` table: how the embed stage cuts containers into chunks.
@@ -78,7 +78,7 @@ impl Default for ChunkConfig {
 pub struct McpConfig {
     /// None when the HTTP transport is off.
     pub http: Option<HttpConfig>,
-    /// The scope of `msgarc mcp` without `--scope`. None means a scope that allows no label.
+    /// The scope of `msgarc mcp` without `--scope`. None means a scope that allows no restriction.
     pub stdio_default_scope: Option<String>,
     pub scopes: Vec<ScopeConfig>,
 }
@@ -92,12 +92,12 @@ pub struct HttpConfig {
     pub allowed_hosts: Vec<String>,
 }
 
-/// A `[[mcp.scope]]`: the labels one MCP connection may see.
+/// A `[[mcp.scope]]`: the restrictions one MCP connection may see.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeConfig {
     pub name: String,
-    /// Label names; `*` allows every label.
-    pub allow_labels: Vec<String>,
+    /// Restriction names; `*` allows every restriction.
+    pub clearances: Vec<String>,
     /// SHA-256 of the scope's HTTP token. The token itself is never stored.
     pub token_sha256: Option<[u8; 32]>,
     /// Answers show the addresses of mail recipients (R34); names only otherwise.
@@ -105,10 +105,10 @@ pub struct ScopeConfig {
 }
 
 impl ScopeConfig {
-    pub fn allows(&self, label: &str) -> bool {
-        self.allow_labels
+    pub fn allows(&self, restriction: &str) -> bool {
+        self.clearances
             .iter()
-            .any(|allowed| allowed == "*" || allowed == label)
+            .any(|allowed| allowed == "*" || allowed == restriction)
     }
 }
 
@@ -158,7 +158,7 @@ pub struct SourceConfig {
     /// Absolute path of the executable, fixed when the configuration is read.
     pub plugin: PathBuf,
     pub args: Vec<String>,
-    pub labels: Vec<String>,
+    pub restrictions: Vec<String>,
     pub enabled: bool,
     /// The plugin is ended after this long without output.
     pub idle_timeout: Duration,
@@ -217,7 +217,7 @@ struct RawEmbed {
     #[serde(default = "default_index_idle_minutes")]
     index_idle_minutes: f64,
     #[serde(default)]
-    allow_labels: Vec<String>,
+    clearances: Vec<String>,
 }
 
 fn default_batch_size() -> usize {
@@ -303,7 +303,7 @@ struct RawStdio {
 struct RawScope {
     name: String,
     #[serde(default)]
-    allow_labels: Vec<String>,
+    clearances: Vec<String>,
     token_sha256: Option<String>,
     #[serde(default)]
     show_addresses: bool,
@@ -352,7 +352,7 @@ struct RawSource {
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
-    labels: Vec<String>,
+    restrictions: Vec<String>,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
     #[serde(default = "default_idle_timeout_minutes")]
@@ -384,8 +384,8 @@ fn is_source_name(name: &str) -> bool {
         && !name.ends_with('.')
 }
 
-/// Label and scope names use lowercase ASCII letters, digits, `-` and `_`, at most 32 of them.
-pub fn is_label_name(name: &str) -> bool {
+/// Restriction and scope names use lowercase ASCII letters, digits, `-` and `_`, at most 32 of them.
+pub fn is_restriction_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name
@@ -453,9 +453,13 @@ impl Config {
             if sources.iter().any(|other| other.name == name) {
                 return Err(fail("the name is used more than once".to_string()));
             }
-            if let Some(label) = source.labels.iter().find(|label| !is_label_name(label)) {
+            if let Some(restriction) = source
+                .restrictions
+                .iter()
+                .find(|restriction| !is_restriction_name(restriction))
+            {
                 return Err(fail(format!(
-                    "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _)"
+                    "{restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _)"
                 )));
             }
             let idle_timeout = Duration::try_from_secs_f64(source.idle_timeout_minutes * 60.0)
@@ -474,7 +478,7 @@ impl Config {
             sources.push(SourceConfig {
                 plugin,
                 args: source.args,
-                labels: source.labels,
+                restrictions: source.restrictions,
                 enabled: source.enabled,
                 idle_timeout,
                 state_dir: source.state_dir,
@@ -545,13 +549,13 @@ fn embed_config(raw: RawEmbed, expand: &dyn Fn(&str) -> Result<String>) -> Resul
             "concurrency must be 1; parallel requests are not built",
         ));
     }
-    if let Some(label) = raw
-        .allow_labels
+    if let Some(restriction) = raw
+        .clearances
         .iter()
-        .find(|label| *label != "*" && !is_label_name(label))
+        .find(|restriction| *restriction != "*" && !is_restriction_name(restriction))
     {
         return Err(fail(&format!(
-            "{label:?} in allow_labels is not a label name or *"
+            "{restriction:?} in clearances is not a restriction name or *"
         )));
     }
     let max_runtime = match raw.max_runtime_minutes {
@@ -578,7 +582,7 @@ fn embed_config(raw: RawEmbed, expand: &dyn Fn(&str) -> Result<String>) -> Resul
             .ok_or_else(|| fail("query_timeout_ms must be a positive number of milliseconds"))?,
         index_idle: positive(raw.index_idle_minutes, 60.0)
             .ok_or_else(|| fail("index_idle_minutes must be a positive number of minutes"))?,
-        allow_labels: raw.allow_labels,
+        clearances: raw.clearances,
     })
 }
 
@@ -604,7 +608,7 @@ fn mcp(raw: RawMcp) -> Result<McpConfig> {
     for scope in raw.scope {
         let name = scope.name;
         let fail = |problem: String| Error::Config(format!("mcp.scope {name:?}: {problem}"));
-        if !is_label_name(&name) {
+        if !is_restriction_name(&name) {
             return Err(fail(
                 "a scope name uses at most 32 lowercase letters, digits, - and _".to_string(),
             ));
@@ -612,13 +616,13 @@ fn mcp(raw: RawMcp) -> Result<McpConfig> {
         if scopes.iter().any(|other| other.name == name) {
             return Err(fail("the name is used more than once".to_string()));
         }
-        if let Some(label) = scope
-            .allow_labels
+        if let Some(restriction) = scope
+            .clearances
             .iter()
-            .find(|label| *label != "*" && !is_label_name(label))
+            .find(|restriction| *restriction != "*" && !is_restriction_name(restriction))
         {
             return Err(fail(format!(
-                "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _) or *"
+                "{restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _) or *"
             )));
         }
         let token_sha256 = match &scope.token_sha256 {
@@ -641,7 +645,7 @@ fn mcp(raw: RawMcp) -> Result<McpConfig> {
         }
         scopes.push(ScopeConfig {
             name,
-            allow_labels: scope.allow_labels,
+            clearances: scope.clearances,
             token_sha256,
             show_addresses: scope.show_addresses,
         });
@@ -845,13 +849,16 @@ fn to_json(value: toml::Value) -> serde_json::Value {
 pub(crate) mod tests {
     use super::*;
 
-    /// A configured source with `labels` and nothing else of note.
-    pub(crate) fn source(name: &str, labels: &[&str]) -> SourceConfig {
+    /// A configured source with `restrictions` and nothing else of note.
+    pub(crate) fn source(name: &str, restrictions: &[&str]) -> SourceConfig {
         SourceConfig {
             name: name.to_string(),
             plugin: "/p".into(),
             args: vec![],
-            labels: labels.iter().map(|label| label.to_string()).collect(),
+            restrictions: restrictions
+                .iter()
+                .map(|restriction| restriction.to_string())
+                .collect(),
             enabled: true,
             idle_timeout: Duration::from_secs(60),
             state_dir: None,
@@ -914,7 +921,7 @@ pub(crate) mod tests {
 name = 'chat-main'
 plugin = '/opt/plugins/export'
 args = ['--fast']
-labels = ['corp', 'hr_2']
+restrictions = ['corp', 'hr_2']
 enabled = false
 idle_timeout_minutes = 0.5
 state_dir = 'C:\\Tools\\state'
@@ -929,7 +936,7 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(source.name, "chat-main");
         assert_eq!(source.plugin, PathBuf::from("/opt/plugins/export"));
         assert_eq!(source.args, ["--fast"]);
-        assert_eq!(source.labels, ["corp", "hr_2"]);
+        assert_eq!(source.restrictions, ["corp", "hr_2"]);
         assert!(!source.enabled);
         assert_eq!(source.idle_timeout, Duration::from_secs(30));
         assert_eq!(source.state_dir.as_deref(), Some(r"C:\Tools\state"));
@@ -949,7 +956,7 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(source.idle_timeout, Duration::from_secs(600));
         assert_eq!(source.state_dir, None);
         assert_eq!(source.config, serde_json::json!({}));
-        assert!(source.args.is_empty() && source.labels.is_empty() && source.env.is_empty());
+        assert!(source.args.is_empty() && source.restrictions.is_empty() && source.env.is_empty());
     }
 
     #[test]
@@ -1026,7 +1033,7 @@ nested = {{ on = true, names = ['a'] }}
         let config = Config::parse(&example, &env).unwrap();
         assert_eq!(config.sources.len(), 1);
         assert_eq!(config.sources[0].name, "chat-main");
-        assert_eq!(config.sources[0].labels, ["corp"]);
+        assert_eq!(config.sources[0].restrictions, ["corp"]);
         assert_eq!(config.sources[0].config["path"], r"\\nas\exports\chat");
         assert_eq!(config.mcp.scopes.len(), 2);
         assert_eq!(config.mcp.stdio_default_scope.as_deref(), Some("cloud"));
@@ -1059,8 +1066,9 @@ nested = {{ on = true, names = ['a'] }}
         }
         let korean = format!("{BASE}[[source]]\nname = '회사 메신저-2'\nplugin = '/p'\n");
         assert!(parse(&korean).is_ok());
-        let label = format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nlabels = ['Corp']\n");
-        assert!(config_error(&label).contains("Corp"));
+        let restriction =
+            format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nrestrictions = ['Corp']\n");
+        assert!(config_error(&restriction).contains("Corp"));
         let timeout =
             format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nidle_timeout_minutes = 0\n");
         assert!(config_error(&timeout).contains("idle_timeout_minutes"));
@@ -1210,7 +1218,7 @@ nested = {{ on = true, names = ['a'] }}
     #[test]
     fn mcp_sections_with_every_key() {
         let text = format!(
-            "{BASE}[mcp.http]\nbind = '192.168.0.5:7900'\nallowed_hosts = ['nas.local']\n[mcp.stdio]\ndefault_scope = 'cloud'\n[[mcp.scope]]\nname = 'cloud'\nallow_labels = []\ntoken_sha256 = '{TOKEN_A}'\n[[mcp.scope]]\nname = 'internal'\nallow_labels = ['corp', '*']\ntoken_sha256 = '{TOKEN_B}'\n[audit]\nlog_queries = true\n"
+            "{BASE}[mcp.http]\nbind = '192.168.0.5:7900'\nallowed_hosts = ['nas.local']\n[mcp.stdio]\ndefault_scope = 'cloud'\n[[mcp.scope]]\nname = 'cloud'\nclearances = []\ntoken_sha256 = '{TOKEN_A}'\n[[mcp.scope]]\nname = 'internal'\nclearances = ['corp', '*']\ntoken_sha256 = '{TOKEN_B}'\n[audit]\nlog_queries = true\n"
         );
         let config = parse(&text).unwrap();
         let http = config.mcp.http.as_ref().unwrap();
@@ -1239,9 +1247,9 @@ nested = {{ on = true, names = ['a'] }}
         let http = config.mcp.http.unwrap();
         assert_eq!(http.bind, "127.0.0.1:7801".parse().unwrap(), "D9");
         assert_eq!(
-            config.mcp.scopes[0].allow_labels,
+            config.mcp.scopes[0].clearances,
             Vec::<String>::new(),
-            "a scope allows no label unless it says so"
+            "a scope allows no restriction unless it says so"
         );
         let off = format!("{BASE}[mcp.http]\nenabled = false\n");
         assert_eq!(
@@ -1275,7 +1283,7 @@ nested = {{ on = true, names = ['a'] }}
                 scope(&format!("token_sha256 = '{}g'", &TOKEN_A[1..])),
                 "64 hexadecimal",
             ),
-            (scope("allow_labels = ['Corp']"), "Corp"),
+            (scope("clearances = ['Corp']"), "Corp"),
             (scope("allow = []"), "allow"),
             (
                 format!("{BASE}[[mcp.scope]]\nname = 'Cloud'\n"),
@@ -1322,7 +1330,7 @@ nested = {{ on = true, names = ['a'] }}
     #[test]
     fn embed_and_chunk_sections_with_every_key() {
         let text = format!(
-            "{BASE}[chunk]\nsession_gap_minutes = 45\nmax_chars = 900\n[embed]\nenabled = true\nbase_url = 'https://embed.example.com/v1'\nmodel = 'qwen3-embedding-0.6b'\napi_key_file = '{root}/keys/embed'\nca_file = '{root}/keys/ca.pem'\nquery_prefix = 'Instruct: find\\nQuery: '\ndoc_prefix = ''\ndim = 512\nbatch_size = 8\nconcurrency = 1\nrequests_per_minute = 30\nmax_runtime_minutes = 90\ntimeout_seconds = 20\nquery_timeout_ms = 1500\nindex_idle_minutes = 5\nallow_labels = ['corp']\n",
+            "{BASE}[chunk]\nsession_gap_minutes = 45\nmax_chars = 900\n[embed]\nenabled = true\nbase_url = 'https://embed.example.com/v1'\nmodel = 'qwen3-embedding-0.6b'\napi_key_file = '{root}/keys/embed'\nca_file = '{root}/keys/ca.pem'\nquery_prefix = 'Instruct: find\\nQuery: '\ndoc_prefix = ''\ndim = 512\nbatch_size = 8\nconcurrency = 1\nrequests_per_minute = 30\nmax_runtime_minutes = 90\ntimeout_seconds = 20\nquery_timeout_ms = 1500\nindex_idle_minutes = 5\nclearances = ['corp']\n",
             root = root!()
         );
         let config = parse(&text).unwrap();
@@ -1348,7 +1356,7 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(embed.timeout, Duration::from_secs(20));
         assert_eq!(embed.query_timeout, Duration::from_millis(1500));
         assert_eq!(embed.index_idle, Duration::from_secs(300));
-        assert_eq!(embed.allow_labels, ["corp"]);
+        assert_eq!(embed.clearances, ["corp"]);
         assert_eq!(
             config.chunk,
             ChunkConfig {
@@ -1392,7 +1400,7 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(embed.query_timeout, Duration::from_millis(3000));
         assert_eq!(embed.index_idle, Duration::from_secs(600));
         assert!(
-            embed.allow_labels.is_empty()
+            embed.clearances.is_empty()
                 && embed.query_prefix.is_empty()
                 && embed.api_key_file.is_none()
         );
@@ -1417,7 +1425,7 @@ nested = {{ on = true, names = ['a'] }}
             (embed("query_timeout_ms = 0"), "query_timeout_ms"),
             (embed("max_runtime_minutes = -1"), "max_runtime_minutes"),
             (embed("api_key_file = 'key'"), "absolute"),
-            (embed("allow_labels = ['Corp']"), "Corp"),
+            (embed("clearances = ['Corp']"), "Corp"),
             (embed("modle = 'x'"), "modle"),
             (format!("{BASE}[chunk]\nmax_chars = 10\n"), "max_chars"),
             (
@@ -1431,14 +1439,17 @@ nested = {{ on = true, names = ['a'] }}
     }
 
     #[test]
-    fn label_names() {
+    fn restriction_names() {
         for good in ["corp", "hr_2", "a-b", "0"] {
-            assert!(is_label_name(good), "{good}");
+            assert!(is_restriction_name(good), "{good}");
         }
         for bad in ["", "Corp", "a b", "한글", "a.b", "*"] {
-            assert!(!is_label_name(bad), "{bad}");
+            assert!(!is_restriction_name(bad), "{bad}");
         }
-        assert!(is_label_name(&"a".repeat(32)));
-        assert!(!is_label_name(&"a".repeat(33)), "at most 32 characters");
+        assert!(is_restriction_name(&"a".repeat(32)));
+        assert!(
+            !is_restriction_name(&"a".repeat(33)),
+            "at most 32 characters"
+        );
     }
 }

@@ -20,7 +20,7 @@ CREATE TABLE meta (
   value TEXT NOT NULL
 ) WITHOUT ROWID;
 
-CREATE TABLE labels (
+CREATE TABLE restrictions (
   id   INTEGER PRIMARY KEY CHECK (id BETWEEN 0 AND 62),  -- bit position in a mask
   name TEXT NOT NULL UNIQUE
 );
@@ -31,7 +31,7 @@ CREATE TABLE sources (
   kind       TEXT NOT NULL,          -- 'chat' | 'email' | ...
   plugin     TEXT NOT NULL,
   cursor     TEXT,                   -- opaque JSON owned by the plugin
-  label_mask INTEGER NOT NULL DEFAULT 0,  -- labels the plugin declared in describe
+  restriction_mask INTEGER NOT NULL DEFAULT 0,  -- restrictions the plugin declared in describe
   created_at INTEGER NOT NULL
 );
 
@@ -64,7 +64,7 @@ CREATE TABLE items (
   deleted_at   INTEGER,
   ingested_at  INTEGER NOT NULL,
   fts_version  INTEGER,              -- NULL = not indexed
-  label_mask   INTEGER NOT NULL DEFAULT 0,  -- labels on this item only
+  restriction_mask   INTEGER NOT NULL DEFAULT 0,  -- restrictions on this item only
   folder       TEXT,                 -- mail folder, such as 'Sent'; NULL for chat (schema 2)
   UNIQUE (source_id, src_item_id)
 );
@@ -184,7 +184,7 @@ WHERE i.deleted_at IS NULL;
 
 - `sources.cursor`: opaque JSON given by the plugin. The host does not interpret it.
 - `sources.plugin`, `sources.kind`: the name and kind that `describe` answered when the source was first created. If either differs in a later run, the host refuses the ingest.
-- `labels` and `label_mask`: each label name gets one bit position. `sources.label_mask` holds the labels the plugin declared for the whole source in `describe`. `items.label_mask` holds the labels attached to that item only. The `[[source]] labels` of the configuration are not stored in the DB; the daemon reads them from the configuration. The effective labels of an item are the union of these three. Chunks store no labels. Up to 63 labels can exist.
+- `restrictions` and `restriction_mask`: each restriction name gets one bit position. `sources.restriction_mask` holds the restrictions the plugin declared for the whole source in `describe`. `items.restriction_mask` holds the restrictions attached to that item only. The `[[source]] restrictions` of the configuration are not stored in the DB; the daemon reads them from the configuration. The effective restrictions of an item are the union of these three. Chunks store no restrictions. Up to 63 restrictions can exist.
 - `containers.dirty_from_ms`: marks that the chunks from this timestamp onward must be rebuilt.
 - `containers.last_ts_ms`: the latest item timestamp seen in that container. When storing an item, the host only ever raises this value. The `containers` tool uses it to build a list ordered by recent activity.
 - `items.content_hash`: blake3 over the title (empty when there is none), one zero byte, and the text, followed by the recipients and the folder when the item has any. An item without them keeps the hash it had before schema 2, and a mail that gains them on an ingest with `--full` is rewritten. It detects content changes on re-ingest. An item whose hash is unchanged keeps every stored field, including sender and time.

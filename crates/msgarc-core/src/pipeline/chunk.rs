@@ -28,7 +28,7 @@ pub struct Line {
     pub sender: String,
     pub title: Option<String>,
     pub text: String,
-    pub label_mask: i64,
+    pub restriction_mask: i64,
 }
 
 /// One chunk to store.
@@ -169,11 +169,11 @@ pub fn plan(
             }
             continue;
         }
-        // The newline between two lines counts as one character. A chunk holds items of one label
-        // set, so that a label the endpoint or a scope refuses hides only its own items.
+        // The newline between two lines counts as one character. A chunk holds items of one restriction
+        // set, so that a restriction the endpoint or a scope refuses hides only its own items.
         if open
             .last()
-            .is_some_and(|(last, _)| last.label_mask != line.label_mask)
+            .is_some_and(|(last, _)| last.restriction_mask != line.restriction_mask)
             || (!open.is_empty() && open_chars + 1 + chars > max)
         {
             flush(&mut open, &mut open_chars, &mut part_no, &mut plans);
@@ -218,7 +218,7 @@ pub fn fingerprint(config: &ChunkConfig, tz: &TimeZone) -> String {
 /// The live items of a container from `from_ms` on, in container order.
 pub fn lines(store: &Store, container: i64, from_ms: i64) -> Result<Vec<Line>> {
     let mut statement = store.conn().prepare_cached(
-        "SELECT id, ts_ms, coalesce(sender_name, ''), title, text, label_mask FROM items
+        "SELECT id, ts_ms, coalesce(sender_name, ''), title, text, restriction_mask FROM items
          WHERE container_id = ?1 AND deleted_at IS NULL AND ts_ms >= ?2
          ORDER BY ts_ms, seq, id",
     )?;
@@ -229,7 +229,7 @@ pub fn lines(store: &Store, container: i64, from_ms: i64) -> Result<Vec<Line>> {
             sender: row.get(2)?,
             title: row.get(3)?,
             text: row.get(4)?,
-            label_mask: row.get(5)?,
+            restriction_mask: row.get(5)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -332,7 +332,7 @@ pub fn chunk_lines(store: &Store, chunk: i64) -> Result<Option<(String, String, 
         return Ok(None);
     };
     let mut statement = store.conn().prepare_cached(
-        "SELECT i.id, i.ts_ms, coalesce(i.sender_name, ''), i.title, i.text, i.label_mask FROM chunk_items ci
+        "SELECT i.id, i.ts_ms, coalesce(i.sender_name, ''), i.title, i.text, i.restriction_mask FROM chunk_items ci
          JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1 ORDER BY i.ts_ms, i.seq, i.id",
     )?;
     let lines = statement
@@ -343,7 +343,7 @@ pub fn chunk_lines(store: &Store, chunk: i64) -> Result<Option<(String, String, 
                 sender: row.get(2)?,
                 title: row.get(3)?,
                 text: row.get(4)?,
-                label_mask: row.get(5)?,
+                restriction_mask: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -369,7 +369,7 @@ mod tests {
             sender: "홍길동".to_string(),
             title: None,
             text: text.to_string(),
-            label_mask: 0,
+            restriction_mask: 0,
         }
     }
 
@@ -408,15 +408,15 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_labels_ends_a_chunk() {
+    fn a_change_of_restrictions_ends_a_chunk() {
         let mut lines: Vec<Line> = (1..=5).map(|i| line(i, i, "회의")).collect();
-        lines[2].label_mask = 1;
+        lines[2].restriction_mask = 1;
         let plans = plan("s", "c", &lines, &settings(30, 1200), &KST);
         let items: Vec<Vec<i64>> = plans.iter().map(|p| p.items.clone()).collect();
         assert_eq!(
             items,
             [vec![1, 2], vec![3], vec![4, 5]],
-            "a labeled item does not keep its unlabeled neighbours from the endpoint"
+            "a restricted item does not keep its unrestricted neighbours from the endpoint"
         );
         assert_eq!(
             plans.iter().map(|p| p.part_no).collect::<Vec<_>>(),
@@ -580,7 +580,7 @@ mod tests {
             extra: None,
             recipients: vec![],
             folder: None,
-            label_mask: 0,
+            restriction_mask: 0,
             category: None,
         }
     }

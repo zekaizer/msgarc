@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The contract as a Markdown document, the text that `msgarc plugin protocol` prints.
 pub const SPECIFICATION: &str = include_str!("../PROTOCOL.md");
@@ -60,7 +60,7 @@ pub struct Describe {
     pub name: String,
     pub kind: String,
     #[serde(default)]
-    pub labels: Vec<String>,
+    pub restrictions: Vec<String>,
     #[serde(default)]
     pub capabilities: Capabilities,
     /// Names the rules that give items their category; another text means another outcome.
@@ -121,7 +121,7 @@ pub struct Item<V> {
     #[serde(default = "none", skip_serializing_if = "Option::is_none")]
     pub extra: Option<V>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub labels: Vec<String>,
+    pub restrictions: Vec<String>,
     /// What the item is, as `class/name`. None: a message between people.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -306,7 +306,7 @@ mod tests {
             }
         );
         assert_eq!(item.text, "주간회의 자료 공유합니다");
-        assert!(item.attachments.is_empty() && item.labels.is_empty() && item.seq.is_none());
+        assert!(item.attachments.is_empty() && item.restrictions.is_empty() && item.seq.is_none());
 
         assert_eq!(
             record(r#"{"type": "cursor", "value": {"last_id": 8812}}"#).unwrap(),
@@ -328,10 +328,10 @@ mod tests {
         );
 
         let describe: Describe = serde_json::from_str(
-            r#"{"protocol": 1, "name": "jsonl", "kind": "chat", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false}}"#,
+            r#"{"protocol": 2, "name": "jsonl", "kind": "chat", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false}}"#,
         )
         .unwrap();
-        assert_eq!(describe.labels, ["corp"]);
+        assert_eq!(describe.restrictions, ["corp"]);
         assert!(describe.capabilities.incremental && !describe.capabilities.deletes);
     }
 
@@ -368,8 +368,8 @@ mod tests {
     #[test]
     fn optional_parts_of_describe_may_be_absent() {
         let describe: Describe =
-            serde_json::from_str(r#"{"protocol": 1, "name": "x", "kind": "chat"}"#).unwrap();
-        assert!(describe.labels.is_empty());
+            serde_json::from_str(r#"{"protocol": 2, "name": "x", "kind": "chat"}"#).unwrap();
+        assert!(describe.restrictions.is_empty());
         assert_eq!(describe.capabilities, Capabilities::default());
     }
 
@@ -413,7 +413,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
-            json!({"protocol": 1, "op": "fetch", "source": "chat-main", "cursor": null, "state_dir": "/data/plugin-state/chat-main", "config": {"path": "/exports/chat"}})
+            json!({"protocol": 2, "op": "fetch", "source": "chat-main", "cursor": null, "state_dir": "/data/plugin-state/chat-main", "config": {"path": "/exports/chat"}})
         );
         let back: Request<Value> =
             serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
@@ -479,7 +479,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
-            json!({"protocol": 1, "op": "attachment", "source": "mail", "cursor": null, "state_dir": "/data/plugin-state/mail", "config": {}, "ref": "b3:ab"})
+            json!({"protocol": 2, "op": "attachment", "source": "mail", "cursor": null, "state_dir": "/data/plugin-state/mail", "config": {}, "ref": "b3:ab"})
         );
         let part = |line: &str| serde_json::from_str::<Part>(line);
         assert_eq!(
@@ -499,7 +499,7 @@ mod tests {
         assert!(part(r#"{"type": "error", "code": "lost", "msg": ""}"#).is_err());
         assert!(part(r#"{"type": "item"}"#).is_err());
         let describe: Describe = serde_json::from_str(
-            r#"{"protocol": 1, "name": "x", "kind": "email", "capabilities": {"attachments": true}}"#,
+            r#"{"protocol": 2, "name": "x", "kind": "email", "capabilities": {"attachments": true}}"#,
         )
         .unwrap();
         assert!(describe.capabilities.attachments);
@@ -519,7 +519,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
-            json!({"protocol": 1, "op": "discard", "source": "mail", "cursor": null, "state_dir": "/data/plugin-state/mail", "config": {}, "hashes": ["ab".repeat(32)]})
+            json!({"protocol": 2, "op": "discard", "source": "mail", "cursor": null, "state_dir": "/data/plugin-state/mail", "config": {}, "hashes": ["ab".repeat(32)]})
         );
         assert_eq!(
             serde_json::from_str::<Discarded>(r#"{"bytes": 1200}"#).unwrap(),
@@ -527,7 +527,7 @@ mod tests {
         );
         assert!(serde_json::from_str::<Discarded>(r#"{"bytes": -1}"#).is_err());
         let describe: Describe = serde_json::from_str(
-            r#"{"protocol": 1, "name": "x", "kind": "email", "capabilities": {"attachments": true, "discard": true}}"#,
+            r#"{"protocol": 2, "name": "x", "kind": "email", "capabilities": {"attachments": true, "discard": true}}"#,
         )
         .unwrap();
         assert!(describe.capabilities.discard);
@@ -554,7 +554,7 @@ mod tests {
             recipients: vec![],
             folder: None,
             extra: None::<Value>,
-            labels: vec![],
+            restrictions: vec![],
             category: None,
         }));
         assert_eq!(

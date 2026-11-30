@@ -53,9 +53,9 @@ enum Command {
         /// Ignore the stored cursor and ingest from the beginning.
         #[arg(long)]
         full: bool,
-        /// Replace the labels that plugins attached with what this ingest declares.
+        /// Replace the restrictions that plugins attached with what this ingest declares.
         #[arg(long)]
-        reset_labels: bool,
+        reset_restrictions: bool,
         /// Have the plugins give every stored item its category again.
         #[arg(long)]
         reannotate: bool,
@@ -366,7 +366,7 @@ enum PluginCommand {
     List,
     /// Call `describe` on the plugin of a source and show its answer.
     Check { name: String },
-    /// Print the contract a plugin has to keep (protocol version 1).
+    /// Print the contract a plugin has to keep (protocol version 2).
     Protocol,
 }
 
@@ -694,7 +694,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             stages,
             source,
             full,
-            reset_labels,
+            reset_restrictions,
             reannotate,
             reembed,
             wait,
@@ -711,7 +711,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 stages,
                 source,
                 full,
-                reset_labels,
+                reset_restrictions,
                 reannotate,
                 reembed,
                 wait,
@@ -923,7 +923,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Token {
             command: TokenCommand::New { scope },
         } => {
-            if !msgarc_core::config::is_label_name(&scope) {
+            if !msgarc_core::config::is_restriction_name(&scope) {
                 eprintln!(
                     "error: {scope:?} is not a scope name (at most 32 lowercase letters, digits, - and _)"
                 );
@@ -1090,7 +1090,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             let describe = ProcessPlugin::for_source(&config, source)?.describe()?;
             out!("plugin {} (protocol {})", describe.name, describe.protocol);
             out!("kind {}", describe.kind);
-            out!("labels {}", describe.labels.join(" "));
+            out!("restrictions {}", describe.restrictions.join(" "));
             out!(
                 "incremental {} deletes {}",
                 describe.capabilities.incremental,

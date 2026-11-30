@@ -1,7 +1,7 @@
 //! The reference source plugin: emits the records found in the `*.jsonl` files of a folder.
 //!
 //! It is the input device of the integration tests and a usable plugin for a source whose export is
-//! converted to JSON Lines by other means. Input lines are records of protocol v1 (`item`, `delete`)
+//! converted to JSON Lines by other means. Input lines are records of protocol v2 (`item`, `delete`)
 //! and are passed on byte for byte; the plugin adds the `cursor` and `done` records.
 //!
 //! Keys of `[source.config]`:
@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | `path` | required | Folder whose `*.jsonl` files are read in name order |
 //! | `kind` | `"chat"` | The source kind that `describe` answers |
-//! | `labels` | `[]` | The labels that `describe` answers |
+//! | `restrictions` | `[]` | The restrictions that `describe` answers |
 //! | `cursor_every` | 1000 | A cursor follows at least this many lines |
 //! | `synthetic_ids` | false | Lines are items without `id`; one is built from container, time, sender and text |
 //!
@@ -61,6 +61,10 @@ fn run() -> Result<(), String> {
         return Err(format!("protocol {} is not supported", request.protocol));
     }
     let config = &request.config;
+    // Ignored, the old key would leave the source without its restrictions.
+    if !config["labels"].is_null() {
+        return Err("the key labels is called restrictions".into());
+    }
     let mut out = Output {
         out: std::io::stdout().lock(),
         written: 0,
@@ -74,7 +78,8 @@ fn run() -> Result<(), String> {
                     .map_or(PROTOCOL_VERSION, |p| p as u32),
                 name: "jsonl".to_string(),
                 kind: config["kind"].as_str().unwrap_or("chat").to_string(),
-                labels: serde_json::from_value(config["labels"].clone()).unwrap_or_default(),
+                restrictions: serde_json::from_value(config["restrictions"].clone())
+                    .unwrap_or_default(),
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: true,

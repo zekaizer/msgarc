@@ -25,13 +25,13 @@ fn same_time(ts: &Value, expected: &str) -> bool {
 fn describe_names_an_incremental_email_source() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(&[dir.path()]);
-    config["labels"] = json!(["corp"]);
+    config["restrictions"] = json!(["corp"]);
     let run = pst("describe", &config, &Value::Null);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 1, "name": "pst", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false, "annotate": false}})
+            json!({"protocol": 2, "name": "pst", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false, "annotate": false}})
         ]
     );
 }

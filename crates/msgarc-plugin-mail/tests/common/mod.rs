@@ -595,7 +595,7 @@ fn spawn_in(
     reference: Option<&str>,
     env: &[(&str, &str)],
 ) -> Run {
-    let mut request = json!({"protocol": 1, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
+    let mut request = json!({"protocol": 2, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
     if let Some(reference) = reference {
         // `discard` takes hashes, separated by commas here; `attachment` takes one ref.
         if op == "discard" {

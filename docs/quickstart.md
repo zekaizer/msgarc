@@ -164,7 +164,7 @@ Start a new Claude Code session and ask, for example, "Search my message archive
 
 Two things decide what Claude Code sees:
 
-- **Labels and scopes.** Claude Code sends tool results to its model, so whatever this connection sees can leave your machine. A source can carry a label such as `corp`, and every MCP connection belongs to a scope that lists the labels it may see. Without any `[[mcp.scope]]`, a connection sees only unlabeled items. Label what must not reach the model before you connect a client like this. See [Scopes and labels](design/mcp.md#scopes-and-labels-r26).
+- **Restrictions and scopes.** Claude Code sends tool results to its model, so whatever this connection sees can leave your machine. A source can carry a restriction such as `corp`, and every MCP connection belongs to a scope that lists the restrictions it may see. Without any `[[mcp.scope]]`, a connection sees only unrestricted items. Restriction what must not reach the model before you connect a client like this. See [Scopes and restrictions](design/mcp.md#scopes-and-restrictions-r26).
 - **The daemon.** The tools answer only while the daemon runs. If it does not, a tool call returns "daemon is not running, `msgarc start` required".
 
 To serve the tools over HTTP instead, for a client that cannot start a process, see [Bind and authentication](design/mcp.md#bind-and-authentication-r18-r19). Every HTTP request needs a token from `msgarc token new --scope NAME`.

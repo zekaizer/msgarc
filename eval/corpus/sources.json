@@ -1,5 +1,5 @@
 {
- "chat-main": {"kind": "chat", "labels": []},
- "work-chat": {"kind": "chat", "labels": ["corp"]},
- "mail": {"kind": "email", "labels": []}
+ "chat-main": {"kind": "chat", "restrictions": []},
+ "work-chat": {"kind": "chat", "restrictions": ["corp"]},
+ "mail": {"kind": "email", "restrictions": []}
 }

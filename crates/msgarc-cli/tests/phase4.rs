@@ -186,10 +186,10 @@ fn r30_a_daemon_that_starts_on_a_changed_model_reports_it_before_its_first_seman
 }
 
 #[test]
-fn r29_a_labeled_source_never_reaches_the_endpoint_and_is_still_found_by_keyword() {
+fn r29_a_restricted_source_never_reaches_the_endpoint_and_is_still_found_by_keyword() {
     let fake = FakeEmbedder::start();
     let world = World::new();
-    configured(&world, "labels = ['corp']", &fake.section(""));
+    configured(&world, "restrictions = ['corp']", &fake.section(""));
     world.write(
         "a.jsonl",
         &hourly(&["사내 보고서 마감은 금요일", "정형외과 예약"]),

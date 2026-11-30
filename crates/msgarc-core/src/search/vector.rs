@@ -33,7 +33,7 @@ pub struct ChunkFilter<'a> {
     pub containers: Option<&'a [i64]>,
     pub from: Option<i64>,
     pub to: Option<i64>,
-    /// Labels the scope blocks; a chunk with an item that has one is left out.
+    /// Restrictions the scope blocks; a chunk with an item that has one is left out.
     pub deny: i64,
     /// A chunk needs an item that meets these.
     pub item: crate::search::ItemMatch<'a>,
@@ -162,7 +162,7 @@ impl VectorIndex {
 
         let conn = store.conn();
         let mut check = conn.prepare_cached(
-            "SELECT count(*), sum(i.deleted_at IS NOT NULL OR (i.label_mask & ?2) != 0) FROM chunk_items ci
+            "SELECT count(*), sum(i.deleted_at IS NOT NULL OR (i.restriction_mask & ?2) != 0) FROM chunk_items ci
              JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
         )?;
         let mut members = conn.prepare_cached(
@@ -314,7 +314,7 @@ pub(crate) mod tests {
     }
 
     /// `n` chunks of one item each in one container, with a random vector per chunk; every tenth
-    /// item unlabeled and the others labeled with bit 0 when `hide` is set.
+    /// item unrestricted and the others restricted with bit 0 when `hide` is set.
     fn archive(n: usize, dim: usize, hide: bool) -> (Store, Vec<Vec<f32>>) {
         let store = Store::open_in_memory().unwrap();
         let source = store.create_source("s", "chat", "fake", 0).unwrap().id;
@@ -340,7 +340,7 @@ pub(crate) mod tests {
                 extra: None,
                 recipients: vec![],
                 folder: None,
-                label_mask: if hide && i % 10 != 0 { 1 } else { 0 },
+                restriction_mask: if hide && i % 10 != 0 { 1 } else { 0 },
                 category: None,
             };
             tx.upsert_item(source, &item, 0, false).unwrap();
@@ -481,7 +481,7 @@ pub(crate) mod tests {
         assert_eq!(found.len(), 100);
         assert!(
             found.iter().all(|(id, _)| (id - 1) % 10 == 0),
-            "only the unlabeled ones"
+            "only the unrestricted ones"
         );
     }
 

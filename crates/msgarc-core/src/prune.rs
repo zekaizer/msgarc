@@ -394,7 +394,7 @@ mod tests {
             extra: None,
             recipients: vec![],
             folder: Some(folder.to_string()),
-            label_mask: 0,
+            restriction_mask: 0,
             category: None,
         }
     }

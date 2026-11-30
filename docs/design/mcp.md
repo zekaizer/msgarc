@@ -19,7 +19,7 @@ msgarc fits the shape of the new protocol version.
 The server is configured as follows.
 
 - It accepts both 2026-07-28 clients and legacy clients (2025-11-25 and earlier). Neither gets a session.
-- Legacy clients are accepted for this reason: Claude Code, which connects to the unlabeled-only scope (`cloud` in the example configuration), uses the new protocol version, but the versions of clients that will connect to other scopes are not decided.
+- Legacy clients are accepted for this reason: Claude Code, which connects to the unrestricted-only scope (`cloud` in the example configuration), uses the new protocol version, but the versions of clients that will connect to other scopes are not decided.
 - Responses are a single JSON body. SSE streams and progress notifications are not used.
 - `tools/list` returns the five tools in a fixed order, with `ttlMs` set to 1 hour and `cacheScope` set to `private`. The tool list does not change at runtime. The SDK's generated handler answers `ttlMs` 0 and `cacheScope` `public`, so msgarc implements `list_tools` itself. Legacy clients get no cache hints.
 - Header/body consistency validation, `server/discover` and `resultType` are handled by the SDK.
@@ -51,25 +51,25 @@ Four things were verified in [Phase 0](phase0-results.md#1-rmcp-server-over-stdi
 - The SDK also checks the `Host` header and accepts only loopback names by default. When the bind address is not loopback, msgarc passes the bind address and the names in `mcp.http.allowed_hosts` to the SDK; a request with any other `Host` is answered with 403.
 - The transport is plaintext HTTP. If it is opened beyond loopback, the token crosses the network in plaintext. msgarc does not handle TLS. Use it only on a trusted LAN or put it behind a reverse proxy.
 
-## Scopes and labels (R26)
+## Scopes and restrictions (R26)
 
-A label is a name that expresses the sensitivity of an item. `corp` is an example. A scope is the set of labels that one MCP connection may see. Plugins and the configuration attach labels; the host does the filtering. An item that carries at least one label the scope does not allow is called a hidden item in that scope.
+A restriction is a name that expresses the sensitivity of an item. `corp` is an example. A scope names the restrictions that one MCP connection is cleared for, its `clearances`. Plugins and the configuration attach restrictions; the host does the filtering. An item that carries at least one restriction the scope does not allow is called a hidden item in that scope.
 
-**Where labels are attached.**
+**Where restrictions are attached.**
 
 | Location | Applies to | Takes effect |
 |---|---|---|
-| The plugin's `describe.labels` | Every item of that source | At the next ingest. The host stores it in `sources.label_mask` |
-| `[[source]] labels` in the configuration | Every item of that source | When the daemon reads the configuration |
-| The plugin's `item.labels` | That one item | When that item is stored |
+| The plugin's `describe.restrictions` | Every item of that source | At the next ingest. The host stores it in `sources.restriction_mask` |
+| `[[source]] restrictions` in the configuration | Every item of that source | When the daemon reads the configuration |
+| The plugin's `item.restrictions` | That one item | When that item is stored |
 
-- Labels from the three locations are combined. The user is the one who chooses and configures the plugin, so the plugin's declaration and the configuration's declaration carry the same weight. Neither can remove the other's labels.
-- Source labels are applied at query time. Items ingested before the label was declared are therefore hidden as well.
-- An item's labels change only when that item is ingested again. Incremental ingest does not emit old items again. To add labels to old items, re-ingest with `--full`.
-- Labels attached by a plugin are only ever added automatically. To remove them, pass `--reset-labels`. The reason is in [Plugin execution](security.md#plugin-execution).
-- Label names use lowercase ASCII letters, digits, `-` and `_`.
+- Restrictions from the three locations are combined. The user is the one who chooses and configures the plugin, so the plugin's declaration and the configuration's declaration carry the same weight. Neither can remove the other's restrictions.
+- Source restrictions are applied at query time. Items ingested before the restriction was declared are therefore hidden as well.
+- An item's restrictions change only when that item is ingested again. Incremental ingest does not emit old items again. To add restrictions to old items, re-ingest with `--full`.
+- Restrictions attached by a plugin are only ever added automatically. To remove them, pass `--reset-restrictions`. The reason is in [Plugin execution](security.md#plugin-execution).
+- Restriction names use lowercase ASCII letters, digits, `-` and `_`.
 
-**Scopes.** Each `[[mcp.scope]]` has `allow_labels`. An item is visible only when all of its labels are in `allow_labels`. An item with no labels is visible in every scope. `allow_labels = ["*"]` allows every label. A label not listed in a scope is blocked, including labels created later.
+**Scopes.** Each `[[mcp.scope]]` has `clearances`. An item is visible only when all of its restrictions are in `clearances`. An item with no restrictions is visible in every scope. `clearances = ["*"]` allows every restriction. A restriction not listed in a scope is blocked, including restrictions created later.
 
 The access path determines the scope a request belongs to.
 
@@ -80,15 +80,15 @@ The access path determines the scope a request belongs to.
 | stdio | `msgarc mcp --scope <name>`. If omitted, `mcp.stdio.default_scope` |
 | CLI commands such as `msgarc search` and `msgarc context` | Unrestricted |
 
-- If `mcp.stdio.default_scope` is not set, or there is no `[[mcp.scope]]` at all, the host uses a scope with `allow_labels = []`. In a configuration that uses no labels, this default is the same as full visibility.
+- If `mcp.stdio.default_scope` is not set, or there is no `[[mcp.scope]]` at all, the host uses a scope with `clearances = []`. In a configuration that uses no restrictions, this default is the same as full visibility.
 - A scope name that is not in the configuration ends in an error.
 - `show_addresses = true` lets a scope see the addresses of mail recipients (R34). Without it, a line lists each recipient by role and name only, and the `recipient` filter matches names only, so that a request cannot test for an address either. The CLI sees them. The sender's address is never in an answer.
 - The MCP tools have no argument that selects a scope. The stdio scope is fixed by the launch arguments in the MCP client configuration, so the LLM cannot change the scope through a tool call.
 
-**How filtering works.** For each request, the host builds the bit set of labels that the scope blocks. A source whose source labels hit this set is excluded entirely. Items of the remaining sources are filtered with the condition `(items.label_mask & :deny) = 0`. Every query of the five tools applies this condition.
+**How filtering works.** For each request, the host builds the bit set of restrictions that the scope blocks. A source whose source restrictions hit this set is excluded entirely. Items of the remaining sources are filtered with the condition `(items.restriction_mask & :deny) = 0`. Every query of the five tools applies this condition.
 
-- `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking. Chunks end where labels change ([Chunking](embedding.md#chunking)), so such a chunk holds hidden items only.
-- The chunk decision is made at query time through `chunk_items`. Labels are not stored on chunks; a change of an item's labels marks its container, and the next embed stage chunks it again so that chunks still end where labels change.
+- `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking. Chunks end where restrictions change ([Chunking](embedding.md#chunking)), so such a chunk holds hidden items only.
+- The chunk decision is made at query time through `chunk_items`. Restrictions are not stored on chunks; a change of an item's restrictions marks its container, and the next embed stage chunks it again so that chunks still end where restrictions change.
 - `context`, `range`: hidden items are skipped. A hidden `item_id` gets the same error as a nonexistent id.
 - `sources`, `containers`: hidden sources, and containers with no visible item, are not listed. Counts and time spans are computed from visible items only.
 
@@ -96,7 +96,7 @@ This condition was verified by running it against the schema. With 3 sources, 30
 
 **Limitations.**
 
-- There can be at most 63 labels. Beyond that, the host refuses to ingest that source.
+- There can be at most 63 restrictions. Beyond that, the host refuses to ingest that source.
 - Within a single account, a scope is a guard against exposing data by mistake and is not a security boundary. A process with the same user privileges can run with a different `--scope` or read the DB directly with `sqlite3`. How to establish a boundary is in [Isolated deployment](security.md#isolated-deployment).
 
 ## Tools
@@ -175,7 +175,7 @@ Ordering uses the latest visible item of each container, computed per call. `con
 - A `thread` lookup follows `reply_to` within the source of the item. A link to an item that is missing, deleted or hidden ends the walk in that direction.
 - `next_cursor` is opaque. A cursor of one tool is refused by the other.
 - Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, "there is no container with id N" for a missing and for a hidden container alike, and "the cursor is not one that this tool returned" for a foreign cursor.
-- Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and labels](#scopes-and-labels-r26).
+- Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and restrictions](#scopes-and-restrictions-r26).
 
 The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result.
 

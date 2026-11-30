@@ -2,7 +2,7 @@
 
 use super::{Job, Progress};
 use crate::clock::Clock;
-use crate::config::is_label_name;
+use crate::config::is_restriction_name;
 use crate::plugin::{Describe, Item, Plugin, PluginError, Record, Value};
 use crate::store::{JobStatus, NewItem, SourceRow, Stage, Store, Tx, Upsert};
 use crate::{Error, Result};
@@ -11,8 +11,8 @@ use crate::{Error, Result};
 pub struct IngestOptions {
     /// Ignore the stored cursor for this run.
     pub full: bool,
-    /// Replace the labels that plugins attached with what this run declares, instead of only adding.
-    pub reset_labels: bool,
+    /// Replace the restrictions that plugins attached with what this run declares, instead of only adding.
+    pub reset_restrictions: bool,
     /// Have the plugin give every stored item its category again, whatever its `annotator` says.
     pub reannotate: bool,
 }
@@ -102,10 +102,10 @@ fn run(
     };
 
     let tx = store.begin()?;
-    tx.set_source_labels(
+    tx.set_source_restrictions(
         source.id,
-        tx.label_mask(&describe.labels)?,
-        options.reset_labels,
+        tx.restriction_mask(&describe.restrictions)?,
+        options.reset_restrictions,
     )?;
     tx.commit()?;
 
@@ -128,7 +128,7 @@ fn run(
             Record::Item(item) => {
                 let item = new_item(open, *item)?;
                 let stored =
-                    open.upsert_item(source.id, &item, clock.now_ms(), options.reset_labels)?;
+                    open.upsert_item(source.id, &item, clock.now_ms(), options.reset_restrictions)?;
                 // An item the user removed is not stored again, so it is not counted (ADR 0009).
                 if stored != Upsert::Removed {
                     pending += 1;
@@ -234,9 +234,13 @@ fn check_describe(describe: &Describe) -> Result<()> {
             "name and kind must not be empty".to_string(),
         )));
     }
-    match describe.labels.iter().find(|label| !is_label_name(label)) {
-        Some(label) => Err(Error::Plugin(PluginError::Describe(format!(
-            "{label:?} is not a label name (at most 32 lowercase letters, digits, - and _)"
+    match describe
+        .restrictions
+        .iter()
+        .find(|restriction| !is_restriction_name(restriction))
+    {
+        Some(restriction) => Err(Error::Plugin(PluginError::Describe(format!(
+            "{restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _)"
         )))),
         None => Ok(()),
     }
@@ -267,9 +271,13 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
             i64::MIN
         )));
     }
-    if let Some(label) = item.labels.iter().find(|label| !is_label_name(label)) {
+    if let Some(restriction) = item
+        .restrictions
+        .iter()
+        .find(|restriction| !is_restriction_name(restriction))
+    {
         return Err(invalid(format!(
-            "item {:?}: {label:?} is not a label name (at most 32 lowercase letters, digits, - and _)",
+            "item {:?}: {restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _)",
             item.id
         )));
     }
@@ -314,7 +322,7 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
         }
     }
     Ok(NewItem {
-        label_mask: tx.label_mask(&item.labels)?,
+        restriction_mask: tx.restriction_mask(&item.restrictions)?,
         category: item.category,
         attachments,
         extra: item.extra.as_ref().map(|extra| extra.to_string()),
@@ -374,7 +382,7 @@ mod tests {
         fn new(records: Vec<Value>) -> Fake {
             Fake {
                 describe: serde_json::from_value(
-                    json!({"protocol": 1, "name": "fake", "kind": "chat"}),
+                    json!({"protocol": 2, "name": "fake", "kind": "chat"}),
                 )
                 .unwrap(),
                 records,
@@ -406,8 +414,8 @@ mod tests {
             }
         }
 
-        fn labels(mut self, labels: &[&str]) -> Fake {
-            self.describe.labels = labels.iter().map(|l| l.to_string()).collect();
+        fn restrictions(mut self, restrictions: &[&str]) -> Fake {
+            self.describe.restrictions = restrictions.iter().map(|l| l.to_string()).collect();
             self
         }
     }
@@ -629,7 +637,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let record = json!({"type": "item", "id": "m1", "container": {"id": "t1", "name": "주간 보고"},
             "sender": {"id": "kim@example.com", "name": "Kim"}, "ts": "2026-11-27T19:35:00+09:00",
-            "text": "본문", "title": "주간 보고", "folder": "INBOX", "labels": ["corp"],
+            "text": "본문", "title": "주간 보고", "folder": "INBOX", "restrictions": ["corp"],
             "recipients": [{"role": "to", "name": "Lee"}],
             "extra": {"headers": "X-Gerrit-MessageType: newpatchset"}, "category": "noise/bulk"});
         assert_eq!(ingest(&store, &Fake::new(vec![record.clone()])).error, None);
@@ -1165,7 +1173,7 @@ mod tests {
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00", "text": ""}),
             json!({"type": "item", "id": "", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
             json!({"type": "item", "id": "x", "container": {"id": ""}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
-            json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "labels": ["Not Valid"]}),
+            json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "restrictions": ["Not Valid"]}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "seq": i64::MIN}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "recipients": [{"role": "to"}]}),
         ];
@@ -1232,28 +1240,34 @@ mod tests {
     }
 
     #[test]
-    fn labels_of_the_source_and_of_items_are_stored_and_only_added() {
+    fn restrictions_of_the_source_and_of_items_are_stored_and_only_added() {
         let store = Store::open_in_memory().unwrap();
         let mut private = item("1", "하나");
-        private["labels"] = json!(["hr"]);
+        private["restrictions"] = json!(["hr"]);
         ingest(
             &store,
-            &Fake::new(vec![private, item("2", "둘")]).labels(&["corp"]),
+            &Fake::new(vec![private, item("2", "둘")]).restrictions(&["corp"]),
         );
-        let corp = count(&store, "SELECT 1 << id FROM labels WHERE name = 'corp'");
-        let hr = count(&store, "SELECT 1 << id FROM labels WHERE name = 'hr'");
-        assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, corp);
+        let corp = count(
+            &store,
+            "SELECT 1 << id FROM restrictions WHERE name = 'corp'",
+        );
+        let hr = count(&store, "SELECT 1 << id FROM restrictions WHERE name = 'hr'");
+        assert_eq!(
+            store.source("chat-main").unwrap().unwrap().restriction_mask,
+            corp
+        );
         assert_eq!(
             count(
                 &store,
-                "SELECT label_mask FROM items WHERE src_item_id = '1'"
+                "SELECT restriction_mask FROM items WHERE src_item_id = '1'"
             ),
             hr
         );
         assert_eq!(
             count(
                 &store,
-                "SELECT label_mask FROM items WHERE src_item_id = '2'"
+                "SELECT restriction_mask FROM items WHERE src_item_id = '2'"
             ),
             0
         );
@@ -1261,20 +1275,20 @@ mod tests {
         let dropped = Fake::new(vec![item("1", "하나"), item("2", "둘")]);
         ingest(&store, &dropped);
         assert_eq!(
-            store.source("chat-main").unwrap().unwrap().label_mask,
+            store.source("chat-main").unwrap().unwrap().restriction_mask,
             corp,
-            "a dropped declaration keeps the label"
+            "a dropped declaration keeps the restriction"
         );
         assert_eq!(
             count(
                 &store,
-                "SELECT label_mask FROM items WHERE src_item_id = '1'"
+                "SELECT restriction_mask FROM items WHERE src_item_id = '1'"
             ),
             hr
         );
 
         let reset = IngestOptions {
-            reset_labels: true,
+            reset_restrictions: true,
             ..IngestOptions::default()
         };
         ingest_source(
@@ -1286,11 +1300,14 @@ mod tests {
             &Job::cli(),
         )
         .unwrap();
-        assert_eq!(store.source("chat-main").unwrap().unwrap().label_mask, 0);
+        assert_eq!(
+            store.source("chat-main").unwrap().unwrap().restriction_mask,
+            0
+        );
         assert_eq!(
             count(
                 &store,
-                "SELECT label_mask FROM items WHERE src_item_id = '1'"
+                "SELECT restriction_mask FROM items WHERE src_item_id = '1'"
             ),
             0
         );
@@ -1302,8 +1319,8 @@ mod tests {
         for (field, value) in [
             ("name", json!("")),
             ("kind", json!("")),
-            ("labels", json!(["BAD"])),
-            ("labels", json!(["a".repeat(33)])),
+            ("restrictions", json!(["BAD"])),
+            ("restrictions", json!(["a".repeat(33)])),
         ] {
             let mut plugin = Fake::new(vec![item("1", "하나")]);
             let mut describe = serde_json::to_value(&plugin.describe).unwrap();
@@ -1361,26 +1378,26 @@ mod tests {
     }
 
     #[test]
-    fn the_sixty_fourth_label_fails_the_run_and_keeps_what_was_committed() {
+    fn the_sixty_fourth_restriction_fails_the_run_and_keeps_what_was_committed() {
         let store = Store::open_in_memory().unwrap();
         let mut records = Vec::new();
         for i in 0..63 {
-            let mut labeled = item(&format!("{i}"), "라벨");
-            labeled["labels"] = json!([format!("l{i}")]);
-            records.push(labeled);
+            let mut restricted = item(&format!("{i}"), "라벨");
+            restricted["restrictions"] = json!([format!("l{i}")]);
+            records.push(restricted);
         }
         records.push(cursor(63));
         let mut one_more = item("63", "넘침");
-        one_more["labels"] = json!(["l63"]);
+        one_more["restrictions"] = json!(["l63"]);
         records.push(one_more);
         let report = ingest(&store, &Fake::new(records));
         assert!(
-            report.error.as_deref().unwrap().contains("63 labels"),
+            report.error.as_deref().unwrap().contains("63 restrictions"),
             "{report:?}"
         );
         assert_eq!(report.items, 63);
         assert_eq!(count(&store, "SELECT count(*) FROM items"), 63);
-        assert_eq!(count(&store, "SELECT count(*) FROM labels"), 63);
+        assert_eq!(count(&store, "SELECT count(*) FROM restrictions"), 63);
     }
 
     #[test]

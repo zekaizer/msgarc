@@ -464,7 +464,7 @@ pub fn python_source(world: &World, name: &str, body: &str, source_keys: &str) -
 }
 
 pub const DESCRIBE: &str = r#"if request["op"] == "describe":
-    print(json.dumps({"protocol": 1, "name": "script", "kind": "chat"}))
+    print(json.dumps({"protocol": 2, "name": "script", "kind": "chat"}))
     sys.exit(0)
 "#;
 

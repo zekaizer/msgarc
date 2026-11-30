@@ -17,7 +17,7 @@
 - A source's `name` is its identifier. If the name changes, the host treats it as a new source and ingests from the beginning. The same items are then stored twice, under the old name and the new name. Do not rename sources.
 - Removing a source from the configuration or setting `enabled = false` only stops ingest. Items already stored remain and are searchable.
 - A schedule entry's `name` is also an identifier. If the name changes, it is registered as a new entry.
-- Source labels and scopes in the configuration take effect as soon as the daemon restarts. No re-ingest is needed. Labels declared by a plugin take effect at the next ingest.
+- Source restrictions and scopes in the configuration take effect as soon as the daemon restarts. No re-ingest is needed. Restrictions declared by a plugin take effect at the next ingest.
 
 ## Job runner
 
@@ -65,7 +65,7 @@
 | op | Arguments | Purpose |
 |---|---|---|
 | `status` | - | R13 |
-| `run` | `stages`, `source`, `full`, `reset_labels`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line. The error codes are `unknown_source` for a source that is missing or disabled and `embedding_off` for the `embed` stage or `reembed` without `[embed]`; a run of all stages without `[embed]` skips the embed stage |
+| `run` | `stages`, `source`, `full`, `reset_restrictions`, `reembed`, `wait` | R14. With `full`, ingest runs without a cursor. With `wait`, progress is streamed line by line. The error codes are `unknown_source` for a source that is missing or disabled and `embedding_off` for the `embed` stage or `reembed` without `[embed]`; a run of all stages without `[embed]` skips the embed stage |
 | `stop` | - | R15 |
 | `eval` | `queries`: the questions of an evaluation set, in the format of `eval/corpus/queries/` | `msgarc eval`. The keyword, semantic and hybrid rankings of each question in its scope, and the vector index against an exact scan |
 | `query` | `tool` (`search`, `context`, `range`, `sources` or `containers`), `args` as the [MCP tool](mcp.md#tools) takes them, `scope`, `via` (`cli` or `stdio`) | CLI search, stdio MCP. Without `scope`, `cli` sees everything and `stdio` gets `mcp.stdio.default_scope`. The answer is `{"ok": true, "data": {"result": ...}}`; the error codes are `bad_argument`, `not_found`, `unknown_scope` and `failed` |

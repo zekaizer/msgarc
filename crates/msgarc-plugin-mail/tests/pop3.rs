@@ -16,13 +16,13 @@ fn item<'a>(run: &'a Run, id: &str) -> &'a Value {
 fn describe_names_an_incremental_email_source() {
     let server = FakePop3::start();
     let mut config = server.config();
-    config["labels"] = json!(["corp"]);
+    config["restrictions"] = json!(["corp"]);
     let run = pop3("describe", &config, &Value::Null);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 1, "name": "pop3", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true, "annotate": false}})
+            json!({"protocol": 2, "name": "pop3", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true, "annotate": false}})
         ]
     );
     assert!(server.commands().is_empty(), "describe does not connect");

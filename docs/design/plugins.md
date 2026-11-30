@@ -76,7 +76,7 @@ Items committed at `done` are outside the cursor, so they arrive again in the ne
 - **Transaction boundary**: the host commits at a `cursor` record and at `done`. The rules are in [Incremental ingest and state](#incremental-ingest-and-state-r1-r2-r10) above.
 - **Validation**: if a line is not JSON, a required field is missing, or `ts` cannot be parsed, the run fails. A line that is not UTF-8, a line over the size limit, and an unknown `type` are also failures.
 - **Failure handling (R22)**: on any one of a validation failure, a non-zero exit code, an exit without `done`, or a no-output timeout, the host discards the items received after the last commit and records the run as failed in `job_runs`. Items and the cursor that were already committed stay as they are.
-- **Duplicates (R2)**: the host upserts on `(source_id, src_item_id)`. If both `content_hash` and the labels are the same, it changes nothing. If labels were added, it adds them to `label_mask`. No re-indexing or re-chunking is needed. Removed labels are applied only in a run given `--reset-labels`.
+- **Duplicates (R2)**: the host upserts on `(source_id, src_item_id)`. If both `content_hash` and the restrictions are the same, it changes nothing. If restrictions were added, it adds them to `restriction_mask`. No re-indexing or re-chunking is needed. Removed restrictions are applied only in a run given `--reset-restrictions`.
 - **Edits (D2)**: if `content_hash` differs, the host overwrites the body, resets `fts_version` to NULL, and lowers the container's `dirty_from_ms` to the timestamp of that item. Edit history is not preserved.
 - **Deletes (D2)**: a `delete` record fills `deleted_at` (tombstone), resets `fts_version` to NULL, and lowers the container's `dirty_from_ms` to the timestamp of that item. The row is kept; the item is removed from the FTS rows and from the chunks. If a deleted item arrives again as an `item`, the host clears `deleted_at` and revives it in the same way.
 - **Per-source isolation**: if the ingest of one source fails, the ingest of the other sources and the later stages continue. The run is left as failed and the scheduler retries it.
@@ -120,7 +120,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 
 `msgarc-plugin-jsonl` is built along with the host. It reads the `*.jsonl` files in a given folder and emits their lines as they are. The integration tests use it as their input. It also works as a production plugin for a source whose export files only need to be converted to JSONL.
 
-- An input line is a record of protocol v1 (`item` or `delete`). The plugin passes the bytes on unchanged and adds the `cursor` and `done` records. A broken line, a line that is not UTF-8 and a line over the size limit therefore reach the host exactly as they are in the file. The tests produce these cases by writing such lines.
+- An input line is a record of protocol v2 (`item` or `delete`). The plugin passes the bytes on unchanged and adds the `cursor` and `done` records. A broken line, a line that is not UTF-8 and a line over the size limit therefore reach the host exactly as they are in the file. The tests produce these cases by writing such lines.
 - The plugin reads files in name order and expects them to grow only at the end. A last line without a line ending may still be being written. The plugin emits it only when it is already a complete JSON value, and the cursor stays in front of it either way, so the next run reads it again.
 - The cursor holds the name of the current file, its size, a hash of its first 4096 bytes (of the whole file while it is shorter), and the line number. If the file is gone, shorter, or its head differs, the plugin starts from the beginning again. The plugin skips a file added later whose name sorts before the cursor file, so give new files later names.
 
@@ -128,7 +128,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 |---|---|---|
 | `path` | required | The folder with the `*.jsonl` files |
 | `kind` | `"chat"` | The source kind that `describe` answers |
-| `labels` | `[]` | The labels that `describe` answers |
+| `restrictions` | `[]` | The restrictions that `describe` answers |
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
 | `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |
 
@@ -181,7 +181,7 @@ password_env = "MSGARC_IMAP_PASSWORD"
 | `user` | required | The login name |
 | `password_env` | required | The name of the environment variable that holds the password; list it in the source's `env` |
 | `mailboxes` | `INBOX` and every mailbox the server marks `\Sent` | IMAP only. The mailboxes to read, in this order |
-| `labels` | `[]` | The labels that `describe` answers |
+| `restrictions` | `[]` | The restrictions that `describe` answers |
 | `timeout_seconds` | 60 | How long one read from the server may wait |
 | `attachments` | `true` | Whether the originals of attachments are kept in the state folder. With `false` they are described only; originals kept before stay readable |
 | `attachment_max_bytes` | none | An attachment larger than this is described and not kept. Without the key an original is kept whatever its size |
@@ -220,7 +220,7 @@ plugin = "msgarc-plugin-pst"
 
 [source.config]
 paths  = ['C:\Users\me\Documents\Outlook Files\archive-2024.pst', 'D:\mail-archives']
-labels = ["corp"]
+restrictions = ["corp"]
 ```
 
 `msgarc-plugin-pst` reads Outlook PST files in place ([ADR 0006](../adr/0006-pst-plugin-on-outlook-pst-with-pstsmith-fixtures.md)). It needs neither Outlook nor a network. It is meant for archives, files that no longer change; a PST that Outlook has open may be locked, so read a copy of it.
@@ -229,7 +229,7 @@ labels = ["corp"]
 |---|---|---|
 | `paths` | required | PST files, and folders whose `*.pst` files are read, in name order |
 | `include_deleted` | `false` | Whether the store's Deleted Items folder is read |
-| `labels` | `[]` | The labels that `describe` answers |
+| `restrictions` | `[]` | The restrictions that `describe` answers |
 
 - One source should hold every archive of one account. The same mail in two files has one `id`, so the host stores it once; the copy read first is kept. Two sources do not share ids, and a mail in both is stored twice.
 - A copy that has the same `Message-ID` but another body replaces the stored one, as any changed item does.

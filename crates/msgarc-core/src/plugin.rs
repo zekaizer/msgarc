@@ -331,6 +331,18 @@ impl<'a> ProcessPlugin<'a> {
     }
 }
 
+/// Refuses a line that names `labels`, as protocol 1 called restrictions - ignoring the field as an
+/// unknown one would show the items it hides.
+fn refuse_labels(number: u64, line: &str) -> Result<()> {
+    let named = line.contains("\"labels\"")
+        && serde_json::from_str::<Value>(line).is_ok_and(|value| value.get("labels").is_some());
+    if named {
+        let reason = "the field labels is called restrictions since protocol 2".to_string();
+        return Err(Error::Plugin(PluginError::Line { number, reason }));
+    }
+    Ok(())
+}
+
 /// How often a call that waits for the plugin looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
@@ -400,6 +412,7 @@ impl Plugin for ProcessPlugin<'_> {
                 let reason = "describe is answered with one line".to_string();
                 return Err(Error::Plugin(PluginError::Line { number, reason }));
             }
+            refuse_labels(number, line)?;
             let parsed: Describe = serde_json::from_str(line).map_err(|e| {
                 Error::Plugin(PluginError::Line {
                     number,
@@ -428,6 +441,7 @@ impl Plugin for ProcessPlugin<'_> {
             if done {
                 return Err(Error::Plugin(PluginError::AfterDone));
             }
+            refuse_labels(number, line)?;
             let record: Record = serde_json::from_str(line).map_err(|e| {
                 Error::Plugin(PluginError::Line {
                     number,

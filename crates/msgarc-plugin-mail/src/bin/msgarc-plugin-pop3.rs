@@ -1,5 +1,5 @@
 //! The POP3 source plugin (R20, ADR 0005): reads the mail of an account's maildrop over POP3 and
-//! writes it as items of protocol v1. The keys of `[source.config]` and the cursor are described in
+//! writes it as items of protocol v2. The keys of `[source.config]` and the cursor are described in
 //! `docs/design/plugins.md`, "Mail plugins".
 
 use std::io::{BufRead, BufReader, Write};
@@ -29,7 +29,7 @@ struct Config {
     user: String,
     password_env: String,
     #[serde(default)]
-    labels: Vec<String>,
+    restrictions: Vec<String>,
     #[serde(default = "default_timeout")]
     timeout_seconds: u64,
     /// Whether the originals of attachments are kept in the state folder.
@@ -78,7 +78,7 @@ fn run() -> Result<(), String> {
                 protocol: PROTOCOL_VERSION,
                 name: "pop3".to_string(),
                 kind: "email".to_string(),
-                labels: config.labels,
+                restrictions: config.restrictions,
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: false,
