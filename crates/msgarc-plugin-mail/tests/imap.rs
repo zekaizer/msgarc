@@ -27,13 +27,122 @@ fn describe_names_an_incremental_email_source() {
     config["restrictions"] = json!(["corp"]);
     let run = plugin("describe", &config, &Value::Null);
     assert!(run.success, "{}", run.stderr);
+    let mut described = run.records.clone();
+    let annotator = described[0].as_object_mut().unwrap().remove("annotator");
+    assert_eq!(
+        described,
+        [
+            json!({"protocol": 2, "name": "imap", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true, "annotate": true}})
+        ]
+    );
+    assert!(
+        annotator.unwrap().as_str().unwrap().starts_with("mail-"),
+        "the rules have a name"
+    );
+    assert!(server.commands().is_empty(), "describe does not connect");
+}
+
+fn annotator_of(config: &Value) -> String {
+    let run = plugin("describe", config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    run.records[0]["annotator"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn r41_a_mail_gets_its_category_from_the_rules_of_the_configuration_and_the_built_in_ones() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REVIEW);
+    let categories = |config: &Value| {
+        let run = plugin("fetch", config, &Value::Null);
+        assert!(run.success, "{}", run.stderr);
+        (
+            item(&run, "t1@example.com")["category"].clone(),
+            item(&run, "g1@example.com")["category"].clone(),
+        )
+    };
+    let built_in = server.config();
+    assert_eq!(categories(&built_in), (Value::Null, json!("auto/gerrit")));
+
+    let mut own = server.config();
+    own["categories"] = json!([
+        {"category": "noise/review", "header": "X-Gerrit-MessageType", "value": "newpatchset"},
+        {"category": "auto/notice", "subject": "회의"},
+    ]);
+    assert_eq!(
+        categories(&own),
+        (json!("auto/notice"), json!("noise/review")),
+        "the rules of the configuration come first"
+    );
+
+    let mut off = server.config();
+    off["default_categories"] = json!(false);
+    assert_eq!(categories(&off), (Value::Null, Value::Null));
+
+    let names = [
+        annotator_of(&built_in),
+        annotator_of(&own),
+        annotator_of(&off),
+    ];
+    assert!(
+        names[0] != names[1] && names[0] != names[2] && names[1] != names[2],
+        "other rules have another name, so the host asks again: {names:?}"
+    );
+
+    let mut bad = server.config();
+    bad["categories"] = json!([{"category": "junk/x", "folder": "a"}]);
+    let run = plugin("fetch", &bad, &Value::Null);
+    assert!(!run.success);
+    assert!(run.stderr.contains("junk/x"), "{}", run.stderr);
+    assert!(run.items().is_empty());
+}
+
+#[test]
+fn r42_annotate_states_for_a_stored_mail_what_fetch_states_for_the_same_record() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REVIEW);
+    let mut config = server.config();
+    config["categories"] = json!([{"category": "auto/notice", "subject": "회의"}]);
+    let fetched = plugin("fetch", &config, &Value::Null);
+    assert!(fetched.success, "{}", fetched.stderr);
+    let records: Vec<Value> = fetched.items().into_iter().cloned().collect();
+    let commands = server.commands().len();
+
+    let run = annotate("imap", &config, &records);
+    assert!(run.success, "{}", run.stderr);
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 2, "name": "imap", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true, "annotate": false}})
+            json!({"type": "category", "id": "t1@example.com", "category": "auto/notice"}),
+            json!({"type": "category", "id": "g1@example.com", "category": "auto/gerrit"}),
+            json!({"type": "done"}),
+        ],
+        "one answer for every item, in their order, as fetch gave them"
+    );
+    assert_eq!(
+        server.commands().len(),
+        commands,
+        "annotate does not connect"
+    );
+
+    // Other rules, the same records: the answer follows the rules, not what the record carried.
+    let run = annotate("imap", &server.config(), &records);
+    assert_eq!(
+        run.records[..2],
+        [
+            json!({"type": "category", "id": "t1@example.com"}),
+            json!({"type": "category", "id": "g1@example.com", "category": "auto/gerrit"}),
         ]
     );
-    assert!(server.commands().is_empty(), "describe does not connect");
+
+    // No item is an answer of `done` alone; a line that is no item fails the run.
+    assert_eq!(
+        annotate("imap", &config, &[]).records,
+        [json!({"type": "done"})]
+    );
+    let broken = annotate("imap", &config, &[json!({"type": "cursor", "value": 1})]);
+    assert!(!broken.success);
 }
 
 #[test]

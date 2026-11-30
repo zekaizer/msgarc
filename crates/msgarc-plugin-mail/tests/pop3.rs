@@ -19,10 +19,13 @@ fn describe_names_an_incremental_email_source() {
     config["restrictions"] = json!(["corp"]);
     let run = pop3("describe", &config, &Value::Null);
     assert!(run.success, "{}", run.stderr);
+    let mut described = run.records.clone();
+    let annotator = described[0].as_object_mut().unwrap().remove("annotator");
+    assert!(annotator.unwrap().as_str().unwrap().starts_with("mail-"));
     assert_eq!(
-        run.records,
+        described,
         [
-            json!({"protocol": 2, "name": "pop3", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true, "annotate": false}})
+            json!({"protocol": 2, "name": "pop3", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true, "annotate": true}})
         ]
     );
     assert!(server.commands().is_empty(), "describe does not connect");
@@ -298,4 +301,26 @@ fn an_attachment_is_kept_and_read_back_by_its_ref() {
     );
     assert!(answer.success, "{}", answer.stderr);
     assert_eq!(data(&answer), b"%PDF-1.4\n");
+}
+
+#[test]
+fn r42_annotate_states_the_category_of_a_stored_mail() {
+    let config = FakePop3::start().config();
+    let run = annotate(
+        "pop3",
+        &config,
+        &[
+            stored("m1", "From: a@example.com"),
+            stored("m2", "X-Gerrit-MessageType: comment"),
+        ],
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.records,
+        [
+            json!({"type": "category", "id": "m1"}),
+            json!({"type": "category", "id": "m2", "category": "auto/gerrit"}),
+            json!({"type": "done"}),
+        ]
+    );
 }

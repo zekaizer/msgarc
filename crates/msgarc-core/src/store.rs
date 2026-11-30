@@ -2294,6 +2294,46 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_or_deleted_item_has_no_category_and_takes_none() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        for id in ["removed", "deleted"] {
+            let mut ad = item(id, 5_000, "광고");
+            ad.category = Some("noise/bulk".to_string());
+            tx.upsert_item(source, &ad, 1, false).unwrap();
+        }
+        let removed: i64 = tx
+            .tx
+            .query_row(
+                "SELECT id FROM items WHERE src_item_id = 'removed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        tx.remove_items(&[removed], 2, "test").unwrap();
+        tx.delete_item(source, "deleted", 2).unwrap();
+        assert!(
+            !tx.set_category(source, "removed", Some("auto/bot"))
+                .unwrap()
+        );
+        assert!(
+            !tx.set_category(source, "deleted", Some("auto/bot"))
+                .unwrap()
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            category_of(&store, "removed"),
+            (None, None),
+            "what is left of a removed item says nothing about it"
+        );
+        assert_eq!(
+            category_of(&store, "deleted"),
+            pair("noise", "bulk"),
+            "an item deleted at the source may come back as it was"
+        );
+    }
+
+    #[test]
     fn set_category_changes_what_differs_and_marks_the_container() {
         let (store, source) = store_with_source();
         let tx = store.begin().unwrap();

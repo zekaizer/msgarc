@@ -13,6 +13,9 @@
 //! | `restrictions` | `[]` | The restrictions that `describe` answers |
 //! | `cursor_every` | 1000 | A cursor follows at least this many lines |
 //! | `synthetic_ids` | false | Lines are items without `id`; one is built from container, time, sender and text |
+//! | `categories` | `[]` | Rules that give an item its category: `{ category = "auto/bot", sender = "..." }` or `text = "..."`, a part of the sender name or of the text. The first rule that matches decides; an item that none matches keeps the `category` of its line |
+//!
+//! With `categories` the plugin answers `annotate`, so that the rules reach the items already stored.
 //!
 //! An attachment of an item may name its original: `"stored": "referenced"` with a `ref` that is the
 //! path of a file below `path`, with `/` between its parts. The plugin answers `attachment` with that
@@ -65,6 +68,7 @@ fn run() -> Result<(), String> {
     if !config["labels"].is_null() {
         return Err("the key labels is called restrictions".into());
     }
+    let rules = rules(config)?;
     let mut out = Output {
         out: std::io::stdout().lock(),
         written: 0,
@@ -85,9 +89,9 @@ fn run() -> Result<(), String> {
                     deletes: true,
                     attachments: true,
                     discard: config["blobs"].is_string(),
-                    annotate: false,
+                    annotate: !rules.is_empty(),
                 },
-                annotator: None,
+                annotator: (!rules.is_empty()).then(|| config["categories"].to_string()),
             };
             out.record(
                 serde_json::to_string(&describe)
@@ -97,12 +101,28 @@ fn run() -> Result<(), String> {
             out.flush();
             Ok(())
         }
-        Op::Fetch => fetch(&request, &mut out),
+        Op::Fetch => fetch(&request, &rules, &mut out),
         Op::Attachment => {
             out.fail_after = None;
             attachment(&request, &mut out)
         }
-        Op::Annotate => Err("this plugin does not answer annotate".into()),
+        Op::Annotate => {
+            for line in std::io::stdin().lock().lines() {
+                let line = line.map_err(|e| format!("reading the stored items: {e}"))?;
+                let item: Value = serde_json::from_str(&line)
+                    .map_err(|e| format!("a stored item is not valid: {e}"))?;
+                let mut answer = json!({"type": "category", "id": item["id"]});
+                if let Some(category) = category(&rules, &item) {
+                    answer["category"] = json!(category);
+                }
+                out.record(answer.to_string().as_bytes());
+            }
+            if !config["omit_done"].as_bool().unwrap_or(false) {
+                out.record(br#"{"type": "done"}"#);
+            }
+            out.flush();
+            Ok(())
+        }
         Op::Discard => {
             out.fail_after = None;
             let blobs = config["blobs"]
@@ -270,7 +290,55 @@ fn hold(until: Option<&Path>) {
     }
 }
 
-fn fetch(request: &Request<Value>, out: &mut Output) -> Result<(), String> {
+/// A `categories` entry: the category, and the part of the sender name or of the text that an item
+/// has to hold.
+struct Rule {
+    category: String,
+    sender: Option<String>,
+    text: Option<String>,
+}
+
+fn rules(config: &Value) -> Result<Vec<Rule>, String> {
+    let Some(entries) = config["categories"].as_array() else {
+        return Ok(Vec::new());
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let part = |key: &str| entry[key].as_str().map(str::to_string);
+            let rule = Rule {
+                category: part("category").unwrap_or_default(),
+                sender: part("sender"),
+                text: part("text"),
+            };
+            if msgarc_protocol::category_parts(&rule.category).is_none() {
+                return Err(format!("categories: {:?} is not a category", rule.category));
+            }
+            if rule.sender.is_none() && rule.text.is_none() {
+                return Err("categories: a rule needs sender or text".to_string());
+            }
+            Ok(rule)
+        })
+        .collect()
+}
+
+/// The category of an item record: that of the first rule it meets, else the one its line states.
+fn category(rules: &[Rule], item: &Value) -> Option<String> {
+    let holds = |wanted: &Option<String>, field: &Value| {
+        wanted
+            .as_deref()
+            .is_none_or(|wanted| field.as_str().is_some_and(|field| field.contains(wanted)))
+    };
+    rules
+        .iter()
+        .find(|rule| {
+            holds(&rule.sender, &item["sender"]["name"]) && holds(&rule.text, &item["text"])
+        })
+        .map(|rule| rule.category.clone())
+        .or_else(|| item["category"].as_str().map(str::to_string))
+}
+
+fn fetch(request: &Request<Value>, rules: &[Rule], out: &mut Output) -> Result<(), String> {
     let config = &request.config;
     let folder = PathBuf::from(config["path"].as_str().ok_or("config.path is required")?);
     let cursor_every = integer(config, "cursor_every").unwrap_or(1000).max(1);
@@ -368,6 +436,16 @@ fn fetch(request: &Request<Value>, out: &mut Output) -> Result<(), String> {
                 item["id"] = json!(format!("{}:{ordinal}", &hash[..32]));
                 *ordinal += 1;
                 emitted = item.to_string().into_bytes();
+            }
+            if !rules.is_empty() {
+                let mut record: Value = serde_json::from_slice(&emitted)
+                    .map_err(|e| format!("{name} line {line_number}: {e}"))?;
+                if record["type"] == "item"
+                    && let Some(category) = category(rules, &record)
+                {
+                    record["category"] = json!(category);
+                    emitted = record.to_string().into_bytes();
+                }
             }
             if hold_after == Some(out.written) {
                 out.flush();

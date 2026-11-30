@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
+use msgarc_plugin_mail::category::{Rule, Rules};
 use msgarc_plugin_mail::{
     CURSOR_EVERY, Originals, Server, Stream, connect, log, mail, password, request, write,
 };
@@ -37,6 +38,12 @@ struct Config {
     attachments: bool,
     /// An attachment larger than this is described and not kept. Without the key, none is.
     attachment_max_bytes: Option<u64>,
+    /// Rules that give a mail its category; they come before the built-in ones.
+    #[serde(default)]
+    categories: Vec<Rule>,
+    /// Whether the built-in rules apply to a mail that no rule of `categories` matches.
+    #[serde(default = "yes")]
+    default_categories: bool,
 }
 
 fn default_port() -> u16 {
@@ -70,6 +77,8 @@ fn run() -> Result<(), String> {
     let request = request()?;
     let config: Config = serde_json::from_value(request.config)
         .map_err(|e| format!("[source.config] is not valid: {e}"))?;
+    let rules = Rules::new(config.categories.clone(), config.default_categories)
+        .map_err(|e| format!("[source.config] is not valid: {e}"))?;
     let mut out = std::io::stdout().lock();
     let originals = Originals::new(&request.state_dir, config.attachment_max_bytes);
     match request.op {
@@ -85,9 +94,9 @@ fn run() -> Result<(), String> {
                     // Also with `attachments = false`: the originals kept before are still read.
                     attachments: true,
                     discard: true,
-                    annotate: false,
+                    annotate: true,
                 },
-                annotator: None,
+                annotator: Some(rules.annotator()),
             };
             write(&mut out, &describe)
         }
@@ -103,14 +112,14 @@ fn run() -> Result<(), String> {
             };
             let mut session = Pop3::login(&config)?;
             let keep = config.attachments.then_some(&originals);
-            let result = fetch(&mut session, cursor, keep, &mut out);
+            let result = fetch(&mut session, cursor, keep, &rules, &mut out);
             let _ = session.command("QUIT");
             result?;
             write(&mut out, &Record::<Value>::Done)
         }
         Op::Attachment => originals.answer(request.reference.as_deref(), &mut out),
         Op::Discard => write(&mut out, &originals.discard(&request.hashes)?),
-        Op::Annotate => Err("this plugin does not answer annotate".to_string()),
+        Op::Annotate => msgarc_plugin_mail::annotate(&rules, &mut out),
     }
 }
 
@@ -220,6 +229,7 @@ fn fetch(
     session: &mut Pop3,
     mut cursor: Cursor,
     originals: Option<&Originals>,
+    rules: &Rules,
     out: &mut impl Write,
 ) -> Result<(), String> {
     cursor.v = CURSOR_VERSION;
@@ -236,7 +246,7 @@ fn fetch(
         for (number, uidl) in batch {
             let raw = session.retr(*number)?;
             match mail::item(&raw, "INBOX", None, originals)? {
-                Some((item, cut)) => {
+                Some((mut item, cut)) => {
                     if cut {
                         log(
                             out,
@@ -247,6 +257,7 @@ fn fetch(
                             ),
                         )?;
                     }
+                    item.category = rules.category(&item);
                     write(out, &Record::Item(Box::new(item)))?;
                 }
                 None => log(

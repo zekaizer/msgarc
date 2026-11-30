@@ -516,21 +516,13 @@ impl Plugin for ProcessPlugin<'_> {
     }
 
     fn annotate(&self, items: &[Item]) -> Result<Vec<Option<String>>> {
-        // An item whose line the plugin could not read keeps the category it has.
-        let mut answers: Vec<Option<String>> =
-            items.iter().map(|item| item.category.clone()).collect();
         let mut input = Vec::new();
-        let mut sent = Vec::new();
-        for (position, item) in items.iter().enumerate() {
-            let line = serde_json::to_vec(&Record::Item(Box::new(item.clone())))
+        for item in items {
+            serde_json::to_writer(&mut input, &Record::Item(Box::new(item.clone())))
                 .expect("an item has only string keys");
-            if line.len() <= MAX_LINE_BYTES {
-                input.extend(line);
-                input.push(b'\n');
-                sent.push(position);
-            }
+            input.push(b'\n');
         }
-        let mut answered = 0;
+        let mut answers = Vec::with_capacity(items.len());
         let mut done = false;
         self.exchange_with(Op::Annotate, None, None, &[], input, &mut |number, line| {
             let broken = |reason: String| Error::Plugin(PluginError::Line { number, reason });
@@ -540,29 +532,22 @@ impl Plugin for ProcessPlugin<'_> {
             match serde_json::from_str(line).map_err(|e| broken(e.to_string()))? {
                 Annotation::Done => done = true,
                 Annotation::Category { id, category } => {
-                    let position = *sent.get(answered).ok_or_else(|| {
+                    let asked = items.get(answers.len()).ok_or_else(|| {
                         broken("an answer for an item that was not asked about".to_string())
                     })?;
-                    if items[position].id != id {
+                    if asked.id != id {
                         return Err(broken(format!(
                             "the answers are not in the order of the items: {id:?} where {:?} is due",
-                            items[position].id
+                            asked.id
                         )));
                     }
-                    answers[position] = category;
-                    answered += 1;
+                    answers.push(category);
                 }
             }
             Ok(())
         })?;
         if !done {
             return Err(Error::Plugin(PluginError::NoDone));
-        }
-        if answered != sent.len() {
-            return Err(Error::Plugin(PluginError::Annotate(format!(
-                "the plugin answered {answered} of {} items",
-                sent.len()
-            ))));
         }
         Ok(answers)
     }

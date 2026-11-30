@@ -28,10 +28,13 @@ fn describe_names_an_incremental_email_source() {
     config["restrictions"] = json!(["corp"]);
     let run = pst("describe", &config, &Value::Null);
     assert!(run.success, "{}", run.stderr);
+    let mut described = run.records.clone();
+    let annotator = described[0].as_object_mut().unwrap().remove("annotator");
+    assert!(annotator.unwrap().as_str().unwrap().starts_with("mail-"));
     assert_eq!(
-        run.records,
+        described,
         [
-            json!({"protocol": 2, "name": "pst", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false, "annotate": false}})
+            json!({"protocol": 2, "name": "pst", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false, "annotate": true}})
         ]
     );
 }
@@ -303,5 +306,27 @@ fn a_file_that_is_not_a_pst_is_logged_and_passed_over() {
             .keys()
             .any(|k| k.ends_with("b.pst")),
         "tried again on the next run"
+    );
+}
+
+#[test]
+fn r42_annotate_states_the_category_of_a_stored_mail() {
+    let config = json!({"paths": ["/nowhere"]});
+    let run = annotate(
+        "pst",
+        &config,
+        &[
+            stored("m1", "From: a@example.com"),
+            stored("m2", "X-Gerrit-MessageType: comment"),
+        ],
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.records,
+        [
+            json!({"type": "category", "id": "m1"}),
+            json!({"type": "category", "id": "m2", "category": "auto/gerrit"}),
+            json!({"type": "done"}),
+        ]
     );
 }
