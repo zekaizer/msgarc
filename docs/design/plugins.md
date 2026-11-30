@@ -6,7 +6,7 @@
 - Reasons for this form: the host does not need to be rebuilt, a plugin crash does not take the host down, and there is no restriction on language. A script is registered as `plugin = "python"`, `args = ["x.py"]`.
 - Rejected alternatives: a Rust dynamic library has no stable ABI and forces the same compiler version as the host. WASM requires designing separate host functions for file and network access.
 
-## Protocol v1
+## Protocol v2
 
 The contract that a plugin keeps is in [crates/msgarc-protocol/PROTOCOL.md](../../crates/msgarc-protocol/PROTOCOL.md): the request, the `describe` answer, the records of `fetch`, the line rules, the commit points as a plugin sees them, and the rules for writing a plugin. `msgarc plugin protocol` prints the same text, and the `msgarc-protocol` crate carries it as its documentation. This file describes how the host implements the contract and why.
 
@@ -87,6 +87,19 @@ Items committed at `done` are outside the cursor, so they arrive again in the ne
 
 The rules for plugin authors are in [Writing a plugin](../../crates/msgarc-protocol/PROTOCOL.md#writing-a-plugin) of the contract. The reasons for the batch rule and for the cursor identity rule are in [Incremental ingest and state](#incremental-ingest-and-state-r1-r2-r10) above.
 
+## Categories
+
+An item has one category, `class/name`, or none ([ADR 0010](../adr/0010-items-carry-a-category-that-plugins-assign-from-the-record.md), R41 to R43). The contract is in [Categories](../../crates/msgarc-protocol/PROTOCOL.md#categories) of the protocol.
+
+- The classes are the host's, and each changes what the host does: `noise` is left out of a search that does not name it and goes into no chunk; `auto` is searched like everything else and can be left out or asked for alone. A class is added only when the host is to treat it differently; otherwise a name is enough.
+- The name is the plugin's. Restrictions and categories are two things: a restriction decides who may see an item and is added only; a category says what the item is and is replaced.
+- A plugin derives the category from the item record alone. The host stores what the record states, also when it states none, and also for an item whose content did not change.
+- **Replay.** After the fetch of a source, the host asks its plugin for the categories of the stored items again (`annotate`) when the plugin has the capability and the `annotator` of its `describe` differs from `sources.annotator`, or when the run has `--reannotate`. The first run of a source is not replayed: its items were just fetched with these rules.
+- The stored items go to the plugin as `item` lines after the request line, in pages of 4 MB of records; the plugin starts once per page. Each page is one transaction, and the `annotator` is recorded after the last page, so an interrupted replay starts again with the next run. An item deleted at the source or removed by the user is not sent.
+- An answer for another item than the one that is due, too few or too many answers, a missing `done` or a category of an unknown class fails the run. What was fetched before stays.
+- A changed category marks the container for chunking ([Chunking](embedding.md#chunking)). The keyword index holds no category and is not rebuilt.
+- `--reannotate` on a plugin without the capability fails the run, so that the request is not taken for done.
+
 ## Mapping by source kind (R17, NFR4)
 
 | Concept | chat | email |
@@ -130,6 +143,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | `kind` | `"chat"` | The source kind that `describe` answers |
 | `restrictions` | `[]` | The restrictions that `describe` answers |
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
+| `categories` | `[]` | Rules that give an item its [category](#categories): `{ category = "auto/bot", sender = "..." }` or `text = "..."`, a part of the sender name or of the text, as written. The first rule that matches decides; an item that none matches keeps the `category` of its line. With rules, the plugin answers `annotate` |
 | `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |
 
 For tests, `blobs` names a folder of originals that the plugin treats as its own, each file named by its hash: it then answers `attachment` for a `ref` that is a hash, and `discard`. `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
@@ -185,6 +199,8 @@ password_env = "MSGARC_IMAP_PASSWORD"
 | `timeout_seconds` | 60 | How long one read from the server may wait |
 | `attachments` | `true` | Whether the originals of attachments are kept in the state folder. With `false` they are described only; originals kept before stay readable |
 | `attachment_max_bytes` | none | An attachment larger than this is described and not kept. Without the key an original is kept whatever its size |
+| `categories` | `[]` | Rules that give a mail its category; see [Categories of a mail](#categories-of-a-mail) |
+| `default_categories` | `true` | Whether the built-in rules apply to a mail that no rule of `categories` matches |
 
 - Mailbox names are written in `mailboxes` as people read them, such as `보낸편지함`. The plugin speaks them to the server in the modified UTF-7 of RFC 3501, and `extra.mailbox` and the cursor hold the readable name.
 - The same mail in two mailboxes has one `id`. The host keeps the first copy and ignores the second.
@@ -258,6 +274,7 @@ restrictions = ["corp"]
 | `attachments` | Name, MIME type and size of every attachment, `inline` and `content_id` for a part shown inside the body, and for IMAP and POP3 `stored: "owned"` with the `hash` of the copy the plugin kept |
 | `recipients` | `To`, then `Cc`: each with its display name and its address in lower case, whichever the mail has; a name equal to the address is left out. PST takes them from the recipient table, the address from the SMTP address Outlook kept |
 | `folder` | The mailbox (IMAP), `INBOX` (POP3), or the folder path below the top of the file (PST), as `extra.mailbox` has it |
+| `category` | What the rules say of the finished record; see [Categories of a mail](#categories-of-a-mail) |
 | `extra` | `message_id`, `to`, `cc` (addresses), `mailbox`, and `headers`: the whole header block as sent, encoded words and all, with LF line ends, cut at 100,000 characters. For PST it is the copy of the internet headers that Outlook keeps, when the message has one |
 
 - Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The mail quoted is usually in the archive as an item of its own.
@@ -265,6 +282,53 @@ restrictions = ["corp"]
 - Mail stored before the plugins sent `recipients` and `folder` ([ADR 0007](../adr/0007-mail-recipients-and-folder-as-protocol-fields.md)) gets them with `msgarc run --source NAME --full`. Each such mail is stored again and indexed again; its chunks keep their vectors, because the chunk text holds neither field.
 - Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, a recipient's name 200, at most 1,000 recipients in each of To and Cc, at most 1,000 attachments with names of 255 characters.
 - A time is written only when the host reads it as RFC 3339: a `Date` such as the 31st of February falls back to the next time in the order above.
+
+### Categories of a mail
+
+Each of the three plugins gives a mail its [category](#categories) from the item it wrote, and from nothing else: the headers are in `extra.headers`. It therefore answers `annotate` with the same result for a stored mail, and a changed rule reaches the whole archive with the next ingest.
+
+The rules of `[source.config]` are tried in their order, and the first that matches decides:
+
+```toml
+[[source.config.categories]]
+category = "auto/ticket"
+header   = "X-JIRA-FingerPrint"       # the mail has this header
+
+[[source.config.categories]]
+category = "noise/bulk"
+header   = "List-Id"
+value    = "announce.example.com"     # and its value contains this
+
+[[source.config.categories]]
+category = "noise/spam"
+folder   = "Junk"
+```
+
+| Key | Meaning |
+|---|---|
+| `category` | `noise/NAME` or `auto/NAME` |
+| `header` | The mail has a header of this name |
+| `value` | The value of `header` contains this text. Needs `header` |
+| `sender` | The sender's address or display name contains this text |
+| `subject` | The subject contains this text |
+| `folder` | The folder contains this text |
+
+- A rule holds when every condition it gives holds. It needs at least one of `header`, `sender`, `subject` and `folder`. Texts and header names are compared without regard to case. A key that is not in the table fails the run, since a rule without its condition would match every mail.
+- A header value that goes on in the next lines is read as one value. Encoded words are compared as the mail has them, undecoded.
+- A mail that no rule matches gets a built-in category, unless `default_categories = false`:
+
+| Category | Sign |
+|---|---|
+| `noise/spam` | `X-Spam-Flag` says `yes` |
+| `noise/bounce` | `Content-Type` is `multipart/report` with `delivery-status` |
+| `noise/autoreply` | `Auto-Submitted` says `auto-replied` |
+| `auto/gerrit` | The mail has `X-Gerrit-MessageType` |
+| `auto/calendar` | An attachment is `text/calendar` |
+
+- The built-in rules name only what these signs settle. A newsletter or a mailing list is not told from a mail between people: `List-Id` and `Precedence` are on the discussion of a list as well. Name those with rules of your own.
+- `describe` answers an `annotator` made of the version of the built-in rules and a hash of the configured ones. Another text makes the host replay the stored mail of the source.
+- A PST archive holds the headers only of mail that came from the internet. A mail without them gets a category from `sender`, `subject` and `folder` rules alone.
+- The signs are those of the standards and of the systems named; they have not been checked against a real mailbox.
 
 ## Remote execution (SSH)
 

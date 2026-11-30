@@ -43,8 +43,9 @@ flowchart LR
 - **Keyword search that works for Korean.** Text is normalized and split into bigrams before it reaches FTS5.
 - **Optional semantic search.** Embeddings come from an OpenAI-compatible endpoint that you configure, on your own machine or on a shared server. msgarc never loads a model itself. Keyword and vector rankings are fused with reciprocal rank fusion. With embedding turned off, everything else still works.
 - **MCP server.** stdio and Streamable HTTP expose the same five read-only tools: `search`, `context`, `range`, `sources`, `containers`.
-- **Daemon and CLI.** One daemon owns the database, runs ingest, index and embed on a daily schedule, and catches up on runs it missed. `msgarc start`, `status`, `run` and `stop` control it.
+- **Daemon and CLI.** One daemon owns the database, runs ingest, index and embed on a schedule, at times of the day or at an interval per source, and catches up on runs it missed. `msgarc start`, `status`, `run` and `stop` control it.
 - **Scopes and restrictions.** A source or an item can carry a restriction such as `corp`. Every MCP connection belongs to a scope that lists the restrictions it is cleared for, so a client that forwards results to a cloud model can be limited to unrestricted items.
+- **Categories.** A plugin says what an item is: `noise` such as spam and bounces, which a search leaves out unless asked, or `auto` such as review notices and invitations. The rules live in the plugin's configuration, and a changed rule reaches the mail already archived.
 
 ## What it is not
 

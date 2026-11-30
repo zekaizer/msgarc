@@ -32,7 +32,8 @@ CREATE TABLE sources (
   plugin     TEXT NOT NULL,
   cursor     TEXT,                   -- opaque JSON owned by the plugin
   restriction_mask INTEGER NOT NULL DEFAULT 0,  -- restrictions the plugin declared in describe
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  annotator  TEXT                    -- the plugin's annotator of the items' categories (schema 5)
 );
 
 CREATE TABLE containers (
@@ -66,6 +67,8 @@ CREATE TABLE items (
   fts_version  INTEGER,              -- NULL = not indexed
   restriction_mask   INTEGER NOT NULL DEFAULT 0,  -- restrictions on this item only
   folder       TEXT,                 -- mail folder, such as 'Sent'; NULL for chat (schema 2)
+  category      TEXT,                -- 'noise' | 'auto'; NULL = a message between people (schema 5)
+  category_name TEXT,                -- the plugin's name within the class, such as 'gerrit'
   UNIQUE (source_id, src_item_id)
 );
 CREATE INDEX items_container_ts ON items (container_id, ts_ms, seq, id);
@@ -183,6 +186,8 @@ WHERE i.deleted_at IS NULL;
 ## Column notes
 
 - `sources.cursor`: opaque JSON given by the plugin. The host does not interpret it.
+- `items.category` and `items.category_name`: what the item is ([Categories](plugins.md#categories)). Both are NULL or both are set. `v_items.category` shows them as `class/name`. They are not part of `content_hash`: an item that arrives again with the same content and another category keeps its index row, and its container is chunked again.
+- `sources.annotator`: the `annotator` that the plugin's `describe` answered when the categories of the source's items were last stated in full. When `describe` answers another one, the host replays the stored items.
 - `sources.plugin`, `sources.kind`: the name and kind that `describe` answered when the source was first created. If either differs in a later run, the host refuses the ingest.
 - `restrictions` and `restriction_mask`: each restriction name gets one bit position. `sources.restriction_mask` holds the restrictions the plugin declared for the whole source in `describe`. `items.restriction_mask` holds the restrictions attached to that item only. The `[[source]] restrictions` of the configuration are not stored in the DB; the daemon reads them from the configuration. The effective restrictions of an item are the union of these three. Chunks store no restrictions. Up to 63 restrictions can exist.
 - `containers.dirty_from_ms`: marks that the chunks from this timestamp onward must be rebuilt.

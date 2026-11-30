@@ -41,8 +41,8 @@ The design that implements these requirements is in [design/overview.md](design/
 
 Traceability:
 
-- P1 → G1 → R4, R5, R6, R7, R8, R17, R33
-- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, NFR1
+- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43
+- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, R41, R42, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
 Whether this set actually solves P1 depends on search quality, and the criterion for that (U3) does not exist yet. All features can be implemented and "cannot find it" can still remain.
@@ -120,6 +120,9 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R38 | WHEN the user removes the originals of attachments THEN the system SHALL have the plugin delete each original that the plugin owns and that no remaining attachment of the source needs, SHALL keep the items, and SHALL never delete a file of the user's. | Should | After a removal, the plugin's copy of an original that only the selected attachments had is gone, one that another item still has is there, a file in the source's own folder is untouched, and the items are still found. | owner, D11 | Proposed |
 | R39 | IF a removal is interrupted, or a plugin cannot delete, THEN the system SHALL finish deleting the originals on a later run without removing anything else. | Should | With a plugin that fails, the removal is recorded and the originals stay listed; once the plugin answers, the next ingest of the source deletes exactly those. | R10 | Proposed |
 | R40 | WHERE a schedule entry sets an interval, WHEN a multiple of the interval arrives THEN the system SHALL run the entry's stages, and WHERE the entry names a source, SHALL ingest that source only. | Should | With two sources and an entry for one of them every 15 minutes, a run record of that source appears at each quarter of an hour and none of the other source. | owner, G2 | Proposed |
+| R41 | The system SHALL keep for every item the category its source plugin states, a class of the system with a name of the plugin, or none, and SHALL replace it when the plugin states another one for that item. | Should | An item whose record carries `auto/gerrit` is stored with it; the same item sent again with another category, or with none, is stored with that. A class the system does not know fails the run. | owner | Proposed |
+| R42 | WHEN the rules by which a plugin states categories change THEN the system SHALL have the plugin state the category of every stored item of its source again, without reading the source. | Should | After the rules of a plugin's configuration change, the next ingest gives items stored before the categories of the new rules, with the source unreachable. An interrupted replay completes on a later run. | owner, R10 | Proposed |
+| R43 | The system SHALL leave items of the class `noise` out of a search unless the request names it, and SHALL restrict a search to the categories a request names, for keyword and for semantic search alike. | Should | A search for a word of a `noise` item finds it only when the request names `noise`; a request for `auto/gerrit` finds no other item, by keyword and by meaning. | owner, R7 | Proposed |
 
 Notes:
 
@@ -132,6 +135,7 @@ Notes:
 - R5 and R26, additional verification: in a scope where 90% of the chunks are hidden, a correct item with different wording among the visible chunks still appears in the results. Semantic results do not shrink because many chunks are hidden.
 - R12-R15 and IC3 are verified on each of the two platforms.
 - R24 covers only reply relations between items inside a container. Chat rooms and mail threads are containers and are covered by R3, R6 and R7.
+- R41 to R43: a category says what an item is and is no boundary; who may see an item is decided by restrictions alone (R26). R42 reaches as far as the stored record does: a rule that needs a field the record does not hold applies to old items only after a full re-ingest.
 - R25 applies to the daemon and plugins that run on Windows. Path entries of a Linux daemon are POSIX paths.
 - R25 conflicts with R9 when the DB is on a UNC share: SQLite must then be opened with an exclusive lock, and `sqlite3` cannot open the DB while the daemon runs. The basis is the SQLite WAL documentation. Whether to keep the DB local or accept this limit is the owner's decision. Details are in [Paths](design/overview.md#paths-r25).
 - R28 and plugin declarations: a plugin's declaration counts as the user's intent (see IC5). R28 follows declarations that add restrictions as they are and requires an explicit instruction only for declarations that remove them. Exposing hidden material through a mistake during a plugin update is judged more costly than giving one more instruction. This judgment is to be confirmed.

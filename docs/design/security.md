@@ -66,6 +66,8 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 - The host passes a selected set of environment variables to the plugin. The default list is `PATH`, the home directory, the temporary directory, the locale and `PYTHONUTF8`. Additional variables are named in `env` in the source configuration.
 - Values emitted by a plugin enter SQL only as bound parameters.
 - Restrictions are only ever added automatically. If a plugin reduces its declaration, restrictions already attached remain. To reduce them, use `msgarc run ingest --source <name> --reset-restrictions`. This prevents an accident where a declaration is dropped during a plugin update and hidden items become exposed.
+- A category is no boundary. A plugin can state any category for its items and change it at will, so a category must never decide who sees an item; restrictions do that. The worst a wrong category does is keep an item out of a search that does not name `noise`.
+- With `annotate` a plugin receives the stored items of its own source again, bodies included. They are what that plugin wrote; a plugin that runs on another machine receives them over its `ssh` connection.
 - Restrictions in the configuration are values the user edits directly. When the daemon restarts, both additions and removals are applied as written.
 - For remote execution, the `ssh` arguments in the configuration include `-T`, `BatchMode=yes` and `StrictHostKeyChecking=yes`, so that an unknown host key is not accepted automatically. The host adds no `ssh` options of its own.
 - There is no sandbox that confines plugins. A plugin has to read source files and credentials, and it is code the user chose.
@@ -88,6 +90,7 @@ The numbers are Proposed values.
 |---|---|---|
 | One line of plugin output | 8MB | Ingest fails |
 | Restriction name | 32 characters | Ingest fails |
+| Category | One of the host's classes, and a name of 32 characters | Ingest fails |
 | Search query | 1,000 characters, 32 words | Tool error |
 | Item body, title and sender, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated` |
 | Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |

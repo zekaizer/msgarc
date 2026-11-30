@@ -27,6 +27,7 @@
 - Only one job runs at a time. A request whose stages, source and flags equal those of a queued or running job joins that job and gets its result. Stages are idempotent, so the result is the same.
 - Each stage finds its own unprocessed rows, so re-running is the recovery wherever a run was interrupted (R10).
 - Every run is recorded in `job_runs`. This is the verification evidence for R11 and R14.
+- The ingest of a source ends with the replay of its stored items when the rules of its plugin changed, or when the run has `--reannotate` ([Categories](plugins.md#categories)). The replay belongs to the run of that source: when it fails, the run is recorded as failed, what was fetched stays, and the next run replays from the start.
 - On a stop request, the job runner sets a cancel flag. The ingest stage sees it between records and also while a plugin writes nothing; it ends the plugin and discards what came after the last cursor, which arrives again in the next run. The index stage sees it between batches. The run is recorded as `cancelled`, and the stages not yet started are skipped (R15). Queued jobs are dropped, and a client that waits for one gets the error "the daemon stopped before the job started". A client that waits for the running job gets its report, marked as cancelled. The daemon exits after the runner has stopped and the open connections have sent their answers, or after three seconds.
 
 ## Scheduler (R11, R16, R40, NFR1)

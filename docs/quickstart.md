@@ -219,6 +219,16 @@ The first run reads the whole account; later runs fetch only new mail. `msgarc s
 
 Other mail sources work the same way: `msgarc-plugin-pop3` for a POP3 maildrop and `msgarc-plugin-pst` for archived Outlook PST files. Their keys are in [Mail plugins](design/plugins.md#mail-plugins).
 
+A mail plugin also says what a mail is. Spam that the server flagged, bounces and automatic replies become `noise`, which a search leaves out unless you add `--category noise`; review notices and invitations become `auto`. Rules of your own go into the source's configuration, and after a change the next run applies them to the mail already archived:
+
+```toml
+[[source.config.categories]]
+category = "noise/bulk"
+sender   = "newsletter@"
+```
+
+The conditions and the built-in rules are in [Categories of a mail](design/plugins.md#categories-of-a-mail).
+
 ## 5. Keep it up to date
 
 A schedule runs the stages every day, and a run that was missed while the machine was off runs at the next start. Add one to the configuration:

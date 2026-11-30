@@ -124,6 +124,7 @@ There are five tools. Tool names and arguments do not change as source kinds are
 | `sender` | string | none | Substring of the sender name. Case-insensitive |
 | `recipient` | string | none | Substring of the name of a mail recipient (`to` or `cc`), or of the address in a scope with `show_addresses`. Case-insensitive (R33, R34) |
 | `folder` | string | none | Substring of the mail folder, such as `sent`. Case-insensitive (R33) |
+| `category` | string array | everything but `noise` | What the items are (R43): `none` for a message between people, a class (`auto`, `noise`), or a class with a name such as `auto/gerrit`. An item of any one of them is found. Another value is a tool error |
 | `from`, `to` | date or datetime | none | Time span. Interpreted by the common rules below |
 | `limit` | integer | 10 (max 50) | Number of hits to return |
 
@@ -171,6 +172,7 @@ Ordering uses the latest visible item of each container, computed per call. `con
 - `container_id` and `item_id` are integer ids. Names can change or collide, so they are not used as arguments.
 - A nonexistent `item_id` or `container_id` gets a tool error, not an empty result.
 - Deleted items do not appear in any tool.
+- A line carries `category`, as `class/name`, when its item has one ([Categories](plugins.md#categories)). Only `search` leaves items out by category, and only as hits: the lines around a hit, `context` and `range` show every item, `noise` included, so that a conversation is read as it was.
 - A `limit`, `before` or `after` above its maximum is lowered to it; a `limit` below 1 is raised to 1.
 - A `thread` lookup follows `reply_to` within the source of the item. A link to an item that is missing, deleted or hidden ends the walk in that direction.
 - `next_cursor` is opaque. A cursor of one tool is refused by the other.
