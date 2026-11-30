@@ -55,7 +55,8 @@ fn archive() -> World {
             mail(
                 "m3",
                 "Shop News",
-                "28T08:00",
+                // Two days on: after the end of the 27th in every time zone, as m1 is before it.
+                "29T09:00",
                 json!([
                     {"name": "missing.bin", "stored": "referenced", "ref": "files/missing.bin"},
                     {"name": "escape.txt", "stored": "referenced", "ref": "../secret.txt"}
@@ -65,6 +66,16 @@ fn archive() -> World {
     );
     world.msgarc(&["run"]).ok();
     world
+}
+
+/// An instant as the CLI prints it: in the time zone of this machine, which is the daemon's.
+fn local(instant: &str) -> String {
+    instant
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string()
 }
 
 fn rows(stdout: &str) -> Vec<Value> {
@@ -119,7 +130,7 @@ fn attachments_are_listed_and_found_by_item_and_file_conditions() {
         rows(&listed.stdout)[0],
         json!({"item_id": 1, "pos": 0, "name": "plan.pdf", "mime": "application/pdf", "size": PDF.len(),
                "stored": "referenced", "hash": hash(PDF), "source": "chat-main",
-               "ts": "2026-11-27T09:00:00+09:00", "container": "제목 m1", "sender": "Kim Minsu", "title": "제목 m1", "folder": "INBOX"})
+               "ts": local("2026-11-27T09:00:00+09:00"), "container": "제목 m1", "sender": "Kim Minsu", "title": "제목 m1", "folder": "INBOX"})
     );
     let lines = world.msgarc(&["attachment", "list", "1"]).ok().stdout;
     assert_eq!(lines.lines().count(), 2, "{lines}");
