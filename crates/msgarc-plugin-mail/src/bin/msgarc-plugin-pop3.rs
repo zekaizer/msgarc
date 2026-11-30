@@ -84,6 +84,7 @@ fn run() -> Result<(), String> {
                     deletes: false,
                     // Also with `attachments = false`: the originals kept before are still read.
                     attachments: true,
+                    discard: true,
                 },
             };
             write(&mut out, &describe)
@@ -106,6 +107,7 @@ fn run() -> Result<(), String> {
             write(&mut out, &Record::<Value>::Done)
         }
         Op::Attachment => originals.answer(request.reference.as_deref(), &mut out),
+        Op::Discard => write(&mut out, &originals.discard(&request.hashes)?),
     }
 }
 

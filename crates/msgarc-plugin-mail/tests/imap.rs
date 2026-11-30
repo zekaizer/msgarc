@@ -30,7 +30,7 @@ fn describe_names_an_incremental_email_source() {
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 1, "name": "imap", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true}})
+            json!({"protocol": 1, "name": "imap", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true}})
         ]
     );
     assert!(server.commands().is_empty(), "describe does not connect");
@@ -454,4 +454,53 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     files
+}
+
+#[test]
+fn discard_deletes_the_copies_it_is_told_to_and_may_be_asked_twice() {
+    let server = server();
+    server.add("INBOX", INLINE);
+    let state = tempfile::tempdir().unwrap();
+    let config = server.config();
+    assert!(plugin_in(state.path(), "fetch", &config, &Value::Null, None).success);
+    let pdf = blake3::hash(b"%PDF-1.4\n").to_hex().to_string();
+    let png = blake3::hash(b"\x89PNG").to_hex().to_string();
+    assert_eq!(walk(&state.path().join("attachments")).len(), 2);
+
+    let never = "0".repeat(64);
+    let asked = format!("{pdf},{never}");
+    let first = plugin_in(state.path(), "discard", &config, &Value::Null, Some(&asked));
+    assert!(first.success, "{}", first.stderr);
+    assert_eq!(first.records, [json!({"bytes": 9})]);
+    let again = plugin_in(state.path(), "discard", &config, &Value::Null, Some(&asked));
+    assert_eq!(
+        again.records,
+        [json!({"bytes": 0})],
+        "what is gone frees nothing and is no error"
+    );
+    let kept = walk(&state.path().join("attachments"));
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].ends_with(&png), "{kept:?}");
+
+    let gone = plugin_in(
+        state.path(),
+        "attachment",
+        &config,
+        &Value::Null,
+        Some(&pdf),
+    );
+    assert_eq!(gone.records[0]["code"], "gone");
+
+    let bad = plugin_in(
+        state.path(),
+        "discard",
+        &config,
+        &Value::Null,
+        Some("../../x"),
+    );
+    assert!(
+        !bad.success && bad.records.is_empty(),
+        "a hash is 64 hex digits"
+    );
+    assert_eq!(walk(&state.path().join("attachments")).len(), 1);
 }

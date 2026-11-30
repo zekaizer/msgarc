@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use msgarc_protocol::{Missing, PROTOCOL_VERSION, Part, Record, Request};
+use msgarc_protocol::{Discarded, Missing, PROTOCOL_VERSION, Part, Record, Request};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -84,6 +84,29 @@ impl Originals {
                 failed("storing the attachment", e)
             })?;
         Ok(Some(hash))
+    }
+
+    /// Deletes the copies with these hashes and returns the bytes that freed. A copy that is not
+    /// there counts as none, so that the host may ask twice.
+    pub fn discard(&self, hashes: &[String]) -> Result<Discarded, String> {
+        let mut bytes = 0;
+        for hash in hashes {
+            if !msgarc_protocol::is_hash(hash) {
+                return Err("the request names a hash that this plugin did not write".to_string());
+            }
+            let path = self.path(hash);
+            let size = match std::fs::metadata(&path) {
+                Ok(meta) => meta.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            match std::fs::remove_file(&path) {
+                Ok(()) => bytes += size,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("deleting {}: {e}", path.display())),
+            }
+        }
+        Ok(Discarded { bytes })
     }
 
     /// Answers `attachment`: the bytes of `reference` as `data` lines and `done`, or an `error` line.

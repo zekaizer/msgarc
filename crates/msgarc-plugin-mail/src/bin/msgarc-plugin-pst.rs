@@ -118,6 +118,7 @@ fn run() -> Result<(), String> {
                     incremental: true,
                     deletes: false,
                     attachments: false,
+                    discard: false,
                 },
             };
             write(&mut out, &describe)
@@ -138,7 +139,9 @@ fn run() -> Result<(), String> {
             }
             write(&mut out, &Record::<Value>::Done)
         }
-        Op::Attachment => Err("this plugin keeps no originals of attachments".to_string()),
+        Op::Attachment | Op::Discard => {
+            Err("this plugin keeps no originals of attachments".to_string())
+        }
     }
 }
 

@@ -82,6 +82,10 @@ pub trait Plugin {
         reference: &str,
         sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<Option<(Missing, String)>>;
+
+    /// Has the plugin delete its owned originals with these hashes. Returns the bytes it freed;
+    /// an original it no longer had counts as none.
+    fn discard(&self, hashes: &[String]) -> Result<u64>;
 }
 
 /// A plugin that is an executable, started once per call.
@@ -194,6 +198,7 @@ impl<'a> ProcessPlugin<'a> {
         op: Op,
         cursor: Option<&Value>,
         reference: Option<&str>,
+        hashes: &[String],
         on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
         let request = Request {
@@ -204,6 +209,7 @@ impl<'a> ProcessPlugin<'a> {
             state_dir: self.state_dir.clone(),
             config: self.config.clone(),
             reference: reference.map(str::to_string),
+            hashes: hashes.to_vec(),
         };
         let mut request_line =
             serde_json::to_vec(&request).expect("a request has only string keys");
@@ -367,7 +373,7 @@ fn read_line(
 impl Plugin for ProcessPlugin<'_> {
     fn describe(&self) -> Result<Describe> {
         let mut answer = None;
-        self.exchange(Op::Describe, None, None, &mut |number, line| {
+        self.exchange(Op::Describe, None, None, &[], &mut |number, line| {
             if answer.is_some() {
                 let reason = "describe is answered with one line".to_string();
                 return Err(Error::Plugin(PluginError::Line { number, reason }));
@@ -396,7 +402,7 @@ impl Plugin for ProcessPlugin<'_> {
         sink: &mut dyn FnMut(Record) -> Result<()>,
     ) -> Result<()> {
         let mut done = false;
-        self.exchange(Op::Fetch, cursor, None, &mut |number, line| {
+        self.exchange(Op::Fetch, cursor, None, &[], &mut |number, line| {
             if done {
                 return Err(Error::Plugin(PluginError::AfterDone));
             }
@@ -436,6 +442,7 @@ impl Plugin for ProcessPlugin<'_> {
             Op::Attachment,
             None,
             Some(reference),
+            &[],
             &mut |number, line| {
                 let broken = |reason: String| Error::Plugin(PluginError::Line { number, reason });
                 if end.is_some() {
@@ -455,6 +462,21 @@ impl Plugin for ProcessPlugin<'_> {
             },
         )?;
         end.ok_or(Error::Plugin(PluginError::NoDone))
+    }
+
+    fn discard(&self, hashes: &[String]) -> Result<u64> {
+        let mut answer = None;
+        self.exchange(Op::Discard, None, None, hashes, &mut |number, line| {
+            let broken = |reason: String| Error::Plugin(PluginError::Line { number, reason });
+            if answer.is_some() {
+                return Err(broken("discard is answered with one line".to_string()));
+            }
+            let parsed: msgarc_protocol::Discarded =
+                serde_json::from_str(line).map_err(|e| broken(e.to_string()))?;
+            answer = Some(parsed.bytes);
+            Ok(())
+        })?;
+        answer.ok_or_else(|| Error::Plugin(PluginError::Attachment("no answer to discard".into())))
     }
 }
 

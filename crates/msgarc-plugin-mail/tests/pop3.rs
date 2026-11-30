@@ -22,7 +22,7 @@ fn describe_names_an_incremental_email_source() {
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 1, "name": "pop3", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true}})
+            json!({"protocol": 1, "name": "pop3", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true}})
         ]
     );
     assert!(server.commands().is_empty(), "describe does not connect");

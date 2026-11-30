@@ -10,7 +10,7 @@ A source plugin turns one source, such as the export files of a messenger, into 
 - Diagnostics go to stderr or into `log` records. The host appends both to `<data folder>/logs/plugin-<source name>.log`.
 - A plugin holds no state between calls that the host needs. The host keeps the ingest position (the cursor) and hands it back with the next request.
 
-There are two calls that every plugin answers: `describe` asks who the plugin is, and `fetch` asks for the records. A plugin that keeps the originals of attachments also answers `attachment`.
+There are two calls that every plugin answers: `describe` asks who the plugin is, and `fetch` asks for the records. A plugin that keeps the originals of attachments also answers `attachment`, and one that owns them answers `discard`.
 
 ## Lines
 
@@ -29,12 +29,13 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 | Field | Meaning |
 |---|---|
 | `protocol` | Always `1` for this version |
-| `op` | `describe`, `fetch` or, for a plugin with the capability `attachments`, `attachment` |
+| `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, and for one with `discard` also `discard` |
 | `source` | The name of the source in the configuration |
 | `cursor` | The `value` of the last cursor the host committed for this source, unchanged. `null` on the first run and on a full re-ingest |
 | `state_dir` | A folder for this source alone. See [State](#state) |
 | `config` | The `[source.config]` table of the configuration, converted to JSON. The host does not interpret it |
 | `ref` | Only with `attachment`: the `ref` of the attachment whose original is asked for |
+| `hashes` | Only with `discard`: the hashes of the `owned` originals to delete |
 
 ## The answer to `describe`
 
@@ -53,6 +54,7 @@ One line.
 | `capabilities.incremental` | no | Whether `fetch` honors the cursor. Default `false` |
 | `capabilities.deletes` | no | Whether the plugin emits `delete` records. Default `false` |
 | `capabilities.attachments` | no | Whether the plugin answers `attachment`. Default `false` |
+| `capabilities.discard` | no | Whether the plugin answers `discard`. Default `false` |
 
 The host records `name` and `kind` when it first sees the source. If a later `describe` answers another `name` or `kind` for the same source, the host refuses the ingest, so that a cursor written by one plugin is never handed to another. To change the plugin of a source, give the source a new name.
 
@@ -131,6 +133,18 @@ The host sends `attachment` with one `ref` when the user asks for an original. T
 | `done` | | The original is complete |
 
 After `error`, exit with code 0: it is an answer, not a failure of the plugin. The host compares the size and, where it has one, the `hash` of what it received with the item, and hands out nothing that differs.
+
+### The answer to `discard`
+
+The user can remove items and attachments from the archive. The host then sends `discard` with the hashes of the `owned` originals that no remaining attachment of the source needs. Delete each copy and answer with one line:
+
+```json
+{"bytes": 1048576}
+```
+
+`bytes` is what was freed. An original that is no longer there counts as 0 and is not an error: the host may send a hash again after an interruption. Never delete a file that a `referenced` attachment points to; the host does not send those.
+
+A removal is permanent, and a plugin does not have to remember it. If a later `fetch` reads the same mail again, store the original and describe the attachment as before: the host knows that it was removed and sends `discard` once more.
 
 ## What the host does with the records
 

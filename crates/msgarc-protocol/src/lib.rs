@@ -22,6 +22,8 @@ pub enum Op {
     Fetch,
     /// The bytes of one attachment; only for a plugin with the capability `attachments`.
     Attachment,
+    /// Delete owned originals; only for a plugin with the capability `discard`.
+    Discard,
 }
 
 /// The one line the host writes to the plugin's stdin.
@@ -36,6 +38,16 @@ pub struct Request<V> {
     /// The `ref` of the attachment that `attachment` asks for.
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+    /// The hashes of the owned originals that `discard` deletes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hashes: Vec<String>,
+}
+
+/// The answer to `discard`: one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discarded {
+    /// The bytes the plugin freed. An original it no longer had counts as 0.
+    pub bytes: u64,
 }
 
 /// The answer to `describe`.
@@ -59,6 +71,9 @@ pub struct Capabilities {
     /// Whether the plugin answers `attachment`.
     #[serde(default)]
     pub attachments: bool,
+    /// Whether the plugin answers `discard`.
+    #[serde(default)]
+    pub discard: bool,
 }
 
 /// One line of the answer to `fetch`.
@@ -354,6 +369,7 @@ mod tests {
             state_dir: "/data/plugin-state/chat-main".to_string(),
             config: json!({"path": "/exports/chat"}),
             reference: None,
+            hashes: vec![],
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
@@ -419,6 +435,7 @@ mod tests {
             state_dir: "/data/plugin-state/mail".to_string(),
             config: json!({}),
             reference: Some("b3:ab".to_string()),
+            hashes: vec![],
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
@@ -446,6 +463,34 @@ mod tests {
         )
         .unwrap();
         assert!(describe.capabilities.attachments);
+    }
+
+    #[test]
+    fn the_discard_request_and_its_answer() {
+        let request = Request {
+            protocol: PROTOCOL_VERSION,
+            op: Op::Discard,
+            source: "mail".to_string(),
+            cursor: None::<Value>,
+            state_dir: "/data/plugin-state/mail".to_string(),
+            config: json!({}),
+            reference: None,
+            hashes: vec!["ab".repeat(32)],
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"protocol": 1, "op": "discard", "source": "mail", "cursor": null, "state_dir": "/data/plugin-state/mail", "config": {}, "hashes": ["ab".repeat(32)]})
+        );
+        assert_eq!(
+            serde_json::from_str::<Discarded>(r#"{"bytes": 1200}"#).unwrap(),
+            Discarded { bytes: 1200 }
+        );
+        assert!(serde_json::from_str::<Discarded>(r#"{"bytes": -1}"#).is_err());
+        let describe: Describe = serde_json::from_str(
+            r#"{"protocol": 1, "name": "x", "kind": "email", "capabilities": {"attachments": true, "discard": true}}"#,
+        )
+        .unwrap();
+        assert!(describe.capabilities.discard);
     }
 
     #[test]

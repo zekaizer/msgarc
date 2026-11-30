@@ -151,6 +151,8 @@ pub struct Row {
     pub sender: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// What the plugin of `source` needs to hand out one original, and what the answer must match.
@@ -171,13 +173,7 @@ pub fn find(
     filter: &Filter,
     limit: usize,
 ) -> Result<Vec<Row>> {
-    let bound = |text: &Option<String>, end: bool| {
-        text.as_deref()
-            .map(|text| crate::query::time_bound(tz, text, end))
-            .transpose()
-            .map_err(|error| AttachmentError::BadArgument(error.to_string()))
-    };
-    let (from, to) = (bound(&selector.from, false)?, bound(&selector.to, true)?);
+    let (from, to) = bounds(tz, selector)?;
     let folded = |text: &Option<String>| text.as_deref().map(crate::text::normalize);
     let (sender, folder, name) = (
         folded(&selector.sender),
@@ -185,29 +181,16 @@ pub fn find(
         folded(&filter.name),
     );
     let mime = filter.mime.as_deref().map(str::to_lowercase);
-    // Parts of names are matched here, as `search` matches a sender, after the same normalization.
-    let within = |part: &Option<String>, whole: Option<&str>| {
-        part.as_deref().is_none_or(|part| {
-            whole.is_some_and(|whole| crate::text::normalize(whole).contains(part))
-        })
-    };
-
-    let mut statement = store.conn().prepare_cached(
+    let mut statement = store.conn().prepare_cached(&format!(
         "SELECT a.item_id, a.pos, a.name, a.mime, a.size, a.inline, a.stored, a.hash,
                 s.name, i.ts_ms, c.name, i.sender_name, i.title, i.folder
          FROM item_attachments a
          JOIN items i ON i.id = a.item_id
          JOIN sources s ON s.id = i.source_id
          JOIN containers c ON c.id = i.container_id
-         WHERE i.deleted_at IS NULL
-           AND (?1 IS NULL OR s.name IN (SELECT value FROM json_each(?1)))
-           AND (?2 IS NULL OR s.kind IN (SELECT value FROM json_each(?2)))
-           AND (?3 IS NULL OR i.container_id IN (SELECT value FROM json_each(?3)))
-           AND (?4 IS NULL OR i.id IN (SELECT value FROM json_each(?4)))
-           AND (?5 IS NULL OR i.ts_ms >= ?5)
-           AND (?6 IS NULL OR i.ts_ms < ?6)
-         ORDER BY i.ts_ms DESC, a.item_id DESC, a.pos",
-    )?;
+         WHERE {ITEM_CONDITIONS}
+         ORDER BY i.ts_ms DESC, a.item_id DESC, a.pos"
+    ))?;
     let mut rows = statement.query(params![
         json_list(&selector.source),
         json_list(&selector.kind),
@@ -222,7 +205,6 @@ pub fn find(
             break;
         }
         let ts_ms: i64 = row.get(9)?;
-        let folder_of_item: Option<String> = row.get(13)?;
         let candidate = Row {
             item_id: row.get(0)?,
             pos: row.get(1)?,
@@ -243,9 +225,10 @@ pub fn find(
             container: row.get(10)?,
             sender: row.get(11)?,
             title: row.get(12)?,
+            folder: row.get(13)?,
         };
         let passes = within(&sender, candidate.sender.as_deref())
-            && within(&folder, folder_of_item.as_deref())
+            && within(&folder, candidate.folder.as_deref())
             && within(&name, Some(&candidate.name))
             && mime.as_deref().is_none_or(|part| {
                 candidate
@@ -265,6 +248,64 @@ pub fn find(
         }
     }
     Ok(found)
+}
+
+/// The ids of the selected items, oldest first. A deleted item is not among them.
+pub fn items(store: &Store, tz: &jiff::tz::TimeZone, selector: &Selector) -> Result<Vec<i64>> {
+    let (from, to) = bounds(tz, selector)?;
+    let folded = |text: &Option<String>| text.as_deref().map(crate::text::normalize);
+    let (sender, folder) = (folded(&selector.sender), folded(&selector.folder));
+    let mut statement = store.conn().prepare_cached(&format!(
+        "SELECT i.id, i.sender_name, i.folder
+         FROM items i JOIN sources s ON s.id = i.source_id
+         WHERE {ITEM_CONDITIONS}
+         ORDER BY i.id"
+    ))?;
+    let mut rows = statement.query(params![
+        json_list(&selector.source),
+        json_list(&selector.kind),
+        json_list(&selector.container),
+        json_list(&selector.item),
+        from,
+        to
+    ])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (sender_name, folder_name): (Option<String>, Option<String>) =
+            (row.get(1)?, row.get(2)?);
+        if within(&sender, sender_name.as_deref()) && within(&folder, folder_name.as_deref()) {
+            ids.push(row.get(0)?);
+        }
+    }
+    Ok(ids)
+}
+
+/// The conditions of a `Selector` that SQL decides, on `items i` and `sources s`. The parameters
+/// are the JSON lists of sources, kinds, containers and items, then the two time bounds.
+const ITEM_CONDITIONS: &str = "i.deleted_at IS NULL
+           AND (?1 IS NULL OR s.name IN (SELECT value FROM json_each(?1)))
+           AND (?2 IS NULL OR s.kind IN (SELECT value FROM json_each(?2)))
+           AND (?3 IS NULL OR i.container_id IN (SELECT value FROM json_each(?3)))
+           AND (?4 IS NULL OR i.id IN (SELECT value FROM json_each(?4)))
+           AND (?5 IS NULL OR i.ts_ms >= ?5)
+           AND (?6 IS NULL OR i.ts_ms < ?6)";
+
+/// The time bounds of a selector as epoch milliseconds.
+fn bounds(tz: &jiff::tz::TimeZone, selector: &Selector) -> Result<(Option<i64>, Option<i64>)> {
+    let bound = |text: &Option<String>, end: bool| {
+        text.as_deref()
+            .map(|text| crate::query::time_bound(tz, text, end))
+            .transpose()
+            .map_err(|error| AttachmentError::BadArgument(error.to_string()))
+    };
+    Ok((bound(&selector.from, false)?, bound(&selector.to, true)?))
+}
+
+/// Whether `whole` holds `part`, which is already normalized. Parts of names are matched here, as
+/// `search` matches a sender, after the same normalization.
+fn within(part: &Option<String>, whole: Option<&str>) -> bool {
+    part.as_deref()
+        .is_none_or(|part| whole.is_some_and(|whole| crate::text::normalize(whole).contains(part)))
 }
 
 /// A list as the JSON array an SQL parameter carries, or NULL for an empty one.
@@ -392,6 +433,30 @@ pub fn export(plugin: &dyn Plugin, original: &Original, dir: &Path) -> Result<(P
 /// The plugin of `source` as the configuration has it, after it said that it hands out originals.
 /// A disabled source still has its plugin; one that left the configuration has none.
 pub fn plugin_of(config: &Config, source: &str) -> Result<ProcessPlugin<'static>> {
+    let (plugin, capabilities) = configured(config, source)?;
+    if !capabilities.attachments {
+        return Err(AttachmentError::NotFound(format!(
+            "the plugin of source {source:?} hands out no originals"
+        )));
+    }
+    Ok(plugin)
+}
+
+/// The plugin of `source`, after it said that it deletes the originals it owns (ADR 0009).
+pub fn discarder_of(config: &Config, source: &str) -> Result<ProcessPlugin<'static>> {
+    let (plugin, capabilities) = configured(config, source)?;
+    if !capabilities.discard {
+        return Err(AttachmentError::NotFound(format!(
+            "the plugin of source {source:?} deletes no originals"
+        )));
+    }
+    Ok(plugin)
+}
+
+fn configured(
+    config: &Config,
+    source: &str,
+) -> Result<(ProcessPlugin<'static>, msgarc_protocol::Capabilities)> {
     let configured = config
         .sources
         .iter()
@@ -400,12 +465,8 @@ pub fn plugin_of(config: &Config, source: &str) -> Result<ProcessPlugin<'static>
             AttachmentError::NotFound(format!("source {source:?} is not in the configuration"))
         })?;
     let plugin = ProcessPlugin::for_source(config, configured)?;
-    if !plugin.describe()?.capabilities.attachments {
-        return Err(AttachmentError::NotFound(format!(
-            "the plugin of source {source:?} hands out no originals"
-        )));
-    }
-    Ok(plugin)
+    let capabilities = plugin.describe()?.capabilities;
+    Ok((plugin, capabilities))
 }
 
 /// The kept originals among the attachments of the selected items, each with its item and place.
@@ -579,6 +640,10 @@ mod tests {
             sink(tail)?;
             Ok(None)
         }
+
+        fn discard(&self, _hashes: &[String]) -> crate::Result<u64> {
+            unreachable!()
+        }
     }
 
     fn mail(id: &str, ts_ms: i64, sender: &str, attachments: Vec<Attachment>) -> NewItem {
@@ -695,6 +760,7 @@ mod tests {
                 container: Some("제목 m1".to_string()),
                 sender: Some("Kim Minsu".to_string()),
                 title: Some("제목 m1".to_string()),
+                folder: Some("INBOX".to_string()),
             }
         );
         assert_eq!(names(&store, &all, &any).len(), 4);
@@ -821,6 +887,46 @@ mod tests {
             }),
             ["banner.jpg", "plan.pdf", "logo.png"]
         );
+    }
+
+    #[test]
+    fn items_are_selected_by_the_same_conditions() {
+        let store = archive();
+        let ids = |selector: Selector| items(&store, &jiff::tz::TimeZone::UTC, &selector).unwrap();
+        assert_eq!(ids(Selector::default()), [1, 2, 3]);
+        assert_eq!(
+            ids(Selector {
+                source: vec!["news".into()],
+                ..Default::default()
+            }),
+            [3]
+        );
+        assert_eq!(
+            ids(Selector {
+                sender: Some("park".into()),
+                ..Default::default()
+            }),
+            [2]
+        );
+        assert_eq!(
+            ids(Selector {
+                folder: Some("inbox".into()),
+                ..Default::default()
+            }),
+            [1, 2]
+        );
+        assert_eq!(
+            ids(Selector {
+                item: vec![3, 1, 99],
+                to: Some("1970-01-01T00:00:02Z".into()),
+                ..Default::default()
+            }),
+            [1]
+        );
+        let tx = store.begin().unwrap();
+        tx.delete_item(1, "m2", 9).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(ids(Selector::default()), [1, 3]);
     }
 
     #[test]

@@ -42,7 +42,7 @@ The design that implements these requirements is in [design/overview.md](design/
 Traceability:
 
 - P1 → G1 → R4, R5, R6, R7, R8, R17, R33
-- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, NFR1
+- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
 Whether this set actually solves P1 depends on search quality, and the criterion for that (U3) does not exist yet. All features can be implemented and "cannot find it" can still remain.
@@ -116,9 +116,13 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R34 | The system SHALL include recipient addresses in an MCP response only for a scope whose configuration allows them. | Should | The same mail looked up in a scope without the setting carries recipient names and no address, and a recipient filter by address finds nothing there; in a scope with it the addresses are present. | owner, P2 | Proposed |
 | R35 | WHEN conditions on items and on attached files are given THEN the system SHALL list the attachments that meet them, each with its name, type, size and whether its original is kept. | Should | After a mail with two attachments is ingested, a condition on the sender lists both, and a condition on the file name or type lists the one it names. | owner, D11 | Proposed |
 | R36 | WHEN the original of an attachment is asked for THEN the system SHALL write it to a file only if it is what the item describes, and otherwise SHALL say whether it is gone, unreachable or changed. | Should | The original of an ingested attachment is written with the bytes of the source; after the source's file is changed or removed, nothing is written and the answer names which of the two happened. | owner, D11, G2 | Proposed |
+| R37 | WHEN the user removes the items that meet conditions THEN the system SHALL drop their text, sender, recipients and attachments from the archive and from every search, and SHALL not store such an item again when its source sends it. | Should | After a removal by sender, a search for a word of those items finds nothing, the stored rows hold no text, and a full re-ingest of the source leaves both as they are. | owner, G2 | Proposed |
+| R38 | WHEN the user removes the originals of attachments THEN the system SHALL have the plugin delete each original that the plugin owns and that no remaining attachment of the source needs, SHALL keep the items, and SHALL never delete a file of the user's. | Should | After a removal, the plugin's copy of an original that only the selected attachments had is gone, one that another item still has is there, a file in the source's own folder is untouched, and the items are still found. | owner, D11 | Proposed |
+| R39 | IF a removal is interrupted, or a plugin cannot delete, THEN the system SHALL finish deleting the originals on a later run without removing anything else. | Should | With a plugin that fails, the removal is recorded and the originals stay listed; once the plugin answers, the next ingest of the source deletes exactly those. | R10 | Proposed |
 
 Notes:
 
+- R1 and R37: an item the user removed is not an item "that appeared in the source". When the source sends it again, the stored count does not grow.
 - R11 and R19 as approved, before the proposed revisions:
   - R11: WHEN the configured time arrives THEN the system SHALL start the embed job.
   - R19: IF the bind address is not loopback THEN the system SHALL reject unauthenticated requests.
@@ -178,7 +182,7 @@ Notes:
 
 ## 7. Out of scope
 
-- OOS1. Write actions such as sending or replying to messages and mail. The archive is a read-only backup.
+- OOS1. Write actions toward a source, such as sending or replying to messages and mail. The archive never changes a source. Inside the archive the user can remove items and the originals of attachments (R37, R38); nothing else in it is edited.
 - OOS2. Multi-user and permission management (E2). Scopes are not permission management; they let one user divide what each of their own MCP clients may receive.
 - OOS3. A GUI for search. Only LLM tools and the CLI.
 - OOS4. Exporting search guidance through the MCP skills extension. Reason: according to E8 and A6, skills do not load in the target setup. Guidance is delivered through tool descriptions instead, which limits it to the size of a tool description; longer guidance goes into a local skill file. The conditions for revisiting are in [Skills over MCP: not included](design/mcp.md#skills-over-mcp-not-included).
@@ -231,4 +235,5 @@ Proposed exclusions, pending approval:
 | RISK8 | Plugins run with the user's rights and without a sandbox. A malicious plugin can read the user's files. Accepted on the premise that plugins are code the user chose. | Proposed |
 | RISK9 | Instructions embedded in archived content can steer an LLM that reads the results. The host's tools only read and cannot change the scope, so damage through the host is limited to exposure within the allowed scope. The host cannot prevent misuse of other tools the LLM has. | Proposed |
 | RISK10 | Plain HTTP opened beyond loopback exposes the token and content to eavesdropping. Remote access uses stdio over SSH. | Proposed |
+| RISK13 | An agent with a shell reads archived text through the CLI and can be steered by it into running `msgarc prune`. A removal cannot be undone. The daemon records every removal and cannot tell the agent from the owner; holding such a command for confirmation is up to the agent's permission settings ([ADR 0009](adr/0009-the-user-removes-items-and-originals.md)). | Proposed |
 | RISK11 | With shared serving, embedding and semantic search depend on that server's uptime, rate limits and model replacement. The content of personal conversations goes to that server, and logging on the server side is out of the user's control. Whether the archived material may be stored on the machine and sent to that endpoint is for the user to check against the rules that apply to it. | Open |

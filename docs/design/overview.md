@@ -88,6 +88,10 @@ flowchart TD
 | `msgarc attachment list ITEM_ID`, `msgarc attachment find [--source NAME]... [--kind KIND]... [--container ID]... [--item ID]... [--sender TEXT] [--folder TEXT] [--from WHEN] [--to WHEN] [--name TEXT] [--mime TEXT] [--inline] [--min-size BYTES] [--stored] [--limit N]` | The attachments of one item, or those that meet conditions on their items and on the files, newest item first (R35). One line per attachment: item id, place in the item, time, source, sender, name, type, size, and whether the original is kept. `--json` prints the rows as JSON | Yes |
 | `msgarc attachment get ITEM_ID POS [--out DIR]` | Writes the original of one attachment into a folder, after its size and hash matched the item (R36). The file name is made safe for the folder, and an existing file is not replaced | Yes |
 | `msgarc attachment check [item conditions]` | Reads every kept original again and lists those that are gone, unreachable or changed. Exits with 1 when there is one | Yes |
+| `msgarc usage [--by source\|sender\|folder\|mime\|month] [item conditions] [--limit N]` | The attachments of the selected items by group, those with the most bytes first, and a total: items, attachments, originals a plugin owns, and their bytes. An original that several attachments share counts for each | Yes |
+| `msgarc prune items [item conditions] --reason TEXT [--dry-run]` | Removes the items that meet the conditions, with their attachments, for good (R37). At least one condition is required | Yes |
+| `msgarc prune attachments [item conditions] [--name TEXT] [--mime TEXT] [--inline] [--min-size BYTES] --reason TEXT [--dry-run]` | Removes the originals of the attachments that meet the conditions; the items stay (R38). `--dry-run` reports the counts and the bytes and removes nothing. Exits with 1 when a plugin could not delete | Yes |
+| `msgarc compact` | Rebuilds the archive file without the space of removed rows (`VACUUM`) and empties the write-ahead log. It needs free space of about the size of the archive, and fails while a query or another program reads the archive | Yes |
 | `msgarc plugin list`, `msgarc plugin check NAME` | Lists plugins; checks the contract by calling `describe` | No |
 | `msgarc autostart enable`, `msgarc autostart disable` | Registers or unregisters autostart at logon | No |
 | `msgarc token new --scope NAME` | Creates an HTTP token for a scope. The token is printed once, together with the `token_sha256` line to put in the configuration | No |
@@ -251,6 +255,7 @@ Tests that need a real plugin process live in `crates/msgarc-cli/tests/`. `msgar
 | `search` | `msgarc-core` | Keyword search, the int8 vector index (`search::vector`) and the daemon's semantic search service (`search::semantic`); `query` fuses the rankings |
 | `query` | `msgarc-core` | The five read operations behind the MCP tools and `msgarc search`: arguments, the scope filter, answer shapes and response limits |
 | `attachment` | `msgarc-core` | Finding attachments by item and file conditions, and reading an original from its plugin with the check against the item |
+| `prune` | `msgarc-core` | Removal by the user, the list of originals for the plugins to discard, and `usage` |
 | `daemon` | `msgarc-core` | Runtime, scheduler, job runner, control server |
 | `control` | `msgarc-core` | Control channel client |
 | `mcp` | `msgarc-core` | Tool definitions, HTTP mount, stdio bridge |

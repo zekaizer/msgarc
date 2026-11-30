@@ -150,6 +150,71 @@ enum Command {
         #[command(subcommand)]
         command: AttachmentCommand,
     },
+    /// Show which sources, senders, folders, types or months hold the attachments and their bytes.
+    Usage {
+        /// What to group by.
+        #[arg(long, value_enum, default_value_t = UsageBy::Source)]
+        by: UsageBy,
+        #[command(flatten)]
+        items: ItemConditions,
+        /// Groups to show, those with the most bytes first.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        /// Print JSON instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove items, or the originals of attachments, from the archive for good. What is removed
+    /// does not come back when the source sends it again.
+    Prune {
+        #[command(subcommand)]
+        command: PruneCommand,
+    },
+    /// Return the space of removed items to the file system. Needs free space of about the size of
+    /// the archive while it runs.
+    Compact,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum UsageBy {
+    Source,
+    Sender,
+    Folder,
+    Mime,
+    Month,
+}
+
+#[derive(Subcommand)]
+enum PruneCommand {
+    /// Remove the items that meet the conditions, with their attachments.
+    Items {
+        #[command(flatten)]
+        items: ItemConditions,
+        #[command(flatten)]
+        how: PruneOptions,
+    },
+    /// Remove the originals of the attachments that meet the conditions. Their items stay.
+    Attachments {
+        #[command(flatten)]
+        items: ItemConditions,
+        #[command(flatten)]
+        files: FileConditions,
+        #[command(flatten)]
+        how: PruneOptions,
+    },
+}
+
+#[derive(clap::Args)]
+struct PruneOptions {
+    /// Why; it is kept with what was removed and written to the audit log.
+    #[arg(long, value_name = "TEXT")]
+    reason: String,
+    /// Report what would be removed and how many bytes that frees, and remove nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Print JSON instead of lines.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -675,6 +740,112 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             }))
         }
         Command::Attachment { command } => attachment(command),
+        Command::Usage {
+            by,
+            items,
+            limit,
+            json,
+        } => {
+            let request = Request::Usage {
+                selector: items.into(),
+                by: match by {
+                    UsageBy::Source => msgarc_core::prune::By::Source,
+                    UsageBy::Sender => msgarc_core::prune::By::Sender,
+                    UsageBy::Folder => msgarc_core::prune::By::Folder,
+                    UsageBy::Mime => msgarc_core::prune::By::Mime,
+                    UsageBy::Month => msgarc_core::prune::By::Month,
+                },
+                limit,
+            };
+            ask_result(&request, |result| {
+                if json {
+                    out!("{result}");
+                    return Ok(());
+                }
+                let usage: msgarc_core::prune::Usage = serde_json::from_value(result)
+                    .map_err(|e| Error::Config(format!("the daemon answered: {e}")))?;
+                for row in usage.rows.iter().chain(std::iter::once(&usage.total)) {
+                    out!(
+                        "{} | {} | {} | {} | {}",
+                        one_line(&row.key),
+                        row.items,
+                        row.attachments,
+                        row.kept,
+                        row.bytes
+                    );
+                }
+                Ok(())
+            })
+        }
+        Command::Prune { command } => {
+            let (target, selector, how) = match command {
+                PruneCommand::Items { items, how } => {
+                    (msgarc_core::prune::Target::Items, items.into(), how)
+                }
+                PruneCommand::Attachments { items, files, how } => (
+                    msgarc_core::prune::Target::Attachments(files.into()),
+                    items.into(),
+                    how,
+                ),
+            };
+            let request = Request::Prune {
+                request: Box::new(msgarc_core::prune::Request {
+                    target,
+                    selector,
+                    reason: how.reason,
+                    dry_run: how.dry_run,
+                }),
+            };
+            let mut incomplete = false;
+            let code = ask_result(&request, |result| {
+                let report: msgarc_core::prune::Report = serde_json::from_value(result.clone())
+                    .map_err(|e| Error::Config(format!("the daemon answered: {e}")))?;
+                incomplete = !report.problems.is_empty();
+                if how.json {
+                    out!("{result}");
+                    return Ok(());
+                }
+                out!(
+                    "{}: {} items, {} attachments",
+                    if report.dry_run {
+                        "would remove"
+                    } else {
+                        "removed"
+                    },
+                    report.items,
+                    report.attachments
+                );
+                out!(
+                    "originals: {} to delete ({} bytes), {} still needed by other attachments, {} in files of yours",
+                    report.originals,
+                    report.bytes,
+                    report.shared,
+                    report.referenced
+                );
+                if let Some(freed) = report.freed {
+                    out!("freed: {freed} bytes");
+                }
+                if report.pending > 0 {
+                    out!(
+                        "pending: {} originals wait for their plugin",
+                        report.pending
+                    );
+                }
+                for problem in &report.problems {
+                    out!("problem: {}", one_line(problem));
+                }
+                Ok(())
+            })?;
+            Ok(if incomplete { ExitCode::FAILURE } else { code })
+        }
+        Command::Compact => ask_result(&Request::Compact, |result| {
+            out!(
+                "compacted: {} -> {} bytes",
+                result["before"],
+                result["after"]
+            );
+            Ok(())
+        }),
         Command::Search {
             query,
             limit,
@@ -1112,17 +1283,25 @@ fn attachment(command: AttachmentCommand) -> Result<ExitCode, Error> {
     }
 }
 
-/// Sends one attachment command to the daemon and hands its result to `print`. A bad argument exits
-/// with 2, any other error with 1.
+/// Sends one attachment command to the daemon and hands its result to `print`.
 fn ask_attachment(
     command: msgarc_core::control::AttachmentCommand,
-    mut print: impl FnMut(serde_json::Value) -> Result<(), Error>,
+    print: impl FnMut(serde_json::Value) -> Result<(), Error>,
 ) -> Result<ExitCode, Error> {
-    let mut code = ExitCode::SUCCESS;
     let request = Request::Attachment {
         command: Box::new(command),
     };
-    let sent = call(&request, &mut |answer| {
+    ask_result(&request, print)
+}
+
+/// Sends a request that is answered with one result and hands it to `print`. A bad argument exits
+/// with 2, any other error with 1.
+fn ask_result(
+    request: &Request,
+    mut print: impl FnMut(serde_json::Value) -> Result<(), Error>,
+) -> Result<ExitCode, Error> {
+    let mut code = ExitCode::SUCCESS;
+    let sent = call(request, &mut |answer| {
         match answer {
             Answer::Ok {
                 data: Data::Result { result },

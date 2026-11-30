@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod pipeline;
 pub mod platform;
 pub mod plugin;
+pub mod prune;
 pub mod query;
 pub mod scheduler;
 pub mod search;

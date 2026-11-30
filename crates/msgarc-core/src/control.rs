@@ -45,6 +45,19 @@ pub enum Request {
         #[serde(default)]
         via: Via,
     },
+    /// Removes items or the originals of attachments (ADR 0009). Answered when the removal ended.
+    Prune {
+        request: Box<crate::prune::Request>,
+    },
+    /// The attachments of the selected items by group.
+    Usage {
+        #[serde(default)]
+        selector: crate::attachment::Selector,
+        by: crate::prune::By,
+        limit: u32,
+    },
+    /// Returns the space of removed rows to the file system.
+    Compact,
     /// Attachments and their originals (ADR 0008). Only the CLI asks.
     Attachment {
         command: Box<AttachmentCommand>,

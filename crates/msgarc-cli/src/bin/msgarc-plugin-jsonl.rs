@@ -24,6 +24,10 @@
 //! stands in, with its size and a hash of its head; if that file is gone, shorter or different, the
 //! plugin starts from the beginning again. A file that sorts before the cursor file is not seen.
 //!
+//! For tests: `blobs` names a folder of originals that the plugin treats as its own, each file named
+//! by its hash. The plugin then answers `attachment` for a `ref` that is a hash, and `discard`, as a
+//! plugin that owns its originals does.
+//!
 //! For tests: `fail_after_records`, `hold_after_records` with `hold_until` (a file the plugin waits for), `omit_done`,
 //! `line_after_done` and `describe_protocol` make the plugin misbehave at a chosen point.
 
@@ -75,6 +79,7 @@ fn run() -> Result<(), String> {
                     incremental: true,
                     deletes: true,
                     attachments: true,
+                    discard: config["blobs"].is_string(),
                 },
             };
             out.record(
@@ -90,6 +95,31 @@ fn run() -> Result<(), String> {
             out.fail_after = None;
             attachment(&request, &mut out)
         }
+        Op::Discard => {
+            out.fail_after = None;
+            let blobs = config["blobs"]
+                .as_str()
+                .ok_or("this plugin owns no originals")?;
+            let mut bytes = 0;
+            for hash in &request.hashes {
+                if !msgarc_protocol::is_hash(hash) {
+                    return Err("the request names a hash that this plugin did not write".into());
+                }
+                let path = Path::new(blobs).join(hash);
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    std::fs::remove_file(&path)
+                        .map_err(|e| format!("deleting {}: {e}", path.display()))?;
+                    bytes += meta.len();
+                }
+            }
+            out.record(
+                serde_json::to_string(&msgarc_protocol::Discarded { bytes })
+                    .expect("the answer serializes")
+                    .as_bytes(),
+            );
+            out.flush();
+            Ok(())
+        }
     }
 }
 
@@ -104,6 +134,14 @@ fn attachment(request: &Request<Value>, out: &mut Output) -> Result<(), String> 
             .ok_or("config.path is required")?,
     );
     let reference = request.reference.as_deref().unwrap_or_default();
+    // An owned original of the test configuration: the ref is its hash.
+    let owned = request.config["blobs"]
+        .as_str()
+        .filter(|_| msgarc_protocol::is_hash(reference));
+    let (folder, reference) = match owned {
+        Some(blobs) => (Path::new(blobs), reference),
+        None => (folder, reference),
+    };
     let relative = Path::new(reference);
     // A ref comes from an input line. It names a file below the folder and nothing else.
     let below = !reference.is_empty()

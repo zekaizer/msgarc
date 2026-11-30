@@ -161,6 +161,13 @@ pub fn run_stages(
             let outcome =
                 ingest::ingest_source(store, clock, &source.name, &plugin, options.ingest, job)?;
             report.ingest.push((source.name.clone(), outcome));
+            // What the plugin kept again of removed items, and what an earlier removal could not
+            // have deleted (ADR 0009). What fails again stays on the list.
+            if !store.discards()?.is_empty() {
+                crate::prune::drain(store, Some(&source.name), &|name| {
+                    crate::attachment::discarder_of(config, name)
+                })?;
+            }
         }
     }
     if wants(Stage::Index) && !job.cancelled() {

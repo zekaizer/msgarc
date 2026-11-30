@@ -132,7 +132,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
 | `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |
 
-For tests, `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
+For tests, `blobs` names a folder of originals that the plugin treats as its own, each file named by its hash: it then answers `attachment` for a `ref` that is a hash, and `discard`. `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
 
 ## Originals of attachments
 
@@ -148,6 +148,7 @@ The host stores what an attachment is: its name, type and size, whether it is sh
 - The host hashes the bytes as they arrive and compares the size and, where the item has one, the hash. What differs is reported as changed and is not handed out.
 - Reading an original does not go through the job queue: it writes nothing to the archive, and an `owned` copy is put in place whole, so it can be read while the source is being ingested.
 - A backup of the archive includes the state folders of the plugins that own originals, and the files that `referenced` attachments point to. A state folder that the configuration names for a remote plugin is on that machine.
+- When the user removes items or originals ([ADR 0009](../adr/0009-the-user-removes-items-and-originals.md)), the host sends `discard` with the hashes of the `owned` originals that no remaining attachment of the source needs, to a plugin that declares the capability `discard`. `msgarc-plugin-imap` and `msgarc-plugin-pop3` delete the copies in their state folder. A plugin does not remember removals: a full re-ingest keeps the originals of removed mail again, and the host has them deleted after that ingest. A `referenced` original is never deleted.
 - An `owned` original is kept for mail read after this version. For mail already in the archive, run `msgarc run ingest --source NAME --full`: the attachment rows are filled in without the text being indexed again.
 
 ## Mail plugins

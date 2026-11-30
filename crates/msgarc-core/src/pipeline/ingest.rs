@@ -4,7 +4,7 @@ use super::{Job, Progress};
 use crate::clock::Clock;
 use crate::config::is_label_name;
 use crate::plugin::{Describe, Item, Plugin, PluginError, Record, Value};
-use crate::store::{JobStatus, NewItem, SourceRow, Stage, Store, Tx};
+use crate::store::{JobStatus, NewItem, SourceRow, Stage, Store, Tx, Upsert};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,13 +124,17 @@ fn run(
         match record {
             Record::Item(item) => {
                 let item = new_item(open, *item)?;
-                open.upsert_item(source.id, &item, clock.now_ms(), options.reset_labels)?;
-                pending += 1;
-                received += 1;
-                (job.progress)(Progress::Ingest {
-                    source: name.to_string(),
-                    items: received,
-                });
+                let stored =
+                    open.upsert_item(source.id, &item, clock.now_ms(), options.reset_labels)?;
+                // An item the user removed is not stored again, so it is not counted (ADR 0009).
+                if stored != Upsert::Removed {
+                    pending += 1;
+                    received += 1;
+                    (job.progress)(Progress::Ingest {
+                        source: name.to_string(),
+                        items: received,
+                    });
+                }
             }
             Record::Delete { id } => {
                 open.delete_item(source.id, &id, clock.now_ms())?;
@@ -342,6 +346,10 @@ mod tests {
             _sink: &mut dyn FnMut(&[u8]) -> Result<()>,
         ) -> Result<Option<(crate::plugin::Missing, String)>> {
             unreachable!("ingest asks for no original")
+        }
+
+        fn discard(&self, _hashes: &[String]) -> Result<u64> {
+            unreachable!("ingest discards through the queue")
         }
     }
 

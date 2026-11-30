@@ -597,7 +597,12 @@ fn spawn_in(
 ) -> Run {
     let mut request = json!({"protocol": 1, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
     if let Some(reference) = reference {
-        request["ref"] = json!(reference);
+        // `discard` takes hashes, separated by commas here; `attachment` takes one ref.
+        if op == "discard" {
+            request["hashes"] = json!(reference.split(',').collect::<Vec<_>>());
+        } else {
+            request["ref"] = json!(reference);
+        }
     }
     let mut command = Command::new(exe);
     command
