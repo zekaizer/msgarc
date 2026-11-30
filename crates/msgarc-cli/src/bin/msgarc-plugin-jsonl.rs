@@ -14,20 +14,29 @@
 //! | `cursor_every` | 1000 | A cursor follows at least this many lines |
 //! | `synthetic_ids` | false | Lines are items without `id`; one is built from container, time, sender and text |
 //!
+//! An attachment of an item may name its original: `"stored": "referenced"` with a `ref` that is the
+//! path of a file below `path`, with `/` between its parts. The plugin answers `attachment` with that
+//! file and never changes it.
+//!
 //! Files are read in name order and are expected to grow only at the end. A last line without a line
 //! ending is passed on only when it is complete JSON, so that a file still being written does not fail
 //! the run. The cursor names the file it
 //! stands in, with its size and a hash of its head; if that file is gone, shorter or different, the
 //! plugin starts from the beginning again. A file that sorts before the cursor file is not seen.
 //!
+//! For tests: `blobs` names a folder of originals that the plugin treats as its own, each file named
+//! by its hash. The plugin then answers `attachment` for a `ref` that is a hash, and `discard`, as a
+//! plugin that owns its originals does.
+//!
 //! For tests: `fail_after_records`, `hold_after_records` with `hold_until` (a file the plugin waits for), `omit_done`,
 //! `line_after_done` and `describe_protocol` make the plugin misbehave at a chosen point.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Request};
+use base64::Engine;
+use msgarc_protocol::{Capabilities, Describe, Missing, Op, PROTOCOL_VERSION, Part, Request};
 use serde_json::{Value, json};
 
 /// How much of a file's head identifies it.
@@ -69,6 +78,8 @@ fn run() -> Result<(), String> {
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: true,
+                    attachments: true,
+                    discard: config["blobs"].is_string(),
                 },
             };
             out.record(
@@ -80,7 +91,113 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Op::Fetch => fetch(&request, &mut out),
+        Op::Attachment => {
+            out.fail_after = None;
+            attachment(&request, &mut out)
+        }
+        Op::Discard => {
+            out.fail_after = None;
+            let blobs = config["blobs"]
+                .as_str()
+                .ok_or("this plugin owns no originals")?;
+            let mut bytes = 0;
+            for hash in &request.hashes {
+                if !msgarc_protocol::is_hash(hash) {
+                    return Err("the request names a hash that this plugin did not write".into());
+                }
+                let path = Path::new(blobs).join(hash);
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    std::fs::remove_file(&path)
+                        .map_err(|e| format!("deleting {}: {e}", path.display()))?;
+                    bytes += meta.len();
+                }
+            }
+            out.record(
+                serde_json::to_string(&msgarc_protocol::Discarded { bytes })
+                    .expect("the answer serializes")
+                    .as_bytes(),
+            );
+            out.flush();
+            Ok(())
+        }
     }
+}
+
+/// The bytes of one `data` line: 64 KiB of base64. The host holds a few lines at a time, so the
+/// line is what bounds its memory. A multiple of three, so that only the last line is padded.
+const DATA_BYTES: usize = 48 * 1024;
+
+/// Answers `attachment` with the file that `ref` names below the source's folder.
+fn attachment(request: &Request<Value>, out: &mut Output) -> Result<(), String> {
+    let folder = Path::new(
+        request.config["path"]
+            .as_str()
+            .ok_or("config.path is required")?,
+    );
+    let reference = request.reference.as_deref().unwrap_or_default();
+    // An owned original of the test configuration: the ref is its hash.
+    let owned = request.config["blobs"]
+        .as_str()
+        .filter(|_| msgarc_protocol::is_hash(reference));
+    let (folder, reference) = match owned {
+        Some(blobs) => (Path::new(blobs), reference),
+        None => (folder, reference),
+    };
+    let relative = Path::new(reference);
+    // A ref comes from an input line. It names a file below the folder and nothing else.
+    let below = !reference.is_empty()
+        && !reference.contains('\\')
+        && relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+    if !below {
+        return Err("the ref is not the path of a file below the source's folder".to_string());
+    }
+    let mut part = |part: &Part| {
+        out.record(
+            serde_json::to_string(part)
+                .expect("a part serializes")
+                .as_bytes(),
+        )
+    };
+    let path = folder.join(relative);
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) if path.is_file() => file,
+        Ok(_) => return Err("the ref does not name a file".to_string()),
+        Err(e) => {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                Missing::Gone
+            } else {
+                Missing::Unavailable
+            };
+            part(&Part::Error {
+                code,
+                msg: format!("the file of the attachment: {e}"),
+            });
+            out.flush();
+            return Ok(());
+        }
+    };
+    let mut buffer = vec![0; DATA_BYTES];
+    loop {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match file.read(&mut buffer[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("reading {}: {e}", path.display())),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        let base64 = base64::engine::general_purpose::STANDARD.encode(&buffer[..filled]);
+        part(&Part::Data { base64 });
+    }
+    part(&Part::Done);
+    out.flush();
+    Ok(())
 }
 
 fn integer(config: &Value, key: &str) -> Option<u64> {

@@ -274,6 +274,7 @@ msgarc autostart enable
 ## Next steps
 
 - **Semantic search.** With an OpenAI-compatible embedding endpoint, `search` also finds messages that say the same thing in other words. Add `[embed]` and the `embed` stage, and check the endpoint with `msgarc embed check`. See [Embedding](design/embedding.md).
+- **Attachments and disk space.** The mail plugins keep the originals of attachments in the data folder. `msgarc attachment find` lists them and `msgarc attachment get` writes one to a file. When the disk runs short, `msgarc usage --by sender` shows who takes the space, and `msgarc prune` removes unwanted mail or only its attachments, for good; try it with `--dry-run` first.
 - **The full configuration.** Every key is in [Configuration file](design/overview.md#configuration-file), and every subcommand in [Subcommands](design/overview.md#subcommands).
 - **Your own source.** Any program that speaks the [plugin protocol](../crates/msgarc-protocol/PROTOCOL.md) on stdin and stdout can be a source.
 

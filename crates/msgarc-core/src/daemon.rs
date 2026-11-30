@@ -359,6 +359,148 @@ impl Queries {
     }
 }
 
+impl Queries {
+    /// Answers the attachment commands of the CLI. Reading an original starts its plugin, off the
+    /// runtime thread and outside the job queue: it writes nothing to the archive.
+    async fn attachments(
+        &self,
+        command: crate::control::AttachmentCommand,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        use crate::attachment::{self, AttachmentError};
+        use crate::control::AttachmentCommand;
+
+        let tool = command.tool();
+        let config = self.config.clone();
+        let blocking = |error: tokio::task::JoinError| {
+            AttachmentError::Failed(Error::Io(
+                "reading an original".to_string(),
+                std::io::Error::other(error),
+            ))
+        };
+        let tz = jiff::tz::TimeZone::system();
+        let outcome: attachment::Result<(serde_json::Value, usize)> = async {
+            match command {
+                AttachmentCommand::Find {
+                    selector,
+                    filter,
+                    limit,
+                } => {
+                    let rows = self
+                        .readers
+                        .with(move |store| {
+                            attachment::find(store, &tz, &selector, &filter, limit as usize)
+                        })
+                        .await??;
+                    Ok((serde_json::json!({"attachments": rows}), rows.len()))
+                }
+                AttachmentCommand::Get { item, pos, dir } => {
+                    let dir = std::path::PathBuf::from(dir);
+                    if !dir.is_absolute() {
+                        return Err(AttachmentError::BadArgument(
+                            "the folder to write to must be an absolute path".to_string(),
+                        ));
+                    }
+                    let original = self
+                        .readers
+                        .with(move |store| attachment::original(store, item, pos))
+                        .await??;
+                    let (path, size) = tokio::task::spawn_blocking(move || {
+                        let plugin = attachment::plugin_of(&config, &original.source)?;
+                        attachment::export(&plugin, &original, &dir)
+                    })
+                    .await
+                    .map_err(blocking)??;
+                    Ok((serde_json::json!({"path": path, "size": size}), 1))
+                }
+                AttachmentCommand::Check { selector } => {
+                    let list = self
+                        .readers
+                        .with(move |store| attachment::originals(store, &tz, &selector))
+                        .await??;
+                    let report = tokio::task::spawn_blocking(move || {
+                        attachment::check(&list, &|source| attachment::plugin_of(&config, source))
+                    })
+                    .await
+                    .map_err(blocking)?;
+                    let ok = report.ok;
+                    Ok((
+                        serde_json::to_value(report).expect("a report serializes"),
+                        ok,
+                    ))
+                }
+            }
+        }
+        .await;
+        let audit = |outcome: &str| {
+            self.audit.line(&format!(
+                "via=cli scope=(unrestricted) tool={tool} {outcome}"
+            ));
+        };
+        match outcome {
+            Ok((result, count)) => {
+                audit(&format!("results={count}"));
+                Ok(result)
+            }
+            Err(error) => {
+                if let AttachmentError::Failed(detail) = &error {
+                    self.log.line(&format!("{tool} failed: {detail}"));
+                }
+                audit(&format!("error={}", error.code()));
+                Err(ErrorBody {
+                    code: error.code().to_string(),
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+}
+
+impl Queries {
+    /// The attachments of the selected items by group (ADR 0009).
+    async fn usage(
+        &self,
+        selector: crate::attachment::Selector,
+        by: crate::prune::By,
+        limit: u32,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        let outcome = self
+            .readers
+            .with(move |store| {
+                crate::prune::usage(
+                    store,
+                    &jiff::tz::TimeZone::system(),
+                    &selector,
+                    by,
+                    limit as usize,
+                )
+            })
+            .await
+            .map_err(crate::attachment::AttachmentError::Failed)
+            .and_then(|usage| usage);
+        let audit = |outcome: &str| {
+            self.audit.line(&format!(
+                "via=cli scope=(unrestricted) tool=usage {outcome}"
+            ));
+        };
+        match outcome {
+            Ok(usage) => {
+                audit(&format!("results={}", usage.rows.len()));
+                Ok(serde_json::to_value(usage).expect("usage serializes"))
+            }
+            Err(error) => {
+                if let crate::attachment::AttachmentError::Failed(detail) = &error {
+                    self.log.line(&format!("usage failed: {detail}"));
+                }
+                audit(&format!("error={}", error.code()));
+                Err(ErrorBody {
+                    code: error.code().to_string(),
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+}
+
 impl crate::mcp::Backend for Queries {
     fn call(
         &self,
@@ -392,8 +534,44 @@ impl crate::mcp::Backend for Queries {
 }
 
 /// What waits in the queue or runs.
+/// What a job does. Every job runs on the one connection that writes the archive.
+#[derive(Debug, Clone, PartialEq)]
+enum Work {
+    Run(RunOptions),
+    Prune(Box<crate::prune::Request>),
+    Compact,
+}
+
+impl Work {
+    /// The name `status` shows while the job has reported no progress.
+    fn stage(&self) -> &'static str {
+        match self {
+            Work::Run(options) => options
+                .stages
+                .first()
+                .map_or("ingest", |stage| stage.as_str()),
+            Work::Prune(_) => "prune",
+            Work::Compact => "compact",
+        }
+    }
+
+    fn source(&self) -> Option<String> {
+        match self {
+            Work::Run(options) => options.source.clone(),
+            Work::Prune(_) | Work::Compact => None,
+        }
+    }
+}
+
+/// How a job ended, for those who wait for it.
+#[derive(Debug, Clone)]
+enum Outcome {
+    Report(Report),
+    Result(serde_json::Value),
+}
+
 struct Pending {
-    options: RunOptions,
+    work: Work,
     trigger: &'static str,
     /// Schedule entries this job completes, with the scheduled instant (ms) of each.
     entries: Vec<(String, i64)>,
@@ -402,7 +580,7 @@ struct Pending {
 
 enum Event {
     Progress(ProgressLine),
-    Done(std::result::Result<Report, String>),
+    Done(std::result::Result<Outcome, ErrorBody>),
 }
 
 struct Running {
@@ -445,7 +623,7 @@ impl Shared {
         if let Some(running) = queue
             .running
             .as_mut()
-            .filter(|running| running.pending.options == pending.options)
+            .filter(|running| running.pending.work == pending.work)
         {
             running.pending.waiters.extend(pending.waiters);
             running.pending.entries.extend(pending.entries);
@@ -454,7 +632,7 @@ impl Shared {
         if let Some(queued) = queue
             .waiting
             .iter_mut()
-            .find(|queued| queued.options == pending.options)
+            .find(|queued| queued.work == pending.work)
         {
             queued.waiters.extend(pending.waiters);
             queued.entries.extend(pending.entries);
@@ -492,7 +670,7 @@ fn progress_line(progress: &Progress) -> ProgressLine {
 /// The job runner: takes jobs from the queue until the daemon stops.
 fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, log: &Log) {
     loop {
-        let (options, trigger, entries) = {
+        let (work, trigger, entries) = {
             let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
             while queue.waiting.is_empty() && !queue.stopping {
                 queue = shared
@@ -505,7 +683,7 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
             }
             let pending = queue.waiting.pop_front().expect("checked above");
             let picked = (
-                pending.options.clone(),
+                pending.work.clone(),
                 pending.trigger,
                 pending.entries.clone(),
             );
@@ -530,8 +708,14 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
             }
         }
         log.line(&format!(
-            "job started: trigger={trigger} stages={:?} source={:?}",
-            options.stages, options.source
+            "job started: trigger={trigger} {}",
+            match &work {
+                Work::Run(options) => {
+                    format!("stages={:?} source={:?}", options.stages, options.source)
+                }
+                Work::Prune(request) => format!("prune dry_run={}", request.dry_run),
+                Work::Compact => "compact".to_string(),
+            }
         ));
 
         let report_progress = |progress: Progress| {
@@ -557,40 +741,109 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
             cancel: &shared.cancel,
             progress: &report_progress,
         };
-        let outcome = pipeline::run_stages(store, config, clock, &options, &job);
+        let failed = |error: &dyn std::fmt::Display| {
+            log.line(&format!("job failed: {error}"));
+            ErrorBody {
+                code: "failed".to_string(),
+                message: error.to_string(),
+            }
+        };
+        let result = match &work {
+            Work::Run(options) => match pipeline::run_stages(store, config, clock, options, &job) {
+                Ok(report) => {
+                    let report = Report::from(&report);
+                    log.line(&format!(
+                        "job ended: failed={} cancelled={} indexed={:?} sources={}",
+                        report.failed(),
+                        report.cancelled,
+                        report.indexed,
+                        report
+                            .ingest
+                            .iter()
+                            .map(|line| format!(
+                                "{}:{}{}",
+                                line.source,
+                                line.items,
+                                if line.error.is_some() { ":failed" } else { "" }
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                    Ok(Outcome::Report(report))
+                }
+                Err(error) => Err(failed(&error)),
+            },
+            Work::Prune(request) => {
+                let pruned = crate::prune::prune(
+                    store,
+                    clock,
+                    &jiff::tz::TimeZone::system(),
+                    request,
+                    &|source| crate::attachment::discarder_of(config, source),
+                );
+                // The words of removed items leave the index now, not with the next scheduled run.
+                let pruned = pruned.and_then(|report| {
+                    if report.items > 0 && !report.dry_run {
+                        pipeline::index::index(store, clock, &job)?;
+                    }
+                    Ok(report)
+                });
+                match pruned {
+                    Ok(report) => {
+                        log.line(&format!(
+                            "job ended: prune items={} attachments={} originals={} freed={:?} pending={}",
+                            report.items,
+                            report.attachments,
+                            report.originals,
+                            report.freed,
+                            report.pending
+                        ));
+                        Ok(Outcome::Result(
+                            serde_json::to_value(report).expect("a report serializes"),
+                        ))
+                    }
+                    Err(error @ crate::attachment::AttachmentError::Failed(_)) => {
+                        Err(failed(&error))
+                    }
+                    Err(error) => Err(ErrorBody {
+                        code: error.code().to_string(),
+                        message: error.to_string(),
+                    }),
+                }
+            }
+            Work::Compact => {
+                let size = || {
+                    let mut wal = config.db.clone().into_os_string();
+                    wal.push("-wal");
+                    [config.db.as_path(), std::path::Path::new(&wal)]
+                        .iter()
+                        .filter_map(|path| std::fs::metadata(path).ok())
+                        .map(|meta| meta.len())
+                        .sum::<u64>()
+                };
+                let before = size();
+                match store.compact() {
+                    Ok(()) => {
+                        let after = size();
+                        log.line(&format!("job ended: compact before={before} after={after}"));
+                        Ok(Outcome::Result(
+                            serde_json::json!({"before": before, "after": after}),
+                        ))
+                    }
+                    Err(error) => Err(failed(&error)),
+                }
+            }
+        };
 
         let finished = {
             let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
             queue.running.take().expect("the runner set it").pending
         };
-        let result = match &outcome {
-            Ok(report) => {
-                let report = Report::from(report);
-                log.line(&format!(
-                    "job ended: failed={} cancelled={} indexed={:?} sources={}",
-                    report.failed(),
-                    report.cancelled,
-                    report.indexed,
-                    report
-                        .ingest
-                        .iter()
-                        .map(|line| format!(
-                            "{}:{}{}",
-                            line.source,
-                            line.items,
-                            if line.error.is_some() { ":failed" } else { "" }
-                        ))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ));
-                Ok(report)
-            }
-            Err(error) => {
-                log.line(&format!("job failed: {error}"));
-                Err(error.to_string())
-            }
+        let succeeded = match &result {
+            Ok(Outcome::Report(report)) => !report.failed(),
+            Ok(Outcome::Result(_)) => true,
+            Err(_) => false,
         };
-        let succeeded = result.as_ref().is_ok_and(|report| !report.failed());
         for (entry, due) in &finished.entries {
             if succeeded {
                 let mut schedule = shared
@@ -609,7 +862,8 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
                 .expect("the in-flight lock is not poisoned")
                 .remove(entry);
         }
-        let embedded = options.stages.is_empty() || options.stages.contains(&Stage::Embed);
+        let embedded = matches!(&work, Work::Run(options)
+            if options.stages.is_empty() || options.stages.contains(&Stage::Embed));
         if let Some(semantic) = shared.semantic.as_ref().filter(|_| embedded) {
             // The next semantic search loads the vectors as they are now and checks the model again.
             semantic.drop_index();
@@ -840,9 +1094,10 @@ fn serve_until_stopped(
             shared.cancel.store(true, Ordering::Relaxed);
             for pending in queue.waiting.drain(..) {
                 for waiter in pending.waiters {
-                    let _ = waiter.send(Event::Done(Err(
-                        "the daemon stopped before the job started".to_string(),
-                    )));
+                    let _ = waiter.send(Event::Done(Err(ErrorBody {
+                        code: "failed".to_string(),
+                        message: "the daemon stopped before the job started".to_string(),
+                    })));
                 }
             }
             shared.wake.notify_all();
@@ -978,7 +1233,7 @@ async fn schedule_loop(
                     embed: Default::default(),
                 };
                 let pending = Pending {
-                    options,
+                    work: Work::Run(options),
                     trigger,
                     entries: vec![(entry.name.clone(), due.as_millisecond())],
                     waiters: vec![],
@@ -1092,6 +1347,55 @@ async fn serve(
             };
             let _ = answer(&mut connection, reply).await;
         }
+        Request::Usage {
+            selector,
+            by,
+            limit,
+        } => {
+            let reply = match queries.usage(selector, by, limit).await {
+                Ok(result) => Answer::ok(Data::Result { result }),
+                Err(error) => Answer::Error {
+                    ok: crate::control::monostate::False,
+                    error,
+                },
+            };
+            let _ = answer(&mut connection, reply).await;
+        }
+        Request::Prune { request } => {
+            let reason = request.reason.clone();
+            let tool = match (&request.target, request.dry_run) {
+                (_, true) => "prune_dry_run",
+                (crate::prune::Target::Items, false) => "prune_items",
+                (crate::prune::Target::Attachments(_), false) => "prune_attachments",
+            };
+            let outcome = run_work(&shared, Work::Prune(request)).await;
+            // Before the answer: a client that went away still leaves its line.
+            queries.audit.line(&match &outcome {
+                Ok(report) => format!(
+                    "via=cli scope=(unrestricted) tool={tool} items={} attachments={} originals={} freed={} reason={reason:?}",
+                    report["items"], report["attachments"], report["originals"], report["freed"]
+                ),
+                Err(error) => format!(
+                    "via=cli scope=(unrestricted) tool={tool} error={} reason={reason:?}",
+                    error.code
+                ),
+            });
+            let _ = answer(&mut connection, work_answer(outcome)).await;
+        }
+        Request::Compact => {
+            let outcome = run_work(&shared, Work::Compact).await;
+            let _ = answer(&mut connection, work_answer(outcome)).await;
+        }
+        Request::Attachment { command } => {
+            let reply = match queries.attachments(*command).await {
+                Ok(result) => Answer::ok(Data::Result { result }),
+                Err(error) => Answer::Error {
+                    ok: crate::control::monostate::False,
+                    error,
+                },
+            };
+            let _ = answer(&mut connection, reply).await;
+        }
         Request::Eval { queries: list } => {
             let reply = match queries.evaluate(list).await {
                 Ok(result) => Answer::ok(Data::Result { result }),
@@ -1160,7 +1464,7 @@ async fn serve(
             };
             let (sender, mut receiver) = mpsc::unbounded_channel();
             let pending = Pending {
-                options,
+                work: Work::Run(options),
                 trigger: "cli",
                 entries: vec![],
                 waiters: if wait { vec![sender] } else { vec![] },
@@ -1181,8 +1485,19 @@ async fn serve(
                 while let Some(event) = receiver.recv().await {
                     let (reply, last) = match event {
                         Event::Progress(progress) => (Answer::Progress { progress }, false),
-                        Event::Done(Ok(report)) => (Answer::ok(Data::Report { report }), true),
-                        Event::Done(Err(message)) => (Answer::error("failed", message), true),
+                        Event::Done(Ok(Outcome::Report(report))) => {
+                            (Answer::ok(Data::Report { report }), true)
+                        }
+                        Event::Done(Ok(Outcome::Result(result))) => {
+                            (Answer::ok(Data::Result { result }), true)
+                        }
+                        Event::Done(Err(error)) => (
+                            Answer::Error {
+                                ok: crate::control::monostate::False,
+                                error,
+                            },
+                            true,
+                        ),
                     };
                     if answer(&mut connection, reply).await.is_err() || last {
                         break;
@@ -1192,6 +1507,49 @@ async fn serve(
         }
     }
     connection.finish().await;
+}
+
+/// Queues `work` and waits for its end. A job that reports like `run` does not come this way.
+async fn run_work(
+    shared: &Shared,
+    work: Work,
+) -> std::result::Result<serde_json::Value, ErrorBody> {
+    let failed = |message: &str| ErrorBody {
+        code: "failed".to_string(),
+        message: message.to_string(),
+    };
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let pending = Pending {
+        work,
+        trigger: "cli",
+        entries: vec![],
+        waiters: vec![sender],
+    };
+    if shared.submit(pending).is_err() {
+        return Err(ErrorBody {
+            code: "stopping".to_string(),
+            message: "the daemon is stopping".to_string(),
+        });
+    }
+    while let Some(event) = receiver.recv().await {
+        match event {
+            Event::Progress(_) => {}
+            Event::Done(Ok(Outcome::Result(result))) => return Ok(result),
+            Event::Done(Ok(Outcome::Report(_))) => return Err(failed("the job answered as a run")),
+            Event::Done(Err(error)) => return Err(error),
+        }
+    }
+    Err(failed("the daemon stopped before the job ended"))
+}
+
+fn work_answer(outcome: std::result::Result<serde_json::Value, ErrorBody>) -> Answer {
+    match outcome {
+        Ok(result) => Answer::ok(Data::Result { result }),
+        Err(error) => Answer::Error {
+            ok: crate::control::monostate::False,
+            error,
+        },
+    }
 }
 
 /// The embedding line of `status`, read from the archive.
@@ -1237,14 +1595,8 @@ async fn status(
         let queue = shared.queue.lock().expect("the queue lock is not poisoned");
         let running = queue.running.as_ref().map(|running| {
             running.progress.clone().unwrap_or_else(|| ProgressLine {
-                stage: running
-                    .pending
-                    .options
-                    .stages
-                    .first()
-                    .map_or("ingest", |stage| stage.as_str())
-                    .to_string(),
-                source: running.pending.options.source.clone(),
+                stage: running.pending.work.stage().to_string(),
+                source: running.pending.work.source(),
                 done: 0,
                 total: None,
             })

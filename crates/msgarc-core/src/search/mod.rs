@@ -204,7 +204,7 @@ mod tests {
             title: title.map(str::to_string),
             text: text.to_string(),
             reply_to: None,
-            attachments: None,
+            attachments: vec![],
             extra: None,
             recipients: vec![],
             folder: None,

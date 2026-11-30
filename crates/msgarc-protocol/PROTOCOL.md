@@ -10,7 +10,7 @@ A source plugin turns one source, such as the export files of a messenger, into 
 - Diagnostics go to stderr or into `log` records. The host appends both to `<data folder>/logs/plugin-<source name>.log`.
 - A plugin holds no state between calls that the host needs. The host keeps the ingest position (the cursor) and hands it back with the next request.
 
-There are two calls: `describe` asks who the plugin is, and `fetch` asks for the records.
+There are two calls that every plugin answers: `describe` asks who the plugin is, and `fetch` asks for the records. A plugin that keeps the originals of attachments also answers `attachment`, and one that owns them answers `discard`.
 
 ## Lines
 
@@ -29,11 +29,13 @@ There are two calls: `describe` asks who the plugin is, and `fetch` asks for the
 | Field | Meaning |
 |---|---|
 | `protocol` | Always `1` for this version |
-| `op` | `describe` or `fetch` |
+| `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, and for one with `discard` also `discard` |
 | `source` | The name of the source in the configuration |
 | `cursor` | The `value` of the last cursor the host committed for this source, unchanged. `null` on the first run and on a full re-ingest |
 | `state_dir` | A folder for this source alone. See [State](#state) |
 | `config` | The `[source.config]` table of the configuration, converted to JSON. The host does not interpret it |
+| `ref` | Only with `attachment`: the `ref` of the attachment whose original is asked for |
+| `hashes` | Only with `discard`: the hashes of the `owned` originals to delete |
 
 ## The answer to `describe`
 
@@ -51,6 +53,8 @@ One line.
 | `labels` | no | Labels that every item of the source carries. Default `[]` |
 | `capabilities.incremental` | no | Whether `fetch` honors the cursor. Default `false` |
 | `capabilities.deletes` | no | Whether the plugin emits `delete` records. Default `false` |
+| `capabilities.attachments` | no | Whether the plugin answers `attachment`. Default `false` |
+| `capabilities.discard` | no | Whether the plugin answers `discard`. Default `false` |
 
 The host records `name` and `kind` when it first sees the source. If a later `describe` answers another `name` or `kind` for the same source, the host refuses the ingest, so that a cursor written by one plugin is never handed to another. To change the plugin of a source, give the source a new name.
 
@@ -80,7 +84,7 @@ The fields of `item`:
 | `text` | yes | string | The body. It may be empty, for an item that is only an attachment |
 | `title` | no | string | A mail subject |
 | `reply_to` | no | string | The `id` of the item this one answers |
-| `attachments` | no | array of `{name, mime, size}` | Metadata only; `name` is required, `size` is a number of bytes |
+| `attachments` | no | array of objects | The files of the item; see [Attachments](#attachments) |
 | `recipients` | no | array of `{role, name, address}` | The people a mail went to. `role` is `to` or `cc`; at least one of `name` and `address` is present |
 | `folder` | no | string | The mail folder the item was read from, such as `Sent` or `Inbox/Projects` |
 | `extra` | no | object | Anything else. The host stores it unchanged |
@@ -93,6 +97,54 @@ A label name is made of lowercase ASCII letters, digits, `-` and `_`.
 {"type": "cursor", "value": {"last_id": 8812}}
 {"type": "done"}
 ```
+
+## Attachments
+
+An attachment is described in its item; its bytes are never part of a `fetch` answer.
+
+| Field | Required | Format | Meaning |
+|---|---|---|---|
+| `name` | yes | string | The file name |
+| `mime` | no | string | The media type, such as `application/pdf` |
+| `size` | no | integer | The number of bytes of the original |
+| `stored` | no | `owned` or `referenced` | Who holds the original. Absent: no original is kept, and the fields below are ignored |
+| `ref` | with `stored` | string, at most 2,000 characters | What the plugin needs to read the original again. The host stores it and hands it back unchanged |
+| `hash` | with `owned` | 64 lowercase hex digits | BLAKE3 of the original |
+| `inline` | no | boolean | The file is shown inside the body, such as a logo in a signature. Default `false` |
+| `content_id` | no | string | The `Content-ID` a mail body refers to |
+
+- `owned`: the plugin keeps a copy of its own, in `state_dir`, one copy per `hash` however many items carry it. `referenced`: the original is in a file of the user's, such as an export folder or a PST archive, which the plugin reads and never changes. A `hash` on a `referenced` attachment is optional; with one, the host can tell that the file changed.
+- Write an item only after its `owned` originals are stored. Put an original in place whole: write it under another name and rename it, so that a reader never sees half a file.
+- Keep reading every `ref` you ever wrote. When its format changes, tell the old form from the new one by the text itself.
+
+### The answer to `attachment`
+
+The host sends `attachment` with one `ref` when the user asks for an original. The answer is the bytes in order, then `done`:
+
+```json
+{"type": "data", "base64": "JVBERi0xLjcK"}
+{"type": "done"}
+```
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `data` | `base64` | The next bytes, in standard base64 with padding. Send a file as lines of about 64 KB of base64: the host holds a few lines in memory at a time, whatever the size of the file. A line may not exceed the 8 MB limit |
+| `error` | `code`, `msg` | The original cannot be handed out, and the answer ends here, without `done`. `code` is `gone` when it no longer exists and `unavailable` when it cannot be reached now |
+| `done` | | The original is complete |
+
+After `error`, exit with code 0: it is an answer, not a failure of the plugin. The host compares the size and, where it has one, the `hash` of what it received with the item, and hands out nothing that differs.
+
+### The answer to `discard`
+
+The user can remove items and attachments from the archive. The host then sends `discard` with the hashes of the `owned` originals that no remaining attachment of the source needs. Delete each copy and answer with one line:
+
+```json
+{"bytes": 1048576}
+```
+
+`bytes` is what was freed. An original that is no longer there counts as 0 and is not an error: the host may send a hash again after an interruption. Never delete a file that a `referenced` attachment points to; the host does not send those.
+
+A removal is permanent, and a plugin does not have to remember it. If a later `fetch` reads the same mail again, store the original and describe the attachment as before: the host knows that it was removed and sends `discard` once more.
 
 ## What the host does with the records
 

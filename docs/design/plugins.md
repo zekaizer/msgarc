@@ -132,7 +132,25 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
 | `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |
 
-For tests, `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
+For tests, `blobs` names a folder of originals that the plugin treats as its own, each file named by its hash: it then answers `attachment` for a `ref` that is a hash, and `discard`. `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
+
+## Originals of attachments
+
+The host stores what an attachment is: its name, type and size, whether it is shown inside the body, and who keeps its original. The bytes stay with the plugin ([ADR 0008](../adr/0008-plugins-keep-attachment-originals.md)); the contract is in [PROTOCOL.md](../../crates/msgarc-protocol/PROTOCOL.md#attachments).
+
+| Plugin | `stored` | Where the original is |
+|---|---|---|
+| `msgarc-plugin-imap`, `msgarc-plugin-pop3` | `owned` | `<state_dir>/attachments/<first two hex digits>/<hash>`, one file per content, written when the mail is read. The `ref` is the hash. A copy whose length is not that of the attachment is damaged and is written again |
+| `msgarc-plugin-jsonl` | as the input line says | A `referenced` attachment has a `ref` that is the path of a file below `path`, with `/` between its parts |
+| `msgarc-plugin-pst` | none | Not kept yet: the attachment is described only |
+
+- When the user asks for an original, the host first calls `describe`, and sends `attachment` only to a plugin that declares the capability `attachments`. It uses the source's entry in the configuration, also when the source is disabled; a source that left the configuration has no plugin, and its originals cannot be read.
+- The host hashes the bytes as they arrive and compares the size and, where the item has one, the hash. What differs is reported as changed and is not handed out.
+- An original of any size is read with bounded memory. The plugins send `data` lines of 64 KiB of base64, the host reads one line ahead of the one it writes to the file, and nothing holds the whole original. A plugin that sends lines of the full 8 MB makes the host hold about three of them.
+- Reading an original does not go through the job queue: it writes nothing to the archive, and an `owned` copy is put in place whole, so it can be read while the source is being ingested.
+- A backup of the archive includes the state folders of the plugins that own originals, and the files that `referenced` attachments point to. A state folder that the configuration names for a remote plugin is on that machine.
+- When the user removes items or originals ([ADR 0009](../adr/0009-the-user-removes-items-and-originals.md)), the host sends `discard` with the hashes of the `owned` originals that no remaining attachment of the source needs, to a plugin that declares the capability `discard`. `msgarc-plugin-imap` and `msgarc-plugin-pop3` delete the copies in their state folder. A plugin does not remember removals: a full re-ingest keeps the originals of removed mail again, and the host has them deleted after that ingest. A `referenced` original is never deleted.
+- An `owned` original is kept for mail read after this version. For mail already in the archive, run `msgarc run ingest --source NAME --full`: the attachment rows are filled in without the text being indexed again.
 
 ## Mail plugins
 
@@ -165,6 +183,8 @@ password_env = "MSGARC_IMAP_PASSWORD"
 | `mailboxes` | `INBOX` and every mailbox the server marks `\Sent` | IMAP only. The mailboxes to read, in this order |
 | `labels` | `[]` | The labels that `describe` answers |
 | `timeout_seconds` | 60 | How long one read from the server may wait |
+| `attachments` | `true` | Whether the originals of attachments are kept in the state folder. With `false` they are described only; originals kept before stay readable |
+| `attachment_max_bytes` | none | An attachment larger than this is described and not kept. Without the key an original is kept whatever its size |
 
 - Mailbox names are written in `mailboxes` as people read them, such as `보낸편지함`. The plugin speaks them to the server in the modified UTF-7 of RFC 3501, and `extra.mailbox` and the cursor hold the readable name.
 - The same mail in two mailboxes has one `id`. The host keeps the first copy and ignores the second.
@@ -235,7 +255,7 @@ labels = ["corp"]
 | `ts` | `Date`; else the server's `INTERNALDATE` (IMAP); else the date of the newest `Received` header. A mail with none of them is skipped with a `log` record |
 | `title` | `Subject` |
 | `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, and shorter when the item's line would still reach 8 MB, with a `log` record |
-| `attachments` | Name, MIME type and size of every attachment |
+| `attachments` | Name, MIME type and size of every attachment, `inline` and `content_id` for a part shown inside the body, and for IMAP and POP3 `stored: "owned"` with the `hash` of the copy the plugin kept |
 | `recipients` | `To`, then `Cc`: each with its display name and its address in lower case, whichever the mail has; a name equal to the address is left out. PST takes them from the recipient table, the address from the SMTP address Outlook kept |
 | `folder` | The mailbox (IMAP), `INBOX` (POP3), or the folder path below the top of the file (PST), as `extra.mailbox` has it |
 | `extra` | `message_id`, `to`, `cc` (addresses), `mailbox`, and `headers`: the whole header block as sent, encoded words and all, with LF line ends, cut at 100,000 characters. For PST it is the copy of the internet headers that Outlook keeps, when the message has one |

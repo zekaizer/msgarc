@@ -7,12 +7,13 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use msgarc_protocol::{MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Request};
+use base64::Engine;
+use msgarc_protocol::{MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request};
 
 use crate::config::{Config, SourceConfig};
 use crate::{Error, Result, platform};
 
-pub use msgarc_protocol::Describe;
+pub use msgarc_protocol::{Describe, Missing};
 
 pub type Value = serde_json::Value;
 pub type Record = msgarc_protocol::Record<Value>;
@@ -36,6 +37,8 @@ pub enum PluginError {
     AfterDone,
     Idle(Duration),
     Describe(String),
+    /// The answer to `attachment` broke its rules.
+    Attachment(String),
 }
 
 impl fmt::Display for PluginError {
@@ -51,6 +54,7 @@ impl fmt::Display for PluginError {
             PluginError::AfterDone => write!(f, "the plugin wrote a line after the done record"),
             PluginError::Idle(limit) => write!(f, "no output for {} seconds", limit.as_secs_f64()),
             PluginError::Describe(reason) => write!(f, "describe: {reason}"),
+            PluginError::Attachment(reason) => write!(f, "attachment: {reason}"),
         }
     }
 }
@@ -68,6 +72,20 @@ pub trait Plugin {
         cursor: Option<&Value>,
         sink: &mut dyn FnMut(Record) -> Result<()>,
     ) -> Result<()>;
+
+    /// Passes the bytes of the original behind `reference` to `sink`, in order.
+    ///
+    /// Returns `Ok(Some(..))` when the plugin answered that it cannot hand the original out: whether
+    /// it is gone or only unavailable now, and its reason. `sink` may have received bytes before.
+    fn attachment(
+        &self,
+        reference: &str,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Option<(Missing, String)>>;
+
+    /// Has the plugin delete its owned originals with these hashes. Returns the bytes it freed;
+    /// an original it no longer had counts as none.
+    fn discard(&self, hashes: &[String]) -> Result<u64>;
 }
 
 /// A plugin that is an executable, started once per call.
@@ -179,6 +197,8 @@ impl<'a> ProcessPlugin<'a> {
         &self,
         op: Op,
         cursor: Option<&Value>,
+        reference: Option<&str>,
+        hashes: &[String],
         on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
         let request = Request {
@@ -188,6 +208,8 @@ impl<'a> ProcessPlugin<'a> {
             cursor: cursor.cloned(),
             state_dir: self.state_dir.clone(),
             config: self.config.clone(),
+            reference: reference.map(str::to_string),
+            hashes: hashes.to_vec(),
         };
         let mut request_line =
             serde_json::to_vec(&request).expect("a request has only string keys");
@@ -224,8 +246,10 @@ impl<'a> ProcessPlugin<'a> {
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(&request_line);
         });
-        // The bound gives back-pressure: a plugin cannot outrun the database by more than this many lines.
-        let (sender, receiver) = mpsc::sync_channel(64);
+        // The bound gives back-pressure: a plugin cannot outrun the database by more than this many
+        // lines. A line of an original may be 8 MB, so only one waits while another is written.
+        let ahead = if op == Op::Attachment { 1 } else { 64 };
+        let (sender, receiver) = mpsc::sync_channel(ahead);
         let reader = std::thread::spawn(move || {
             let mut stdout = BufReader::new(stdout);
             loop {
@@ -351,7 +375,7 @@ fn read_line(
 impl Plugin for ProcessPlugin<'_> {
     fn describe(&self) -> Result<Describe> {
         let mut answer = None;
-        self.exchange(Op::Describe, None, &mut |number, line| {
+        self.exchange(Op::Describe, None, None, &[], &mut |number, line| {
             if answer.is_some() {
                 let reason = "describe is answered with one line".to_string();
                 return Err(Error::Plugin(PluginError::Line { number, reason }));
@@ -380,7 +404,7 @@ impl Plugin for ProcessPlugin<'_> {
         sink: &mut dyn FnMut(Record) -> Result<()>,
     ) -> Result<()> {
         let mut done = false;
-        self.exchange(Op::Fetch, cursor, &mut |number, line| {
+        self.exchange(Op::Fetch, cursor, None, &[], &mut |number, line| {
             if done {
                 return Err(Error::Plugin(PluginError::AfterDone));
             }
@@ -407,6 +431,54 @@ impl Plugin for ProcessPlugin<'_> {
         } else {
             Err(Error::Plugin(PluginError::NoDone))
         }
+    }
+
+    fn attachment(
+        &self,
+        reference: &str,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Option<(Missing, String)>> {
+        // None while the answer goes on; then how it ended.
+        let mut end: Option<Option<(Missing, String)>> = None;
+        self.exchange(
+            Op::Attachment,
+            None,
+            Some(reference),
+            &[],
+            &mut |number, line| {
+                let broken = |reason: String| Error::Plugin(PluginError::Line { number, reason });
+                if end.is_some() {
+                    return Err(Error::Plugin(PluginError::AfterDone));
+                }
+                match serde_json::from_str(line).map_err(|e| broken(e.to_string()))? {
+                    Part::Data { base64 } => {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(base64)
+                            .map_err(|e| broken(format!("base64: {e}")))?;
+                        sink(&bytes)?;
+                    }
+                    Part::Error { code, msg } => end = Some(Some((code, msg))),
+                    Part::Done => end = Some(None),
+                }
+                Ok(())
+            },
+        )?;
+        end.ok_or(Error::Plugin(PluginError::NoDone))
+    }
+
+    fn discard(&self, hashes: &[String]) -> Result<u64> {
+        let mut answer = None;
+        self.exchange(Op::Discard, None, None, hashes, &mut |number, line| {
+            let broken = |reason: String| Error::Plugin(PluginError::Line { number, reason });
+            if answer.is_some() {
+                return Err(broken("discard is answered with one line".to_string()));
+            }
+            let parsed: msgarc_protocol::Discarded =
+                serde_json::from_str(line).map_err(|e| broken(e.to_string()))?;
+            answer = Some(parsed.bytes);
+            Ok(())
+        })?;
+        answer.ok_or_else(|| Error::Plugin(PluginError::Attachment("no answer to discard".into())))
     }
 }
 

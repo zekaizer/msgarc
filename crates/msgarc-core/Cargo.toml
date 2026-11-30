@@ -10,6 +10,7 @@ publish.workspace = true
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "json"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 tokio.workspace = true
+base64.workspace = true
 blake3.workspace = true
 getrandom = "0.4.3"
 jiff.workspace = true

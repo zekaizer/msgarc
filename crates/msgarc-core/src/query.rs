@@ -678,11 +678,38 @@ fn json_ids(ids: impl Iterator<Item = i64>) -> String {
 }
 
 /// The columns `ItemRow::read` takes, from `items i`.
-const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, i.attachments, i.folder";
+const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, \
+     (SELECT json_group_array(name) FROM (SELECT name FROM item_attachments WHERE item_id = i.id ORDER BY pos)), i.folder";
 
 /// The condition every query adds: not deleted, no blocked label, a visible source. ?1 is the JSON
 /// array of the visible source ids and ?2 the mask of blocked labels.
 const VISIBLE: &str = "i.deleted_at IS NULL AND (i.label_mask & ?2) = 0 AND i.source_id IN (SELECT value FROM json_each(?1))";
+
+/// A `from` or `to` argument as epoch milliseconds. A date alone stands for the start of that day,
+/// or for the end of it when `end` is set.
+pub(crate) fn time_bound(tz: &jiff::tz::TimeZone, text: &str, end: bool) -> QueryResult<i64> {
+    let bad = || {
+        QueryError::BadArgument(format!(
+            "{text:?} is not a date (YYYY-MM-DD) or an RFC 3339 datetime"
+        ))
+    };
+    if let Ok(ts) = text.parse::<jiff::Timestamp>() {
+        return Ok(ts.as_millisecond());
+    }
+    let zoned = if text.contains(['T', 't', ' ']) {
+        let datetime: jiff::civil::DateTime = text.parse().map_err(|_| bad())?;
+        datetime.to_zoned_datetime(tz.clone())
+    } else {
+        let date: jiff::civil::Date = text.parse().map_err(|_| bad())?;
+        let date = if end {
+            date.tomorrow().map_err(|_| bad())?
+        } else {
+            date
+        };
+        date.to_zoned_datetime(tz.clone())
+    };
+    Ok(zoned.map_err(|_| bad())?.timestamp().as_millisecond())
+}
 
 /// `seq` of an item that has none, as it sorts: before every number.
 const NO_SEQ: i64 = i64::MIN;
@@ -699,15 +726,9 @@ struct ItemRow {
     title: Option<String>,
     text: String,
     reply_to: Option<String>,
-    /// The names in the stored attachment list.
+    /// The names of the attachments, in their order.
     attachments: Vec<String>,
     folder: Option<String>,
-}
-
-/// The part of a stored attachment that answers show.
-#[derive(Deserialize)]
-struct Attachment {
-    name: String,
 }
 
 impl ItemRow {
@@ -723,20 +744,9 @@ impl ItemRow {
             title: row.get(7)?,
             text: row.get(8)?,
             reply_to: row.get(9)?,
-            attachments: match row.get::<_, Option<String>>(10)? {
-                Some(json) => serde_json::from_str::<Vec<Attachment>>(&json)
-                    .map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            10,
-                            rusqlite::types::Type::Text,
-                            e.into(),
-                        )
-                    })?
-                    .into_iter()
-                    .map(|attachment| attachment.name)
-                    .collect(),
-                None => Vec::new(),
-            },
+            attachments: serde_json::from_str(&row.get::<_, String>(10)?).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, e.into())
+            })?,
             folder: row.get(11)?,
         })
     }
@@ -882,30 +892,8 @@ impl Archive<'_> {
         }
     }
 
-    /// A `from` or `to` argument as epoch milliseconds. A date alone stands for the start of that day,
-    /// or for the end of it when `end` is set.
     fn bound(&self, text: &str, end: bool) -> QueryResult<i64> {
-        let bad = || {
-            QueryError::BadArgument(format!(
-                "{text:?} is not a date (YYYY-MM-DD) or an RFC 3339 datetime"
-            ))
-        };
-        if let Ok(ts) = text.parse::<jiff::Timestamp>() {
-            return Ok(ts.as_millisecond());
-        }
-        let zoned = if text.contains(['T', 't', ' ']) {
-            let datetime: jiff::civil::DateTime = text.parse().map_err(|_| bad())?;
-            datetime.to_zoned_datetime(self.tz.clone())
-        } else {
-            let date: jiff::civil::Date = text.parse().map_err(|_| bad())?;
-            let date = if end {
-                date.tomorrow().map_err(|_| bad())?
-            } else {
-                date
-            };
-            date.to_zoned_datetime(self.tz.clone())
-        };
-        Ok(zoned.map_err(|_| bad())?.timestamp().as_millisecond())
+        time_bound(&self.tz, text, end)
     }
 
     fn bounds(
@@ -1613,7 +1601,7 @@ mod tests {
             title: None,
             text: text.to_string(),
             reply_to: None,
-            attachments: None,
+            attachments: vec![],
             extra: None,
             recipients: vec![],
             folder: None,
@@ -1864,10 +1852,10 @@ mod tests {
     fn a_line_names_the_attachments_of_its_item() {
         let mut f = Fixture::new();
         let mut mail = item("m1", THREAD, "27T09:05", "Park", "자료 첨부합니다");
-        mail.attachments = Some(
-            json!([{"name": "회의록.pdf", "mime": "application/pdf", "size": 1200}, {"name": "a.png"}])
-                .to_string(),
-        );
+        mail.attachments = serde_json::from_value(
+            json!([{"name": "회의록.pdf", "mime": "application/pdf", "size": 1200}, {"name": "a.png"}]),
+        )
+        .unwrap();
         f.source(
             "work-mail",
             "email",
@@ -3000,7 +2988,7 @@ mod hybrid_tests {
                     title: None,
                     text: text.to_string(),
                     reply_to: None,
-                    attachments: None,
+                    attachments: vec![],
                     extra: None,
                     recipients: vec![],
                     folder: None,

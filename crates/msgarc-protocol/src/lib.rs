@@ -20,6 +20,10 @@ pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 pub enum Op {
     Describe,
     Fetch,
+    /// The bytes of one attachment; only for a plugin with the capability `attachments`.
+    Attachment,
+    /// Delete owned originals; only for a plugin with the capability `discard`.
+    Discard,
 }
 
 /// The one line the host writes to the plugin's stdin.
@@ -31,6 +35,19 @@ pub struct Request<V> {
     pub cursor: Option<V>,
     pub state_dir: String,
     pub config: V,
+    /// The `ref` of the attachment that `attachment` asks for.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The hashes of the owned originals that `discard` deletes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hashes: Vec<String>,
+}
+
+/// The answer to `discard`: one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discarded {
+    /// The bytes the plugin freed. An original it no longer had counts as 0.
+    pub bytes: u64,
 }
 
 /// The answer to `describe`.
@@ -51,6 +68,12 @@ pub struct Capabilities {
     pub incremental: bool,
     #[serde(default)]
     pub deletes: bool,
+    /// Whether the plugin answers `attachment`.
+    #[serde(default)]
+    pub attachments: bool,
+    /// Whether the plugin answers `discard`.
+    #[serde(default)]
+    pub discard: bool,
 }
 
 /// One line of the answer to `fetch`.
@@ -111,13 +134,75 @@ pub struct Sender {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// Who holds the original. None: no original is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<Stored>,
+    /// What the plugin needs to read the original again. Opaque to the host.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// BLAKE3 of the original, 64 lowercase hex digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Shown inside the body, such as a logo in a signature.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stored {
+    /// The plugin holds a copy of its own, one per `hash`.
+    Owned,
+    /// The original is in a file of the user's that the plugin only reads.
+    Referenced,
+}
+
+impl Stored {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stored::Owned => "owned",
+            Stored::Referenced => "referenced",
+        }
+    }
+}
+
+/// Whether `text` is a hash as an attachment carries it: 64 lowercase hex digits.
+pub fn is_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// One line of the answer to `attachment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Part {
+    /// The next bytes of the original, in standard base64 with padding.
+    Data {
+        base64: String,
+    },
+    /// The original cannot be handed out. It ends the answer in place of `done`.
+    Error {
+        code: Missing,
+        msg: String,
+    },
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Missing {
+    /// The original no longer exists.
+    Gone,
+    /// The original cannot be reached now; a later request may succeed.
+    Unavailable,
 }
 
 /// One recipient; at least one of `name` and `address` is present.
@@ -283,6 +368,8 @@ mod tests {
             cursor: None::<Value>,
             state_dir: "/data/plugin-state/chat-main".to_string(),
             config: json!({"path": "/exports/chat"}),
+            reference: None,
+            hashes: vec![],
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
@@ -291,6 +378,119 @@ mod tests {
         let back: Request<Value> =
             serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
         assert_eq!(back, request);
+    }
+
+    #[test]
+    fn an_attachment_says_who_holds_its_original() {
+        let Record::Item(item) = record(
+            r#"{"type": "item", "id": "m1", "container": {"id": "t1"}, "sender": {"name": "Park"}, "ts": "2026-11-28T09:00:00+09:00", "text": "", "attachments": [{"name": "plan.pdf", "mime": "application/pdf", "size": 3, "stored": "owned", "ref": "b3:ab", "hash": "ab"}, {"name": "logo.png", "stored": "referenced", "ref": "files/logo.png", "inline": true, "content_id": "logo@example.com"}, {"name": "old.txt"}]}"#,
+        )
+        .unwrap() else {
+            panic!("not an item")
+        };
+        assert_eq!(
+            item.attachments,
+            [
+                Attachment {
+                    name: "plan.pdf".into(),
+                    mime: Some("application/pdf".into()),
+                    size: Some(3),
+                    stored: Some(Stored::Owned),
+                    reference: Some("b3:ab".into()),
+                    hash: Some("ab".into()),
+                    ..Attachment::default()
+                },
+                Attachment {
+                    name: "logo.png".into(),
+                    stored: Some(Stored::Referenced),
+                    reference: Some("files/logo.png".into()),
+                    inline: true,
+                    content_id: Some("logo@example.com".into()),
+                    ..Attachment::default()
+                },
+                Attachment {
+                    name: "old.txt".into(),
+                    ..Attachment::default()
+                }
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&item.attachments[2]).unwrap(),
+            json!({"name": "old.txt"}),
+            "an attachment without an original is written as before"
+        );
+        assert!(
+            record(r#"{"type": "item", "id": "m1", "container": {"id": "t1"}, "sender": {"name": "Park"}, "ts": "2026-11-28T09:00:00+09:00", "text": "", "attachments": [{"name": "a", "stored": "elsewhere"}]}"#).is_err(),
+            "stored is owned or referenced"
+        );
+    }
+
+    #[test]
+    fn the_attachment_request_and_its_answer() {
+        let request = Request {
+            protocol: PROTOCOL_VERSION,
+            op: Op::Attachment,
+            source: "mail".to_string(),
+            cursor: None::<Value>,
+            state_dir: "/data/plugin-state/mail".to_string(),
+            config: json!({}),
+            reference: Some("b3:ab".to_string()),
+            hashes: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"protocol": 1, "op": "attachment", "source": "mail", "cursor": null, "state_dir": "/data/plugin-state/mail", "config": {}, "ref": "b3:ab"})
+        );
+        let part = |line: &str| serde_json::from_str::<Part>(line);
+        assert_eq!(
+            part(r#"{"type": "data", "base64": "aGk="}"#).unwrap(),
+            Part::Data {
+                base64: "aGk=".into()
+            }
+        );
+        assert_eq!(part(r#"{"type": "done"}"#).unwrap(), Part::Done);
+        assert_eq!(
+            part(r#"{"type": "error", "code": "gone", "msg": "the file was deleted"}"#).unwrap(),
+            Part::Error {
+                code: Missing::Gone,
+                msg: "the file was deleted".into()
+            }
+        );
+        assert!(part(r#"{"type": "error", "code": "lost", "msg": ""}"#).is_err());
+        assert!(part(r#"{"type": "item"}"#).is_err());
+        let describe: Describe = serde_json::from_str(
+            r#"{"protocol": 1, "name": "x", "kind": "email", "capabilities": {"attachments": true}}"#,
+        )
+        .unwrap();
+        assert!(describe.capabilities.attachments);
+    }
+
+    #[test]
+    fn the_discard_request_and_its_answer() {
+        let request = Request {
+            protocol: PROTOCOL_VERSION,
+            op: Op::Discard,
+            source: "mail".to_string(),
+            cursor: None::<Value>,
+            state_dir: "/data/plugin-state/mail".to_string(),
+            config: json!({}),
+            reference: None,
+            hashes: vec!["ab".repeat(32)],
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"protocol": 1, "op": "discard", "source": "mail", "cursor": null, "state_dir": "/data/plugin-state/mail", "config": {}, "hashes": ["ab".repeat(32)]})
+        );
+        assert_eq!(
+            serde_json::from_str::<Discarded>(r#"{"bytes": 1200}"#).unwrap(),
+            Discarded { bytes: 1200 }
+        );
+        assert!(serde_json::from_str::<Discarded>(r#"{"bytes": -1}"#).is_err());
+        let describe: Describe = serde_json::from_str(
+            r#"{"protocol": 1, "name": "x", "kind": "email", "capabilities": {"attachments": true, "discard": true}}"#,
+        )
+        .unwrap();
+        assert!(describe.capabilities.discard);
     }
 
     #[test]

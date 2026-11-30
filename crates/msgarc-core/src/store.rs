@@ -12,6 +12,8 @@ use crate::{Error, Result};
 const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v1.sql"),
     include_str!("store/schema_v2.sql"),
+    include_str!("store/schema_v3.sql"),
+    include_str!("store/schema_v4.sql"),
 ];
 
 /// `labels.id` is a bit position, and SQLite integers are signed.
@@ -45,8 +47,7 @@ pub struct NewItem {
     pub title: Option<String>,
     pub text: String,
     pub reply_to: Option<String>,
-    /// JSON `[{name, mime, size}]`.
-    pub attachments: Option<String>,
+    pub attachments: Vec<msgarc_protocol::Attachment>,
     /// JSON, plugin-specific.
     pub extra: Option<String>,
     pub recipients: Vec<msgarc_protocol::Recipient>,
@@ -61,7 +62,30 @@ pub enum Upsert {
     Updated,
     /// Only the labels changed.
     Relabeled,
+    /// Only the attachments changed. The text is as indexed.
+    Reattached,
+    /// The user removed this item (ADR 0009); what the source sent was not stored.
+    Removed,
     Unchanged,
+}
+
+/// When the user removed the original of an attachment, and the reason given.
+type Mark = (i64, Option<String>);
+
+/// What a removal by the user took (ADR 0009).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Removal {
+    pub items: i64,
+    /// Attachments that went with their item, or whose original was removed.
+    pub attachments: i64,
+    /// Owned originals that no attachment needs any more: their plugin is to delete them.
+    pub originals: i64,
+    /// The bytes of those originals, as their items describe them.
+    pub bytes: i64,
+    /// Owned originals that another attachment of the source still needs; they stay.
+    pub shared: i64,
+    /// Originals in files of the user's; the removal is recorded and nothing is deleted.
+    pub referenced: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +258,27 @@ impl Store {
         Ok(Tx {
             tx: rusqlite::Transaction::new_unchecked(&self.conn, behavior)?,
         })
+    }
+
+    /// The owned originals that wait for their plugin to delete them: the id and the name of the
+    /// source and the hash, in the order of the last two.
+    pub fn discards(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut select = self.conn.prepare_cached(
+            "SELECT d.source_id, s.name, d.hash FROM discards d JOIN sources s ON s.id = d.source_id
+             ORDER BY s.name, d.hash",
+        )?;
+        let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Rebuilds the archive file without the pages that removed rows left behind, and empties the
+    /// write-ahead log. Needs free space of about the size of the archive while it runs.
+    pub fn compact(&self) -> Result<()> {
+        self.conn.execute_batch("VACUUM")?;
+        // A checkpoint answers with a row, which a batch would refuse.
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -508,7 +553,8 @@ impl Tx<'_> {
         let stored = self
             .tx
             .query_row(
-                "SELECT id, content_hash, label_mask, deleted_at IS NOT NULL, container_id, ts_ms
+                "SELECT id, content_hash, label_mask, deleted_at IS NOT NULL, container_id, ts_ms,
+                        removed_at IS NOT NULL
                  FROM items WHERE source_id = ?1 AND src_item_id = ?2",
                 params![source_id, item.src_item_id],
                 |row| {
@@ -519,16 +565,17 @@ impl Tx<'_> {
                         row.get::<_, bool>(3)?,
                         row.get::<_, i64>(4)?,
                         row.get::<_, i64>(5)?,
+                        row.get::<_, bool>(6)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((id, old_hash, old_mask, deleted, old_container, old_ts)) = stored else {
+        let Some((id, old_hash, old_mask, deleted, old_container, old_ts, removed)) = stored else {
             self.tx.execute(
                 "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
-                                    text, reply_to, attachments, extra, content_hash, ingested_at, label_mask, folder)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                    text, reply_to, extra, content_hash, ingested_at, label_mask, folder)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     source_id,
                     container,
@@ -540,7 +587,6 @@ impl Tx<'_> {
                     item.title,
                     item.text,
                     item.reply_to,
-                    item.attachments,
                     item.extra,
                     hash.as_slice(),
                     now_ms,
@@ -548,11 +594,29 @@ impl Tx<'_> {
                     item.folder
                 ],
             )?;
-            self.write_recipients(self.tx.last_insert_rowid(), &item.recipients)?;
+            let id = self.tx.last_insert_rowid();
+            self.write_recipients(id, &item.recipients)?;
+            let attachments: Vec<_> = item
+                .attachments
+                .iter()
+                .map(|attachment| (attachment.clone(), None))
+                .collect();
+            self.write_attachments(id, &attachments)?;
             self.touch_container(container, item.ts_ms)?;
             return Ok(Upsert::Inserted);
         };
 
+        if removed {
+            // The plugin may have kept the originals of this mail again; they go, as the item did.
+            for attachment in &item.attachments {
+                if let (Some(msgarc_protocol::Stored::Owned), Some(hash)) =
+                    (attachment.stored, &attachment.hash)
+                {
+                    self.queue_discard(source_id, hash)?;
+                }
+            }
+            return Ok(Upsert::Removed);
+        }
         let mask = if reset_labels {
             item.label_mask
         } else {
@@ -561,8 +625,8 @@ impl Tx<'_> {
         if deleted || old_hash != hash {
             self.tx.execute(
                 "UPDATE items SET container_id = ?2, sender_id = ?3, sender_name = ?4, ts_ms = ?5, seq = ?6, title = ?7,
-                                  text = ?8, reply_to = ?9, attachments = ?10, extra = ?11, content_hash = ?12,
-                                  label_mask = ?13, folder = ?14, deleted_at = NULL, fts_version = NULL
+                                  text = ?8, reply_to = ?9, extra = ?10, content_hash = ?11,
+                                  label_mask = ?12, folder = ?13, deleted_at = NULL, fts_version = NULL
                  WHERE id = ?1",
                 params![
                     id,
@@ -574,7 +638,6 @@ impl Tx<'_> {
                     item.title,
                     item.text,
                     item.reply_to,
-                    item.attachments,
                     item.extra,
                     hash.as_slice(),
                     mask,
@@ -582,20 +645,27 @@ impl Tx<'_> {
                 ],
             )?;
             self.write_recipients(id, &item.recipients)?;
+            self.settle_attachments(source_id, id, &item.attachments)?;
             // Chunks around the old position are stale as well as those around the new one.
             self.touch_container(old_container, old_ts)?;
             self.touch_container(container, item.ts_ms)?;
             Ok(Upsert::Updated)
-        } else if mask != old_mask {
-            self.tx.execute(
-                "UPDATE items SET label_mask = ?2 WHERE id = ?1",
-                params![id, mask],
-            )?;
-            // Chunks end where labels change.
-            self.touch_container(old_container, old_ts)?;
-            Ok(Upsert::Relabeled)
         } else {
-            Ok(Upsert::Unchanged)
+            // Neither the index nor a chunk holds an attachment, so a new list leaves both alone.
+            let reattached = self.settle_attachments(source_id, id, &item.attachments)?;
+            if mask != old_mask {
+                self.tx.execute(
+                    "UPDATE items SET label_mask = ?2 WHERE id = ?1",
+                    params![id, mask],
+                )?;
+                // Chunks end where labels change.
+                self.touch_container(old_container, old_ts)?;
+                Ok(Upsert::Relabeled)
+            } else if reattached {
+                Ok(Upsert::Reattached)
+            } else {
+                Ok(Upsert::Unchanged)
+            }
         }
     }
 
@@ -618,6 +688,115 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Replaces the attachments of an item. Each comes with the removal the user made of its
+    /// original, if any: when and why.
+    fn write_attachments(
+        &self,
+        item: i64,
+        attachments: &[(msgarc_protocol::Attachment, Option<Mark>)],
+    ) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM item_attachments WHERE item_id = ?1", [item])?;
+        let mut insert = self.tx.prepare_cached(
+            "INSERT INTO item_attachments (item_id, pos, name, mime, size, inline, content_id, stored, ref, hash,
+                                           removed_at, removed_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for (pos, (attachment, mark)) in attachments.iter().enumerate() {
+            insert.execute(params![
+                item,
+                pos as i64,
+                attachment.name,
+                attachment.mime,
+                attachment.size.map(|size| size as i64),
+                attachment.inline,
+                attachment.content_id,
+                attachment.stored.map(msgarc_protocol::Stored::as_str),
+                attachment.reference,
+                attachment.hash,
+                mark.as_ref().map(|mark| mark.0),
+                mark.as_ref().and_then(|mark| mark.1.as_deref())
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn attachments(&self, item: i64) -> Result<Vec<(msgarc_protocol::Attachment, Option<Mark>)>> {
+        let mut select = self.tx.prepare_cached(
+            "SELECT name, mime, size, inline, content_id, stored, ref, hash, removed_at, removed_reason
+             FROM item_attachments WHERE item_id = ?1 ORDER BY pos",
+        )?;
+        let rows = select.query_map([item], |row| {
+            let attachment = msgarc_protocol::Attachment {
+                name: row.get(0)?,
+                mime: row.get(1)?,
+                size: row.get::<_, Option<i64>>(2)?.map(|size| size as u64),
+                inline: row.get(3)?,
+                content_id: row.get(4)?,
+                stored: match row.get::<_, Option<String>>(5)?.as_deref() {
+                    Some("owned") => Some(msgarc_protocol::Stored::Owned),
+                    Some(_) => Some(msgarc_protocol::Stored::Referenced),
+                    None => None,
+                },
+                reference: row.get(6)?,
+                hash: row.get(7)?,
+            };
+            let mark = row
+                .get::<_, Option<i64>>(8)?
+                .map(|at| Ok::<_, rusqlite::Error>((at, row.get(9)?)))
+                .transpose()?;
+            Ok((attachment, mark))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stores the attachments an existing item arrived with, and returns whether they changed.
+    /// An original that the user removed stays removed: its attachment is stored without `stored`
+    /// and `ref`, and a copy the plugin kept again goes back on the list to discard.
+    fn settle_attachments(
+        &self,
+        source_id: i64,
+        item: i64,
+        incoming: &[msgarc_protocol::Attachment],
+    ) -> Result<bool> {
+        let stored = self.attachments(item)?;
+        let mut settled = Vec::with_capacity(incoming.len());
+        let mut kept_again = Vec::new();
+        for attachment in incoming {
+            // The same file by its hash; a removed one that had none, by its name.
+            let mark = stored.iter().find_map(|(old, mark)| {
+                let same = match (&old.hash, &attachment.hash) {
+                    (Some(old), Some(new)) => old == new,
+                    (None, _) => old.name == attachment.name,
+                    (Some(_), None) => false,
+                };
+                mark.clone().filter(|_| same)
+            });
+            match mark {
+                Some(mark) => {
+                    if attachment.stored == Some(msgarc_protocol::Stored::Owned) {
+                        kept_again.extend(attachment.hash.clone());
+                    }
+                    let removed = msgarc_protocol::Attachment {
+                        stored: None,
+                        reference: None,
+                        ..attachment.clone()
+                    };
+                    settled.push((removed, Some(mark)));
+                }
+                None => settled.push((attachment.clone(), None)),
+            }
+        }
+        let changed = settled != stored;
+        if changed {
+            self.write_attachments(item, &settled)?;
+        }
+        for hash in kept_again {
+            self.queue_discard(source_id, &hash)?;
+        }
+        Ok(changed)
+    }
+
     /// Raises `last_ts_ms` and lowers `dirty_from_ms` of a container to include `ts_ms`.
     fn touch_container(&self, container: i64, ts_ms: i64) -> Result<()> {
         self.tx.execute(
@@ -625,6 +804,159 @@ impl Tx<'_> {
                                    dirty_from_ms = min(coalesce(dirty_from_ms, ?2), ?2)
              WHERE id = ?1",
             params![container, ts_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the items `ids` for good: their text, title, sender, recipients and attachments go,
+    /// and what stays tells the item apart when its source sends it again. An id that names no item,
+    /// or one already removed, is passed over.
+    pub fn remove_items(&self, ids: &[i64], now_ms: i64, reason: &str) -> Result<Removal> {
+        let mut removal = Removal::default();
+        let mut owned = Vec::new();
+        for id in ids {
+            let found = self
+                .tx
+                .query_row(
+                    "SELECT source_id, container_id, ts_ms FROM items WHERE id = ?1 AND removed_at IS NULL",
+                    [id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+                )
+                .optional()?;
+            let Some((source, container, ts_ms)) = found else {
+                continue;
+            };
+            for (attachment, _) in self.attachments(*id)? {
+                removal.attachments += 1;
+                match (attachment.stored, attachment.hash) {
+                    (Some(msgarc_protocol::Stored::Owned), Some(hash)) => {
+                        owned.push((source, hash, attachment.size.unwrap_or(0) as i64))
+                    }
+                    (Some(_), _) => removal.referenced += 1,
+                    (None, _) => {}
+                }
+            }
+            self.tx
+                .execute("DELETE FROM item_attachments WHERE item_id = ?1", [id])?;
+            self.tx
+                .execute("DELETE FROM item_recipients WHERE item_id = ?1", [id])?;
+            self.tx.execute(
+                "UPDATE items SET text = '', title = NULL, sender_id = NULL, sender_name = NULL, reply_to = NULL,
+                                  extra = NULL, folder = NULL, content_hash = x'',
+                                  deleted_at = coalesce(deleted_at, ?2), removed_at = ?2, removed_reason = ?3,
+                                  fts_version = NULL
+                 WHERE id = ?1",
+                params![id, now_ms, reason],
+            )?;
+            self.touch_container(container, ts_ms)?;
+            removal.items += 1;
+        }
+        self.settle_owned(owned, &mut removal)?;
+        Ok(removal)
+    }
+
+    /// Removes the originals of the attachments `(item, pos)`. Their rows stay, without `stored` and
+    /// `ref`. One that has no original, or whose original was removed before, is passed over.
+    pub fn remove_attachments(
+        &self,
+        keys: &[(i64, i64)],
+        now_ms: i64,
+        reason: &str,
+    ) -> Result<Removal> {
+        let mut removal = Removal::default();
+        let mut owned = Vec::new();
+        for (item, pos) in keys {
+            let found = self
+                .tx
+                .query_row(
+                    "SELECT a.stored, a.hash, a.size, i.source_id
+                     FROM item_attachments a JOIN items i ON i.id = a.item_id
+                     WHERE a.item_id = ?1 AND a.pos = ?2 AND a.stored IS NOT NULL",
+                    params![item, pos],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((stored, hash, size, source)) = found else {
+                continue;
+            };
+            self.tx.execute(
+                "UPDATE item_attachments SET stored = NULL, ref = NULL, removed_at = ?3, removed_reason = ?4
+                 WHERE item_id = ?1 AND pos = ?2",
+                params![item, pos, now_ms, reason],
+            )?;
+            removal.attachments += 1;
+            match hash {
+                Some(hash) if stored == "owned" => owned.push((source, hash, size.unwrap_or(0))),
+                _ => removal.referenced += 1,
+            }
+        }
+        self.settle_owned(owned, &mut removal)?;
+        Ok(removal)
+    }
+
+    /// Counts each owned original that lost an attachment: still needed by another one, or queued
+    /// for its plugin. `owned` holds source, hash and size.
+    fn settle_owned(&self, owned: Vec<(i64, String, i64)>, removal: &mut Removal) -> Result<()> {
+        for (source, hash, size) in owned {
+            if self.needed(source, &hash)? {
+                removal.shared += 1;
+            } else if self.queue_discard(source, &hash)? {
+                removal.originals += 1;
+                removal.bytes += size;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an attachment of the source still has this owned original. An item deleted at the
+    /// source counts: it comes back when the source sends it again.
+    fn needed(&self, source_id: i64, hash: &str) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM item_attachments a JOIN items i ON i.id = a.item_id
+                            WHERE i.source_id = ?1 AND a.hash = ?2 AND a.stored = 'owned')",
+            params![source_id, hash],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Puts an owned original that nothing needs on the list for its plugin. Returns whether it
+    /// was added: false when it is needed or already listed.
+    fn queue_discard(&self, source_id: i64, hash: &str) -> Result<bool> {
+        if self.needed(source_id, hash)? {
+            return Ok(false);
+        }
+        let added = self.tx.execute(
+            "INSERT OR IGNORE INTO discards (source_id, hash) VALUES (?1, ?2)",
+            params![source_id, hash],
+        )?;
+        Ok(added == 1)
+    }
+
+    /// Takes these hashes of a source off the list of originals to discard.
+    pub fn forget_discards(&self, source_id: i64, hashes: &[String]) -> Result<()> {
+        let mut delete = self
+            .tx
+            .prepare_cached("DELETE FROM discards WHERE source_id = ?1 AND hash = ?2")?;
+        for hash in hashes {
+            delete.execute(params![source_id, hash])?;
+        }
+        Ok(())
+    }
+
+    /// Takes off the list the originals of a source that an attachment needs again.
+    pub fn keep_needed_discards(&self, source_id: i64) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM discards WHERE source_id = ?1 AND EXISTS (
+                 SELECT 1 FROM item_attachments a JOIN items i ON i.id = a.item_id
+                 WHERE i.source_id = discards.source_id AND a.hash = discards.hash AND a.stored = 'owned')",
+            [source_id],
         )?;
         Ok(())
     }
@@ -707,7 +1039,7 @@ mod tests {
             title: None,
             text: text.to_string(),
             reply_to: None,
-            attachments: None,
+            attachments: vec![],
             extra: None,
             recipients: vec![],
             folder: None,
@@ -733,7 +1065,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 2);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 4);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -785,7 +1117,10 @@ mod tests {
         let mut new = item("m1", 1_000, "주간회의 자료 공유합니다");
         new.seq = Some(3);
         new.reply_to = Some("m0".to_string());
-        new.attachments = Some(r#"[{"name":"a.pdf"}]"#.to_string());
+        new.attachments = vec![msgarc_protocol::Attachment {
+            name: "a.pdf".to_string(),
+            ..Default::default()
+        }];
         new.extra = Some(r#"{"k":1}"#.to_string());
 
         let tx = store.begin().unwrap();
@@ -804,7 +1139,8 @@ mod tests {
             .conn
             .query_row(
                 "SELECT s.kind, c.src_container_id, c.name, i.sender_id, i.sender_name, i.ts_ms, i.seq, i.text,
-                        i.reply_to, i.attachments, i.extra, i.ingested_at, i.fts_version, c.last_ts_ms, c.dirty_from_ms,
+                        i.reply_to, (SELECT group_concat(name) FROM item_attachments WHERE item_id = i.id), i.extra,
+                        i.ingested_at, i.fts_version, c.last_ts_ms, c.dirty_from_ms,
                         i.content_hash
                  FROM items i JOIN containers c ON c.id = i.container_id JOIN sources s ON s.id = i.source_id",
                 [],
@@ -828,12 +1164,7 @@ mod tests {
         );
         assert_eq!(
             row.2,
-            (
-                "m0".into(),
-                r#"[{"name":"a.pdf"}]"#.into(),
-                r#"{"k":1}"#.into(),
-                50
-            )
+            ("m0".into(), "a.pdf".into(), r#"{"k":1}"#.into(), 50)
         );
         assert_eq!(
             row.3,
@@ -1021,7 +1352,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 2);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 4);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -1030,6 +1361,620 @@ mod tests {
             one::<i64>(&store, "SELECT count(*) FROM item_recipients"),
             0
         );
+    }
+
+    fn attachment(name: &str) -> msgarc_protocol::Attachment {
+        msgarc_protocol::Attachment {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// name, mime, size, inline, content_id, stored, ref, hash of every attachment, in order.
+    #[allow(clippy::type_complexity)]
+    fn attachment_rows(
+        store: &Store,
+    ) -> Vec<(
+        String,
+        Option<String>,
+        Option<i64>,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
+        store
+            .conn
+            .prepare(
+                "SELECT name, mime, size, inline, content_id, stored, ref, hash FROM item_attachments
+                 ORDER BY item_id, pos",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_archive_of_schema_2_keeps_its_attachments_as_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.execute_batch(
+                r#"PRAGMA user_version = 2;
+                 INSERT INTO sources (id, name, kind, plugin, created_at) VALUES (1, 'work-mail', 'email', 'p', 0);
+                 INSERT INTO containers (id, source_id, src_container_id) VALUES (1, 1, 't1');
+                 INSERT INTO items (source_id, container_id, src_item_id, ts_ms, text, content_hash, ingested_at, attachments)
+                 VALUES (1, 1, 'm1', 0, '본문', x'00', 0, '[{"name":"회의록.pdf","mime":"application/pdf","size":1200},{"name":"a.png"}]'),
+                        (1, 1, 'm2', 1, '본문', x'00', 0, NULL),
+                        (1, 1, 'm3', 2, '본문', x'00', 0, '[{"name":"cut off'),
+                        (1, 1, 'm4', 3, '본문', x'00', 0, '{"name":"not a list"}'),
+                        (1, 1, 'm5', 4, '본문', x'00', 0, '[{"mime":"no/name"}, 7]');"#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 4);
+        assert_eq!(
+            attachment_rows(&store),
+            [
+                (
+                    "회의록.pdf".to_string(),
+                    Some("application/pdf".to_string()),
+                    Some(1200),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                (
+                    "a.png".to_string(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                (
+                    String::new(),
+                    Some("no/name".to_string()),
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None
+                )
+            ],
+            "a list that cannot be read is dropped, and the archive still opens"
+        );
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 5);
+        assert_eq!(
+            one::<i64>(
+                &store,
+                "SELECT count(*) FROM pragma_table_info('items') WHERE name = 'attachments'"
+            ),
+            0,
+            "the JSON column is gone"
+        );
+    }
+
+    #[test]
+    fn attachments_are_rows_that_a_second_ingest_replaces_without_reindexing() {
+        let (store, source) = store_with_source();
+        let mut mail = item("m1", 5_000, "본문");
+        mail.attachments = vec![attachment("plan.pdf"), attachment("logo.png")];
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &mail, 10, false).unwrap();
+        tx.commit().unwrap();
+        store
+            .conn
+            .execute("UPDATE items SET fts_version = 1", [])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+        assert_eq!(
+            attachment_rows(&store)
+                .iter()
+                .map(|row| row.0.as_str())
+                .collect::<Vec<_>>(),
+            ["plan.pdf", "logo.png"]
+        );
+
+        let hash = "ab".repeat(32);
+        mail.attachments = vec![
+            msgarc_protocol::Attachment {
+                mime: Some("application/pdf".to_string()),
+                size: Some(3),
+                stored: Some(msgarc_protocol::Stored::Owned),
+                reference: Some(hash.clone()),
+                hash: Some(hash.clone()),
+                ..attachment("plan.pdf")
+            },
+            msgarc_protocol::Attachment {
+                stored: Some(msgarc_protocol::Stored::Referenced),
+                reference: Some("files/logo.png".to_string()),
+                inline: true,
+                content_id: Some("logo@example.com".to_string()),
+                ..attachment("logo.png")
+            },
+        ];
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &mail, 20, false).unwrap(),
+            Upsert::Reattached
+        );
+        assert_eq!(
+            tx.upsert_item(source, &mail, 30, false).unwrap(),
+            Upsert::Unchanged
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            attachment_rows(&store),
+            [
+                (
+                    "plan.pdf".to_string(),
+                    Some("application/pdf".to_string()),
+                    Some(3),
+                    false,
+                    None,
+                    Some("owned".to_string()),
+                    Some(hash.clone()),
+                    Some(hash)
+                ),
+                (
+                    "logo.png".to_string(),
+                    None,
+                    None,
+                    true,
+                    Some("logo@example.com".to_string()),
+                    Some("referenced".to_string()),
+                    Some("files/logo.png".to_string()),
+                    None
+                )
+            ]
+        );
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT fts_version FROM items"),
+            Some(1),
+            "the text is as indexed"
+        );
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+            None,
+            "no chunk holds an attachment"
+        );
+
+        mail.attachments.clear();
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &mail, 40, false).unwrap(),
+            Upsert::Reattached
+        );
+        tx.commit().unwrap();
+        assert!(attachment_rows(&store).is_empty());
+    }
+
+    fn owned(name: &str, bytes: &[u8]) -> msgarc_protocol::Attachment {
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        msgarc_protocol::Attachment {
+            size: Some(bytes.len() as u64),
+            stored: Some(msgarc_protocol::Stored::Owned),
+            reference: Some(hash.clone()),
+            hash: Some(hash),
+            ..attachment(name)
+        }
+    }
+
+    fn referenced(name: &str) -> msgarc_protocol::Attachment {
+        msgarc_protocol::Attachment {
+            size: Some(500),
+            stored: Some(msgarc_protocol::Stored::Referenced),
+            reference: Some(format!("files/{name}")),
+            ..attachment(name)
+        }
+    }
+
+    fn mail(id: &str, ts_ms: i64, attachments: Vec<msgarc_protocol::Attachment>) -> NewItem {
+        let mut mail = item(id, ts_ms, "광고 본문입니다");
+        mail.title = Some("특가 안내".to_string());
+        mail.folder = Some("Promotions".to_string());
+        mail.recipients = vec![msgarc_protocol::Recipient {
+            role: msgarc_protocol::Role::To,
+            name: Some("Kim".to_string()),
+            address: None,
+        }];
+        mail.extra = Some(r#"{"headers":"x"}"#.to_string());
+        mail.attachments = attachments;
+        mail
+    }
+
+    fn queued(store: &Store) -> Vec<String> {
+        store
+            .discards()
+            .unwrap()
+            .into_iter()
+            .map(|(_, source, hash)| format!("{source}:{}", &hash[..4]))
+            .collect()
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn a_removed_original_leaves_its_row_and_goes_to_the_plugin_once_nothing_needs_it() {
+        let (store, source) = store_with_source();
+        let banner = blake3::hash(b"banner").to_hex().to_string();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(
+            source,
+            &mail(
+                "m1",
+                1_000,
+                vec![
+                    owned("banner.jpg", b"banner"),
+                    referenced("price.xlsx"),
+                    attachment("old.txt"),
+                ],
+            ),
+            0,
+            false,
+        )
+        .unwrap();
+        tx.upsert_item(
+            source,
+            &mail("m2", 2_000, vec![owned("banner.jpg", b"banner")]),
+            0,
+            false,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let tx = store.begin().unwrap();
+        let first = tx
+            .remove_attachments(&[(1, 0), (1, 1), (1, 2), (1, 9), (7, 0)], 50, "advertising")
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            first,
+            Removal {
+                items: 0,
+                attachments: 2,
+                originals: 0,
+                bytes: 0,
+                shared: 1,
+                referenced: 1
+            },
+            "an attachment without an original and one that does not exist are passed over"
+        );
+        assert!(queued(&store).is_empty(), "m2 still needs the banner");
+        let rows: Vec<(String, Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>)> = store
+            .conn
+            .prepare("SELECT name, stored, ref, hash, removed_at, removed_reason FROM item_attachments WHERE item_id = 1 ORDER BY pos")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "banner.jpg".to_string(),
+                    None,
+                    None,
+                    Some(banner.clone()),
+                    Some(50),
+                    Some("advertising".to_string())
+                ),
+                (
+                    "price.xlsx".to_string(),
+                    None,
+                    None,
+                    None,
+                    Some(50),
+                    Some("advertising".to_string())
+                ),
+                ("old.txt".to_string(), None, None, None, None, None)
+            ]
+        );
+
+        let tx = store.begin().unwrap();
+        let second = tx
+            .remove_attachments(&[(2, 0), (1, 0)], 60, "advertising")
+            .unwrap();
+        assert_eq!(
+            second,
+            Removal {
+                attachments: 1,
+                originals: 1,
+                bytes: 6,
+                ..Removal::default()
+            }
+        );
+        assert_eq!(
+            tx.remove_attachments(&[(2, 0)], 70, "again").unwrap(),
+            Removal::default()
+        );
+        tx.commit().unwrap();
+        assert_eq!(queued(&store), [format!("chat-main:{}", &banner[..4])]);
+        assert_eq!(
+            one::<i64>(
+                &store,
+                "SELECT removed_at FROM item_attachments WHERE item_id = 2"
+            ),
+            60,
+            "the first removal stands"
+        );
+
+        let tx = store.begin().unwrap();
+        tx.forget_discards(source, std::slice::from_ref(&banner))
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(queued(&store).is_empty());
+
+        // The source sends the mail again, and the plugin kept the file once more.
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(
+                source,
+                &mail("m2", 2_000, vec![owned("banner.jpg", b"banner")]),
+                80,
+                false
+            )
+            .unwrap(),
+            Upsert::Unchanged
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<Option<String>>(
+                &store,
+                "SELECT stored FROM item_attachments WHERE item_id = 2"
+            ),
+            None,
+            "the original stays removed"
+        );
+        assert_eq!(queued(&store), [format!("chat-main:{}", &banner[..4])]);
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn a_removed_item_keeps_only_what_recognizes_it_and_never_comes_back() {
+        let (store, source) = store_with_source();
+        let other = store.create_source("news", "email", "p", 1).unwrap().id;
+        let banner = blake3::hash(b"banner").to_hex().to_string();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(
+            source,
+            &mail(
+                "m1",
+                1_000,
+                vec![owned("banner.jpg", b"banner"), referenced("price.xlsx")],
+            ),
+            0,
+            false,
+        )
+        .unwrap();
+        tx.upsert_item(source, &mail("m2", 2_000, vec![]), 0, false)
+            .unwrap();
+        // The same file in another source is that plugin's own copy.
+        tx.upsert_item(
+            other,
+            &mail("n1", 3_000, vec![owned("banner.jpg", b"banner")]),
+            0,
+            false,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        store
+            .conn
+            .execute("UPDATE items SET fts_version = 1", [])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+
+        let tx = store.begin().unwrap();
+        let removal = tx.remove_items(&[1, 99], 50, "advertising").unwrap();
+        assert_eq!(
+            tx.remove_items(&[1], 60, "again").unwrap(),
+            Removal::default()
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            removal,
+            Removal {
+                items: 1,
+                attachments: 2,
+                originals: 1,
+                bytes: 6,
+                shared: 0,
+                referenced: 1
+            }
+        );
+        assert_eq!(queued(&store), [format!("chat-main:{}", &banner[..4])]);
+        let row: (String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, i64, i64, Option<String>, Option<i64>) = store
+            .conn
+            .query_row(
+                "SELECT text, title, sender_name, sender_id, extra, folder, deleted_at, removed_at, removed_reason, fts_version
+                 FROM items WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                String::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                50,
+                50,
+                Some("advertising".to_string()),
+                None
+            )
+        );
+        assert_eq!(
+            one::<i64>(
+                &store,
+                "SELECT count(*) FROM item_recipients WHERE item_id = 1"
+            ),
+            0
+        );
+        assert_eq!(
+            one::<i64>(
+                &store,
+                "SELECT count(*) FROM item_attachments WHERE item_id = 1"
+            ),
+            0
+        );
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM v_items"), 2);
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers WHERE id = 1"),
+            Some(1_000),
+            "the chunks around it are stale"
+        );
+        assert_eq!(
+            one::<i64>(
+                &store,
+                "SELECT count(*) FROM item_attachments WHERE item_id = 3 AND stored = 'owned'"
+            ),
+            1,
+            "the other source keeps its copy"
+        );
+
+        let tx = store.begin().unwrap();
+        tx.forget_discards(source, std::slice::from_ref(&banner))
+            .unwrap();
+        assert_eq!(
+            tx.upsert_item(
+                source,
+                &mail("m1", 1_000, vec![owned("banner.jpg", b"banner")]),
+                70,
+                false
+            )
+            .unwrap(),
+            Upsert::Removed
+        );
+        assert!(!tx.delete_item(source, "m1", 80).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<String>(&store, "SELECT text FROM items WHERE id = 1"),
+            ""
+        );
+        assert_eq!(
+            one::<i64>(
+                &store,
+                "SELECT count(*) FROM item_attachments WHERE item_id = 1"
+            ),
+            0
+        );
+        assert_eq!(
+            queued(&store),
+            [format!("chat-main:{}", &banner[..4])],
+            "what the plugin kept again is discarded again"
+        );
+    }
+
+    #[test]
+    fn a_removed_original_stays_removed_when_the_mail_changes() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        let first = mail(
+            "m1",
+            1_000,
+            vec![owned("a.pdf", b"same"), referenced("b.xlsx")],
+        );
+        tx.upsert_item(source, &first, 0, false).unwrap();
+        tx.remove_attachments(&[(1, 0), (1, 1)], 50, "x").unwrap();
+        let mut edited = mail(
+            "m1",
+            1_000,
+            vec![
+                owned("a.pdf", b"same"),
+                referenced("b.xlsx"),
+                owned("new.pdf", b"new"),
+            ],
+        );
+        edited.text = "고친 본문".to_string();
+        assert_eq!(
+            tx.upsert_item(source, &edited, 60, false).unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+        let rows: Vec<(String, Option<String>, Option<i64>)> = store
+            .conn
+            .prepare("SELECT name, stored, removed_at FROM item_attachments ORDER BY pos")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("a.pdf".to_string(), None, Some(50)),
+                ("b.xlsx".to_string(), None, Some(50)),
+                ("new.pdf".to_string(), Some("owned".to_string()), None)
+            ]
+        );
+        assert_eq!(
+            queued(&store).len(),
+            1,
+            "the copy the plugin kept again goes"
+        );
+    }
+
+    #[test]
+    fn an_original_of_an_item_deleted_at_the_source_is_still_needed() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(
+            source,
+            &mail("m1", 1_000, vec![owned("a.pdf", b"same")]),
+            0,
+            false,
+        )
+        .unwrap();
+        tx.upsert_item(
+            source,
+            &mail("m2", 2_000, vec![owned("a.pdf", b"same")]),
+            0,
+            false,
+        )
+        .unwrap();
+        tx.delete_item(source, "m2", 10).unwrap();
+        let removal = tx.remove_items(&[1], 50, "x").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            (removal.originals, removal.shared),
+            (0, 1),
+            "m2 may come back"
+        );
+        assert!(queued(&store).is_empty());
     }
 
     #[test]

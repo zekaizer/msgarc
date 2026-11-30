@@ -22,7 +22,7 @@ fn describe_names_an_incremental_email_source() {
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 1, "name": "pop3", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false}})
+            json!({"protocol": 1, "name": "pop3", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true}})
         ]
     );
     assert!(server.commands().is_empty(), "describe does not connect");
@@ -275,4 +275,27 @@ fn a_connection_lost_midway_fails_the_run_after_its_last_cursor() {
         50,
         "the next run goes on from the cursor"
     );
+}
+
+#[test]
+fn an_attachment_is_kept_and_read_back_by_its_ref() {
+    let server = FakePop3::start();
+    server.add(HTML);
+    let state = tempfile::tempdir().unwrap();
+    let run = pop3_in(state.path(), "fetch", &server.config(), &Value::Null, None);
+    assert!(run.success, "{}", run.stderr);
+    let hash = blake3::hash(b"%PDF-1.4\n").to_hex().to_string();
+    assert_eq!(
+        run.items()[0]["attachments"],
+        json!([{"name": "menu.pdf", "mime": "application/pdf", "size": 9, "stored": "owned", "ref": hash, "hash": hash}])
+    );
+    let answer = pop3_in(
+        state.path(),
+        "attachment",
+        &server.config(),
+        &Value::Null,
+        Some(&hash),
+    );
+    assert!(answer.success, "{}", answer.stderr);
+    assert_eq!(data(&answer), b"%PDF-1.4\n");
 }
