@@ -1422,7 +1422,10 @@ mod tests {
                  INSERT INTO containers (id, source_id, src_container_id) VALUES (1, 1, 't1');
                  INSERT INTO items (source_id, container_id, src_item_id, ts_ms, text, content_hash, ingested_at, attachments)
                  VALUES (1, 1, 'm1', 0, '본문', x'00', 0, '[{"name":"회의록.pdf","mime":"application/pdf","size":1200},{"name":"a.png"}]'),
-                        (1, 1, 'm2', 1, '본문', x'00', 0, NULL);"#,
+                        (1, 1, 'm2', 1, '본문', x'00', 0, NULL),
+                        (1, 1, 'm3', 2, '본문', x'00', 0, '[{"name":"cut off'),
+                        (1, 1, 'm4', 3, '본문', x'00', 0, '{"name":"not a list"}'),
+                        (1, 1, 'm5', 4, '본문', x'00', 0, '[{"mime":"no/name"}, 7]');"#,
             )
             .unwrap();
         }
@@ -1450,9 +1453,21 @@ mod tests {
                     None,
                     None,
                     None
+                ),
+                (
+                    String::new(),
+                    Some("no/name".to_string()),
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None
                 )
-            ]
+            ],
+            "a list that cannot be read is dropped, and the archive still opens"
         );
+        assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 5);
         assert_eq!(
             one::<i64>(
                 &store,
@@ -1881,6 +1896,55 @@ mod tests {
             queued(&store),
             [format!("chat-main:{}", &banner[..4])],
             "what the plugin kept again is discarded again"
+        );
+    }
+
+    #[test]
+    fn a_removed_original_stays_removed_when_the_mail_changes() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        let first = mail(
+            "m1",
+            1_000,
+            vec![owned("a.pdf", b"same"), referenced("b.xlsx")],
+        );
+        tx.upsert_item(source, &first, 0, false).unwrap();
+        tx.remove_attachments(&[(1, 0), (1, 1)], 50, "x").unwrap();
+        let mut edited = mail(
+            "m1",
+            1_000,
+            vec![
+                owned("a.pdf", b"same"),
+                referenced("b.xlsx"),
+                owned("new.pdf", b"new"),
+            ],
+        );
+        edited.text = "고친 본문".to_string();
+        assert_eq!(
+            tx.upsert_item(source, &edited, 60, false).unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+        let rows: Vec<(String, Option<String>, Option<i64>)> = store
+            .conn
+            .prepare("SELECT name, stored, removed_at FROM item_attachments ORDER BY pos")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("a.pdf".to_string(), None, Some(50)),
+                ("b.xlsx".to_string(), None, Some(50)),
+                ("new.pdf".to_string(), Some("owned".to_string()), None)
+            ]
+        );
+        assert_eq!(
+            queued(&store).len(),
+            1,
+            "the copy the plugin kept again goes"
         );
     }
 

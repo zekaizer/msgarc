@@ -781,6 +781,13 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
                     request,
                     &|source| crate::attachment::discarder_of(config, source),
                 );
+                // The words of removed items leave the index now, not with the next scheduled run.
+                let pruned = pruned.and_then(|report| {
+                    if report.items > 0 && !report.dry_run {
+                        pipeline::index::index(store, clock, &job)?;
+                    }
+                    Ok(report)
+                });
                 match pruned {
                     Ok(report) => {
                         log.line(&format!(

@@ -17,10 +17,15 @@ CREATE TABLE item_attachments (
 ) WITHOUT ROWID;
 CREATE INDEX item_attachments_hash ON item_attachments (hash) WHERE hash IS NOT NULL;
 
+-- A list that is not a JSON array, and an element that is not an object, are dropped: a column
+-- that cannot be read must not keep the archive from opening.
 INSERT INTO item_attachments (item_id, pos, name, mime, size)
-SELECT i.id, j.key, coalesce(json_extract(j.value, '$.name'), ''), json_extract(j.value, '$.mime'),
+SELECT i.id, row_number() OVER (PARTITION BY i.id ORDER BY j.key) - 1,
+       coalesce(json_extract(j.value, '$.name'), ''), json_extract(j.value, '$.mime'),
        json_extract(j.value, '$.size')
-FROM items i, json_each(i.attachments) j
-WHERE json_valid(i.attachments);
+FROM items i,
+     json_each(CASE WHEN json_valid(i.attachments) AND json_type(i.attachments) = 'array'
+                    THEN i.attachments ELSE '[]' END) j
+WHERE j.type = 'object';
 
 ALTER TABLE items DROP COLUMN attachments;

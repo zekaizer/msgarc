@@ -381,6 +381,17 @@ fn call(
     request: &Request,
     on_answer: &mut dyn FnMut(Answer) -> Result<(), Error>,
 ) -> Result<Option<ExitCode>, Error> {
+    // The daemon reads one request line of limited length and closes the connection on a longer one.
+    let size = serde_json::to_string(request)
+        .expect("a request serializes")
+        .len();
+    if size >= platform::control::MAX_REQUEST_BYTES {
+        eprintln!(
+            "error: the request is too large for the daemon ({size} bytes, at most {}); name fewer ids or select by conditions",
+            platform::control::MAX_REQUEST_BYTES
+        );
+        return Ok(Some(ExitCode::from(2)));
+    }
     let mut failure = None;
     let sent = control::send(request, &mut |answer| {
         if failure.is_none() {

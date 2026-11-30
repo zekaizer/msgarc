@@ -372,3 +372,54 @@ fn compact_returns_the_space_of_removed_rows() {
     );
     assert_eq!(archive.found("계획서"), 1, "the archive still answers");
 }
+
+#[test]
+fn the_words_of_a_removed_item_leave_the_index_with_the_removal() {
+    let archive = Archive::new();
+    archive
+        .world
+        .msgarc(&[
+            "prune",
+            "items",
+            "--sender",
+            "shop",
+            "--reason",
+            "advertising",
+        ])
+        .ok();
+    // No index stage was asked for.
+    assert_eq!(
+        archive
+            .world
+            .count("SELECT count(*) FROM items_fts WHERE items_fts MATCH '\"특가\"'"),
+        0
+    );
+    assert_eq!(
+        archive
+            .world
+            .count("SELECT count(*) FROM items WHERE fts_version IS NULL"),
+        0
+    );
+    assert_eq!(archive.found("계획서"), 1);
+}
+
+#[test]
+fn a_request_too_large_for_the_daemon_is_refused_with_a_reason() {
+    let archive = Archive::new();
+    // Eleven conditions of 100,000 characters: more than the megabyte the daemon reads, and
+    // within what Linux passes on a command line.
+    let name = "x".repeat(100_000);
+    let mut args = vec!["prune", "items", "--reason", "many"];
+    for _ in 0..11 {
+        args.extend(["--source", name.as_str()]);
+    }
+    // Windows does not start a process with a command line this long; there is nothing to refuse.
+    let Ok(output) = archive.world.command(&args).output() else {
+        return;
+    };
+    let run = Run::from(output);
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(run.stderr.contains("too large"), "{}", run.stderr);
+    assert_eq!(archive.world.count("SELECT count(*) FROM v_items"), 3);
+    archive.world.msgarc(&["status"]).ok();
+}

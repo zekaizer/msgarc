@@ -140,7 +140,7 @@ The host stores what an attachment is: its name, type and size, whether it is sh
 
 | Plugin | `stored` | Where the original is |
 |---|---|---|
-| `msgarc-plugin-imap`, `msgarc-plugin-pop3` | `owned` | `<state_dir>/attachments/<first two hex digits>/<hash>`, one file per content, written when the mail is read. The `ref` is the hash |
+| `msgarc-plugin-imap`, `msgarc-plugin-pop3` | `owned` | `<state_dir>/attachments/<first two hex digits>/<hash>`, one file per content, written when the mail is read. The `ref` is the hash. A copy whose length is not that of the attachment is damaged and is written again |
 | `msgarc-plugin-jsonl` | as the input line says | A `referenced` attachment has a `ref` that is the path of a file below `path`, with `/` between its parts |
 | `msgarc-plugin-pst` | none | Not kept yet: the attachment is described only |
 

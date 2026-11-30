@@ -308,3 +308,139 @@ fn the_daemon_must_run_and_every_request_leaves_an_audit_line() {
     let stopped = world.msgarc(&["attachment", "find"]);
     assert_eq!(stopped.code, Some(3), "{}", stopped.stderr);
 }
+
+#[test]
+fn an_empty_original_and_one_of_several_data_lines_arrive_whole() {
+    let world = World::new();
+    let files = world.input().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    // More than two data lines of the plugin, and not a multiple of their size.
+    let large: Vec<u8> = (0..7 * 1024 * 1024 + 5).map(|i| (i % 251) as u8).collect();
+    std::fs::write(files.join("large.bin"), &large).unwrap();
+    std::fs::write(files.join("empty.txt"), b"").unwrap();
+    world.write(
+        "a.jsonl",
+        &[mail(
+            "m1",
+            "Kim",
+            "27T09:00",
+            json!([
+                {"name": "large.bin", "size": large.len(), "stored": "referenced", "ref": "files/large.bin", "hash": hash(&large)},
+                {"name": "empty.txt", "size": 0, "stored": "referenced", "ref": "files/empty.txt", "hash": hash(b"")}
+            ]),
+        )],
+    );
+    world.msgarc(&["run"]).ok();
+    let out = world.dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    for pos in ["0", "1"] {
+        world
+            .msgarc(&[
+                "attachment",
+                "get",
+                "1",
+                pos,
+                "--out",
+                out.to_str().unwrap(),
+            ])
+            .ok();
+    }
+    assert!(std::fs::read(out.join("large.bin")).unwrap() == large);
+    assert_eq!(std::fs::read(out.join("empty.txt")).unwrap(), b"");
+    world.msgarc(&["attachment", "check"]).ok();
+}
+
+/// A plugin whose `attachment` answer breaks the contract in the way its `ref` names.
+const BROKEN: &str = r#"
+if request["op"] == "describe":
+    print(json.dumps({"protocol": 1, "name": "script", "kind": "chat", "capabilities": {"attachments": request["config"].get("hands_out", True)}}))
+elif request["op"] == "fetch":
+    refs = ["after-done", "not-base64", "no-done", "exits", "two-errors", "unknown-type"]
+    print(json.dumps({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00+09:00", "text": "t",
+                      "attachments": [{"name": r + ".bin", "stored": "referenced", "ref": r} for r in refs]}))
+    print(json.dumps({"type": "done"}))
+else:
+    how = request["ref"]
+    data = json.dumps({"type": "data", "base64": "aGVsbG8="})
+    done = json.dumps({"type": "done"})
+    if how == "after-done":
+        print(data); print(done); print(data)
+    elif how == "not-base64":
+        print(json.dumps({"type": "data", "base64": "not base64!"})); print(done)
+    elif how == "no-done":
+        print(data)
+    elif how == "exits":
+        print(data); print(done); sys.stdout.flush(); sys.exit(4)
+    elif how == "two-errors":
+        error = json.dumps({"type": "error", "code": "gone", "msg": "x"})
+        print(error); print(error)
+    else:
+        print(json.dumps({"type": "item"}))
+"#;
+
+#[test]
+fn an_answer_that_breaks_the_contract_writes_no_file() {
+    let world = World::new();
+    let Some(source) = python_source(&world, "broken", BROKEN, "") else {
+        return;
+    };
+    world.configure_raw(&source);
+    world.msgarc(&["run"]).ok();
+    let out = world.dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    for pos in 0..6 {
+        let run = world
+            .msgarc(&[
+                "attachment",
+                "get",
+                "1",
+                &pos.to_string(),
+                "--out",
+                out.to_str().unwrap(),
+            ])
+            .failed();
+        assert!(!run.stderr.is_empty());
+        assert_eq!(
+            std::fs::read_dir(&out).unwrap().count(),
+            0,
+            "attachment {pos}: {}",
+            run.stderr
+        );
+    }
+    let report = world.msgarc(&["attachment", "check", "--json"]).failed();
+    let report: Value = serde_json::from_str(&report.stdout).unwrap();
+    assert_eq!(
+        (report["checked"].as_i64(), report["ok"].as_i64()),
+        (Some(6), Some(0))
+    );
+}
+
+#[test]
+fn a_plugin_that_hands_out_no_originals_is_not_asked() {
+    let world = World::new();
+    let Some(source) = python_source(
+        &world,
+        "broken",
+        BROKEN,
+        "[source.config]\nhands_out = false\n",
+    ) else {
+        return;
+    };
+    world.configure_raw(&source);
+    world.msgarc(&["run"]).ok();
+    let refused = world
+        .msgarc(&[
+            "attachment",
+            "get",
+            "1",
+            "0",
+            "--out",
+            world.dir.path().to_str().unwrap(),
+        ])
+        .failed();
+    assert!(
+        refused.stderr.contains("hands out no originals"),
+        "{}",
+        refused.stderr
+    );
+}

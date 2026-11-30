@@ -65,7 +65,10 @@ impl Originals {
         }
         let hash = blake3::hash(bytes).to_hex().to_string();
         let path = self.path(&hash);
-        if path.is_file() {
+        // A copy of another length is damaged, and is written again.
+        if std::fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        {
             return Ok(Some(hash));
         }
         let folder = path.parent().expect("the path has a folder");

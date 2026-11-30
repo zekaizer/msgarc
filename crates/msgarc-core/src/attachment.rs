@@ -401,17 +401,30 @@ pub fn read(
 pub fn export(plugin: &dyn Plugin, original: &Original, dir: &Path) -> Result<(PathBuf, u64)> {
     let name = safe_name(&original.name);
     let path = dir.join(&name);
-    if path.symlink_metadata().is_ok() {
-        return Err(AttachmentError::Exists(path));
-    }
-    // Renamed into place after the checks - a refused original leaves no file.
-    let partial = dir.join(format!(".{name}.{}.partial", std::process::id()));
     let io = |what: &str, path: &Path, e| crate::Error::Io(format!("{what} {}", path.display()), e);
-    let mut file = std::fs::OpenOptions::new()
+    // The name is taken first, empty, so that no file of the user's is ever replaced; the bytes
+    // go to a partial file that takes the name after the checks.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => AttachmentError::Exists(path.clone()),
+            _ => AttachmentError::Failed(io("creating", &path, e)),
+        })?;
+    let partial = dir.join(format!(".{name}.{}.partial", std::process::id()));
+    let created = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&partial)
-        .map_err(|e| io("creating", &partial, e))?;
+        .map_err(|e| io("creating", &partial, e));
+    let mut file = match created {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
+    };
     let written = read(plugin, original, &mut |bytes| {
         file.write_all(bytes)
             .map_err(|e| io("writing", &partial, e))
@@ -419,14 +432,13 @@ pub fn export(plugin: &dyn Plugin, original: &Original, dir: &Path) -> Result<(P
     .and_then(|size| {
         file.sync_all().map_err(|e| io("writing", &partial, e))?;
         drop(file);
-        std::fs::hard_link(&partial, &path)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => AttachmentError::Exists(path.clone()),
-                _ => AttachmentError::Failed(io("creating", &path, e)),
-            })
-            .map(|()| size)
+        std::fs::rename(&partial, &path).map_err(|e| io("creating", &path, e))?;
+        Ok(size)
     });
-    let _ = std::fs::remove_file(&partial);
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+        let _ = std::fs::remove_file(&path);
+    }
     written.map(|size| (path, size))
 }
 
@@ -623,6 +635,10 @@ mod tests {
             reference: &str,
             sink: &mut dyn FnMut(&[u8]) -> crate::Result<()>,
         ) -> crate::Result<Option<(Missing, String)>> {
+            if reference == "breaks" {
+                sink(b"half of the ")?;
+                return Err(crate::Error::Plugin(crate::plugin::PluginError::NoDone));
+            }
             match reference {
                 "gone" => return Ok(Some((Missing::Gone, "deleted".to_string()))),
                 "down" => return Ok(Some((Missing::Unavailable, "offline".to_string()))),
@@ -1027,6 +1043,41 @@ mod tests {
             ..plan("short", b"")
         };
         assert_eq!(export(&plugin, &unknown, fresh.path()).unwrap().1, 4);
+    }
+
+    #[test]
+    fn an_answer_that_breaks_off_or_a_folder_that_is_not_there_leaves_nothing_behind() {
+        let plugin = Fake(vec![("plan", b"%PDF-1.4\n")]);
+        let dir = tempfile::tempdir().unwrap();
+        let broken = Original {
+            size: None,
+            hash: None,
+            ..plan("breaks", b"")
+        };
+        assert!(matches!(
+            export(&plugin, &broken, dir.path()),
+            Err(AttachmentError::Failed(_))
+        ));
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "neither the file nor a part of it"
+        );
+        // The name is free again.
+        export(&plugin, &plan("plan", b"%PDF-1.4\n"), dir.path()).unwrap();
+
+        let missing = dir.path().join("no such folder");
+        match export(&plugin, &plan("plan", b"%PDF-1.4\n"), &missing) {
+            Err(AttachmentError::Failed(error)) => {
+                assert!(error.to_string().contains("no such folder"), "{error}")
+            }
+            other => panic!("{other:?}"),
+        }
+        let file = dir.path().join("plan.pdf");
+        assert!(matches!(
+            export(&plugin, &plan("plan", b"%PDF-1.4\n"), &file),
+            Err(AttachmentError::Failed(_))
+        ));
     }
 
     #[test]

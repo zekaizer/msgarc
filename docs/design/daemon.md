@@ -23,7 +23,7 @@
 
 - The stages are `ingest` (sequential per source), `index` (FTS) and `embed` (re-chunking + embedding). They always run in this order. If embedding is disabled, `embed` is skipped.
 - Stages do not depend on each other's output. `index` does not need to know about chunks, and `embed` does its own re-chunking, so running it alone converges to the same state.
-- `msgarc prune` and `msgarc compact` are jobs as well ([ADR 0009](../adr/0009-the-user-removes-items-and-originals.md)): they write the archive, so they wait for a running job and no ingest runs beside them. A removal commits what it removed together with the list of originals to discard, then asks the plugins. After every ingest of a source the runner sends that source's list again, which also deletes what a plugin kept again of removed mail.
+- `msgarc prune` and `msgarc compact` are jobs as well ([ADR 0009](../adr/0009-the-user-removes-items-and-originals.md)): they write the archive, so they wait for a running job and no ingest runs beside them. A removal commits what it removed together with the list of originals to discard, then asks the plugins. After removing items it runs the index stage, so that their words leave the index at once. After every ingest of a source the runner sends that source's list again, which also deletes what a plugin kept again of removed mail.
 - Only one job runs at a time. A request whose stages, source and flags equal those of a queued or running job joins that job and gets its result. Stages are idempotent, so the result is the same.
 - Each stage finds its own unprocessed rows, so re-running is the recovery wherever a run was interrupted (R10).
 - Every run is recorded in `job_runs`. This is the verification evidence for R11 and R14.

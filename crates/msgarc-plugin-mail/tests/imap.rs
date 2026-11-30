@@ -504,3 +504,31 @@ fn discard_deletes_the_copies_it_is_told_to_and_may_be_asked_twice() {
     );
     assert_eq!(walk(&state.path().join("attachments")).len(), 1);
 }
+
+#[test]
+fn a_damaged_copy_is_replaced_when_the_mail_is_read_again() {
+    let server = server();
+    server.add("INBOX", HTML);
+    let state = tempfile::tempdir().unwrap();
+    let config = server.config();
+    assert!(plugin_in(state.path(), "fetch", &config, &Value::Null, None).success);
+    let pdf = blake3::hash(b"%PDF-1.4\n").to_hex().to_string();
+    let copy = walk(&state.path().join("attachments")).remove(0);
+    std::fs::write(&copy, b"%PD").unwrap();
+
+    assert!(plugin_in(state.path(), "fetch", &config, &Value::Null, None).success);
+    assert_eq!(std::fs::read(&copy).unwrap(), b"%PDF-1.4\n");
+    let answer = plugin_in(
+        state.path(),
+        "attachment",
+        &config,
+        &Value::Null,
+        Some(&pdf),
+    );
+    assert_eq!(data(&answer), b"%PDF-1.4\n");
+    assert_eq!(
+        walk(&state.path().join("attachments")).len(),
+        1,
+        "no partial file is left"
+    );
+}
