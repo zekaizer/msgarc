@@ -1,6 +1,6 @@
 # Scopes, tokens and the audit log
 
-Each MCP connection belongs to a scope, which decides which labeled items it can see. Over HTTP the Bearer token picks the scope; over stdio the `--scope` argument or the default scope does. Refused requests and every lookup leave a line in the audit log, without item text or queries.
+Each MCP connection belongs to a scope, which decides which restricted items it can see. Over HTTP the Bearer token picks the scope; over stdio the `--scope` argument or the default scope does. Refused requests and every lookup leave a line in the audit log, without item text or queries.
 
 ## Sub-features
 
@@ -25,7 +25,7 @@ Each MCP connection belongs to a scope, which decides which labeled items it can
 
 Preconditions:
 
-- The baseline instance. `c5` (id 5) and the whole source `work-mail` (`m1`, id 8) are labeled `corp`.
+- The baseline instance. `c5` (id 5) and the whole source `work-mail` (`m1`, id 8) are restricted `corp`.
 
 - **Default stdio scope.** Run `$V mcp "$RUN" scope-stdio-cloud stdio new <<< 'call search {"query": "보고서"}'`. `hits` is empty.
 - **Named stdio scope.** Run `$V mcp "$RUN" scope-stdio-internal stdio new internal <<< 'call search {"query": "보고서"}'`. One hit, anchor 5.

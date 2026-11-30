@@ -237,7 +237,7 @@ plugin = '$plugin'
 [source.config]
 path = '$ROOT/in/mail'
 kind = 'email'
-labels = ['corp']"
+restrictions = ['corp']"
   elif [ "$MODE" = pst ]; then
     write_pst_seed
     sources="$(pst_sources)"
@@ -269,13 +269,13 @@ $(echo "$cloud" | grep '^token_sha256')
 
 [[mcp.scope]]
 name = 'internal'
-allow_labels = ['corp']
+clearances = ['corp']
 show_addresses = true
 $(echo "$internal" | grep '^token_sha256')
 
 [[mcp.scope]]
 name = 'corp-names'
-allow_labels = ['corp']
+clearances = ['corp']
 
 $embed
 EOF
