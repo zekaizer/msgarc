@@ -30,11 +30,6 @@ pub struct Server<'a> {
     pub timeout: Duration,
 }
 
-/// The default of `attachment_max_bytes`: a larger attachment is described and not kept.
-pub fn default_attachment_max_bytes() -> u64 {
-    50 * 1024 * 1024
-}
-
 /// The bytes of one `data` line: 64 KiB of base64. The host holds a few lines at a time, so the
 /// line is what bounds its memory. A multiple of three, so that only the last line is padded.
 const DATA_BYTES: usize = 48 * 1024;
@@ -43,11 +38,12 @@ const DATA_BYTES: usize = 48 * 1024;
 /// `<state_dir>/attachments`, named by the BLAKE3 hash of its bytes.
 pub struct Originals {
     dir: PathBuf,
-    max_bytes: u64,
+    /// `attachment_max_bytes` of the configuration; None keeps an original of any size.
+    max_bytes: Option<u64>,
 }
 
 impl Originals {
-    pub fn new(state_dir: &str, max_bytes: u64) -> Originals {
+    pub fn new(state_dir: &str, max_bytes: Option<u64>) -> Originals {
         Originals {
             dir: PathBuf::from(state_dir).join("attachments"),
             max_bytes,
@@ -61,7 +57,7 @@ impl Originals {
     /// Stores `bytes` and returns their hash, which is also their `ref`. None when they are larger
     /// than the configuration allows.
     pub fn keep(&self, bytes: &[u8]) -> Result<Option<String>, String> {
-        if bytes.len() as u64 > self.max_bytes {
+        if self.max_bytes.is_some_and(|max| bytes.len() as u64 > max) {
             return Ok(None);
         }
         let hash = blake3::hash(bytes).to_hex().to_string();
@@ -266,4 +262,31 @@ fn tls(
     let connection =
         rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| format!("TLS: {e}"))?;
     Ok(rustls::StreamOwned::new(connection, tcp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_original_of_any_size_is_kept_unless_the_configuration_sets_a_limit() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().to_str().unwrap();
+        // Larger than any limit a default would plausibly set.
+        let large = vec![7u8; 64 * 1024 * 1024 + 1];
+        let hash = Originals::new(dir, None)
+            .keep(&large)
+            .unwrap()
+            .expect("no limit without the key");
+        let kept = state
+            .path()
+            .join("attachments")
+            .join(&hash[..2])
+            .join(&hash);
+        assert_eq!(std::fs::metadata(kept).unwrap().len(), large.len() as u64);
+
+        let limited = Originals::new(dir, Some(8));
+        assert_eq!(limited.keep(b"123456789").unwrap(), None);
+        assert!(limited.keep(b"12345678").unwrap().is_some());
+    }
 }

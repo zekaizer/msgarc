@@ -34,8 +34,8 @@ struct Config {
     /// Whether the originals of attachments are kept in the state folder.
     #[serde(default = "yes")]
     attachments: bool,
-    #[serde(default = "msgarc_plugin_mail::default_attachment_max_bytes")]
-    attachment_max_bytes: u64,
+    /// An attachment larger than this is described and not kept. Without the key, none is.
+    attachment_max_bytes: Option<u64>,
 }
 
 fn default_port() -> u16 {

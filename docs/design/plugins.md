@@ -184,7 +184,7 @@ password_env = "MSGARC_IMAP_PASSWORD"
 | `labels` | `[]` | The labels that `describe` answers |
 | `timeout_seconds` | 60 | How long one read from the server may wait |
 | `attachments` | `true` | Whether the originals of attachments are kept in the state folder. With `false` they are described only; originals kept before stay readable |
-| `attachment_max_bytes` | 52,428,800 | An attachment larger than this is described and not kept |
+| `attachment_max_bytes` | none | An attachment larger than this is described and not kept. Without the key an original is kept whatever its size |
 
 - Mailbox names are written in `mailboxes` as people read them, such as `보낸편지함`. The plugin speaks them to the server in the modified UTF-7 of RFC 3501, and `extra.mailbox` and the cursor hold the readable name.
 - The same mail in two mailboxes has one `id`. The host keeps the first copy and ignores the second.

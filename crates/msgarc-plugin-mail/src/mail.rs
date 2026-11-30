@@ -61,7 +61,7 @@ pub struct Person {
 /// The item of `raw`, a whole message as the server holds it, found in `mailbox`. The time is the
 /// mail's `Date`, else `internal` (the IMAP server's INTERNALDATE in RFC 3339), else the date of
 /// the newest `Received` header; without any of them there is no item. The second value is true
-/// when the body was cut. With `originals`, every attachment within its size limit is stored there
+/// when the body was cut. With `originals`, every attachment within its size limit, if it has one, is stored there
 /// before the item is returned.
 pub fn item(
     raw: &[u8],
