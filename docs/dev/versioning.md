@@ -38,7 +38,7 @@ In the alpha stage breaking changes are allowed in any release, but they are sti
 
 - **Plugin protocol**: the integer `protocol` field, currently `2`. Adding an optional field does not change it, because the host ignores unknown fields. A change that an existing plugin cannot satisfy takes a new protocol number. Dropping support for an old number is a breaking change of msgarc.
 - **Database schema**: `PRAGMA user_version`. Migrations only go forward and run when the daemon starts. A release that contains a migration says so in the changelog. Downgrading across a migration is not supported.
-- **Derived indexes**: `tokenizer_version` and `chunker_version` in `meta`. Changing one triggers a rebuild of that index. It is not a breaking change, but the changelog mentions it because the rebuild costs time and, for chunks, embedding requests.
+- **Derived indexes**: `tokenizer_version` and `chunk_fingerprint` (the chunker version with the chunk settings) in `meta`. Changing one triggers a rebuild of that index. It is not a breaking change, but the changelog mentions it because the rebuild costs time and, for chunks, embedding requests.
 - **MCP specification version**: an external version, tracked in [Protocol version](../design/mcp.md#protocol-version-2026-07-28). It is unrelated to the msgarc version.
 
 ## Commits

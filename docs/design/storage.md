@@ -209,16 +209,16 @@ WHERE i.deleted_at IS NULL;
 - `trusted_schema=OFF` and defensive mode are turned on. Read connections also get `query_only=ON`.
 - The daemon holds one write connection (dedicated to the job runner) and a pool of four read-only connections with `query_only=ON` (for the query operations). A read connection refuses a schema version other than the one the build knows; the write connection migrates first. rusqlite is a synchronous API, so calls are wrapped in `spawn_blocking` under tokio.
 - If the DB is on a network path, only one connection is kept and it is opened with `locking_mode=EXCLUSIVE`. The reason and the cost are in [Paths](overview.md#paths-r25).
-- Writes are one transaction per batch. Cancellation is checked only between batches, so the loss on a forced termination is the one batch that was in progress (R10).
+- Writes are one transaction per batch. The index and embed stages check for cancellation between batches; ingest checks between records and while the plugin is silent, so the loss on a forced termination is the one batch that was in progress (R10).
 
 ## Migrations
 
 - The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts.
-- Derived index versions are kept in `meta` (`tokenizer_version`, `chunker_version`). If one differs from the constant in the code, only that index is rebuilt.
+- Derived index versions are kept in `meta`: `tokenizer_version`, and `chunk_fingerprint`, which holds the chunker version with the chunk settings. If one differs from what the code and the configuration give, only that index is rebuilt.
 
 ## Querying with the sqlite3 CLI (R9, IC1)
 
-- SQLite 3.43 or later is required (`contentless_delete`). A lower CLI version cannot open `items_fts`; the other tables are assumed to open (not verified).
+- SQLite 3.43 or later is required (`contentless_delete`). A lower CLI version cannot open `items_fts`; the other tables and `v_items` open (measured with 3.40.1, [Phase 0](phase0-results.md)).
 - The view `v_items` is provided for human reading.
 - Open the DB with `-readonly`. Editing `items` directly makes it diverge from the derived indexes.
 

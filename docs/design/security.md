@@ -13,7 +13,7 @@ This document first defines who can do what, and then sets defaults and limits t
 | Process with the same user privileges | Read the DB file, run `msgarc search`, change `--scope`, remove items with `msgarc prune` | None within a single account. A removal is written to the audit log | Everything. Only an isolated deployment prevents it |
 | Instructions embedded in archived item bodies, read by an agent that has a shell | Steer the agent into `msgarc prune`, which cannot be undone | `prune` refuses to run without a condition and a reason, and records what it removed. No MCP tool removes anything | The removal itself. Set the agent to ask before it runs `msgarc prune` |
 | Faulty or malicious plugin | Run anything with the user's privileges | Pinned executable path, minimal environment variables, output limit, restrictions are only added | There is no sandbox |
-| Supply chain | Tamper with a dependency crate | Lock file, vulnerability checks | Compromise of an upstream repository |
+| Supply chain | Tamper with a dependency crate | Lock file | Compromise of an upstream repository |
 | Embedding endpoint | Sees the item bodies and search queries it receives | The host sends only to the address in the configuration. Chunks containing a restriction that `embed.clearances` does not allow are not sent | Logging and retention on the server side. The host cannot control it |
 
 An LLM agent that uses a shell is a process with the same user privileges. For an agent running in the same account as the daemon, a scope is only a guard against mistakes.
@@ -61,7 +61,7 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 
 ## Plugin execution
 
-- When the host reads the configuration, it resolves `plugin` to an absolute path and pins it. The PATH lookup happens only once, at this point. The pinned path appears in `msgarc plugin list` and in the logs.
+- When the host reads the configuration, it resolves `plugin` to an absolute path and pins it. The PATH lookup happens only once, at this point. The pinned path appears in `msgarc plugin list`.
 - On Linux, if another user can change the executable or the folder that holds it, by the rule of [File permissions](#file-permissions), the host does not start it and the ingest of that source fails with the reason. The executable is judged after symbolic links are followed. The folders are the one the configuration names and, when the executable is a link, the one that holds its final target. Folders further up are not checked.
 - The host passes a selected set of environment variables to the plugin. The default list is `PATH`, the home directory, the temporary directory, the locale and `PYTHONUTF8`. Additional variables are named in `env` in the source configuration.
 - Values emitted by a plugin enter SQL only as bound parameters.
@@ -110,5 +110,5 @@ The numbers are Proposed values.
 
 ## Supply chain
 
-- `Cargo.lock` is committed, and CI checks vulnerability advisories and licenses with `cargo deny`.
+- `Cargo.lock` is committed. No check of vulnerability advisories or licenses runs in CI yet.
 - The host does not download model files. The provenance and integrity of the model are managed by the serving side.

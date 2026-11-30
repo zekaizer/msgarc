@@ -84,7 +84,7 @@ Phases 0 to 4 are done ([Phase 0 results](docs/design/phase0-results.md)). Phase
 
 ## Development
 
-A Cargo workspace with three crates: `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`.
+A Cargo workspace with four crates: `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`, and `msgarc-plugin-mail`, the mail plugins, on `msgarc-protocol` alone.
 
 ```bash
 cargo build

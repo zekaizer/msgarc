@@ -128,7 +128,7 @@ Shared serving can swap the model under the same name. When vectors from differe
 - `embed.clearances` follows the same rules as the scope's `clearances` (see [Scopes and restrictions](mcp.md#scopes-and-restrictions-r26)). The host does not send a chunk that contains an item with a restriction that is not allowed. Such a chunk is found by keyword search only. Chunks end where restrictions change, so this withholds the restricted items, not their unrestricted neighbours.
 - Chunks of a source that is no longer in the configuration are not sent: its configuration restrictions are no longer known. Its vectors already stored stay.
 - The default `[]` sends only items without a restriction.
-- To keep private conversations from going to the shared server, restriction that source and do not list the restriction in `clearances`.
+- To keep private conversations from going to the shared server, put a restriction on that source and do not list it in `clearances`.
 - There is one endpoint. Routing to different endpoints by restriction is not supported.
 - Content already sent cannot be taken back. Adding a restriction later blocks only the transfers after that.
 

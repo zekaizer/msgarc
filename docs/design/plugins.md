@@ -18,7 +18,7 @@ A source name is also the name of its state folder and of its log file `<data fo
 
 The host runs an ingest in the following order.
 
-1. It calls `describe` and checks `protocol`, `name` and `kind`. If `protocol` is not 1, or the source identity check fails, it refuses the ingest.
+1. It calls `describe` and checks `protocol`, `name` and `kind`. If `protocol` is not 2, or the source identity check fails, it refuses the ingest.
 2. It calls `fetch` and receives the records.
 
 Each of the two calls is a separate process. The working directory of the plugin is `state_dir`. If `plugin` in the configuration contains no path separator, the host looks the executable up in PATH. The result of the lookup is fixed to an absolute path when the configuration is read. A relative path that contains a path separator is resolved against `storage.data_dir`.
@@ -143,7 +143,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | `kind` | `"chat"` | The source kind that `describe` answers |
 | `restrictions` | `[]` | The restrictions that `describe` answers |
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
-| `categories` | `[]` | Rules that give an item its [category](#categories): `{ category = "auto/bot", sender = "..." }` or `text = "..."`, a part of the sender name or of the text, as written. The first rule that matches decides; an item that none matches keeps the `category` of its line. With rules, the plugin answers `annotate` |
+| `categories` | `[]` | Rules that give an item its [category](#categories): `{ category = "auto/bot", sender = "..." }` or `text = "..."`, a part of the sender name or of the text, as written. The first rule that matches decides; an item that none matches keeps the `category` of its line. With rules, the plugin answers `annotate`. A category that a rule gave stays when the rule is taken away, because the stored record carries it like one of its own line; `--full` states every item from its line again |
 | `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |
 
 For tests, `blobs` names a folder of originals that the plugin treats as its own, each file named by its hash: it then answers `attachment` for a `ref` that is a hash, and `discard`. `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.

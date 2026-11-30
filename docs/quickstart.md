@@ -16,7 +16,7 @@ Each release has one archive per platform. It holds `msgarc` and four plugins: `
 
 `msgarc` goes on your `PATH`. The plugins go into the `plugins` folder of the data folder, where the configuration below refers to them by a path relative to that folder. A plugin name without a path would be looked up in the daemon's `PATH` instead, and on Linux the `PATH` of a daemon that systemd starts at logon need not hold `~/.local/bin`.
 
-Take the newest version from the [releases page](https://github.com/zekaizer/msgarc/releases). Releases `0.0.z` are published as pre-releases, and GitHub's `releases/latest` links skip pre-releases, so the commands below name the version.
+Take the newest version from the [releases page](https://github.com/zekaizer/msgarc/releases). This guide follows the `main` branch: the interval schedule, categories, attachments, `usage` and `prune`, and the names `restrictions` and `clearances` (`labels` and `allow_labels` in v0.0.1) come with the release after v0.0.1. Releases `0.0.z` are published as pre-releases, and GitHub's `releases/latest` links skip pre-releases, so the commands below name the version.
 
 **Linux**
 
@@ -164,7 +164,7 @@ Start a new Claude Code session and ask, for example, "Search my message archive
 
 Two things decide what Claude Code sees:
 
-- **Restrictions and scopes.** Claude Code sends tool results to its model, so whatever this connection sees can leave your machine. A source can carry a restriction such as `corp`, and every MCP connection belongs to a scope that lists the restrictions it may see. Without any `[[mcp.scope]]`, a connection sees only unrestricted items. Restriction what must not reach the model before you connect a client like this. See [Scopes and restrictions](design/mcp.md#scopes-and-restrictions-r26).
+- **Restrictions and scopes.** Claude Code sends tool results to its model, so whatever this connection sees can leave your machine. A source can carry a restriction such as `corp`, and every MCP connection belongs to a scope that lists the restrictions it may see. Without any `[[mcp.scope]]`, a connection sees only unrestricted items. Restrict what must not reach the model before you connect a client like this. See [Scopes and restrictions](design/mcp.md#scopes-and-restrictions-r26).
 - **The daemon.** The tools answer only while the daemon runs. If it does not, a tool call returns "daemon is not running, `msgarc start` required".
 
 To serve the tools over HTTP instead, for a client that cannot start a process, see [Bind and authentication](design/mcp.md#bind-and-authentication-r18-r19). Every HTTP request needs a token from `msgarc token new --scope NAME`.
@@ -295,7 +295,7 @@ msgarc autostart enable
 
 - **Semantic search.** With an OpenAI-compatible embedding endpoint, `search` also finds messages that say the same thing in other words. Add `[embed]` and the `embed` stage, and check the endpoint with `msgarc embed check`. See [Embedding](design/embedding.md).
 - **Attachments and disk space.** The mail plugins keep the originals of attachments in the data folder. `msgarc attachment find` lists them and `msgarc attachment get` writes one to a file. When the disk runs short, `msgarc usage --by sender` shows who takes the space, and `msgarc prune` removes unwanted mail or only its attachments, for good; try it with `--dry-run` first.
-- **The full configuration.** Every key is in [Configuration file](design/overview.md#configuration-file), and every subcommand in [Subcommands](design/overview.md#subcommands).
+- **The full configuration.** The main keys are in [Configuration file](design/overview.md#configuration-file), with links to the rest, and every subcommand in [Subcommands](design/overview.md#subcommands).
 - **Your own source.** Any program that speaks the [plugin protocol](../crates/msgarc-protocol/PROTOCOL.md) on stdin and stdout can be a source.
 
 ## When something goes wrong

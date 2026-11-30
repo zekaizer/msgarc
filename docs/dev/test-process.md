@@ -33,6 +33,7 @@ The hook only covers pushes from a clone that has `core.hooksPath` set (see [pub
 
 - `crates/msgarc-core`: unit and integration tests with fakes injected through traits (clock, embedder, plugin). They spawn no process.
 - `crates/msgarc-cli/tests/`: tests that need a real plugin process or the real binary. Cargo sets `CARGO_BIN_EXE_msgarc` and `CARGO_BIN_EXE_msgarc-plugin-jsonl` only for this package.
+- `crates/msgarc-plugin-mail/tests/`: the mail plugins as processes, against fake IMAP and POP3 servers of the test and PST files it writes.
 - Order is RED then GREEN. A RED test must build and fail on an assertion; add a stub first if the call target does not exist yet.
 
 ## Tests do not depend on timing
