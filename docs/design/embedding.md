@@ -8,7 +8,8 @@ Chunking produces the unit of vector search. A single message is too short to ca
 - A session longer than `chunk.max_chars` is split at item boundaries (`part_no` increments).
 - A chunk also ends where the restriction set changes from one item to the next, so a chunk holds items of one restriction set. A restriction that the endpoint (R29) or a scope (R26) refuses then hides only the chunks of its own items, not the unrestricted conversation around them. Ingest marks a container for re-chunking when the restrictions of one of its items change.
 - A single item that exceeds the limit (a long mail) is split at paragraph, line and sentence boundaries, and hard at the limit when a piece has none.
-- Deleted items are not put into chunks.
+- A chunk also ends where the category changes from one item to the next ([ADR 0010](../adr/0010-items-carry-a-category-that-plugins-assign-from-the-record.md)), so a chunk holds items of one category, its name included. A search restricted by category is then exact for chunks as it is for items. Ingest marks a container for re-chunking when the category of one of its items changes; a chunk whose text stays the same keeps its vector.
+- Deleted items are not put into chunks, and neither are items of the class `noise`: nothing of them is embedded, and they are found by keyword only. The gap between two items is measured between the items that go into chunks, so a `noise` item neither ends a session nor holds one together.
 - There is no overlap. Whether it is needed is decided by evaluation.
 
 The chunk text (the embedding input) has the following format.
