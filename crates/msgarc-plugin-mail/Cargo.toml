@@ -7,6 +7,7 @@ description.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 # Decodes the ANSI strings and HTML bodies of PST files by their code page.
 encoding_rs = "0.8.44"
@@ -26,6 +27,7 @@ serde_json.workspace = true
 webpki-roots = "1.0.12"
 
 [dev-dependencies]
+base64.workspace = true
 # Writes the synthetic PST files of the tests (ADR 0006); never part of a release binary.
 pstsmith = "=0.1.0"
 tempfile.workspace = true

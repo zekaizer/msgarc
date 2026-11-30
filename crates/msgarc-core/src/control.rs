@@ -45,6 +45,39 @@ pub enum Request {
         #[serde(default)]
         via: Via,
     },
+    /// Attachments and their originals (ADR 0008). Only the CLI asks.
+    Attachment {
+        command: Box<AttachmentCommand>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AttachmentCommand {
+    Find {
+        #[serde(default)]
+        selector: crate::attachment::Selector,
+        #[serde(default)]
+        filter: crate::attachment::Filter,
+        limit: u32,
+    },
+    /// Writes the original of the attachment at `pos` of `item` into the folder `dir`.
+    Get { item: i64, pos: i64, dir: String },
+    Check {
+        #[serde(default)]
+        selector: crate::attachment::Selector,
+    },
+}
+
+impl AttachmentCommand {
+    /// The name in the audit log.
+    pub fn tool(&self) -> &'static str {
+        match self {
+            AttachmentCommand::Find { .. } => "attachment_find",
+            AttachmentCommand::Get { .. } => "attachment_get",
+            AttachmentCommand::Check { .. } => "attachment_check",
+        }
+    }
 }
 
 /// The access path of a query, for the scope rules and the audit log.

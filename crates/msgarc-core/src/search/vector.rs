@@ -336,7 +336,7 @@ pub(crate) mod tests {
                 title: None,
                 text: format!("t{i}"),
                 reply_to: None,
-                attachments: None,
+                attachments: vec![],
                 extra: None,
                 recipients: vec![],
                 folder: None,

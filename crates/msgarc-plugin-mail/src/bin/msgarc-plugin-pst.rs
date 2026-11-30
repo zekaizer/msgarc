@@ -117,6 +117,7 @@ fn run() -> Result<(), String> {
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: false,
+                    attachments: false,
                 },
             };
             write(&mut out, &describe)
@@ -137,6 +138,7 @@ fn run() -> Result<(), String> {
             }
             write(&mut out, &Record::<Value>::Done)
         }
+        Op::Attachment => Err("this plugin keeps no originals of attachments".to_string()),
     }
 }
 
@@ -584,10 +586,7 @@ fn recipients(message: &Rc<dyn Message>, code_page: u32) -> (Vec<mail::Person>, 
     (to, cc)
 }
 
-fn attachments(
-    message: &Rc<dyn Message>,
-    code_page: u32,
-) -> Vec<(String, Option<String>, Option<u64>)> {
+fn attachments(message: &Rc<dyn Message>, code_page: u32) -> Vec<msgarc_protocol::Attachment> {
     let Some(table) = message.attachment_table() else {
         return Vec::new();
     };
@@ -602,7 +601,11 @@ fn attachments(
             let size = row.get(&tag::ATTACH_SIZE).and_then(|s| s.parse().ok());
             // The attachment table has no MIME column; the attachment object has, but opening it
             // reads the attachment's data.
-            (name, None, size)
+            msgarc_protocol::Attachment {
+                name,
+                size,
+                ..Default::default()
+            }
         })
         .collect()
 }

@@ -12,6 +12,7 @@ name = "msgarc"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 jiff.workspace = true

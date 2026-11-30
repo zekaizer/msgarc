@@ -1150,6 +1150,7 @@ dependencies = [
 name = "msgarc-cli"
 version = "0.0.1"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
  "clap",
  "jiff",
@@ -1166,6 +1167,7 @@ name = "msgarc-core"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "blake3",
  "getrandom 0.4.3",
  "jiff",
@@ -1190,6 +1192,7 @@ dependencies = [
 name = "msgarc-plugin-mail"
 version = "0.0.1"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
  "encoding_rs",
  "imap",

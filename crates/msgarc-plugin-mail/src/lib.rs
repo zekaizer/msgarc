@@ -6,10 +6,12 @@ pub mod mail;
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use msgarc_protocol::{PROTOCOL_VERSION, Record, Request};
+use base64::Engine;
+use msgarc_protocol::{Missing, PROTOCOL_VERSION, Part, Record, Request};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -26,6 +28,104 @@ pub struct Server<'a> {
     pub tls: bool,
     pub ca_file: Option<&'a str>,
     pub timeout: Duration,
+}
+
+/// The default of `attachment_max_bytes`: a larger attachment is described and not kept.
+pub fn default_attachment_max_bytes() -> u64 {
+    50 * 1024 * 1024
+}
+
+/// The bytes of one `data` line. A multiple of three, so that only the last line is padded.
+const DATA_BYTES: usize = 3 * 1024 * 1024;
+
+/// The originals of attachments that the plugin owns (ADR 0008): one file per content under
+/// `<state_dir>/attachments`, named by the BLAKE3 hash of its bytes.
+pub struct Originals {
+    dir: PathBuf,
+    max_bytes: u64,
+}
+
+impl Originals {
+    pub fn new(state_dir: &str, max_bytes: u64) -> Originals {
+        Originals {
+            dir: PathBuf::from(state_dir).join("attachments"),
+            max_bytes,
+        }
+    }
+
+    fn path(&self, hash: &str) -> PathBuf {
+        self.dir.join(&hash[..2]).join(hash)
+    }
+
+    /// Stores `bytes` and returns their hash, which is also their `ref`. None when they are larger
+    /// than the configuration allows.
+    pub fn keep(&self, bytes: &[u8]) -> Result<Option<String>, String> {
+        if bytes.len() as u64 > self.max_bytes {
+            return Ok(None);
+        }
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let path = self.path(&hash);
+        if path.is_file() {
+            return Ok(Some(hash));
+        }
+        let folder = path.parent().expect("the path has a folder");
+        let failed = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
+        std::fs::create_dir_all(folder).map_err(|e| failed("creating the folder of", e))?;
+        // Renamed into place once whole - a reader never sees half a file.
+        let partial = folder.join(format!("{hash}.{}.partial", std::process::id()));
+        std::fs::File::create(&partial)
+            .and_then(|mut file| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&partial, &path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&partial);
+                failed("storing the attachment", e)
+            })?;
+        Ok(Some(hash))
+    }
+
+    /// Answers `attachment`: the bytes of `reference` as `data` lines and `done`, or an `error` line.
+    pub fn answer(&self, reference: Option<&str>, out: &mut impl Write) -> Result<(), String> {
+        let hash = reference
+            .filter(|reference| msgarc_protocol::is_hash(reference))
+            .ok_or("the request has no ref that this plugin wrote")?;
+        let mut file = match std::fs::File::open(self.path(hash)) {
+            Ok(file) => file,
+            Err(e) => {
+                let code = if e.kind() == std::io::ErrorKind::NotFound {
+                    Missing::Gone
+                } else {
+                    Missing::Unavailable
+                };
+                let msg = format!("the stored original: {e}");
+                return write(out, &Part::Error { code, msg });
+            }
+        };
+        send(&mut file, out)
+    }
+}
+
+/// Writes what `source` holds as `data` lines, then `done`.
+pub fn send(source: &mut impl Read, out: &mut impl Write) -> Result<(), String> {
+    let mut buffer = vec![0; DATA_BYTES];
+    loop {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match source.read(&mut buffer[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("reading the original: {e}")),
+            }
+        }
+        if filled == 0 {
+            return write(out, &Part::Done);
+        }
+        let base64 = base64::engine::general_purpose::STANDARD.encode(&buffer[..filled]);
+        write(out, &Part::Data { base64 })?;
+    }
 }
 
 /// The request line on stdin.

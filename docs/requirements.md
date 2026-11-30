@@ -42,7 +42,7 @@ The design that implements these requirements is in [design/overview.md](design/
 Traceability:
 
 - P1 → G1 → R4, R5, R6, R7, R8, R17, R33
-- P1 → G2 → R1, R2, R10, R11, R12, R16, NFR1
+- P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
 Whether this set actually solves P1 depends on search quality, and the criterion for that (U3) does not exist yet. All features can be implemented and "cannot find it" can still remain.
@@ -114,6 +114,8 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R32 | IF the configured chunk length exceeds the input length the embedding endpoint can use THEN the system SHALL not start embedding and SHALL report the reason. | Should | Running the embed stage against a fake endpoint that silently truncates input at N characters, with a chunk length above N, leaves the stage failed and zero vectors stored. | R5, C6 | Proposed |
 | R33 | WHEN a recipient or a folder condition is given THEN the system SHALL return only the mail items whose recipients or folder contain it. | Should | Searching with a recipient name returns the mails addressed or copied to that person and no others; searching with a folder returns only the mails of that folder. | owner, D8 | Proposed |
 | R34 | The system SHALL include recipient addresses in an MCP response only for a scope whose configuration allows them. | Should | The same mail looked up in a scope without the setting carries recipient names and no address, and a recipient filter by address finds nothing there; in a scope with it the addresses are present. | owner, P2 | Proposed |
+| R35 | WHEN conditions on items and on attached files are given THEN the system SHALL list the attachments that meet them, each with its name, type, size and whether its original is kept. | Should | After a mail with two attachments is ingested, a condition on the sender lists both, and a condition on the file name or type lists the one it names. | owner, D11 | Proposed |
+| R36 | WHEN the original of an attachment is asked for THEN the system SHALL write it to a file only if it is what the item describes, and otherwise SHALL say whether it is gone, unreachable or changed. | Should | The original of an ingested attachment is written with the bytes of the source; after the source's file is changed or removed, nothing is written and the answer names which of the two happened. | owner, D11, G2 | Proposed |
 
 Notes:
 
@@ -158,6 +160,7 @@ Notes:
   - Optional fields: the order within the same timestamp (`seq`) and the identifier of the parent item (`reply_to`). Verifies: R6, R24. (Proposed)
   - The host passes the previous cursor and a per-source state folder in the request. The host stores a cursor and the items received before it in one transaction. Verifies: R1, R2, R10. (Proposed)
   - Requests and records are UTF-8. Before ingest the host checks the protocol version and the source identity with `describe`. (Proposed)
+  - Optional for an attachment: who keeps its original (`stored`), the plugin's own `ref` to it, its `hash`, and whether it is shown inside the body. A plugin with the capability `attachments` hands an original out on request. Verifies: R35, R36. (Proposed)
   - Optional labels: for the whole source (`labels` in `describe`) and for one item (`labels` in `item`). Configuration can also attach labels to a source. The host merges them. Verifies: R26.
   - The user chooses and configures plugins, so a plugin's declaration is the user's intent. Plugin labels and configuration labels therefore carry the same weight. The plugin marks sensitivity; filtering is the host's job.
 - IC6. An MCP connection belongs to exactly one scope. HTTP gets its scope only from a token (anonymous loopback, when enabled, gets the scope named in the configuration); stdio gets it from a launch argument or, when that is omitted, from `mcp.stdio.default_scope`. A connection with no scope sees only unlabeled items. The host does not store the token itself; only its hash is in the configuration. Verifies: R26.
@@ -200,7 +203,7 @@ Proposed exclusions, pending approval:
 | D7 | Run interval of ingest and keyword indexing | Start of work | The same scheduled time as embedding |
 | D8 | Which email source | Owner, 2026-11-28 | IMAP, through the plugin `msgarc-plugin-imap` ([ADR 0004](adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)); POP3 as a second reference, through `msgarc-plugin-pop3` ([ADR 0005](adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)); archived Outlook mail from PST files, through `msgarc-plugin-pst` ([ADR 0006](adr/0006-pst-plugin-on-outlook-pst-with-pstsmith-fixtures.md)) |
 | D9 | Default bind address | Start of work | `127.0.0.1` |
-| D11 | Backup range for attachments | Start of work | Text, plus only the file name and type of attachments |
+| D11 | Backup range for attachments | Owner, 2026-11-30 | The metadata of every attachment in the archive; the originals where the source plugin keeps them ([ADR 0008](adr/0008-plugins-keep-attachment-originals.md)). The content of an attachment is not indexed |
 | D12 | Plugin transfer format and language restrictions | Design | A separate executable + JSON Lines, no language restriction |
 | D13 | Whether to rely on scopes or on an isolated deployment | Owner | Single-account deployment (prevents mistakes) or isolated deployment (a boundary) |
 | D14 | Which source's bodies go to which endpoint | Owner | All to shared serving, all to local serving, or restricted by label (R29) |

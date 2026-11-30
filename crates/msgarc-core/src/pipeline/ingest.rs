@@ -154,6 +154,9 @@ fn run(
     Ok(())
 }
 
+/// The longest `ref` of an attachment (`PROTOCOL.md`).
+const MAX_REF_CHARS: usize = 2_000;
+
 fn check_describe(describe: &Describe) -> Result<()> {
     if describe.name.is_empty() || describe.kind.is_empty() {
         return Err(Error::Plugin(PluginError::Describe(
@@ -209,9 +212,35 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
             item.id
         )));
     }
-    let attachments = (!item.attachments.is_empty()).then(|| {
-        serde_json::to_string(&item.attachments).expect("attachments hold only strings and numbers")
-    });
+    let mut attachments = item.attachments;
+    for attachment in &mut attachments {
+        let Some(stored) = attachment.stored else {
+            // Without an original there is nothing to read back or to compare.
+            attachment.reference = None;
+            attachment.hash = None;
+            continue;
+        };
+        if !attachment.reference.as_deref().is_some_and(|reference| {
+            !reference.is_empty() && reference.chars().count() <= MAX_REF_CHARS
+        }) {
+            return Err(invalid(format!(
+                "item {:?}: a stored attachment needs a ref of 1 to {MAX_REF_CHARS} characters",
+                item.id
+            )));
+        }
+        let hash_needed = stored == msgarc_protocol::Stored::Owned;
+        if attachment.hash.is_none() && hash_needed
+            || attachment
+                .hash
+                .as_deref()
+                .is_some_and(|hash| !msgarc_protocol::is_hash(hash))
+        {
+            return Err(invalid(format!(
+                "item {:?}: the hash of an attachment is 64 lowercase hex digits, and an owned one needs it",
+                item.id
+            )));
+        }
+    }
     Ok(NewItem {
         label_mask: tx.label_mask(&item.labels)?,
         attachments,
@@ -305,6 +334,14 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn attachment(
+            &self,
+            _reference: &str,
+            _sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+        ) -> Result<Option<(crate::plugin::Missing, String)>> {
+            unreachable!("ingest asks for no original")
         }
     }
 
@@ -435,6 +472,76 @@ mod tests {
     }
 
     #[test]
+    fn an_attachment_with_an_original_needs_its_ref_and_hash() {
+        let hash = "0f".repeat(32);
+        let with = |attachment: Value| {
+            let mut mail = item("m1", "본문");
+            mail["attachments"] = json!([attachment]);
+            mail
+        };
+        for (attachment, problem) in [
+            (json!({"name": "a", "stored": "owned", "hash": hash}), "ref"),
+            (
+                json!({"name": "a", "stored": "referenced", "ref": ""}),
+                "ref",
+            ),
+            (
+                json!({"name": "a", "stored": "referenced", "ref": "x".repeat(2001)}),
+                "ref",
+            ),
+            (json!({"name": "a", "stored": "owned", "ref": "r"}), "hash"),
+            (
+                json!({"name": "a", "stored": "owned", "ref": "r", "hash": "0F".repeat(32)}),
+                "hash",
+            ),
+            (
+                json!({"name": "a", "stored": "referenced", "ref": "r", "hash": "abc"}),
+                "hash",
+            ),
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let report = ingest(&store, &Fake::new(vec![with(attachment.clone())]));
+            let error = report.error.unwrap_or_default();
+            assert!(
+                error.contains("\"m1\"") && error.contains(problem),
+                "{attachment}: {error}"
+            );
+            assert_eq!(count(&store, "SELECT count(*) FROM items"), 0);
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let report = ingest(
+            &store,
+            &Fake::new(vec![with(
+                json!({"name": "a", "stored": "referenced", "ref": "r", "hash": hash}),
+            )]),
+        );
+        assert_eq!(report.error, None);
+        assert_eq!(
+            count(
+                &store,
+                "SELECT count(*) FROM item_attachments WHERE stored = 'referenced' AND ref = 'r' AND hash IS NOT NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn an_attachment_without_an_original_keeps_no_ref() {
+        let store = Store::open_in_memory().unwrap();
+        let mut mail = item("m1", "본문");
+        mail["attachments"] = json!([{"name": "a", "ref": "r", "hash": "not a hash"}]);
+        assert_eq!(ingest(&store, &Fake::new(vec![mail])).error, None);
+        assert_eq!(
+            count(
+                &store,
+                "SELECT count(*) FROM item_attachments WHERE stored IS NULL AND ref IS NULL AND hash IS NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
     fn optional_item_fields_are_stored() {
         let store = Store::open_in_memory().unwrap();
         let mail = json!({"type": "item", "id": "m1", "container": {"id": "t1"}, "sender": {"name": "kim"},
@@ -445,7 +552,9 @@ mod tests {
         let row: (i64, i64, String, String, String, String, Option<String>) = store
             .conn()
             .query_row(
-                "SELECT ts_ms, seq, title, reply_to, attachments, extra, (SELECT name FROM containers) FROM items",
+                "SELECT ts_ms, seq, title, reply_to,
+                        (SELECT json_group_array(json_object('name', name, 'mime', mime, 'size', size)) FROM item_attachments),
+                        extra, (SELECT name FROM containers) FROM items",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )

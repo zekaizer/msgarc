@@ -7,7 +7,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use msgarc_plugin_mail::{
-    CURSOR_EVERY, Server, Stream, connect, log, mail, password, request, write,
+    CURSOR_EVERY, Originals, Server, Stream, connect, log, mail, password, request, write,
 };
 use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,11 @@ struct Config {
     labels: Vec<String>,
     #[serde(default = "default_timeout")]
     timeout_seconds: u64,
+    /// Whether the originals of attachments are kept in the state folder.
+    #[serde(default = "yes")]
+    attachments: bool,
+    #[serde(default = "msgarc_plugin_mail::default_attachment_max_bytes")]
+    attachment_max_bytes: u64,
 }
 
 fn default_port() -> u16 {
@@ -72,6 +77,7 @@ fn run() -> Result<(), String> {
     let config: Config = serde_json::from_value(request.config)
         .map_err(|e| format!("[source.config] is not valid: {e}"))?;
     let mut out = std::io::stdout().lock();
+    let originals = Originals::new(&request.state_dir, config.attachment_max_bytes);
     match request.op {
         Op::Describe => {
             let describe = Describe {
@@ -82,6 +88,8 @@ fn run() -> Result<(), String> {
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: false,
+                    // Also with `attachments = false`: the originals kept before are still read.
+                    attachments: true,
                 },
             };
             write(&mut out, &describe)
@@ -97,11 +105,13 @@ fn run() -> Result<(), String> {
                     )?,
             };
             let mut session = login(&config)?;
-            let result = fetch(&mut session, &config, cursor, &mut out);
+            let keep = config.attachments.then_some(&originals);
+            let result = fetch(&mut session, &config, cursor, keep, &mut out);
             let _ = session.logout();
             result?;
             write(&mut out, &Record::<Value>::Done)
         }
+        Op::Attachment => originals.answer(request.reference.as_deref(), &mut out),
     }
 }
 
@@ -250,6 +260,7 @@ fn fetch(
     session: &mut Session,
     config: &Config,
     mut cursor: Cursor,
+    originals: Option<&Originals>,
     out: &mut impl Write,
 ) -> Result<(), String> {
     cursor.v = CURSOR_VERSION;
@@ -283,10 +294,11 @@ fn fetch(
             for message in fetched {
                 let uid = message.uid.expect("filtered above");
                 let internal = message.internal_date().map(|date| date.to_rfc3339());
-                match message
-                    .body()
-                    .and_then(|raw| mail::item(raw, &name, internal.as_deref()))
-                {
+                let item = match message.body() {
+                    Some(raw) => mail::item(raw, &name, internal.as_deref(), originals)?,
+                    None => None,
+                };
+                match item {
                     Some((item, cut)) => {
                         if cut {
                             log(

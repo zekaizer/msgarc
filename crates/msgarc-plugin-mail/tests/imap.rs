@@ -30,7 +30,7 @@ fn describe_names_an_incremental_email_source() {
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 1, "name": "imap", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false}})
+            json!({"protocol": 1, "name": "imap", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true}})
         ]
     );
     assert!(server.commands().is_empty(), "describe does not connect");
@@ -125,9 +125,10 @@ fn r20_legacy_charsets_html_and_attachments_are_decoded() {
         "{}",
         html["text"]
     );
+    let hash = blake3::hash(b"%PDF-1.4\n").to_hex().to_string();
     assert_eq!(
         html["attachments"],
-        json!([{"name": "menu.pdf", "mime": "application/pdf", "size": 9}])
+        json!([{"name": "menu.pdf", "mime": "application/pdf", "size": 9, "stored": "owned", "ref": hash, "hash": hash}])
     );
 
     let again = plugin("fetch", &server.config(), &Value::Null);
@@ -341,4 +342,116 @@ fn mailbox_names_beyond_ascii_are_spoken_in_modified_utf7() {
         item(&named, "k1@example.com")["extra"]["mailbox"],
         "Sent & Drafts"
     );
+}
+
+#[test]
+fn an_attachment_is_kept_once_and_read_back_by_its_ref() {
+    let server = server();
+    server.add("INBOX", HTML);
+    server.add("INBOX", INLINE);
+    let state = tempfile::tempdir().unwrap();
+    let run = plugin_in(state.path(), "fetch", &server.config(), &Value::Null, None);
+    assert!(run.success, "{}", run.stderr);
+    let attachments: Vec<&Value> = run
+        .items()
+        .iter()
+        .flat_map(|item| item["attachments"].as_array().unwrap())
+        .collect();
+    let pdf = blake3::hash(b"%PDF-1.4\n").to_hex().to_string();
+    assert_eq!(attachments.len(), 3, "{attachments:?}");
+    assert_eq!(attachments[0]["hash"], pdf);
+    assert_eq!(
+        attachments[1],
+        &json!({"name": "logo.png", "mime": "image/png", "size": 4, "stored": "owned",
+                "ref": blake3::hash(b"\x89PNG").to_hex().to_string(),
+                "hash": blake3::hash(b"\x89PNG").to_hex().to_string(),
+                "inline": true, "content_id": "logo@example.com"})
+    );
+    assert_eq!(
+        attachments[2]["hash"], pdf,
+        "the same file in a second mail"
+    );
+    let kept: Vec<_> = walk(&state.path().join("attachments"));
+    assert_eq!(kept.len(), 2, "one copy per content: {kept:?}");
+
+    let answer = plugin_in(
+        state.path(),
+        "attachment",
+        &server.config(),
+        &Value::Null,
+        Some(&pdf),
+    );
+    assert!(answer.success, "{}", answer.stderr);
+    assert_eq!(data(&answer), b"%PDF-1.4\n");
+    assert_eq!(answer.records.last().unwrap(), &json!({"type": "done"}));
+
+    let gone = "0".repeat(64);
+    let answer = plugin_in(
+        state.path(),
+        "attachment",
+        &server.config(),
+        &Value::Null,
+        Some(&gone),
+    );
+    assert!(
+        answer.success,
+        "an answer, not a failure: {}",
+        answer.stderr
+    );
+    assert_eq!(answer.records.len(), 1);
+    assert_eq!(answer.records[0]["type"], "error");
+    assert_eq!(answer.records[0]["code"], "gone");
+
+    for bad in [Some("../../etc/passwd"), Some("ABCDEF"), None] {
+        let answer = plugin_in(
+            state.path(),
+            "attachment",
+            &server.config(),
+            &Value::Null,
+            bad,
+        );
+        assert!(!answer.success, "{bad:?} is not a ref of this plugin");
+        assert!(answer.records.is_empty());
+    }
+}
+
+#[test]
+fn an_attachment_over_the_limit_or_with_attachments_off_is_only_described() {
+    let server = server();
+    server.add("INBOX", HTML);
+    let state = tempfile::tempdir().unwrap();
+    let mut config = server.config();
+    config["attachment_max_bytes"] = json!(8);
+    let run = plugin_in(state.path(), "fetch", &config, &Value::Null, None);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.items()[0]["attachments"],
+        json!([{"name": "menu.pdf", "mime": "application/pdf", "size": 9}])
+    );
+
+    let mut config = server.config();
+    config["attachments"] = json!(false);
+    let run = plugin_in(state.path(), "fetch", &config, &Value::Null, None);
+    assert_eq!(
+        run.items()[0]["attachments"],
+        json!([{"name": "menu.pdf", "mime": "application/pdf", "size": 9}])
+    );
+    assert!(
+        !state.path().join("attachments").exists(),
+        "nothing was kept"
+    );
+}
+
+/// Every file below `dir`.
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
 }

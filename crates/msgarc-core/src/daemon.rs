@@ -359,6 +359,102 @@ impl Queries {
     }
 }
 
+impl Queries {
+    /// Answers the attachment commands of the CLI. Reading an original starts its plugin, off the
+    /// runtime thread and outside the job queue: it writes nothing to the archive.
+    async fn attachments(
+        &self,
+        command: crate::control::AttachmentCommand,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        use crate::attachment::{self, AttachmentError};
+        use crate::control::AttachmentCommand;
+
+        let tool = command.tool();
+        let config = self.config.clone();
+        let blocking = |error: tokio::task::JoinError| {
+            AttachmentError::Failed(Error::Io(
+                "reading an original".to_string(),
+                std::io::Error::other(error),
+            ))
+        };
+        let tz = jiff::tz::TimeZone::system();
+        let outcome: attachment::Result<(serde_json::Value, usize)> = async {
+            match command {
+                AttachmentCommand::Find {
+                    selector,
+                    filter,
+                    limit,
+                } => {
+                    let rows = self
+                        .readers
+                        .with(move |store| {
+                            attachment::find(store, &tz, &selector, &filter, limit as usize)
+                        })
+                        .await??;
+                    Ok((serde_json::json!({"attachments": rows}), rows.len()))
+                }
+                AttachmentCommand::Get { item, pos, dir } => {
+                    let dir = std::path::PathBuf::from(dir);
+                    if !dir.is_absolute() {
+                        return Err(AttachmentError::BadArgument(
+                            "the folder to write to must be an absolute path".to_string(),
+                        ));
+                    }
+                    let original = self
+                        .readers
+                        .with(move |store| attachment::original(store, item, pos))
+                        .await??;
+                    let (path, size) = tokio::task::spawn_blocking(move || {
+                        let plugin = attachment::plugin_of(&config, &original.source)?;
+                        attachment::export(&plugin, &original, &dir)
+                    })
+                    .await
+                    .map_err(blocking)??;
+                    Ok((serde_json::json!({"path": path, "size": size}), 1))
+                }
+                AttachmentCommand::Check { selector } => {
+                    let list = self
+                        .readers
+                        .with(move |store| attachment::originals(store, &tz, &selector))
+                        .await??;
+                    let report = tokio::task::spawn_blocking(move || {
+                        attachment::check(&list, &|source| attachment::plugin_of(&config, source))
+                    })
+                    .await
+                    .map_err(blocking)?;
+                    let ok = report.ok;
+                    Ok((
+                        serde_json::to_value(report).expect("a report serializes"),
+                        ok,
+                    ))
+                }
+            }
+        }
+        .await;
+        let audit = |outcome: &str| {
+            self.audit.line(&format!(
+                "via=cli scope=(unrestricted) tool={tool} {outcome}"
+            ));
+        };
+        match outcome {
+            Ok((result, count)) => {
+                audit(&format!("results={count}"));
+                Ok(result)
+            }
+            Err(error) => {
+                if let AttachmentError::Failed(detail) = &error {
+                    self.log.line(&format!("{tool} failed: {detail}"));
+                }
+                audit(&format!("error={}", error.code()));
+                Err(ErrorBody {
+                    code: error.code().to_string(),
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+}
+
 impl crate::mcp::Backend for Queries {
     fn call(
         &self,
@@ -1089,6 +1185,16 @@ async fn serve(
                         error,
                     },
                 }
+            };
+            let _ = answer(&mut connection, reply).await;
+        }
+        Request::Attachment { command } => {
+            let reply = match queries.attachments(*command).await {
+                Ok(result) => Answer::ok(Data::Result { result }),
+                Err(error) => Answer::Error {
+                    ok: crate::control::monostate::False,
+                    error,
+                },
             };
             let _ = answer(&mut connection, reply).await;
         }

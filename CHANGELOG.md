@@ -2,6 +2,19 @@
 
 All notable changes to msgarc are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as [docs/dev/versioning.md](docs/dev/versioning.md) describes. `0.0.z` releases are alpha: any of them may break any contract.
 
+## [Unreleased]
+
+### Added
+
+- Attachments keep their originals where the source plugin stores them ([ADR 0008](docs/adr/0008-plugins-keep-attachment-originals.md)). `msgarc-plugin-imap` and `msgarc-plugin-pop3` keep one copy per content in their state folder (`attachments`, `attachment_max_bytes`), and `msgarc-plugin-jsonl` reads files below its folder.
+- `msgarc attachment list|find|get|check`: list and find attachments by conditions on their items and files, write an original to a file after checking it against the item, and report originals that are gone, unreachable or changed.
+- Plugin protocol: the optional attachment fields `stored`, `ref`, `hash`, `inline` and `content_id`, the capability `attachments` and the request `attachment`. The protocol number stays 1.
+
+### Changed
+
+- **Breaking**: the database schema is version 3. Attachments are rows of the new table `item_attachments`; the JSON column `items.attachments` is gone. The migration runs when the daemon starts and cannot be undone.
+- Mail already in the archive gets originals with `msgarc run ingest --source NAME --full`.
+
 ## [0.0.1] - 2026-11-29
 
 The first release.

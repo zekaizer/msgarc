@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 use msgarc_plugin_mail::{
-    CURSOR_EVERY, Server, Stream, connect, log, mail, password, request, write,
+    CURSOR_EVERY, Originals, Server, Stream, connect, log, mail, password, request, write,
 };
 use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,11 @@ struct Config {
     labels: Vec<String>,
     #[serde(default = "default_timeout")]
     timeout_seconds: u64,
+    /// Whether the originals of attachments are kept in the state folder.
+    #[serde(default = "yes")]
+    attachments: bool,
+    #[serde(default = "msgarc_plugin_mail::default_attachment_max_bytes")]
+    attachment_max_bytes: u64,
 }
 
 fn default_port() -> u16 {
@@ -66,6 +71,7 @@ fn run() -> Result<(), String> {
     let config: Config = serde_json::from_value(request.config)
         .map_err(|e| format!("[source.config] is not valid: {e}"))?;
     let mut out = std::io::stdout().lock();
+    let originals = Originals::new(&request.state_dir, config.attachment_max_bytes);
     match request.op {
         Op::Describe => {
             let describe = Describe {
@@ -76,6 +82,8 @@ fn run() -> Result<(), String> {
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: false,
+                    // Also with `attachments = false`: the originals kept before are still read.
+                    attachments: true,
                 },
             };
             write(&mut out, &describe)
@@ -91,11 +99,13 @@ fn run() -> Result<(), String> {
                     )?,
             };
             let mut session = Pop3::login(&config)?;
-            let result = fetch(&mut session, cursor, &mut out);
+            let keep = config.attachments.then_some(&originals);
+            let result = fetch(&mut session, cursor, keep, &mut out);
             let _ = session.command("QUIT");
             result?;
             write(&mut out, &Record::<Value>::Done)
         }
+        Op::Attachment => originals.answer(request.reference.as_deref(), &mut out),
     }
 }
 
@@ -201,7 +211,12 @@ impl Pop3 {
     }
 }
 
-fn fetch(session: &mut Pop3, mut cursor: Cursor, out: &mut impl Write) -> Result<(), String> {
+fn fetch(
+    session: &mut Pop3,
+    mut cursor: Cursor,
+    originals: Option<&Originals>,
+    out: &mut impl Write,
+) -> Result<(), String> {
     cursor.v = CURSOR_VERSION;
     let listing = session.uidl()?;
     // The place is after the newest recent UIDL the server still has; without one, the start.
@@ -215,7 +230,7 @@ fn fetch(session: &mut Pop3, mut cursor: Cursor, out: &mut impl Write) -> Result
     for batch in new.chunks(CURSOR_EVERY) {
         for (number, uidl) in batch {
             let raw = session.retr(*number)?;
-            match mail::item(&raw, "INBOX", None) {
+            match mail::item(&raw, "INBOX", None, originals)? {
                 Some((item, cut)) => {
                     if cut {
                         log(

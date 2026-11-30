@@ -145,6 +145,129 @@ enum Command {
         #[command(subcommand)]
         command: AutostartCommand,
     },
+    /// The attachments of stored items and their originals, which the source plugins keep.
+    Attachment {
+        #[command(subcommand)]
+        command: AttachmentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AttachmentCommand {
+    /// List the attachments of one item.
+    List {
+        item_id: i64,
+        /// Print JSON instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find attachments by conditions on their items and on the files. Newest item first.
+    Find {
+        #[command(flatten)]
+        items: ItemConditions,
+        #[command(flatten)]
+        files: FileConditions,
+        /// Attachments to show.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        /// Print JSON instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the original of one attachment to a file, after checking it against the item.
+    Get {
+        item_id: i64,
+        /// Its place among the attachments of the item, from 0, as `list` shows it.
+        pos: i64,
+        /// The folder to write into. An existing file is not replaced.
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        out: std::path::PathBuf,
+    },
+    /// Read every kept original again and report those that are gone, unreachable or changed.
+    /// Exits with 1 when there is one.
+    Check {
+        #[command(flatten)]
+        items: ItemConditions,
+        /// Print JSON instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Which items are meant; every condition given must hold.
+#[derive(clap::Args)]
+struct ItemConditions {
+    /// Only this source; may be given several times.
+    #[arg(long, value_name = "NAME")]
+    source: Vec<String>,
+    /// Only this source kind, such as chat or email; may be given several times.
+    #[arg(long, value_name = "KIND")]
+    kind: Vec<String>,
+    /// Only this container id; may be given several times.
+    #[arg(long, value_name = "ID")]
+    container: Vec<i64>,
+    /// Only this item id; may be given several times.
+    #[arg(long, value_name = "ID")]
+    item: Vec<i64>,
+    /// Only senders whose name contains this text.
+    #[arg(long, value_name = "TEXT")]
+    sender: Option<String>,
+    /// Only mails of a folder whose name contains this text.
+    #[arg(long, value_name = "TEXT")]
+    folder: Option<String>,
+    /// From this day (YYYY-MM-DD) or RFC 3339 time, inclusive.
+    #[arg(long, value_name = "WHEN")]
+    from: Option<String>,
+    /// Up to this day (YYYY-MM-DD, through its end) or RFC 3339 time, exclusive.
+    #[arg(long, value_name = "WHEN")]
+    to: Option<String>,
+}
+
+impl From<ItemConditions> for msgarc_core::attachment::Selector {
+    fn from(given: ItemConditions) -> Self {
+        msgarc_core::attachment::Selector {
+            source: given.source,
+            kind: given.kind,
+            container: given.container,
+            item: given.item,
+            sender: given.sender,
+            folder: given.folder,
+            from: given.from,
+            to: given.to,
+        }
+    }
+}
+
+/// Which attachments of those items are meant.
+#[derive(clap::Args)]
+struct FileConditions {
+    /// Only files whose name contains this text.
+    #[arg(long, value_name = "TEXT")]
+    name: Option<String>,
+    /// Only files whose media type contains this text, such as image/ or pdf.
+    #[arg(long, value_name = "TEXT")]
+    mime: Option<String>,
+    /// Only files shown inside the body, such as a logo in a signature.
+    #[arg(long)]
+    inline: bool,
+    /// Only files of at least this many bytes.
+    #[arg(long, value_name = "BYTES")]
+    min_size: Option<u64>,
+    /// Only files whose original is kept.
+    #[arg(long)]
+    stored: bool,
+}
+
+impl From<FileConditions> for msgarc_core::attachment::Filter {
+    fn from(given: FileConditions) -> Self {
+        msgarc_core::attachment::Filter {
+            name: given.name,
+            mime: given.mime,
+            inline: given.inline.then_some(true),
+            min_size: given.min_size,
+            stored: given.stored,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -551,6 +674,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 ExitCode::SUCCESS
             }))
         }
+        Command::Attachment { command } => attachment(command),
         Command::Search {
             query,
             limit,
@@ -867,6 +991,156 @@ fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
         );
     }
     Ok(())
+}
+
+fn attachment(command: AttachmentCommand) -> Result<ExitCode, Error> {
+    use msgarc_core::attachment::{CheckReport, Row};
+    use msgarc_core::control::AttachmentCommand as Ask;
+
+    #[derive(serde::Deserialize)]
+    struct Found {
+        attachments: Vec<Row>,
+    }
+    let print_rows = |json: bool| {
+        move |result: serde_json::Value| -> Result<(), Error> {
+            if json {
+                out!("{result}");
+                return Ok(());
+            }
+            let found: Found = serde_json::from_value(result)
+                .map_err(|e| Error::Config(format!("the daemon answered: {e}")))?;
+            for row in found.attachments {
+                out!(
+                    "{} | {} | {} | {} | {} | {} | {} | {} | {}",
+                    row.item_id,
+                    row.pos,
+                    row.ts,
+                    row.source,
+                    one_line(row.sender.as_deref().unwrap_or_default()),
+                    one_line(&row.name),
+                    row.mime.as_deref().unwrap_or("-"),
+                    row.size.map_or("-".to_string(), |size| size.to_string()),
+                    match (row.stored.as_deref(), row.inline) {
+                        (Some(stored), true) => format!("{stored}, inline"),
+                        (Some(stored), false) => stored.to_string(),
+                        (None, true) => "not kept, inline".to_string(),
+                        (None, false) => "not kept".to_string(),
+                    }
+                );
+            }
+            Ok(())
+        }
+    };
+    match command {
+        AttachmentCommand::List { item_id, json } => {
+            let selector = msgarc_core::attachment::Selector {
+                item: vec![item_id],
+                ..Default::default()
+            };
+            let find = Ask::Find {
+                selector,
+                filter: Default::default(),
+                limit: u32::MAX,
+            };
+            ask_attachment(find, print_rows(json))
+        }
+        AttachmentCommand::Find {
+            items,
+            files,
+            limit,
+            json,
+        } => {
+            let find = Ask::Find {
+                selector: items.into(),
+                filter: files.into(),
+                limit,
+            };
+            ask_attachment(find, print_rows(json))
+        }
+        AttachmentCommand::Get { item_id, pos, out } => {
+            // The daemon writes the file; it must not read the path against its own folder.
+            let dir = std::path::absolute(&out)
+                .map_err(|e| Error::Io(format!("resolving {}", out.display()), e))?;
+            let Some(dir) = dir.to_str() else {
+                eprintln!("error: {} is not valid Unicode", dir.display());
+                return Ok(ExitCode::from(2));
+            };
+            let get = Ask::Get {
+                item: item_id,
+                pos,
+                dir: dir.to_string(),
+            };
+            ask_attachment(get, |result| {
+                out!(
+                    "wrote {} ({} bytes)",
+                    result["path"].as_str().unwrap_or_default(),
+                    result["size"]
+                );
+                Ok(())
+            })
+        }
+        AttachmentCommand::Check { items, json } => {
+            let mut problems = false;
+            let code = ask_attachment(
+                Ask::Check {
+                    selector: items.into(),
+                },
+                |result| {
+                    let report: CheckReport = serde_json::from_value(result.clone())
+                        .map_err(|e| Error::Config(format!("the daemon answered: {e}")))?;
+                    problems = !report.problems.is_empty();
+                    if json {
+                        out!("{result}");
+                        return Ok(());
+                    }
+                    for problem in &report.problems {
+                        out!(
+                            "{} | {} | {} | {} | {}",
+                            problem.item_id,
+                            problem.pos,
+                            one_line(&problem.name),
+                            problem.problem,
+                            one_line(&problem.detail)
+                        );
+                    }
+                    out!("{} checked, {} ok", report.checked, report.ok);
+                    Ok(())
+                },
+            )?;
+            Ok(if problems { ExitCode::FAILURE } else { code })
+        }
+    }
+}
+
+/// Sends one attachment command to the daemon and hands its result to `print`. A bad argument exits
+/// with 2, any other error with 1.
+fn ask_attachment(
+    command: msgarc_core::control::AttachmentCommand,
+    mut print: impl FnMut(serde_json::Value) -> Result<(), Error>,
+) -> Result<ExitCode, Error> {
+    let mut code = ExitCode::SUCCESS;
+    let request = Request::Attachment {
+        command: Box::new(command),
+    };
+    let sent = call(&request, &mut |answer| {
+        match answer {
+            Answer::Ok {
+                data: Data::Result { result },
+                ..
+            } => print(result)?,
+            Answer::Error { error, .. } => {
+                eprintln!("error: {}", error.message);
+                code = if error.code == "bad_argument" {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(sent.unwrap_or(code))
 }
 
 /// Sends one unrestricted query to the daemon and hands its result to `print`. A bad argument exits

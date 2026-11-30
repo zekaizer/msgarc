@@ -12,6 +12,7 @@ use crate::{Error, Result};
 const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v1.sql"),
     include_str!("store/schema_v2.sql"),
+    include_str!("store/schema_v3.sql"),
 ];
 
 /// `labels.id` is a bit position, and SQLite integers are signed.
@@ -45,8 +46,7 @@ pub struct NewItem {
     pub title: Option<String>,
     pub text: String,
     pub reply_to: Option<String>,
-    /// JSON `[{name, mime, size}]`.
-    pub attachments: Option<String>,
+    pub attachments: Vec<msgarc_protocol::Attachment>,
     /// JSON, plugin-specific.
     pub extra: Option<String>,
     pub recipients: Vec<msgarc_protocol::Recipient>,
@@ -61,6 +61,8 @@ pub enum Upsert {
     Updated,
     /// Only the labels changed.
     Relabeled,
+    /// Only the attachments changed. The text is as indexed.
+    Reattached,
     Unchanged,
 }
 
@@ -527,8 +529,8 @@ impl Tx<'_> {
         let Some((id, old_hash, old_mask, deleted, old_container, old_ts)) = stored else {
             self.tx.execute(
                 "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
-                                    text, reply_to, attachments, extra, content_hash, ingested_at, label_mask, folder)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                    text, reply_to, extra, content_hash, ingested_at, label_mask, folder)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     source_id,
                     container,
@@ -540,7 +542,6 @@ impl Tx<'_> {
                     item.title,
                     item.text,
                     item.reply_to,
-                    item.attachments,
                     item.extra,
                     hash.as_slice(),
                     now_ms,
@@ -548,7 +549,9 @@ impl Tx<'_> {
                     item.folder
                 ],
             )?;
-            self.write_recipients(self.tx.last_insert_rowid(), &item.recipients)?;
+            let id = self.tx.last_insert_rowid();
+            self.write_recipients(id, &item.recipients)?;
+            self.write_attachments(id, &item.attachments)?;
             self.touch_container(container, item.ts_ms)?;
             return Ok(Upsert::Inserted);
         };
@@ -561,8 +564,8 @@ impl Tx<'_> {
         if deleted || old_hash != hash {
             self.tx.execute(
                 "UPDATE items SET container_id = ?2, sender_id = ?3, sender_name = ?4, ts_ms = ?5, seq = ?6, title = ?7,
-                                  text = ?8, reply_to = ?9, attachments = ?10, extra = ?11, content_hash = ?12,
-                                  label_mask = ?13, folder = ?14, deleted_at = NULL, fts_version = NULL
+                                  text = ?8, reply_to = ?9, extra = ?10, content_hash = ?11,
+                                  label_mask = ?12, folder = ?13, deleted_at = NULL, fts_version = NULL
                  WHERE id = ?1",
                 params![
                     id,
@@ -574,7 +577,6 @@ impl Tx<'_> {
                     item.title,
                     item.text,
                     item.reply_to,
-                    item.attachments,
                     item.extra,
                     hash.as_slice(),
                     mask,
@@ -582,20 +584,30 @@ impl Tx<'_> {
                 ],
             )?;
             self.write_recipients(id, &item.recipients)?;
+            self.write_attachments(id, &item.attachments)?;
             // Chunks around the old position are stale as well as those around the new one.
             self.touch_container(old_container, old_ts)?;
             self.touch_container(container, item.ts_ms)?;
             Ok(Upsert::Updated)
-        } else if mask != old_mask {
-            self.tx.execute(
-                "UPDATE items SET label_mask = ?2 WHERE id = ?1",
-                params![id, mask],
-            )?;
-            // Chunks end where labels change.
-            self.touch_container(old_container, old_ts)?;
-            Ok(Upsert::Relabeled)
         } else {
-            Ok(Upsert::Unchanged)
+            // Neither the index nor a chunk holds an attachment, so a new list leaves both alone.
+            let reattached = self.attachments(id)? != item.attachments;
+            if reattached {
+                self.write_attachments(id, &item.attachments)?;
+            }
+            if mask != old_mask {
+                self.tx.execute(
+                    "UPDATE items SET label_mask = ?2 WHERE id = ?1",
+                    params![id, mask],
+                )?;
+                // Chunks end where labels change.
+                self.touch_container(old_container, old_ts)?;
+                Ok(Upsert::Relabeled)
+            } else if reattached {
+                Ok(Upsert::Reattached)
+            } else {
+                Ok(Upsert::Unchanged)
+            }
         }
     }
 
@@ -616,6 +628,59 @@ impl Tx<'_> {
             ])?;
         }
         Ok(())
+    }
+
+    /// Replaces the attachments of an item.
+    fn write_attachments(
+        &self,
+        item: i64,
+        attachments: &[msgarc_protocol::Attachment],
+    ) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM item_attachments WHERE item_id = ?1", [item])?;
+        let mut insert = self.tx.prepare_cached(
+            "INSERT INTO item_attachments (item_id, pos, name, mime, size, inline, content_id, stored, ref, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for (pos, attachment) in attachments.iter().enumerate() {
+            insert.execute(params![
+                item,
+                pos as i64,
+                attachment.name,
+                attachment.mime,
+                attachment.size.map(|size| size as i64),
+                attachment.inline,
+                attachment.content_id,
+                attachment.stored.map(msgarc_protocol::Stored::as_str),
+                attachment.reference,
+                attachment.hash
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn attachments(&self, item: i64) -> Result<Vec<msgarc_protocol::Attachment>> {
+        let mut select = self.tx.prepare_cached(
+            "SELECT name, mime, size, inline, content_id, stored, ref, hash FROM item_attachments
+             WHERE item_id = ?1 ORDER BY pos",
+        )?;
+        let rows = select.query_map([item], |row| {
+            Ok(msgarc_protocol::Attachment {
+                name: row.get(0)?,
+                mime: row.get(1)?,
+                size: row.get::<_, Option<i64>>(2)?.map(|size| size as u64),
+                inline: row.get(3)?,
+                content_id: row.get(4)?,
+                stored: match row.get::<_, Option<String>>(5)?.as_deref() {
+                    Some("owned") => Some(msgarc_protocol::Stored::Owned),
+                    Some(_) => Some(msgarc_protocol::Stored::Referenced),
+                    None => None,
+                },
+                reference: row.get(6)?,
+                hash: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Raises `last_ts_ms` and lowers `dirty_from_ms` of a container to include `ts_ms`.
@@ -707,7 +772,7 @@ mod tests {
             title: None,
             text: text.to_string(),
             reply_to: None,
-            attachments: None,
+            attachments: vec![],
             extra: None,
             recipients: vec![],
             folder: None,
@@ -733,7 +798,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 2);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 3);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -785,7 +850,10 @@ mod tests {
         let mut new = item("m1", 1_000, "주간회의 자료 공유합니다");
         new.seq = Some(3);
         new.reply_to = Some("m0".to_string());
-        new.attachments = Some(r#"[{"name":"a.pdf"}]"#.to_string());
+        new.attachments = vec![msgarc_protocol::Attachment {
+            name: "a.pdf".to_string(),
+            ..Default::default()
+        }];
         new.extra = Some(r#"{"k":1}"#.to_string());
 
         let tx = store.begin().unwrap();
@@ -804,7 +872,8 @@ mod tests {
             .conn
             .query_row(
                 "SELECT s.kind, c.src_container_id, c.name, i.sender_id, i.sender_name, i.ts_ms, i.seq, i.text,
-                        i.reply_to, i.attachments, i.extra, i.ingested_at, i.fts_version, c.last_ts_ms, c.dirty_from_ms,
+                        i.reply_to, (SELECT group_concat(name) FROM item_attachments WHERE item_id = i.id), i.extra,
+                        i.ingested_at, i.fts_version, c.last_ts_ms, c.dirty_from_ms,
                         i.content_hash
                  FROM items i JOIN containers c ON c.id = i.container_id JOIN sources s ON s.id = i.source_id",
                 [],
@@ -828,12 +897,7 @@ mod tests {
         );
         assert_eq!(
             row.2,
-            (
-                "m0".into(),
-                r#"[{"name":"a.pdf"}]"#.into(),
-                r#"{"k":1}"#.into(),
-                50
-            )
+            ("m0".into(), "a.pdf".into(), r#"{"k":1}"#.into(), 50)
         );
         assert_eq!(
             row.3,
@@ -1021,7 +1085,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 2);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 3);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -1030,6 +1094,204 @@ mod tests {
             one::<i64>(&store, "SELECT count(*) FROM item_recipients"),
             0
         );
+    }
+
+    fn attachment(name: &str) -> msgarc_protocol::Attachment {
+        msgarc_protocol::Attachment {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// name, mime, size, inline, content_id, stored, ref, hash of every attachment, in order.
+    #[allow(clippy::type_complexity)]
+    fn attachment_rows(
+        store: &Store,
+    ) -> Vec<(
+        String,
+        Option<String>,
+        Option<i64>,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
+        store
+            .conn
+            .prepare(
+                "SELECT name, mime, size, inline, content_id, stored, ref, hash FROM item_attachments
+                 ORDER BY item_id, pos",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_archive_of_schema_2_keeps_its_attachments_as_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.execute_batch(
+                r#"PRAGMA user_version = 2;
+                 INSERT INTO sources (id, name, kind, plugin, created_at) VALUES (1, 'work-mail', 'email', 'p', 0);
+                 INSERT INTO containers (id, source_id, src_container_id) VALUES (1, 1, 't1');
+                 INSERT INTO items (source_id, container_id, src_item_id, ts_ms, text, content_hash, ingested_at, attachments)
+                 VALUES (1, 1, 'm1', 0, '본문', x'00', 0, '[{"name":"회의록.pdf","mime":"application/pdf","size":1200},{"name":"a.png"}]'),
+                        (1, 1, 'm2', 1, '본문', x'00', 0, NULL);"#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 3);
+        assert_eq!(
+            attachment_rows(&store),
+            [
+                (
+                    "회의록.pdf".to_string(),
+                    Some("application/pdf".to_string()),
+                    Some(1200),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                (
+                    "a.png".to_string(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None
+                )
+            ]
+        );
+        assert_eq!(
+            one::<i64>(
+                &store,
+                "SELECT count(*) FROM pragma_table_info('items') WHERE name = 'attachments'"
+            ),
+            0,
+            "the JSON column is gone"
+        );
+    }
+
+    #[test]
+    fn attachments_are_rows_that_a_second_ingest_replaces_without_reindexing() {
+        let (store, source) = store_with_source();
+        let mut mail = item("m1", 5_000, "본문");
+        mail.attachments = vec![attachment("plan.pdf"), attachment("logo.png")];
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &mail, 10, false).unwrap();
+        tx.commit().unwrap();
+        store
+            .conn
+            .execute("UPDATE items SET fts_version = 1", [])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+        assert_eq!(
+            attachment_rows(&store)
+                .iter()
+                .map(|row| row.0.as_str())
+                .collect::<Vec<_>>(),
+            ["plan.pdf", "logo.png"]
+        );
+
+        let hash = "ab".repeat(32);
+        mail.attachments = vec![
+            msgarc_protocol::Attachment {
+                mime: Some("application/pdf".to_string()),
+                size: Some(3),
+                stored: Some(msgarc_protocol::Stored::Owned),
+                reference: Some(hash.clone()),
+                hash: Some(hash.clone()),
+                ..attachment("plan.pdf")
+            },
+            msgarc_protocol::Attachment {
+                stored: Some(msgarc_protocol::Stored::Referenced),
+                reference: Some("files/logo.png".to_string()),
+                inline: true,
+                content_id: Some("logo@example.com".to_string()),
+                ..attachment("logo.png")
+            },
+        ];
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &mail, 20, false).unwrap(),
+            Upsert::Reattached
+        );
+        assert_eq!(
+            tx.upsert_item(source, &mail, 30, false).unwrap(),
+            Upsert::Unchanged
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            attachment_rows(&store),
+            [
+                (
+                    "plan.pdf".to_string(),
+                    Some("application/pdf".to_string()),
+                    Some(3),
+                    false,
+                    None,
+                    Some("owned".to_string()),
+                    Some(hash.clone()),
+                    Some(hash)
+                ),
+                (
+                    "logo.png".to_string(),
+                    None,
+                    None,
+                    true,
+                    Some("logo@example.com".to_string()),
+                    Some("referenced".to_string()),
+                    Some("files/logo.png".to_string()),
+                    None
+                )
+            ]
+        );
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT fts_version FROM items"),
+            Some(1),
+            "the text is as indexed"
+        );
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+            None,
+            "no chunk holds an attachment"
+        );
+
+        mail.attachments.clear();
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &mail, 40, false).unwrap(),
+            Upsert::Reattached
+        );
+        tx.commit().unwrap();
+        assert!(attachment_rows(&store).is_empty());
     }
 
     #[test]

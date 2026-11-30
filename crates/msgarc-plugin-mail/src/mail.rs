@@ -1,7 +1,7 @@
 //! One mail as one item of protocol v1 (`docs/design/plugins.md`, "The mapping of a mail to an item").
 
 use mail_parser::{AddressList, DateTime, MessageParser, TextList};
-use msgarc_protocol::{Attachment, Container, Item, Recipient, Role, Sender};
+use msgarc_protocol::{Attachment, Container, Item, Recipient, Role, Sender, Stored};
 use serde_json::{Value, json};
 
 /// A body longer than this is cut, so that the item's line stays under the protocol's 8 MB.
@@ -39,8 +39,7 @@ pub struct Parts {
     pub subject: Option<String>,
     /// The body with the quoted earlier mail still in it.
     pub body: String,
-    /// Name, MIME type and size.
-    pub attachments: Vec<(String, Option<String>, Option<u64>)>,
+    pub attachments: Vec<Attachment>,
     pub to: Vec<Person>,
     pub cc: Vec<Person>,
     /// The folder the mail was read from, such as `INBOX` or `Sent Items`.
@@ -62,9 +61,17 @@ pub struct Person {
 /// The item of `raw`, a whole message as the server holds it, found in `mailbox`. The time is the
 /// mail's `Date`, else `internal` (the IMAP server's INTERNALDATE in RFC 3339), else the date of
 /// the newest `Received` header; without any of them there is no item. The second value is true
-/// when the body was cut.
-pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<Value>, bool)> {
-    let message = MessageParser::default().parse(raw)?;
+/// when the body was cut. With `originals`, every attachment within its size limit is stored there
+/// before the item is returned.
+pub fn item(
+    raw: &[u8],
+    mailbox: &str,
+    internal: Option<&str>,
+    originals: Option<&crate::Originals>,
+) -> Result<Option<(Item<Value>, bool)>, String> {
+    let Some(message) = MessageParser::default().parse(raw) else {
+        return Ok(None);
+    };
     let from = message.from().and_then(|list| list.mailboxes().next());
     let ts = message
         .date()
@@ -77,7 +84,30 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
                 .next()
                 .and_then(|received| received.date())
                 .and_then(readable)
-        })?;
+        });
+    let Some(ts) = ts else {
+        return Ok(None);
+    };
+    let mut attachments = Vec::new();
+    for part in message.attachments().take(MAX_ATTACHMENTS) {
+        let hash = match originals {
+            Some(originals) => originals.keep(&part.decoded())?,
+            None => None,
+        };
+        attachments.push(Attachment {
+            name: part.attachment_name().unwrap_or("attachment").to_string(),
+            mime: part.content_type().map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{sub}", ct.ctype()),
+                None => ct.ctype().to_string(),
+            }),
+            size: Some(part.decoded_len() as u64),
+            stored: hash.as_ref().map(|_| Stored::Owned),
+            reference: hash.clone(),
+            hash,
+            inline: part.is_inline(),
+            content_id: part.content_id().map(|id| first(id, MAX_ADDRESS_CHARS)),
+        });
+    }
     let body = message.body_text(0).unwrap_or_default().into_owned();
     let parts = Parts {
         message_id: message.message_id().map(str::to_string),
@@ -87,20 +117,7 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
         sender_address: from.and_then(|from| from.address()).map(str::to_string),
         ts,
         subject: message.subject().map(str::to_string),
-        attachments: message
-            .attachments()
-            .take(MAX_ATTACHMENTS)
-            .map(|part| {
-                (
-                    part.attachment_name().unwrap_or("attachment").to_string(),
-                    part.content_type().map(|ct| match ct.subtype() {
-                        Some(sub) => format!("{}/{sub}", ct.ctype()),
-                        None => ct.ctype().to_string(),
-                    }),
-                    Some(part.decoded_len() as u64),
-                )
-            })
-            .collect(),
+        attachments,
         to: people(message.to()),
         cc: people(message.cc()),
         folder: mailbox.to_string(),
@@ -114,7 +131,7 @@ pub fn item(raw: &[u8], mailbox: &str, internal: Option<&str>) -> Option<(Item<V
         body,
         extra: serde_json::Map::from_iter([("mailbox".to_string(), json!(mailbox))]),
     };
-    Some(assemble(parts))
+    Ok(Some(assemble(parts)))
 }
 
 /// The item of `parts` by the rules of `docs/design/plugins.md`, "The mapping of a mail to an
@@ -150,10 +167,9 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .attachments
         .into_iter()
         .take(MAX_ATTACHMENTS)
-        .map(|(name, mime, size)| Attachment {
-            name: first(&name, MAX_ATTACHMENT_NAME_CHARS),
-            mime,
-            size,
+        .map(|attachment| Attachment {
+            name: first(&attachment.name, MAX_ATTACHMENT_NAME_CHARS),
+            ..attachment
         })
         .collect();
     let mut recipients = Vec::new();
@@ -344,7 +360,7 @@ mod tests {
     #[test]
     fn empty_message_ids_do_not_make_empty_ids() {
         let raw = b"Message-ID: <>\r\nReferences: <> <t1@example.com>\r\nIn-Reply-To: <>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\n\r\nbody\r\n";
-        let (found, _) = item(raw, "INBOX", None).unwrap();
+        let (found, _) = item(raw, "INBOX", None, None).unwrap().unwrap();
         acceptable(&found);
         assert!(found.id.starts_with("sha:"), "{}", found.id);
         assert_eq!(found.container.id, "t1@example.com");
@@ -364,7 +380,14 @@ mod tests {
             let raw = format!(
                 "Message-ID: <d@example.com>\r\nFrom: a@example.com\r\nDate: {date}\r\n\r\nbody\r\n"
             );
-            match item(raw.as_bytes(), "INBOX", Some("2026-11-28T09:00:00+09:00")) {
+            match item(
+                raw.as_bytes(),
+                "INBOX",
+                Some("2026-11-28T09:00:00+09:00"),
+                None,
+            )
+            .unwrap()
+            {
                 Some((found, _)) => acceptable(&found),
                 None => panic!("{date}: no item although the server gave a time"),
             }
@@ -374,7 +397,7 @@ mod tests {
     #[test]
     fn the_whole_header_block_is_kept() {
         let raw = b"Received: from mx.example.com by mail.example.com; Fri, 27 Nov 2026 09:00:01 +0900\r\nMessage-ID: <h@example.com>\r\nFrom: a@example.com\r\nList-Id: <team.example.com>\r\nX-Mailer: Example 1.0\r\nSubject: =?UTF-8?B?7ZqM7J2Y?=\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\n\r\nbody\r\n";
-        let (found, _) = item(raw, "INBOX", None).unwrap();
+        let (found, _) = item(raw, "INBOX", None, None).unwrap().unwrap();
         let headers = found.extra.as_ref().unwrap()["headers"].as_str().unwrap();
         assert_eq!(
             headers,
@@ -418,7 +441,7 @@ mod tests {
             "Message-ID: <big@example.com>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
             "가".repeat(MAX_TEXT_CHARS + 10)
         );
-        let (found, cut) = item(raw.as_bytes(), "INBOX", None).unwrap();
+        let (found, cut) = item(raw.as_bytes(), "INBOX", None, None).unwrap().unwrap();
         assert!(cut);
         assert_eq!(found.text.chars().count(), MAX_TEXT_CHARS);
         let line = serde_json::to_string(&found).unwrap();
@@ -449,7 +472,7 @@ mod tests {
             ));
         }
         raw.push_str("--b--\r\n");
-        let (found, _) = item(raw.as_bytes(), "INBOX", None).unwrap();
+        let (found, _) = item(raw.as_bytes(), "INBOX", None, None).unwrap().unwrap();
         acceptable(&found);
         assert_eq!(found.recipients.len(), 2_000, "1,000 of To and of Cc each");
         assert!(found.recipients.iter().all(|r| {
@@ -469,11 +492,16 @@ mod tests {
     fn a_mail_without_a_valid_date_takes_the_server_time() {
         let raw =
             b"Message-ID: <nd@example.com>\r\nFrom: a@example.com\r\nDate: someday\r\n\r\nbody\r\n";
-        let (found, _) = item(raw, "INBOX", Some("2026-11-28T09:00:00+09:00")).unwrap();
+        let (found, _) = item(raw, "INBOX", Some("2026-11-28T09:00:00+09:00"), None)
+            .unwrap()
+            .unwrap();
         assert_eq!(found.ts, "2026-11-28T09:00:00+09:00");
-        assert!(item(raw, "INBOX", None).is_none(), "no time at all");
+        assert!(
+            item(raw, "INBOX", None, None).unwrap().is_none(),
+            "no time at all"
+        );
         let received = b"Message-ID: <rc@example.com>\r\nReceived: from b by c; Fri, 27 Nov 2026 08:00:00 +0900\r\nReceived: from a by b; Fri, 27 Nov 2026 07:59:00 +0900\r\nFrom: a@example.com\r\n\r\nbody\r\n";
-        let (found, _) = item(received, "INBOX", None).unwrap();
+        let (found, _) = item(received, "INBOX", None, None).unwrap().unwrap();
         assert_eq!(found.ts, "2026-11-27T08:00:00+09:00", "the newest Received");
     }
 }

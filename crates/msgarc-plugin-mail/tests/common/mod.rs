@@ -540,9 +540,65 @@ pub fn pop3_with_env(op: &str, config: &Value, cursor: &Value, env: &[(&str, &st
     )
 }
 
+/// Runs the IMAP plugin with `state` as its state folder, which holds the originals it keeps.
+/// `reference` is the `ref` of an `attachment` request.
+pub fn plugin_in(
+    state: &std::path::Path,
+    op: &str,
+    config: &Value,
+    cursor: &Value,
+    reference: Option<&str>,
+) -> Run {
+    let exe = env!("CARGO_BIN_EXE_msgarc-plugin-imap");
+    let env = [(PASSWORD_ENV, PASSWORD)];
+    spawn_in(exe, state, op, config, cursor, reference, &env)
+}
+
+/// Runs the POP3 plugin as `plugin_in` runs the IMAP one.
+pub fn pop3_in(
+    state: &std::path::Path,
+    op: &str,
+    config: &Value,
+    cursor: &Value,
+    reference: Option<&str>,
+) -> Run {
+    let exe = env!("CARGO_BIN_EXE_msgarc-plugin-pop3");
+    let env = [(PASSWORD_ENV, PASSWORD)];
+    spawn_in(exe, state, op, config, cursor, reference, &env)
+}
+
+/// The bytes that the `data` records of an `attachment` answer carry.
+pub fn data(run: &Run) -> Vec<u8> {
+    use base64::Engine;
+    run.records
+        .iter()
+        .filter(|record| record["type"] == "data")
+        .flat_map(|record| {
+            base64::engine::general_purpose::STANDARD
+                .decode(record["base64"].as_str().unwrap())
+                .unwrap()
+        })
+        .collect()
+}
+
 fn spawn(exe: &str, op: &str, config: &Value, cursor: &Value, env: &[(&str, &str)]) -> Run {
-    let state = tempfile_dir();
-    let request = json!({"protocol": 1, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
+    let state = tempfile::tempdir().unwrap();
+    spawn_in(exe, state.path(), op, config, cursor, None, env)
+}
+
+fn spawn_in(
+    exe: &str,
+    state: &std::path::Path,
+    op: &str,
+    config: &Value,
+    cursor: &Value,
+    reference: Option<&str>,
+    env: &[(&str, &str)],
+) -> Run {
+    let mut request = json!({"protocol": 1, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
+    if let Some(reference) = reference {
+        request["ref"] = json!(reference);
+    }
     let mut command = Command::new(exe);
     command
         .env_remove(PASSWORD_ENV)
@@ -564,10 +620,6 @@ fn spawn(exe: &str, op: &str, config: &Value, cursor: &Value, env: &[(&str, &str
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         success: output.status.success(),
     }
-}
-
-fn tempfile_dir() -> String {
-    std::env::temp_dir().to_string_lossy().into_owned()
 }
 
 // Synthetic mails that both plugins read.
@@ -637,6 +689,38 @@ Content-Type: multipart/mixed; boundary=\"b1\"
 Content-Type: text/html; charset=utf-8
 
 <html><body><p>점심 <b>메뉴</b> 투표</p></body></html>
+--b1
+Content-Type: application/pdf; name=\"menu.pdf\"
+Content-Disposition: attachment; filename=\"menu.pdf\"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b1--
+";
+
+/// An image shown in the body and the file of `HTML` once more.
+pub const INLINE: &str = "Message-ID: <i1@example.com>
+From: lunch@example.com
+To: tester@example.com
+Subject: 메뉴판
+Date: Fri, 27 Nov 2026 12:00:00 +0900
+Content-Type: multipart/mixed; boundary=\"b1\"
+
+--b1
+Content-Type: multipart/related; boundary=\"b2\"
+
+--b2
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>메뉴판입니다</p><img src=\"cid:logo@example.com\"></body></html>
+--b2
+Content-Type: image/png; name=\"logo.png\"
+Content-Disposition: inline; filename=\"logo.png\"
+Content-ID: <logo@example.com>
+Content-Transfer-Encoding: base64
+
+iVBORw==
+--b2--
 --b1
 Content-Type: application/pdf; name=\"menu.pdf\"
 Content-Disposition: attachment; filename=\"menu.pdf\"

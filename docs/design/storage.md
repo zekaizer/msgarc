@@ -59,7 +59,6 @@ CREATE TABLE items (
   title        TEXT,                 -- email subject; NULL for chat
   text         TEXT NOT NULL,
   reply_to     TEXT,                 -- src_item_id of the parent
-  attachments  TEXT,                 -- JSON [{name,mime,size}]
   extra        TEXT,                 -- JSON, plugin-specific
   content_hash BLOB NOT NULL,
   deleted_at   INTEGER,
@@ -73,6 +72,24 @@ CREATE INDEX items_container_ts ON items (container_id, ts_ms, seq, id);
 CREATE INDEX items_reply ON items (source_id, reply_to) WHERE reply_to IS NOT NULL;
 CREATE INDEX items_ts ON items (ts_ms);
 CREATE INDEX items_pending_fts ON items (id) WHERE fts_version IS NULL;
+
+-- Schema 3 (ADR 0008): the attachments of an item, in the order the plugin sent them.
+CREATE TABLE item_attachments (
+  item_id    INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  pos        INTEGER NOT NULL,
+  name       TEXT NOT NULL,
+  mime       TEXT,
+  size       INTEGER,                      -- bytes of the original
+  inline     INTEGER NOT NULL DEFAULT 0,   -- 1: shown inside the body
+  content_id TEXT,
+  stored     TEXT CHECK (stored IN ('owned', 'referenced')),  -- NULL: no original is kept
+  ref        TEXT,                         -- opaque, owned by the plugin
+  hash       TEXT,                         -- BLAKE3 of the original, hex
+  CHECK (stored IS NULL OR ref IS NOT NULL),
+  CHECK (stored IS NOT 'owned' OR hash IS NOT NULL),
+  PRIMARY KEY (item_id, pos)
+) WITHOUT ROWID;
+CREATE INDEX item_attachments_hash ON item_attachments (hash) WHERE hash IS NOT NULL;
 
 -- Schema 2 (ADR 0007): the recipients of a mail, in the order the plugin sent them.
 CREATE TABLE item_recipients (
@@ -162,6 +179,7 @@ WHERE i.deleted_at IS NULL;
 - `containers.dirty_from_ms`: marks that the chunks from this timestamp onward must be rebuilt.
 - `containers.last_ts_ms`: the latest item timestamp seen in that container. When storing an item, the host only ever raises this value. The `containers` tool uses it to build a list ordered by recent activity.
 - `items.content_hash`: blake3 over the title (empty when there is none), one zero byte, and the text, followed by the recipients and the folder when the item has any. An item without them keeps the hash it had before schema 2, and a mail that gains them on an ingest with `--full` is rewritten. It detects content changes on re-ingest. An item whose hash is unchanged keeps every stored field, including sender and time.
+- `item_attachments`: one row per attachment. Before schema 3 the list was a JSON column of `items`; the migration turns it into rows. The rows are not part of `content_hash`: an item that arrives again with the same text and another attachment list gets the new rows and is neither indexed nor chunked again. `ref` means something to the plugin of the source only.
 - `items.seq`: the order within one timestamp. The order within a container is always determined by `(ts_ms, seq, id)`. This avoids relying on insertion order for sources that give only minute-resolution timestamps.
 - `items.reply_to`: the `src_item_id` of the parent item. If the parent is not in the archive, the link is left broken. Child lookups use the `items_reply` index.
 - `items.fts_version`: NULL means not indexed. A value different from the current tokenizer version means the item is due for re-indexing.
