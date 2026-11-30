@@ -350,6 +350,10 @@ mod tests {
             let mut held = self.held.borrow_mut();
             Ok(hashes.iter().filter_map(|hash| held.remove(hash)).sum())
         }
+
+        fn annotate(&self, _items: &[crate::plugin::Item]) -> crate::Result<Vec<Option<String>>> {
+            unreachable!("a removal annotates nothing")
+        }
     }
 
     fn hash(bytes: &[u8]) -> String {
@@ -391,6 +395,7 @@ mod tests {
             recipients: vec![],
             folder: Some(folder.to_string()),
             label_mask: 0,
+            category: None,
         }
     }
 

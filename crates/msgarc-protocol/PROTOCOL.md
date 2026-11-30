@@ -5,12 +5,12 @@ A source plugin turns one source, such as the export files of a messenger, into 
 ## A plugin is an executable
 
 - The host starts the plugin once for every call and passes the arguments from the configuration (`plugin` and `args` of the `[[source]]` table).
-- The host writes one request line to the plugin's stdin and closes stdin.
+- The host writes one request line to the plugin's stdin and closes stdin. Only `annotate` has more input: the stored items follow the request line.
 - The plugin writes its answer to stdout, one JSON value per line, and exits with code 0.
 - Diagnostics go to stderr or into `log` records. The host appends both to `<data folder>/logs/plugin-<source name>.log`.
 - A plugin holds no state between calls that the host needs. The host keeps the ingest position (the cursor) and hands it back with the next request.
 
-There are two calls that every plugin answers: `describe` asks who the plugin is, and `fetch` asks for the records. A plugin that keeps the originals of attachments also answers `attachment`, and one that owns them answers `discard`.
+There are two calls that every plugin answers: `describe` asks who the plugin is, and `fetch` asks for the records. A plugin that keeps the originals of attachments also answers `attachment`, and one that owns them answers `discard`. A plugin that gives stored items their category again answers `annotate`.
 
 ## Lines
 
@@ -29,7 +29,7 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 | Field | Meaning |
 |---|---|
 | `protocol` | Always `1` for this version |
-| `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, and for one with `discard` also `discard` |
+| `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, for one with `discard` also `discard`, and for one with `annotate` also `annotate` |
 | `source` | The name of the source in the configuration |
 | `cursor` | The `value` of the last cursor the host committed for this source, unchanged. `null` on the first run and on a full re-ingest |
 | `state_dir` | A folder for this source alone. See [State](#state) |
@@ -55,6 +55,8 @@ One line.
 | `capabilities.deletes` | no | Whether the plugin emits `delete` records. Default `false` |
 | `capabilities.attachments` | no | Whether the plugin answers `attachment`. Default `false` |
 | `capabilities.discard` | no | Whether the plugin answers `discard`. Default `false` |
+| `capabilities.annotate` | no | Whether the plugin answers `annotate`. Default `false` |
+| `annotator` | no | A text that names the rules by which the plugin gives items their category. Change it whenever the same item may get another category; see [Categories](#categories) |
 
 The host records `name` and `kind` when it first sees the source. If a later `describe` answers another `name` or `kind` for the same source, the host refuses the ingest, so that a cursor written by one plugin is never handed to another. To change the plugin of a source, give the source a new name.
 
@@ -89,6 +91,7 @@ The fields of `item`:
 | `folder` | no | string | The mail folder the item was read from, such as `Sent` or `Inbox/Projects` |
 | `extra` | no | object | Anything else. The host stores it unchanged |
 | `labels` | no | array of strings | Labels of this item, added to those of the source |
+| `category` | no | string | What the item is, as `class/name`; see [Categories](#categories). Absent: a message between people |
 
 A label name is made of lowercase ASCII letters, digits, `-` and `_`.
 
@@ -146,6 +149,40 @@ The user can remove items and attachments from the archive. The host then sends 
 
 A removal is permanent, and a plugin does not have to remember it. If a later `fetch` reads the same mail again, store the original and describe the attachment as before: the host knows that it was removed and sends `discard` once more.
 
+## Categories
+
+A category says what an item is, where it is not a message that a person wrote to people. It is written `class/name`.
+
+| Class | Meaning | What the host does |
+|---|---|---|
+| `noise` | What nobody looks up again: unwanted mail, and notices whose content lives in another system | Search leaves it out unless the request names it, and it is not embedded |
+| `auto` | What a machine sent and is a record all the same: a review, a ticket, an invitation | Search includes it; a request can leave it out or ask for it alone |
+
+- The classes are the host's. A class it does not know fails the run.
+- The name is yours: at most 32 lowercase ASCII letters, digits, `-` and `_`. Use these names where they fit, so that sources agree: `noise/spam`, `noise/bounce`, `noise/autoreply`, `noise/bulk`, `noise/ci`, `noise/alert`, `noise/system`, `auto/gerrit`, `auto/ticket`, `auto/calendar`, `auto/bot`.
+- An item has one category or none.
+- **Derive the category from the item record alone**: from the fields you write in that `item`, `extra` included, and from the configuration. Never use anything else you saw at the source. Only then can a stored item get its category again when your rules change. A signal you may need later belongs in `extra`.
+- The category you write replaces the stored one, also when you write none, and also when the content of the item did not change.
+
+### The answer to `annotate`
+
+The host sends `annotate` to give stored items their category again: when `annotator` in your `describe` answer differs from the one it has for the source, and when the user asks for it. After the request line it writes stored items, one `item` line each, and closes stdin. Answer every item with one line, in the order they came, then `done`:
+
+```json
+{"type": "category", "id": "m:1", "category": "auto/gerrit"}
+{"type": "category", "id": "m:2"}
+{"type": "done"}
+```
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `category` | `id`, `category` | The category of the item `id`. Without `category`: none |
+| `done` | | Every item was answered |
+
+- An `item` line holds what the host stored of your record: `ts` is in UTC whatever offset you wrote, and an item the user removed is not sent.
+- The host starts the plugin several times, with some of the items each time. Read stdin to its end.
+- Answer what `fetch` would write as the `category` of the same record. Do not connect to the source.
+
 ## What the host does with the records
 
 **Commits.** The host stores records in transactions:
@@ -154,11 +191,11 @@ A removal is permanent, and a plugin does not have to remember it. If a later `f
 - When the plugin wrote `done`, closed stdout and exited with code 0, it commits what came after the last cursor and keeps the last cursor.
 - On any failure it discards what came after the last commit. What was committed stays.
 
-A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` without an offset, a label name with other characters), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
+A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` without an offset, a label name with other characters, a category of an unknown class), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
 
 **The cursor rule.** Before writing cursor C, write every item that a run started from C would not write. Then a run that dies at any line and starts again from the stored cursor loses nothing. Items committed after the last cursor arrive again in the next run; the host recognizes them, so nothing is stored twice. To avoid sending them again, write a cursor right before `done`.
 
-**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title, text, recipients or folder changed. Otherwise the stored item stays as it is, and only new labels are added. Sending everything again is therefore safe, only slower.
+**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title, text, recipients or folder changed. Otherwise the stored item stays as it is; only new labels are added and the category is replaced. Sending everything again is therefore safe, only slower.
 
 **Labels are only added.** A label that a plugin stops declaring stays on the items that had it, until the user runs `msgarc run ingest --source NAME --reset-labels`. A plugin cannot make hidden items visible by dropping a label.
 

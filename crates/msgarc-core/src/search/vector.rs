@@ -341,6 +341,7 @@ pub(crate) mod tests {
                 recipients: vec![],
                 folder: None,
                 label_mask: if hide && i % 10 != 0 { 1 } else { 0 },
+                category: None,
             };
             tx.upsert_item(source, &item, 0, false).unwrap();
             let hash = blake3::hash(i.to_string().as_bytes());

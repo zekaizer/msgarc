@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v2.sql"),
     include_str!("store/schema_v3.sql"),
     include_str!("store/schema_v4.sql"),
+    include_str!("store/schema_v5.sql"),
 ];
 
 /// `labels.id` is a bit position, and SQLite integers are signed.
@@ -32,6 +33,16 @@ pub struct SourceRow {
     /// Opaque JSON owned by the plugin.
     pub cursor: Option<String>,
     pub label_mask: i64,
+    /// The `annotator` whose rules the categories of the items come from.
+    pub annotator: Option<String>,
+}
+
+/// A stored item as the record its plugin wrote.
+pub type StoredItem = msgarc_protocol::Item<serde_json::Value>;
+
+/// The columns `category` and `category_name` of a category written `class/name`.
+fn category_columns(category: Option<&str>) -> (Option<&str>, Option<&str>) {
+    category.and_then(|text| text.split_once('/')).unzip()
 }
 
 /// An item as it arrives from a plugin, already validated.
@@ -53,6 +64,8 @@ pub struct NewItem {
     pub recipients: Vec<msgarc_protocol::Recipient>,
     pub folder: Option<String>,
     pub label_mask: i64,
+    /// `class/name`, already checked with `msgarc_protocol::category_parts`.
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +73,8 @@ pub enum Upsert {
     Inserted,
     /// The content changed, or a deleted item came back. The item is due for re-indexing.
     Updated,
+    /// Only the category changed. The container is due for chunking.
+    Recategorized,
     /// Only the labels changed.
     Relabeled,
     /// Only the attachments changed. The text is as indexed.
@@ -294,7 +309,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, kind, plugin, cursor, label_mask FROM sources WHERE name = ?1",
+                "SELECT id, name, kind, plugin, cursor, label_mask, annotator FROM sources WHERE name = ?1",
                 [name],
                 |row| {
                     Ok(SourceRow {
@@ -304,6 +319,7 @@ impl Store {
                         plugin: row.get(3)?,
                         cursor: row.get(4)?,
                         label_mask: row.get(5)?,
+                        annotator: row.get(6)?,
                     })
                 },
             )
@@ -328,6 +344,7 @@ impl Store {
             plugin: plugin.to_string(),
             cursor: None,
             label_mask: 0,
+            annotator: None,
         })
     }
 
@@ -515,6 +532,126 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Records the `annotator` whose rules the categories of the source's items now come from.
+    pub fn set_annotator(&self, source_id: i64, annotator: Option<&str>) -> Result<()> {
+        self.tx.execute(
+            "UPDATE sources SET annotator = ?2 WHERE id = ?1",
+            params![source_id, annotator],
+        )?;
+        Ok(())
+    }
+
+    /// Gives a stored item the category `class/name`, or none. Returns whether that changed it; a
+    /// changed item marks its container for chunking. An item that is not there changes nothing.
+    pub fn set_category(
+        &self,
+        source_id: i64,
+        src_item_id: &str,
+        category: Option<&str>,
+    ) -> Result<bool> {
+        let (class, name) = category_columns(category);
+        let changed = self
+            .tx
+            .query_row(
+                "UPDATE items SET category = ?3, category_name = ?4
+                 WHERE source_id = ?1 AND src_item_id = ?2 AND deleted_at IS NULL
+                   AND (category IS NOT ?3 OR category_name IS NOT ?4)
+                 RETURNING container_id, ts_ms",
+                params![source_id, src_item_id, class, name],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        match changed {
+            Some((container, ts_ms)) => {
+                self.touch_container(container, ts_ms)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// The stored items of a source as the records its plugin wrote, in the order of their row ids,
+    /// from the one after `after` on. The page ends before the item that takes the serialized
+    /// records past `max_bytes`, and holds at least one item. Deleted and removed items are left out.
+    pub fn stored_items(
+        &self,
+        source_id: i64,
+        after: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<(i64, StoredItem)>> {
+        let mut select = self.tx.prepare_cached(
+            "SELECT i.id, i.src_item_id, c.src_container_id, c.name, i.sender_id, coalesce(i.sender_name, ''),
+                    i.ts_ms, i.seq, i.title, i.text, i.reply_to, i.extra, i.folder, i.label_mask,
+                    i.category || '/' || i.category_name
+             FROM items i JOIN containers c ON c.id = i.container_id
+             WHERE i.source_id = ?1 AND i.id > ?2 AND i.deleted_at IS NULL ORDER BY i.id",
+        )?;
+        let mut recipients = self.tx.prepare_cached(
+            "SELECT role, name, address FROM item_recipients WHERE item_id = ?1 ORDER BY pos",
+        )?;
+        let mut labels = self
+            .tx
+            .prepare_cached("SELECT name FROM labels WHERE (?1 >> id) & 1 ORDER BY id")?;
+        let mut rows = select.query(params![source_id, after])?;
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let ts = jiff::Timestamp::from_millisecond(row.get(6)?)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            let extra: Option<String> = row.get(11)?;
+            let item = StoredItem {
+                id: row.get(1)?,
+                container: msgarc_protocol::Container {
+                    id: row.get(2)?,
+                    name: row.get(3)?,
+                },
+                sender: msgarc_protocol::Sender {
+                    id: row.get(4)?,
+                    name: row.get(5)?,
+                },
+                ts: ts.to_string(),
+                seq: row.get(7)?,
+                title: row.get(8)?,
+                text: row.get(9)?,
+                reply_to: row.get(10)?,
+                attachments: self
+                    .attachments(id)?
+                    .into_iter()
+                    .map(|(attachment, _)| attachment)
+                    .collect(),
+                recipients: recipients
+                    .query_map([id], |row| {
+                        Ok(msgarc_protocol::Recipient {
+                            role: match row.get::<_, String>(0)?.as_str() {
+                                "cc" => msgarc_protocol::Role::Cc,
+                                _ => msgarc_protocol::Role::To,
+                            },
+                            name: row.get(1)?,
+                            address: row.get(2)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?,
+                folder: row.get(12)?,
+                // The host wrote this text from a JSON value.
+                extra: extra.and_then(|text| serde_json::from_str(&text).ok()),
+                labels: labels
+                    .query_map([row.get::<_, i64>(13)?], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+                category: row.get(14)?,
+            };
+            let size = serde_json::to_string(&item)
+                .expect("an item has only string keys")
+                .len();
+            if !page.is_empty() && bytes.saturating_add(size) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            page.push((id, item));
+        }
+        Ok(page)
+    }
+
     pub fn set_cursor(&self, source_id: i64, cursor: &str) -> Result<()> {
         self.tx.execute(
             "UPDATE sources SET cursor = ?2 WHERE id = ?1",
@@ -554,7 +691,7 @@ impl Tx<'_> {
             .tx
             .query_row(
                 "SELECT id, content_hash, label_mask, deleted_at IS NOT NULL, container_id, ts_ms,
-                        removed_at IS NOT NULL
+                        removed_at IS NOT NULL, category || '/' || category_name
                  FROM items WHERE source_id = ?1 AND src_item_id = ?2",
                 params![source_id, item.src_item_id],
                 |row| {
@@ -566,16 +703,21 @@ impl Tx<'_> {
                         row.get::<_, i64>(4)?,
                         row.get::<_, i64>(5)?,
                         row.get::<_, bool>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((id, old_hash, old_mask, deleted, old_container, old_ts, removed)) = stored else {
+        let (class, name) = category_columns(item.category.as_deref());
+        let Some((id, old_hash, old_mask, deleted, old_container, old_ts, removed, old_category)) =
+            stored
+        else {
             self.tx.execute(
                 "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
-                                    text, reply_to, extra, content_hash, ingested_at, label_mask, folder)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                    text, reply_to, extra, content_hash, ingested_at, label_mask, folder,
+                                    category, category_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     source_id,
                     container,
@@ -591,7 +733,9 @@ impl Tx<'_> {
                     hash.as_slice(),
                     now_ms,
                     item.label_mask,
-                    item.folder
+                    item.folder,
+                    class,
+                    name
                 ],
             )?;
             let id = self.tx.last_insert_rowid();
@@ -626,7 +770,8 @@ impl Tx<'_> {
             self.tx.execute(
                 "UPDATE items SET container_id = ?2, sender_id = ?3, sender_name = ?4, ts_ms = ?5, seq = ?6, title = ?7,
                                   text = ?8, reply_to = ?9, extra = ?10, content_hash = ?11,
-                                  label_mask = ?12, folder = ?13, deleted_at = NULL, fts_version = NULL
+                                  label_mask = ?12, folder = ?13, category = ?14, category_name = ?15,
+                                  deleted_at = NULL, fts_version = NULL
                  WHERE id = ?1",
                 params![
                     id,
@@ -641,7 +786,9 @@ impl Tx<'_> {
                     item.extra,
                     hash.as_slice(),
                     mask,
-                    item.folder
+                    item.folder,
+                    class,
+                    name
                 ],
             )?;
             self.write_recipients(id, &item.recipients)?;
@@ -653,13 +800,19 @@ impl Tx<'_> {
         } else {
             // Neither the index nor a chunk holds an attachment, so a new list leaves both alone.
             let reattached = self.settle_attachments(source_id, id, &item.attachments)?;
-            if mask != old_mask {
+            let relabeled = mask != old_mask;
+            let recategorized = old_category != item.category;
+            if relabeled || recategorized {
                 self.tx.execute(
-                    "UPDATE items SET label_mask = ?2 WHERE id = ?1",
-                    params![id, mask],
+                    "UPDATE items SET label_mask = ?2, category = ?3, category_name = ?4 WHERE id = ?1",
+                    params![id, mask, class, name],
                 )?;
-                // Chunks end where labels change.
+                // Chunks end where labels or the category change.
                 self.touch_container(old_container, old_ts)?;
+            }
+            if recategorized {
+                Ok(Upsert::Recategorized)
+            } else if relabeled {
                 Ok(Upsert::Relabeled)
             } else if reattached {
                 Ok(Upsert::Reattached)
@@ -842,7 +995,8 @@ impl Tx<'_> {
                 .execute("DELETE FROM item_recipients WHERE item_id = ?1", [id])?;
             self.tx.execute(
                 "UPDATE items SET text = '', title = NULL, sender_id = NULL, sender_name = NULL, reply_to = NULL,
-                                  extra = NULL, folder = NULL, content_hash = x'',
+                                  extra = NULL, folder = NULL, category = NULL, category_name = NULL,
+                                  content_hash = x'',
                                   deleted_at = coalesce(deleted_at, ?2), removed_at = ?2, removed_reason = ?3,
                                   fts_version = NULL
                  WHERE id = ?1",
@@ -1044,6 +1198,7 @@ mod tests {
             recipients: vec![],
             folder: None,
             label_mask: 0,
+            category: None,
         }
     }
 
@@ -1065,7 +1220,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 4);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 5);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -1352,7 +1507,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 4);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 5);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -1430,7 +1585,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 4);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 5);
         assert_eq!(
             attachment_rows(&store),
             [
@@ -2055,6 +2210,252 @@ mod tests {
             content_hash(None, "주간회의", &[], Some("Sent")),
             content_hash(None, "주간회의", &[], None)
         );
+    }
+
+    fn category_of(store: &Store, id: &str) -> (Option<String>, Option<String>) {
+        store
+            .conn
+            .query_row(
+                "SELECT category, category_name FROM items WHERE src_item_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn pair(class: &str, name: &str) -> (Option<String>, Option<String>) {
+        (Some(class.to_string()), Some(name.to_string()))
+    }
+
+    #[test]
+    fn an_item_keeps_its_category_and_the_one_it_arrives_with_next_replaces_it() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        let mut review = item("m1", 5_000, "patch set 2 uploaded");
+        review.category = Some("auto/gerrit".to_string());
+        assert_eq!(
+            tx.upsert_item(source, &review, 1, false).unwrap(),
+            Upsert::Inserted
+        );
+        tx.tx
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+        tx.tx
+            .execute("UPDATE items SET fts_version = 1", [])
+            .unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &review, 2, false).unwrap(),
+            Upsert::Unchanged
+        );
+        tx.commit().unwrap();
+        assert_eq!(category_of(&store, "m1"), pair("auto", "gerrit"));
+        assert_eq!(
+            one::<Option<String>>(&store, "SELECT category FROM v_items"),
+            Some("auto/gerrit".to_string())
+        );
+
+        // The same content with another category, then with none.
+        let tx = store.begin().unwrap();
+        review.category = Some("noise/ci".to_string());
+        assert_eq!(
+            tx.upsert_item(source, &review, 3, false).unwrap(),
+            Upsert::Recategorized
+        );
+        tx.commit().unwrap();
+        assert_eq!(category_of(&store, "m1"), pair("noise", "ci"));
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+            Some(5_000),
+            "a chunk has one category, and noise is in none"
+        );
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT fts_version FROM items"),
+            Some(1),
+            "the index holds no category"
+        );
+        let tx = store.begin().unwrap();
+        review.category = None;
+        assert_eq!(
+            tx.upsert_item(source, &review, 4, false).unwrap(),
+            Upsert::Recategorized
+        );
+        // Changed content brings its category along.
+        review.text = "patch set 3 uploaded".to_string();
+        review.category = Some("auto/gerrit".to_string());
+        assert_eq!(
+            tx.upsert_item(source, &review, 5, false).unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+        assert_eq!(category_of(&store, "m1"), pair("auto", "gerrit"));
+    }
+
+    #[test]
+    fn set_category_changes_what_differs_and_marks_the_container() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 5_000, "one"), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &item("m2", 9_000, "two"), 1, false)
+            .unwrap();
+        tx.tx
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+        assert!(!tx.set_category(source, "m1", None).unwrap(), "it had none");
+        assert!(!tx.set_category(source, "gone", Some("noise/spam")).unwrap());
+        assert!(tx.set_category(source, "m2", Some("noise/spam")).unwrap());
+        assert!(!tx.set_category(source, "m2", Some("noise/spam")).unwrap());
+        assert!(tx.set_category(source, "m2", Some("noise/bulk")).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(category_of(&store, "m1"), (None, None));
+        assert_eq!(category_of(&store, "m2"), pair("noise", "bulk"));
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+            Some(9_000)
+        );
+        // An item of another source with the same id is not touched.
+        let other = store.create_source("other", "chat", "jsonl", 1).unwrap();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(other.id, &item("m1", 1, "theirs"), 1, false)
+            .unwrap();
+        assert!(tx.set_category(source, "m1", Some("auto/bot")).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<i64>(&store, "SELECT count(*) FROM items WHERE category = 'auto'"),
+            1
+        );
+    }
+
+    #[test]
+    fn stored_items_come_back_as_the_records_their_plugin_wrote() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        let mut full = mail("m1", 1_764_240_000_123, vec![owned("a.pdf", b"pdf")]);
+        full.seq = Some(7);
+        full.title = Some("주간 보고".to_string());
+        full.reply_to = Some("m0".to_string());
+        full.extra = Some(r#"{"headers":"X-Test: 1"}"#.to_string());
+        full.recipients = vec![kim()];
+        full.folder = Some("INBOX".to_string());
+        full.label_mask = tx
+            .label_mask(&["corp".to_string(), "hr".to_string()])
+            .unwrap();
+        full.category = Some("auto/ticket".to_string());
+        tx.upsert_item(source, &full, 1, false).unwrap();
+        tx.upsert_item(source, &item("m2", 2_000, "second"), 1, false)
+            .unwrap();
+        tx.upsert_item(
+            source,
+            &item("m3", 3_000, "deleted at the source"),
+            1,
+            false,
+        )
+        .unwrap();
+        tx.delete_item(source, "m3", 5).unwrap();
+        tx.upsert_item(source, &item("m4", 4_000, "removed by the user"), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &item("m5", 5_000, "fifth"), 1, false)
+            .unwrap();
+        let removed: i64 = tx
+            .tx
+            .query_row("SELECT id FROM items WHERE src_item_id = 'm4'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        tx.remove_items(&[removed], 6, "test").unwrap();
+        tx.commit().unwrap();
+        let other = store.create_source("other", "chat", "jsonl", 1).unwrap();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(other.id, &item("x1", 1, "of another source"), 1, false)
+            .unwrap();
+        tx.commit().unwrap();
+
+        let tx = store.begin().unwrap();
+        let all = tx.stored_items(source, 0, usize::MAX).unwrap();
+        let ids: Vec<&str> = all.iter().map(|(_, item)| item.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2", "m5"]);
+        let (_, first) = &all[0];
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::json!({
+                "id": "m1",
+                "container": {"id": "room-1", "name": "가족방"},
+                "sender": {"id": "u1", "name": "홍길동"},
+                "ts": "2025-11-27T10:40:00.123Z",
+                "seq": 7,
+                "text": "광고 본문입니다",
+                "title": "주간 보고",
+                "reply_to": "m0",
+                "attachments": [serde_json::to_value(owned("a.pdf", b"pdf")).unwrap()],
+                "recipients": [serde_json::to_value(kim()).unwrap()],
+                "folder": "INBOX",
+                "extra": {"headers": "X-Test: 1"},
+                "labels": ["corp", "hr"],
+                "category": "auto/ticket",
+            })
+        );
+
+        // Pages: from the row after the last one, and at least one item however small the limit.
+        let page = tx.stored_items(source, 0, 1).unwrap();
+        assert_eq!(page.len(), 1);
+        let rest = tx.stored_items(source, page[0].0, usize::MAX).unwrap();
+        let ids: Vec<&str> = rest.iter().map(|(_, item)| item.id.as_str()).collect();
+        assert_eq!(ids, ["m2", "m5"]);
+        let one_line = serde_json::to_string(&rest[0].1).unwrap().len();
+        let two = tx.stored_items(source, page[0].0, one_line + 1).unwrap();
+        assert_eq!(two.len(), 1, "the second item would pass the limit");
+        assert!(
+            tx.stored_items(source, rest[1].0, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_source_remembers_the_annotator_of_its_categories() {
+        let (store, source) = store_with_source();
+        assert_eq!(store.source("chat-main").unwrap().unwrap().annotator, None);
+        let tx = store.begin().unwrap();
+        tx.set_annotator(source, Some("rules-2")).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            store
+                .source("chat-main")
+                .unwrap()
+                .unwrap()
+                .annotator
+                .as_deref(),
+            Some("rules-2")
+        );
+    }
+
+    #[test]
+    fn an_archive_of_schema_4_gains_categories_and_keeps_its_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for schema in &MIGRATIONS[..4] {
+                conn.execute_batch(schema).unwrap();
+            }
+            conn.execute_batch(
+                "PRAGMA user_version = 4;
+                 INSERT INTO sources (id, name, kind, plugin, created_at) VALUES (1, 's', 'chat', 'jsonl', 1);
+                 INSERT INTO containers (id, source_id, src_container_id, name) VALUES (1, 1, 'r', 'room');
+                 INSERT INTO items (source_id, container_id, src_item_id, sender_name, ts_ms, text, content_hash, ingested_at)
+                 VALUES (1, 1, 'm1', 'kim', 1000, 'kept', x'00', 1);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 5);
+        assert_eq!(category_of(&store, "m1"), (None, None));
+        assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
+        assert_eq!(
+            one::<Option<String>>(&store, "SELECT category FROM v_items"),
+            None
+        );
+        assert_eq!(store.source("s").unwrap().unwrap().annotator, None);
     }
 
     #[test]

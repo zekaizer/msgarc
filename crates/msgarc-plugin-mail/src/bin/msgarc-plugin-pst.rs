@@ -119,7 +119,9 @@ fn run() -> Result<(), String> {
                     deletes: false,
                     attachments: false,
                     discard: false,
+                    annotate: false,
                 },
+                annotator: None,
             };
             write(&mut out, &describe)
         }
@@ -142,6 +144,7 @@ fn run() -> Result<(), String> {
         Op::Attachment | Op::Discard => {
             Err("this plugin keeps no originals of attachments".to_string())
         }
+        Op::Annotate => Err("this plugin does not answer annotate".to_string()),
     }
 }
 

@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use msgarc_protocol::{MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request};
+use msgarc_protocol::{Annotation, MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request};
 
 use crate::config::{Config, SourceConfig};
 use crate::{Error, Result, platform};
@@ -39,6 +39,8 @@ pub enum PluginError {
     Describe(String),
     /// The answer to `attachment` broke its rules.
     Attachment(String),
+    /// The answer to `annotate` broke its rules.
+    Annotate(String),
 }
 
 impl fmt::Display for PluginError {
@@ -55,6 +57,7 @@ impl fmt::Display for PluginError {
             PluginError::Idle(limit) => write!(f, "no output for {} seconds", limit.as_secs_f64()),
             PluginError::Describe(reason) => write!(f, "describe: {reason}"),
             PluginError::Attachment(reason) => write!(f, "attachment: {reason}"),
+            PluginError::Annotate(reason) => write!(f, "annotate: {reason}"),
         }
     }
 }
@@ -86,6 +89,9 @@ pub trait Plugin {
     /// Has the plugin delete its owned originals with these hashes. Returns the bytes it freed;
     /// an original it no longer had counts as none.
     fn discard(&self, hashes: &[String]) -> Result<u64>;
+
+    /// The category the plugin gives each of `items` now, in their order; None for none.
+    fn annotate(&self, items: &[Item]) -> Result<Vec<Option<String>>>;
 }
 
 /// A plugin that is an executable, started once per call.
@@ -201,6 +207,19 @@ impl<'a> ProcessPlugin<'a> {
         hashes: &[String],
         on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
+        self.exchange_with(op, cursor, reference, hashes, Vec::new(), on_line)
+    }
+
+    /// `exchange`, with `input` written to the plugin after the request line.
+    fn exchange_with(
+        &self,
+        op: Op,
+        cursor: Option<&Value>,
+        reference: Option<&str>,
+        hashes: &[String],
+        input: Vec<u8>,
+        on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
+    ) -> Result<()> {
         let request = Request {
             protocol: PROTOCOL_VERSION,
             op,
@@ -214,6 +233,7 @@ impl<'a> ProcessPlugin<'a> {
         let mut request_line =
             serde_json::to_vec(&request).expect("a request has only string keys");
         request_line.push(b'\n');
+        request_line.extend(input);
 
         self.check_program()?;
         let mut command = Command::new(&self.program);
@@ -479,6 +499,58 @@ impl Plugin for ProcessPlugin<'_> {
             Ok(())
         })?;
         answer.ok_or_else(|| Error::Plugin(PluginError::Attachment("no answer to discard".into())))
+    }
+
+    fn annotate(&self, items: &[Item]) -> Result<Vec<Option<String>>> {
+        // An item whose line the plugin could not read keeps the category it has.
+        let mut answers: Vec<Option<String>> =
+            items.iter().map(|item| item.category.clone()).collect();
+        let mut input = Vec::new();
+        let mut sent = Vec::new();
+        for (position, item) in items.iter().enumerate() {
+            let line = serde_json::to_vec(&Record::Item(Box::new(item.clone())))
+                .expect("an item has only string keys");
+            if line.len() <= MAX_LINE_BYTES {
+                input.extend(line);
+                input.push(b'\n');
+                sent.push(position);
+            }
+        }
+        let mut answered = 0;
+        let mut done = false;
+        self.exchange_with(Op::Annotate, None, None, &[], input, &mut |number, line| {
+            let broken = |reason: String| Error::Plugin(PluginError::Line { number, reason });
+            if done {
+                return Err(Error::Plugin(PluginError::AfterDone));
+            }
+            match serde_json::from_str(line).map_err(|e| broken(e.to_string()))? {
+                Annotation::Done => done = true,
+                Annotation::Category { id, category } => {
+                    let position = *sent.get(answered).ok_or_else(|| {
+                        broken("an answer for an item that was not asked about".to_string())
+                    })?;
+                    if items[position].id != id {
+                        return Err(broken(format!(
+                            "the answers are not in the order of the items: {id:?} where {:?} is due",
+                            items[position].id
+                        )));
+                    }
+                    answers[position] = category;
+                    answered += 1;
+                }
+            }
+            Ok(())
+        })?;
+        if !done {
+            return Err(Error::Plugin(PluginError::NoDone));
+        }
+        if answered != sent.len() {
+            return Err(Error::Plugin(PluginError::Annotate(format!(
+                "the plugin answered {answered} of {} items",
+                sent.len()
+            ))));
+        }
+        Ok(answers)
     }
 }
 

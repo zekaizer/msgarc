@@ -20,6 +20,9 @@ pub enum Request {
         full: bool,
         #[serde(default)]
         reset_labels: bool,
+        /// Have the plugins give every stored item its category again.
+        #[serde(default)]
+        reannotate: bool,
         /// Delete the vectors of the current embedding model and build them again.
         #[serde(default)]
         reembed: bool,
@@ -503,6 +506,7 @@ mod tests {
                 source: None,
                 full: false,
                 reset_labels: false,
+                reannotate: false,
                 reembed: false,
                 wait: true
             }

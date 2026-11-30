@@ -1427,6 +1427,7 @@ async fn serve(
             source,
             full,
             reset_labels,
+            reannotate,
             reembed,
             wait,
         } => {
@@ -1467,7 +1468,11 @@ async fn serve(
             let options = RunOptions {
                 stages,
                 source,
-                ingest: IngestOptions { full, reset_labels },
+                ingest: IngestOptions {
+                    full,
+                    reset_labels,
+                    reannotate,
+                },
                 embed: pipeline::embed::EmbedOptions { reembed },
             };
             let (sender, mut receiver) = mpsc::unbounded_channel();

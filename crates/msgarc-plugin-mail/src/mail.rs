@@ -220,6 +220,7 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         folder: Some(first(&parts.folder, MAX_NAME_CHARS)).filter(|folder| !folder.is_empty()),
         extra: Some(Value::Object(extra)),
         labels: Vec::new(),
+        category: None,
     };
     // The body gives way until the line fits; the other fields are bounded above.
     while line_len(&item) >= msgarc_protocol::MAX_LINE_BYTES && !item.text.is_empty() {

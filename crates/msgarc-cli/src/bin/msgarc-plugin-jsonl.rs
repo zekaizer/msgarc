@@ -80,7 +80,9 @@ fn run() -> Result<(), String> {
                     deletes: true,
                     attachments: true,
                     discard: config["blobs"].is_string(),
+                    annotate: false,
                 },
+                annotator: None,
             };
             out.record(
                 serde_json::to_string(&describe)
@@ -95,6 +97,7 @@ fn run() -> Result<(), String> {
             out.fail_after = None;
             attachment(&request, &mut out)
         }
+        Op::Annotate => Err("this plugin does not answer annotate".into()),
         Op::Discard => {
             out.fail_after = None;
             let blobs = config["blobs"]

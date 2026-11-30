@@ -24,6 +24,9 @@ pub enum Op {
     Attachment,
     /// Delete owned originals; only for a plugin with the capability `discard`.
     Discard,
+    /// The categories of the stored items that follow the request line; only for a plugin with the
+    /// capability `annotate`.
+    Annotate,
 }
 
 /// The one line the host writes to the plugin's stdin.
@@ -60,6 +63,9 @@ pub struct Describe {
     pub labels: Vec<String>,
     #[serde(default)]
     pub capabilities: Capabilities,
+    /// Names the rules that give items their category; another text means another outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotator: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +80,9 @@ pub struct Capabilities {
     /// Whether the plugin answers `discard`.
     #[serde(default)]
     pub discard: bool,
+    /// Whether the plugin answers `annotate`.
+    #[serde(default)]
+    pub annotate: bool,
 }
 
 /// One line of the answer to `fetch`.
@@ -113,6 +122,37 @@ pub struct Item<V> {
     pub extra: Option<V>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// What the item is, as `class/name`. None: a message between people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+/// The classes of a category, which the host treats differently.
+pub const CATEGORY_CLASSES: [&str; 2] = ["noise", "auto"];
+
+/// The class and the name of a category written `class/name`. None when the class is not one of
+/// [`CATEGORY_CLASSES`] or the name is not 1 to 32 lowercase ASCII letters, digits, `-` and `_`.
+pub fn category_parts(category: &str) -> Option<(&str, &str)> {
+    let (class, name) = category.split_once('/')?;
+    let named = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    (CATEGORY_CLASSES.contains(&class) && named).then_some((class, name))
+}
+
+/// One line of the answer to `annotate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Annotation {
+    /// The category of the stored item `id`; none when the field is absent.
+    Category {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+    },
+    Done,
 }
 
 /// `#[serde(default)]` on `Option<V>` would require `V: Default`.
@@ -515,6 +555,7 @@ mod tests {
             folder: None,
             extra: None::<Value>,
             labels: vec![],
+            category: None,
         }));
         assert_eq!(
             serde_json::to_value(&item).unwrap(),

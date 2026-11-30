@@ -85,7 +85,9 @@ fn run() -> Result<(), String> {
                     // Also with `attachments = false`: the originals kept before are still read.
                     attachments: true,
                     discard: true,
+                    annotate: false,
                 },
+                annotator: None,
             };
             write(&mut out, &describe)
         }
@@ -108,6 +110,7 @@ fn run() -> Result<(), String> {
         }
         Op::Attachment => originals.answer(request.reference.as_deref(), &mut out),
         Op::Discard => write(&mut out, &originals.discard(&request.hashes)?),
+        Op::Annotate => Err("this plugin does not answer annotate".to_string()),
     }
 }
 

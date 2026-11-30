@@ -31,7 +31,7 @@ fn describe_names_an_incremental_email_source() {
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 1, "name": "pst", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false}})
+            json!({"protocol": 1, "name": "pst", "kind": "email", "labels": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false, "annotate": false}})
         ]
     );
 }

@@ -660,6 +660,10 @@ mod tests {
         fn discard(&self, _hashes: &[String]) -> crate::Result<u64> {
             unreachable!()
         }
+
+        fn annotate(&self, _items: &[crate::plugin::Item]) -> crate::Result<Vec<Option<String>>> {
+            unreachable!("reading an original annotates nothing")
+        }
     }
 
     fn mail(id: &str, ts_ms: i64, sender: &str, attachments: Vec<Attachment>) -> NewItem {
@@ -679,6 +683,7 @@ mod tests {
             recipients: vec![],
             folder: Some(if id == "m3" { "Promotions" } else { "INBOX" }.to_string()),
             label_mask: 0,
+            category: None,
         }
     }
 

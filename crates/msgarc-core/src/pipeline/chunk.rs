@@ -581,6 +581,7 @@ mod tests {
             recipients: vec![],
             folder: None,
             label_mask: 0,
+            category: None,
         }
     }
 

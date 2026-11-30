@@ -1606,6 +1606,7 @@ mod tests {
             recipients: vec![],
             folder: None,
             label_mask: 0,
+            category: None,
         }
     }
 
@@ -2993,6 +2994,7 @@ mod hybrid_tests {
                     recipients: vec![],
                     folder: None,
                     label_mask: if *labeled { corp } else { 0 },
+                    category: None,
                 },
                 0,
                 false,

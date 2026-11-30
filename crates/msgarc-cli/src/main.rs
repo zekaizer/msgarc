@@ -56,6 +56,9 @@ enum Command {
         /// Replace the labels that plugins attached with what this ingest declares.
         #[arg(long)]
         reset_labels: bool,
+        /// Have the plugins give every stored item its category again.
+        #[arg(long)]
+        reannotate: bool,
         /// Delete the vectors of the current embedding model and embed everything again.
         #[arg(long)]
         reembed: bool,
@@ -692,6 +695,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             source,
             full,
             reset_labels,
+            reannotate,
             reembed,
             wait,
         } => {
@@ -708,6 +712,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 source,
                 full,
                 reset_labels,
+                reannotate,
                 reembed,
                 wait,
             };
