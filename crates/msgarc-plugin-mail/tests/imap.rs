@@ -304,7 +304,10 @@ fn r20_the_next_run_fetches_only_new_mail_and_changes_nothing_on_the_server() {
         commands
             .iter()
             .filter(|c| c.to_ascii_uppercase().starts_with("UID FETCH"))
-            .all(|c| c.to_ascii_uppercase().contains("BODY.PEEK[]")),
+            .all(|c| {
+                let c = c.to_ascii_uppercase();
+                c.contains("BODY.PEEK[]") || c.ends_with("(UID RFC822.SIZE)")
+            }),
         "the \\Seen flag stays as it is: {commands:?}"
     );
 }
@@ -354,6 +357,66 @@ fn a_cursor_follows_every_hundred_mails_and_each_mailbox() {
             (250, json!(250)),
             (251, json!(250))
         ]
+    );
+}
+
+/// A mail of about `bytes` bytes, most of them an attached file.
+fn large(id: &str, bytes: usize) -> String {
+    let line = "A".repeat(76);
+    format!(
+        "Message-ID: <{id}>\nFrom: a@example.com\nDate: Fri, 27 Nov 2026 11:30:00 +0900\n\
+         Content-Type: multipart/mixed; boundary=\"b1\"\n\n--b1\nContent-Type: text/plain\n\nbody\n--b1\n\
+         Content-Type: application/octet-stream; name=\"big.bin\"\nContent-Disposition: attachment; filename=\"big.bin\"\n\
+         Content-Transfer-Encoding: base64\n\n{}\n--b1--\n",
+        vec![line; bytes / 78].join("\n")
+    )
+}
+
+/// The UID sets of the commands that fetched whole messages.
+fn body_fetches(server: &FakeImap) -> Vec<Vec<u32>> {
+    server
+        .commands()
+        .iter()
+        .filter(|c| c.to_ascii_uppercase().starts_with("UID FETCH") && c.contains("BODY"))
+        .map(|c| {
+            let set = c.split(' ').nth(2).unwrap();
+            set.split(',').map(|uid| uid.parse().unwrap()).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_fetch_stays_under_a_size_limit_and_a_larger_mail_comes_alone() {
+    const MIB: usize = 1024 * 1024;
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", &large("b1@example.com", 5 * MIB));
+    server.add("INBOX", &large("b2@example.com", 5 * MIB));
+    server.add("INBOX", &large("b3@example.com", 9 * MIB));
+    let mut config = server.config();
+    config["attachments"] = json!(false);
+    let run = plugin("fetch", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        [
+            "t1@example.com",
+            "b1@example.com",
+            "b2@example.com",
+            "b3@example.com"
+        ]
+    );
+    assert_eq!(body_fetches(&server), [vec![1, 2], vec![3], vec![4]]);
+    let cursors: Vec<Value> = run
+        .records
+        .iter()
+        .filter(|r| r["type"] == "cursor")
+        .map(|r| r["value"]["mailboxes"]["INBOX"]["uid"].clone())
+        .collect();
+    assert_eq!(
+        cursors[..3],
+        [json!(2), json!(3), json!(4)],
+        "one after each"
     );
 }
 

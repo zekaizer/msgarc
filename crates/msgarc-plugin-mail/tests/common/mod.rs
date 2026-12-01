@@ -1,8 +1,9 @@
 //! Fake IMAP and POP3 servers, runners for the two plugin binaries, and the mails they read.
 //!
 //! The server speaks the part of IMAP4rev1 the plugin uses: `CAPABILITY`, `LOGIN`, `LIST`,
-//! `EXAMINE`, `SELECT`, `UID SEARCH UID <n>:*`, `UID FETCH <set> (...)` and `LOGOUT`, over plain TCP
-//! on loopback. Its mailboxes can change between runs, and it records every command it received.
+//! `EXAMINE`, `SELECT`, `UID SEARCH UID <n>:*`, `UID FETCH <set> (...)` (the whole message when the
+//! items name a body, else its `RFC822.SIZE`) and `LOGOUT`, over plain TCP on loopback. Its
+//! mailboxes can change between runs, and it records every command it received.
 
 #![allow(dead_code)]
 
@@ -259,13 +260,21 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
                         );
                     }
                     Some("FETCH") => {
+                        let body = args[3].to_ascii_uppercase().contains("BODY");
                         for uid in in_set(&args[2], &uids) {
                             let seq = uids.iter().position(|u| *u == uid).unwrap() + 1;
                             let raw = &mailbox.mails[seq - 1].1;
-                            reply.push_str(&format!(
-                                "* {seq} FETCH (UID {uid} INTERNALDATE \"28-Nov-2026 09:00:00 +0900\" BODY[] {{{}}}\r\n{raw})\r\n",
-                                raw.len()
-                            ));
+                            if body {
+                                reply.push_str(&format!(
+                                    "* {seq} FETCH (UID {uid} INTERNALDATE \"28-Nov-2026 09:00:00 +0900\" BODY[] {{{}}}\r\n{raw})\r\n",
+                                    raw.len()
+                                ));
+                            } else {
+                                reply.push_str(&format!(
+                                    "* {seq} FETCH (UID {uid} RFC822.SIZE {})\r\n",
+                                    raw.len()
+                                ));
+                            }
                         }
                     }
                     other => panic!("unexpected UID command {other:?}"),

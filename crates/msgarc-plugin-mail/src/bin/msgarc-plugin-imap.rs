@@ -2,7 +2,7 @@
 //! writes it as items of protocol v2. The keys of `[source.config]`, the mapping of a mail to an item
 //! and the cursor are described in `docs/design/plugins.md`, "IMAP plugin".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::time::Duration;
 
@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const CURSOR_VERSION: u32 = 1;
+
+/// The bytes of mail one `UID FETCH` asks for, unless one mail alone is larger. The imap crate holds
+/// a whole answer in memory, and nothing is written while it arrives: 8 MiB arrive within the host's
+/// default no-output timeout of 10 minutes over 128 kbit/s.
+const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -299,51 +304,58 @@ fn fetch(
             .filter(|uid| *uid > after)
             .collect();
         uids.sort_unstable();
-        for batch in uids.chunks(CURSOR_EVERY) {
-            let set: Vec<String> = batch.iter().map(u32::to_string).collect();
-            let fetches = session
-                .uid_fetch(set.join(","), "(UID INTERNALDATE BODY.PEEK[])")
-                .map_err(|e| format!("fetching from mailbox {name}: {e}"))?;
-            let mut fetched: Vec<_> = fetches.iter().filter(|f| f.uid.is_some()).collect();
-            fetched.sort_by_key(|f| f.uid);
-            for message in fetched {
-                let uid = message.uid.expect("filtered above");
-                let internal = message.internal_date().map(|date| date.to_rfc3339());
-                let item = match message.body() {
-                    Some(raw) => mail::item(raw, &name, internal.as_deref(), originals)?,
-                    None => None,
-                };
-                match item {
-                    Some((mut item, cut)) => {
-                        if cut {
-                            log(
-                                out,
-                                "warn",
-                                &format!(
-                                    "the body of {name} UID {uid} was cut at {} characters",
-                                    mail::MAX_TEXT_CHARS
-                                ),
-                            )?;
+        for chunk in uids.chunks(CURSOR_EVERY) {
+            let sizes: HashMap<u32, u64> = session
+                .uid_fetch(set(chunk), "(UID RFC822.SIZE)")
+                .map_err(|e| format!("fetching sizes from mailbox {name}: {e}"))?
+                .iter()
+                .filter_map(|f| Some((f.uid?, u64::from(f.size?))))
+                .collect();
+            for batch in batches(chunk, &sizes) {
+                let fetches = session
+                    .uid_fetch(set(batch), "(UID INTERNALDATE BODY.PEEK[])")
+                    .map_err(|e| format!("fetching from mailbox {name}: {e}"))?;
+                let mut fetched: Vec<_> = fetches.iter().filter(|f| f.uid.is_some()).collect();
+                fetched.sort_by_key(|f| f.uid);
+                for message in fetched {
+                    let uid = message.uid.expect("filtered above");
+                    let internal = message.internal_date().map(|date| date.to_rfc3339());
+                    let item = match message.body() {
+                        Some(raw) => mail::item(raw, &name, internal.as_deref(), originals)?,
+                        None => None,
+                    };
+                    match item {
+                        Some((mut item, cut)) => {
+                            if cut {
+                                log(
+                                    out,
+                                    "warn",
+                                    &format!(
+                                        "the body of {name} UID {uid} was cut at {} characters",
+                                        mail::MAX_TEXT_CHARS
+                                    ),
+                                )?;
+                            }
+                            item.category = rules.category(&item);
+                            write(out, &Record::Item(Box::new(item)))?;
                         }
-                        item.category = rules.category(&item);
-                        write(out, &Record::Item(Box::new(item)))?;
+                        None => log(
+                            out,
+                            "warn",
+                            &format!("{name} UID {uid} is not a readable mail; skipped"),
+                        )?,
                     }
-                    None => log(
-                        out,
-                        "warn",
-                        &format!("{name} UID {uid} is not a readable mail; skipped"),
-                    )?,
                 }
+                let last = *batch.last().expect("batches are not empty");
+                cursor.mailboxes.insert(
+                    name.clone(),
+                    Position {
+                        uidvalidity,
+                        uid: last,
+                    },
+                );
+                write(out, &json!({"type": "cursor", "value": cursor}))?;
             }
-            let last = *batch.last().expect("chunks are not empty");
-            cursor.mailboxes.insert(
-                name.clone(),
-                Position {
-                    uidvalidity,
-                    uid: last,
-                },
-            );
-            write(out, &json!({"type": "cursor", "value": cursor}))?;
         }
         if uids.is_empty() {
             cursor.mailboxes.insert(
@@ -357,4 +369,29 @@ fn fetch(
         }
     }
     Ok(())
+}
+
+/// `uids` as an IMAP sequence set.
+fn set(uids: &[u32]) -> String {
+    let uids: Vec<String> = uids.iter().map(u32::to_string).collect();
+    uids.join(",")
+}
+
+/// `uids` in batches of at most `BATCH_BYTES` by their `sizes`, in their order; a mail larger than
+/// that is a batch of its own. A UID without a size counts as empty.
+fn batches<'a>(uids: &'a [u32], sizes: &HashMap<u32, u64>) -> Vec<&'a [u32]> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (at, uid) in uids.iter().enumerate() {
+        let size = sizes.get(uid).copied().unwrap_or(0);
+        if at > start && bytes + size > BATCH_BYTES {
+            out.push(&uids[start..at]);
+            (start, bytes) = (at, 0);
+        }
+        bytes += size;
+    }
+    if start < uids.len() {
+        out.push(&uids[start..]);
+    }
+    out
 }
