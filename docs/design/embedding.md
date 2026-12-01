@@ -120,7 +120,7 @@ Shared serving can swap the model under the same name. When vectors from differe
 - If the cosine is below 0.99, that `model_id` is marked as changed. Against the local llama.cpp server with Qwen3-Embedding-0.6B the same text alone and inside a batch had cosine 0.9996, so 0.99 leaves room for batching noise and still catches a different model.
 - Once marked as changed, the embed stage ends in failure, semantic search falls back to `unavailable`, and `status` shows the reason.
 - `msgarc run embed --reembed` deletes the vectors of that `model_id` and builds them again. They are not rebuilt automatically, so that a full re-embedding load is never put on a shared server without the user knowing.
-- The daemon makes the same comparison after startup, before the first semantic search.
+- The daemon makes the same comparison before the first semantic search after startup and after each job that ran the embed stage, in one request, and keeps the result until the next such job. A comparison that is not answered, or not sent for want of a turn, is made again by the next search.
 
 ### Content sent to the endpoint (R29)
 
@@ -167,6 +167,8 @@ When embedding is first turned on, all accumulated chunks have to be sent. On a 
 - If the endpoint does not respond, search falls back to keyword only (`unavailable`).
 - The time limit for query embedding is `query_timeout_ms`. Past it, only keyword results are returned.
 - The limit includes the wait for a turn under `requests_per_minute`, for the query and for the model check a search waits for. When the next turn comes later than the limit, nothing is sent: the search answers at once with keyword results (`unavailable`), and the turn stays free for the requests after it.
+- When the turns are at least `query_timeout_ms` apart (60,000 / `requests_per_minute` ms, rounded up; 20 requests a minute or fewer at the default 3,000 ms), the search that makes the model comparison answers with keyword results, although the model is the same: the comparison takes a turn, and the query's turn is the next one. The searches after it need only the query's turn, and get it once they come more than the interval less `query_timeout_ms` after the comparison's turn: 57 s at one request a minute. What counts is time, not the number of searches, since a refused search takes no turn. After a job that ran the embed stage, the comparison's own turn is at the earliest the one after the stage's last request. A query whose vector is kept needs no turn.
+- At such a rate, an embed stage with chunks left to send takes its next turn as soon as a request returns. A search between two of its requests then gets no turn, and one during a request only when that request has run longer than the interval less `query_timeout_ms`.
 - The daemon keeps the vectors of the 256 most recent queries in memory. An LLM agent searches for the same query several times. The cache is cleared when `model_id` changes.
 - With local serving on a laptop, the serving program must be running at the scheduled time. If it is not, the embed stage is recorded as failed and the scheduler retries.
 
