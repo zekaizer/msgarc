@@ -3107,6 +3107,18 @@ mod tests {
     }
 
     #[test]
+    fn r26_a_source_gone_from_the_configuration_is_hidden_where_its_plugin_restriction_is_allowed()
+    {
+        // `vendor` has the plugin restriction corp and no configuration restriction.
+        let mut f = archive();
+        let vendor = |f: &Fixture, allow: &Allow| found(f, allow, &search_args("일정"));
+        assert_eq!(vendor(&f, &restrictions(&["corp"])), ["v1"]);
+        f.configured.retain(|source| source.name != "vendor");
+        assert!(vendor(&f, &restrictions(&["corp"])).is_empty());
+        assert_eq!(vendor(&f, &Allow::All), ["v1"]);
+    }
+
+    #[test]
     fn missing_ids_are_errors_not_empty_answers() {
         let f = archive();
         let a = f.archive();
@@ -4370,6 +4382,25 @@ mod hybrid_tests {
                 .iter()
                 .any(|line| w.text(line.item_id).contains("사내"))
         }));
+    }
+
+    #[test]
+    fn r26_a_source_gone_from_the_configuration_is_left_out_of_semantic_search() {
+        // `진료` is in no text, so every hit is a semantic one.
+        let mut w = world(&of(&[
+            plain("a", "정형외과 예약함"),
+            plain("b", "저녁 뭐 먹지"),
+        ]));
+        let found = |w: &World, allow: &Allow| {
+            let result = w.search(allow, json!({"query": "진료"}));
+            assert_eq!(result.semantic, Semantic::Ok);
+            result.hits.len()
+        };
+        let cleared = Allow::Restrictions(vec!["corp".into()]);
+        assert_eq!(found(&w, &cleared), 2);
+        w.config.sources.clear();
+        assert_eq!(found(&w, &cleared), 0);
+        assert_eq!(found(&w, &Allow::All), 2);
     }
 
     #[test]
