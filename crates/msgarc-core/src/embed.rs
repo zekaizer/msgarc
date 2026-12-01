@@ -1059,6 +1059,149 @@ pub(crate) mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
+    /// Records each input with the timeout of its request, and answers with the next scripted outcome,
+    /// then with a vector per input.
+    struct Recording {
+        outcomes: Mutex<Vec<Result<Vec<Vec<f32>>, EmbedError>>>,
+        sent: Arc<Mutex<Vec<(String, Duration)>>>,
+    }
+
+    impl Endpoint for Recording {
+        fn post(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>, EmbedError> {
+            let mut sent = self.sent.lock().unwrap();
+            sent.extend(inputs.iter().map(|input| (input.clone(), timeout)));
+            let mut outcomes = self.outcomes.lock().unwrap();
+            if outcomes.is_empty() {
+                return Ok(inputs.iter().map(|_| vec![1.0]).collect());
+            }
+            outcomes.remove(0)
+        }
+    }
+
+    type Sent = Arc<Mutex<Vec<(String, Duration)>>>;
+
+    /// An embedder whose turns are 1 ms apart on a clock that stands still a second after the pace
+    /// began, so that the n-th request waits n ms for its turn.
+    fn every_millisecond(
+        query_timeout: Duration,
+        outcomes: Vec<Result<Vec<Vec<f32>>, EmbedError>>,
+    ) -> (Embedder, Sent) {
+        let mut c = config("http://127.0.0.1:1/v1");
+        c.requests_per_minute = 60_000;
+        c.query_timeout = query_timeout;
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let endpoint = Recording {
+            outcomes: Mutex::new(outcomes),
+            sent: sent.clone(),
+        };
+        let embedder = Embedder {
+            pace: Arc::new(Pace {
+                pacer: Some(Mutex::new(Pacer::new(c.requests_per_minute))),
+                clock: Arc::new(ManualClock::at(at_second(1))),
+            }),
+            ..Embedder::new(Box::new(endpoint), &c).with_retry_base(Duration::from_millis(1))
+        };
+        (embedder, sent)
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn nfr5_a_search_spends_its_timeout_on_the_wait_and_takes_no_turn_at_its_end() {
+        let (embedder, sent) = every_millisecond(ms(4), vec![]);
+        embedder.embed_docs(&["doc"]).unwrap();
+        for query in ["a", "b", "c"] {
+            embedder.embed_query(query).unwrap();
+        }
+        assert_eq!(
+            embedder.embed_query("d"),
+            Err(EmbedError::Paced),
+            "its turn, 4 ms away, would leave its request no time"
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                ("doc".to_string(), Duration::from_secs(10)),
+                ("a".to_string(), ms(3)),
+                ("b".to_string(), ms(2)),
+                ("c".to_string(), ms(1)),
+            ],
+            "each search's request gets what its wait left of its 4 ms"
+        );
+    }
+
+    #[test]
+    fn nfr5_without_a_limit_no_search_waits_or_is_refused() {
+        let mut c = config("http://127.0.0.1:1/v1");
+        c.query_timeout = ms(4);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let endpoint = Recording {
+            outcomes: Mutex::new(vec![]),
+            sent: sent.clone(),
+        };
+        let embedder = Embedder::new(Box::new(endpoint), &c);
+        embedder.embed_docs(&["doc"]).unwrap();
+        for query in ["a", "b", "c", "d", "e"] {
+            embedder.embed_query(query).unwrap();
+        }
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 6);
+        assert!(
+            sent[1..].iter().all(|(_, timeout)| *timeout == ms(4)),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn nfr5_a_query_timeout_too_long_for_milliseconds_still_sends() {
+        let (embedder, sent) = every_millisecond(Duration::MAX, vec![]);
+        embedder.embed_query("a").unwrap();
+        embedder.embed_query("b").unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                ("a".to_string(), Duration::MAX),
+                ("b".to_string(), Duration::MAX - ms(1))
+            ]
+        );
+    }
+
+    #[test]
+    fn nfr5_every_attempt_of_the_embed_stage_takes_a_turn_and_attempts_stop_at_four() {
+        let (embedder, sent) = every_millisecond(
+            ms(10),
+            vec![
+                Err(EmbedError::Unreachable("down".into())),
+                Err(EmbedError::RateLimited(Duration::ZERO)),
+                Err(EmbedError::Server {
+                    status: 503,
+                    message: "busy".into(),
+                }),
+                Err(EmbedError::RateLimited(Duration::ZERO)),
+            ],
+        );
+        assert_eq!(
+            embedder.embed_docs(&["doc"]),
+            Err(EmbedError::RateLimited(Duration::ZERO)),
+            "the first try and three retries, whatever failed"
+        );
+        embedder.embed_query("q").unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(
+            sent.iter()
+                .map(|(input, _)| input.as_str())
+                .collect::<Vec<_>>(),
+            ["doc", "doc", "doc", "doc", "q"]
+        );
+        assert_eq!(
+            sent[4].1,
+            ms(6),
+            "the search waited 4 ms, behind a turn for each attempt"
+        );
+    }
+
     #[test]
     fn r32_a_passing_failure_during_the_probe_gives_no_length_at_all() {
         /// Answers, then loses its connection once in the middle of the bisection.
