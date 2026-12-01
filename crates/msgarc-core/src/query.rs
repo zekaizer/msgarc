@@ -26,7 +26,8 @@ pub const MAX_RESPONSE_CHARS: usize = 100_000;
 pub enum QueryError {
     /// An argument is malformed or out of range. The text is for the caller.
     BadArgument(String),
-    /// No visible item or container has this id. A hidden id gets the same answer as a missing one.
+    /// No visible item or container has this id, or no visible source this name or kind. A hidden one
+    /// gets the same answer as a missing one.
     NotFound(String),
     /// The archive could not be read. The caller gets a fixed text; the detail is for the daemon log.
     Archive(crate::Error),
@@ -626,15 +627,50 @@ impl Visible {
         self.sources.iter().find(|source| source.id == id)
     }
 
-    /// The sources whose name and kind are among the given ones, where given.
+    /// The sources whose name and kind are among the given ones, where given. A name or a kind that no
+    /// visible source has is an error that lists the visible ones, so that a hidden source reads as a
+    /// missing one (R26).
     fn select(
         &self,
         names: Option<&OneOrMany<String>>,
         kinds: Option<&OneOrMany<String>>,
-    ) -> String {
+    ) -> QueryResult<String> {
         let names = names.map(OneOrMany::to_vec);
         let kinds = kinds.map(OneOrMany::to_vec);
-        json_ids(
+        let unknown = |what: String, plural: &str, known: &[&str]| {
+            QueryError::NotFound(if known.is_empty() {
+                format!("{what}; this scope has no source")
+            } else {
+                format!("{what}; the {plural} are {}", known.join(", "))
+            })
+        };
+        let known_names: Vec<&str> = self.sources.iter().map(|s| s.name.as_str()).collect();
+        if let Some(name) = names
+            .iter()
+            .flatten()
+            .find(|name| !known_names.contains(&name.as_str()))
+        {
+            return Err(unknown(
+                format!("there is no source named {name:?}"),
+                "sources",
+                &known_names,
+            ));
+        }
+        let mut known_kinds: Vec<&str> = self.sources.iter().map(|s| s.kind.as_str()).collect();
+        known_kinds.sort();
+        known_kinds.dedup();
+        if let Some(kind) = kinds
+            .iter()
+            .flatten()
+            .find(|kind| !known_kinds.contains(&kind.as_str()))
+        {
+            return Err(unknown(
+                format!("there is no source of kind {kind:?}"),
+                "kinds",
+                &known_kinds,
+            ));
+        }
+        Ok(json_ids(
             self.sources
                 .iter()
                 .filter(|source| {
@@ -648,7 +684,7 @@ impl Visible {
                         .is_none_or(|kinds| kinds.contains(&source.kind))
                 })
                 .map(|source| source.id),
-        )
+        ))
     }
 
     fn all(&self) -> String {
@@ -1276,6 +1312,12 @@ impl Archive<'_> {
         args: &SearchArgs,
         ranking: Ranking,
     ) -> QueryResult<SearchResult> {
+        if args.query.trim().is_empty() {
+            return Err(QueryError::BadArgument(
+                "the query is empty: give at least one search term; to read a container without a query, call range"
+                    .to_string(),
+            ));
+        }
         if args.query.chars().count() > MAX_QUERY_CHARS {
             return Err(QueryError::BadArgument(format!(
                 "the query is longer than {MAX_QUERY_CHARS} characters"
@@ -1288,9 +1330,12 @@ impl Archive<'_> {
         }
         let visible = self.visible(allow)?;
         let (from, to) = self.bounds(args.from.as_ref(), args.to.as_ref())?;
+        for id in args.container_id.iter().flat_map(OneOrMany::to_vec) {
+            self.visible_container(&visible, id)?;
+        }
         let filter = ItemFilter {
             deny: visible.deny,
-            sources: visible.select(args.source.as_ref(), args.kind.as_ref()),
+            sources: visible.select(args.source.as_ref(), args.kind.as_ref())?,
             containers: args
                 .container_id
                 .as_ref()
@@ -1734,7 +1779,7 @@ impl Archive<'_> {
              HAVING ?4 IS NULL OR (max(i.ts_ms), c.id) < (?4, ?5)
              ORDER BY last DESC, c.id DESC"
         );
-        let selected = visible.select(args.source.as_ref(), args.kind.as_ref());
+        let selected = visible.select(args.source.as_ref(), args.kind.as_ref())?;
         let mut statement = self.store.conn().prepare_cached(&sql)?;
         let mut rows = statement.query(params![
             visible.all(),
@@ -2565,7 +2610,11 @@ mod tests {
             all(json!({"from": "2026-11-27T00:10:00Z", "to": "2026-11-27T00:15:00Z"})),
             ["f3"]
         );
-        assert_eq!(all(json!({"source": "nope"})), Vec::<String>::new());
+        assert_eq!(
+            all(json!({"source": "mail", "kind": "chat"})),
+            Vec::<String>::new(),
+            "a source and a kind that share no source"
+        );
         let any =
             |query: &str, mode: &str| found(&f, &Allow::All, &with(query, json!({"mode": mode})));
         assert_eq!(any("저녁 보고서", "any"), ["f4", "w2"]);
@@ -3169,6 +3218,185 @@ mod tests {
             },
         );
         assert!(matches!(range, Err(QueryError::NotFound(m)) if m.contains("999999")));
+    }
+
+    /// The text of the `NotFound` tool error that `tool` answers `args` with.
+    fn not_found(f: &Fixture, allow: &Allow, tool: Tool, args: serde_json::Value) -> String {
+        match f.archive().call(allow, tool, args) {
+            Err(QueryError::NotFound(message)) => message,
+            other => panic!("expected a NotFound tool error, got {other:?}"),
+        }
+    }
+
+    /// `filter` as the arguments of `tool`: with a query for `search`.
+    fn filtered(tool: Tool, filter: serde_json::Value) -> serde_json::Value {
+        let mut args = filter;
+        if tool == Tool::Search {
+            args["query"] = json!("회의");
+        }
+        args
+    }
+
+    #[test]
+    fn a_filter_value_that_names_nothing_is_a_tool_error_that_says_what_exists() {
+        let f = archive();
+        let scope = none();
+        let no_work = r#"there is no source named "work"; the sources are chat-main, mail"#;
+        let no_mail = r#"there is no source of kind "mail"; the kinds are chat, email"#;
+        for tool in [Tool::Search, Tool::Containers] {
+            let error = |filter| not_found(&f, &scope, tool, filtered(tool, filter));
+            assert_eq!(error(json!({"source": "work"})), no_work, "{tool:?}");
+            assert_eq!(
+                error(json!({"source": ["chat-main", "work"]})),
+                no_work,
+                "{tool:?}: one element names nothing"
+            );
+            assert_eq!(error(json!({"kind": "mail"})), no_mail, "{tool:?}");
+            assert_eq!(
+                error(json!({"kind": ["email", "mail"]})),
+                no_mail,
+                "{tool:?}: one element names nothing"
+            );
+            let (answer, count) = f
+                .archive()
+                .call(
+                    &scope,
+                    tool,
+                    filtered(tool, json!({"source": "mail", "kind": "chat"})),
+                )
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "{tool:?}: a source and a kind that share no source: {answer}"
+            );
+        }
+        let search = |container_id| {
+            not_found(
+                &f,
+                &scope,
+                Tool::Search,
+                json!({"query": "회의", "container_id": container_id}),
+            )
+        };
+        assert_eq!(search(json!(99999)), "there is no container with id 99999");
+        assert_eq!(
+            search(json!([f.container("family"), 99999])),
+            "there is no container with id 99999"
+        );
+
+        let mut only = Fixture::new();
+        only.source(
+            "only",
+            "chat",
+            vec![item("o1", FAMILY, "27T09:00", "x", "회의")],
+            &[],
+        );
+        only.configure("only", &["hr"]);
+        for tool in [Tool::Search, Tool::Containers] {
+            let error = |filter| not_found(&only, &scope, tool, filtered(tool, filter));
+            assert_eq!(
+                error(json!({"source": "only"})),
+                r#"there is no source named "only"; this scope has no source"#,
+                "{tool:?}"
+            );
+            assert_eq!(
+                error(json!({"kind": "chat"})),
+                r#"there is no source of kind "chat"; this scope has no source"#,
+                "{tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r26_a_hidden_source_kind_or_container_gets_the_error_of_a_missing_one() {
+        // `secret` is hidden by its configuration restriction hr, `gone` by the loss of its entry, and
+        // `sms`, the only source of its kind, by the configuration restriction hr.
+        let mut f = archive();
+        f.source(
+            "gone",
+            "chat",
+            vec![item("g1", ("g", "떠난방"), "27T08:10", "x", "회의")],
+            &[],
+        );
+        f.configured.retain(|source| source.name != "gone");
+        f.source(
+            "sms",
+            "sms",
+            vec![item("t1", ("t", "문자방"), "27T08:20", "x", "회의")],
+            &[],
+        );
+        f.configure("sms", &["hr"]);
+        let chat = f.store.source("chat-main").unwrap().unwrap().id;
+        let tx = f.store.begin().unwrap();
+        let mut corp_only = item("x1", ("x", "숨은방"), "27T08:30", "x", "회의");
+        corp_only.restriction_mask = tx.restriction_mask(&["corp".to_string()]).unwrap();
+        tx.upsert_item(chat, &corp_only, 0, false).unwrap();
+        tx.commit().unwrap();
+
+        for (allow, hidden) in [
+            (none(), &["secret", "vendor", "gone", "sms"][..]),
+            (restrictions(&["corp"]), &["secret", "gone", "sms"][..]),
+        ] {
+            for tool in [Tool::Search, Tool::Containers] {
+                let error = |key: &str, value: &str| {
+                    not_found(&f, &allow, tool, filtered(tool, json!({ key: value })))
+                        .replace(&format!("{value:?}"), "\"N\"")
+                };
+                let missing = error("source", "nope");
+                for name in hidden {
+                    assert_eq!(error("source", name), missing, "{allow:?} {tool:?}: {name}");
+                }
+                let missing_kind = error("kind", "fax");
+                assert_eq!(error("kind", "sms"), missing_kind, "{allow:?} {tool:?}");
+                for name in hidden {
+                    assert!(
+                        !missing.contains(name) && !missing_kind.contains(name),
+                        "{allow:?} {tool:?}: {missing} / {missing_kind} lists {name}"
+                    );
+                }
+            }
+        }
+
+        let in_search = |id: i64| {
+            not_found(
+                &f,
+                &none(),
+                Tool::Search,
+                json!({"query": "회의", "container_id": id}),
+            )
+            .replace(&id.to_string(), "N")
+        };
+        let missing = in_search(999_999);
+        for container in ["hr", "v", "g", "x"] {
+            assert_eq!(
+                in_search(f.container(container)),
+                missing,
+                "the container {container}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_query_is_a_tool_error_that_points_to_range() {
+        let f = archive();
+        for query in ["", " ", " \t\n　"] {
+            match f
+                .archive()
+                .call(&Allow::All, Tool::Search, json!({ "query": query }))
+            {
+                Err(QueryError::BadArgument(message)) => assert_eq!(
+                    message,
+                    "the query is empty: give at least one search term; to read a container without a query, call range"
+                ),
+                other => panic!("{query:?}: expected a bad argument, got {other:?}"),
+            }
+        }
+        for query in ["?!", "…", "🙂"] {
+            let answer = f
+                .archive()
+                .call(&Allow::All, Tool::Search, json!({ "query": query }));
+            assert!(answer.is_ok(), "{query:?}: {answer:?}");
+        }
     }
 
     #[test]

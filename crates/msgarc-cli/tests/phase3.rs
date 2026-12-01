@@ -356,8 +356,22 @@ fn cli_search_takes_the_filters_of_the_search_tool() {
         [1, 2, 4]
     );
     assert_eq!(search(&["회의", "--source", "chat-main"]), [1, 2, 4]);
-    assert_eq!(search(&["회의", "--source", "nope"]), Vec::<i64>::new());
-    assert_eq!(search(&["회의", "--kind", "email"]), Vec::<i64>::new());
+    for (flag, value, message) in [
+        (
+            "--source",
+            "nope",
+            r#"there is no source named "nope"; the sources are chat-main"#,
+        ),
+        (
+            "--kind",
+            "email",
+            r#"there is no source of kind "email"; the kinds are chat"#,
+        ),
+    ] {
+        let none = world.msgarc(&["search", "회의", flag, value]);
+        assert_eq!(none.code, Some(1), "{}", none.stderr);
+        assert_eq!(none.stderr.trim_end(), format!("error: {message}"));
+    }
     assert_eq!(search(&["회의", "--from", "2026-11-28"]), [4]);
     assert_eq!(search(&["회의", "--to", "2026-11-27"]), [1, 2]);
     assert_eq!(search(&["출장 저녁"]), Vec::<i64>::new());

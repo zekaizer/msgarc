@@ -91,6 +91,7 @@ The access path determines the scope a request belongs to.
 - `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking. Chunks end where restrictions change ([Chunking](embedding.md#chunking)), so such a chunk holds hidden items only.
 - The chunk decision is made at query time through `chunk_items`. Restrictions are not stored on chunks; a change of an item's restrictions marks its container, and the next embed stage chunks it again so that chunks still end where restrictions change.
 - `context`, `range`: hidden items are skipped. A hidden `item_id` gets the same error as a nonexistent id.
+- `search`, `containers`: a `source` that is hidden, a `kind` that only hidden sources have, and in `search` a `container_id` with no visible item get the same error as a missing one. The error lists visible sources and their kinds only.
 - `sources`, `containers`: hidden sources, and containers with no visible item, are not listed. Counts and time spans are computed from visible items only.
 
 This condition was verified by running it against the schema. With 3 sources, 30,000 items and 3,000 chunks, the per-scope counts, the dropped chunks and the container listing matched expectations. Deciding 100 candidate chunks took less than 1 ms (SQLite 3.53.1).
@@ -116,12 +117,12 @@ There are five tools. Tool names and arguments do not change as source kinds are
 
 | Argument | Type | Default | Meaning |
 |---|---|---|---|
-| `query` | string | required | Search terms separated by whitespace |
+| `query` | string | required | Search terms separated by whitespace. An empty query, or one of whitespace only, is a tool error |
 | `mode` | `all` or `any` | `all` | Whether the terms are combined with AND or with OR |
 | `semantic` | boolean | `true` | Whether semantic search is used as well |
-| `source` | string array | all | Source names. With several, items that belong to any one of them are found |
-| `kind` | string array | all | Source kinds |
-| `container_id` | integer array | all | Ids returned by `containers` |
+| `source` | string array | all | Source names. With several, items that belong to any one of them are found. A name that no visible source has is a tool error |
+| `kind` | string array | all | Source kinds. A kind that no visible source has is a tool error |
+| `container_id` | integer array | all | Ids returned by `containers`. An id that names no visible container is a tool error |
 | `sender` | string | none | Substring of the sender name. Case-insensitive |
 | `recipient` | string | none | Substring of the name of a mail recipient (`to` or `cc`), or of the address in a scope with `show_addresses`. Case-insensitive (R33, R34) |
 | `folder` | string | none | Substring of the mail folder, such as `sent`. Case-insensitive (R33) |
@@ -155,8 +156,8 @@ The return value is the [Result format](search.md#result-format).
 
 | Argument | Type | Default | Meaning |
 |---|---|---|---|
-| `source` | string array | all | Source names |
-| `kind` | string array | all | Source kinds |
+| `source` | string array | all | Source names. A name that no visible source has is a tool error |
+| `kind` | string array | all | Source kinds. A kind that no visible source has is a tool error |
 | `query` | string | none | Substring of the container name |
 | `limit` | integer | 50 (max 200) | Number of containers returned per call |
 | `cursor` | string | none | The `next_cursor` of the previous response |
@@ -172,14 +173,14 @@ Ordering uses the latest visible item of each container, computed per call. `con
 - With a date only, `from` is the start of that day and `to` is the end of that day. With a datetime, the span is from `from` inclusive to `to` exclusive.
 - Returned timestamps are RFC 3339 strings with an offset.
 - `container_id` and `item_id` are integer ids. Names can change or collide, so they are not used as arguments.
-- A nonexistent `item_id` or `container_id` gets a tool error, not an empty result.
+- A nonexistent `item_id` or `container_id`, a `source` or `kind` that no visible source has, and an empty `search` query get a tool error, not an empty result. An array fails when any one of its values names nothing. A `source` and a `kind` that both exist but share no source are not an error: the result is empty.
 - Deleted items do not appear in any tool.
 - A line shows at most 4,000 characters of its item's text (R44, [ADR 0012](../adr/0012-long-texts-show-the-match-and-are-read-on-with-an-offset-of-context.md)). When that is not the whole text, the line carries `text_offset`, the character its `text` starts at (absent at 0), `next_offset`, the `offset` of `context` that reads on after it (absent at the end of the text), and `text_chars`, the length of the whole text, and it is marked `truncated`. Characters are Unicode scalar values. A `search` line that matched shows the part of the text around the first match ([Result format](search.md#result-format)); every other line starts at 0, except the reference item of `context` with an `offset`. `range` takes no offset: its lines are read on with `context`.
 - A line carries `category`, as `class/name`, when its item has one ([Categories](plugins.md#categories)). Only `search` leaves items out by category, and only as hits: the lines around a hit, `context` and `range` show every item, `noise` included, so that a conversation is read as it was.
 - A `limit`, `before` or `after` above its maximum is lowered to it; a `limit` below 1 is raised to 1.
 - A `thread` lookup follows `reply_to` within the source of the item. A link to an item that is missing, deleted or hidden ends the walk in that direction.
 - `next_cursor` is opaque. A cursor of one tool is refused by the other.
-- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, whatever the `offset`, "there is no container with id N" for a missing and for a hidden container alike, and "the cursor is not one that this tool returned" for a foreign cursor.
+- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, whatever the `offset`, "there is no container with id N" for a missing and for a hidden container alike, in `range` and in the `container_id` of `search`, `there is no source named "X"; the sources are A, B` and `there is no source of kind "X"; the kinds are A, B` for a missing, a hidden and a removed source alike, "the query is empty: give at least one search term; to read a container without a query, call range", and "the cursor is not one that this tool returned" for a foreign cursor. The sources an error lists are the visible ones, in the order of `sources`, and the kinds are theirs, each once, sorted. Where the scope sees no source, the list is replaced by "this scope has no source".
 - Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and restrictions](#scopes-and-restrictions-r26).
 
 The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result. It says that a text too long for a line shows the part where the query matched. The tool description of `context` says that the `next_offset` of a line, passed as `offset` with that line's `item_id`, reads its text on.

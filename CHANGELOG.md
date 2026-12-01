@@ -4,6 +4,10 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking**: `search` and `containers` answer a `source` or `kind` that no source of the scope has with a tool error that lists the sources or kinds the scope sees, instead of an empty answer. `search` answers a `container_id` that names no container the scope sees with the error of `range`, and an empty query with an error that points to `range`. A hidden source gets the same error as a missing one. `msgarc search` exits with 1 for a name, kind or container that does not exist, and with 2 for an empty query.
+
 ## [0.0.3] - 2026-12-02
 
 ### Added
