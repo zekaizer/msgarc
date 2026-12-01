@@ -44,7 +44,7 @@ Chosen option: "An optional `offset` argument of `context`", because it lets a c
 
 ### Confirmation
 
-Tests over the tool answers: a term at character 9,000 of a 20,000-character text is in the line, also behind decomposed Hangul and behind characters that normalization lengthens; the `next_offset` of each line read through `context` gives the whole text without gap or repeat; an offset past the end and a hidden item are tool errors; `msgarc context --offset` reads on.
+Tests over the tool answers: a term at character 9,000 of a 20,000-character text is in the line, also behind decomposed Hangul, behind characters that normalization lengthens, and where normalization depends on the characters around the term (a final sigma, a vowel sign written as two characters); the `next_offset` of each line read through `context` gives the whole text without gap or repeat; an offset past the end and a hidden item are tool errors; `msgarc context --offset` reads on.
 
 ## Pros and Cons of the Options
 

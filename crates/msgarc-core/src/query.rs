@@ -848,11 +848,11 @@ fn match_start(text: &str, terms: &[String]) -> usize {
         .min(text.chars().count() - MAX_TEXT_CHARS)
 }
 
-/// The character of `text` where the earliest of `terms` begins, looked for in the text as the index
-/// sees it. A term that does not occur whole is looked for by its runs of letters and digits, which
-/// the index matches across any separator.
+/// The character of `text` where the earliest of `terms` begins in `text::normalize(text)`, the text
+/// as the index sees it. A term that does not occur whole is looked for by its runs of letters and
+/// digits, which the index matches across any separator.
 fn first_match(text: &str, terms: &[String]) -> Option<usize> {
-    let (normalized, origin) = normalized_with_origin(text);
+    let (normalized, pieces) = normalized_in_pieces(text);
     let earliest = |needles: &mut dyn Iterator<Item = &str>| {
         needles
             .filter(|needle| !needle.is_empty())
@@ -866,46 +866,64 @@ fn first_match(text: &str, terms: &[String]) -> Option<usize> {
                 .flat_map(|term| term.split(|c: char| !c.is_alphanumeric())),
         )
     })?;
-    Some(origin[normalized[..at].chars().count()])
+    let index = pieces.partition_point(|piece| piece.normalized <= at) - 1;
+    let piece = &pieces[index];
+    let end = pieces.get(index + 1).map_or(text.len(), |next| next.byte);
+    let part = &text[piece.byte..end];
+    // The normalized length of a prefix of the piece never shrinks as the prefix grows, so the match
+    // starts at the first character whose prefix normalizes past it.
+    let before = normalized[piece.normalized..at].chars().count();
+    let ends: Vec<usize> = part
+        .char_indices()
+        .skip(1)
+        .map(|(byte, _)| byte)
+        .chain([part.len()])
+        .collect();
+    let within =
+        ends.partition_point(|&end| crate::text::normalize(&part[..end]).chars().count() <= before);
+    Some(piece.char + within)
 }
 
-/// `text::normalize(text)` and, for each of its characters, the character of `text` it comes from. A
-/// character is normalized together with those after it that compose with it or vanish: combining
-/// marks, vowels and finals of conjoining Hangul jamo, zero-width characters.
-fn normalized_with_origin(text: &str) -> (String, Vec<usize>) {
-    use unicode_normalization::UnicodeNormalization;
-    use unicode_normalization::char::canonical_combining_class;
+/// Bytes a piece of `normalized_in_pieces` holds at least before it ends.
+const PIECE_BYTES: usize = 256;
 
-    let joins = |c: char| {
-        matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FF}')
-            || std::iter::once(c)
-                .nfkc()
-                .next()
-                .is_some_and(|first| canonical_combining_class(first) != 0)
-    };
+/// Where a piece of a text starts: its byte and its character in the text, and its byte in the text
+/// normalized.
+struct Piece {
+    byte: usize,
+    char: usize,
+    normalized: usize,
+}
+
+/// `text::normalize(text)`, made piece by piece, with where each piece starts. A piece ends before
+/// whitespace, an ASCII digit, a Hangul syllable or a CJK ideograph, which `text::normalize` does not
+/// look past: none composes with what comes before it, none is a jamo of a run, and none is a cased
+/// letter or a case-ignorable mark, which decide whether a sigma is final.
+fn normalized_in_pieces(text: &str) -> (String, Vec<Piece>) {
     let mut normalized = String::with_capacity(text.len());
-    let mut origin = Vec::with_capacity(text.len());
-    let (mut previous, mut repeats) = (None, 0);
-    let mut push = |segment: &str, from: usize| {
-        for c in crate::text::normalize(segment).chars() {
-            repeats = if previous == Some(c) { repeats + 1 } else { 1 };
-            previous = Some(c);
-            // `text::normalize` keeps at most two of a run of one compatibility jamo.
-            if repeats <= 2 || !matches!(c, '\u{3130}'..='\u{318F}') {
-                normalized.push(c);
-                origin.push(from);
-            }
-        }
+    let mut pieces = Vec::new();
+    let mut start = Piece {
+        byte: 0,
+        char: 0,
+        normalized: 0,
     };
-    let (mut byte, mut index) = (0, 0);
-    for (at, (next_byte, c)) in text.char_indices().enumerate() {
-        if at > 0 && !joins(c) {
-            push(&text[byte..next_byte], index);
-            (byte, index) = (next_byte, at);
+    for (char, (byte, c)) in text.char_indices().enumerate() {
+        let boundary = c.is_whitespace()
+            || c.is_ascii_digit()
+            || matches!(c, '\u{AC00}'..='\u{D7A3}' | '\u{4E00}'..='\u{9FFF}');
+        if boundary && byte - start.byte >= PIECE_BYTES {
+            normalized.push_str(&crate::text::normalize(&text[start.byte..byte]));
+            pieces.push(start);
+            start = Piece {
+                byte,
+                char,
+                normalized: normalized.len(),
+            };
         }
     }
-    push(&text[byte..], index);
-    (normalized, origin)
+    normalized.push_str(&crate::text::normalize(&text[start.byte..]));
+    pieces.push(start);
+    (normalized, pieces)
 }
 
 /// `value`, or `default` when absent, kept within `min..=max`.
@@ -3308,7 +3326,12 @@ mod tests {
 
     /// The search line of the item `id`, as JSON.
     fn search_line(f: &Fixture, query: &str, id: &str) -> serde_json::Value {
-        let found = answer(f, Tool::Search, json!({"query": query})).unwrap();
+        search_line_of(f, json!({"query": query}), id)
+    }
+
+    /// The line of the item `id` in the answer of `search` to `args`, as JSON.
+    fn search_line_of(f: &Fixture, args: serde_json::Value, id: &str) -> serde_json::Value {
+        let found = answer(f, Tool::Search, args).unwrap();
         found["hits"]
             .as_array()
             .unwrap()
@@ -3392,6 +3415,116 @@ mod tests {
                 "{id}: from {}",
                 line["text_offset"]
             );
+        }
+    }
+
+    #[test]
+    fn r44_the_match_is_shown_where_normalization_depends_on_the_characters_around_it() {
+        // A capital sigma at the end of a word becomes a final sigma; a Bengali vowel sign written as
+        // two characters composes into one.
+        let filler = "가나다라 ".repeat(1800);
+        let tail = "마바사아 ".repeat(1000);
+        let f = mails_of(&[
+            ("greek", None, &format!("{filler}ΟΔΟΣ {tail}")),
+            (
+                "bengali",
+                None,
+                &format!("{filler}\u{995}\u{9C7}\u{9BE}\u{9A8} {tail}"),
+            ),
+            ("digit", None, &format!("{filler}ΟΔΟΣ1 {tail}계약 {tail}")),
+        ]);
+        for (query, id, stored) in [
+            ("οδος", "greek", "ΟΔΟΣ"),
+            (
+                "\u{995}\u{9CB}\u{9A8}",
+                "bengali",
+                "\u{995}\u{9C7}\u{9BE}\u{9A8}",
+            ),
+        ] {
+            let line = search_line(&f, query, id);
+            assert!(
+                line["text"].as_str().unwrap().contains(stored),
+                "{id}: from {}",
+                line["text_offset"]
+            );
+        }
+        // The index holds `οδος1`, so `οδοσ1` is no match there, and the line shows the term that is.
+        let line = search_line_of(&f, json!({"query": "οδοσ1 계약", "mode": "any"}), "digit");
+        assert!(
+            line["text"].as_str().unwrap().contains("계약"),
+            "digit: from {}",
+            line["text_offset"]
+        );
+    }
+
+    /// Bits of text that normalization shortens, lengthens, drops or changes by what stands next to
+    /// them, and whitespace.
+    fn awkward_bit() -> impl proptest::strategy::Strategy<Value = &'static str> {
+        proptest::sample::select(vec![
+            "가나다라",
+            "\u{1100}\u{1161}\u{1102}\u{1161}",
+            "\u{1100}\u{1161}\u{11A8}",
+            "東京",
+            "12",
+            "ΟΔΟΣ",
+            "ΣΑ",
+            "\u{995}\u{9C7}\u{9BE}",
+            "㎞",
+            "ﬁ",
+            "ㅋㅋㅋㅋ",
+            "e\u{301}",
+            "\u{200B}",
+            "İ",
+            "Ａ",
+            "x",
+            " ",
+            "\n",
+            "\u{3000}",
+            "\u{A0}",
+        ])
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        /// R44: whatever text stands around a term, its line starts 400 characters before it, or
+        /// shows the last 4,000 characters, or the whole text.
+        #[test]
+        fn r44_a_term_behind_any_text_is_shown_from_400_characters_before_it(
+            before in proptest::collection::vec(awkward_bit(), 0..2500),
+            after in proptest::collection::vec(awkward_bit(), 0..2500),
+        ) {
+            let before = before.concat();
+            let text = format!("{before}계약서{}", after.concat());
+            let at = before.chars().count();
+            let length = text.chars().count();
+            let line = search_line(&mails_of(&[("m", None, &text)]), "계약서", "m");
+            let start = if length > MAX_TEXT_CHARS {
+                at.saturating_sub(LEAD_CHARS).min(length - MAX_TEXT_CHARS)
+            } else {
+                0
+            };
+            proptest::prop_assert_eq!(
+                line["text_offset"].as_u64().unwrap_or(0),
+                start as u64
+            );
+            proptest::prop_assert_eq!(
+                line["text"].as_str().unwrap(),
+                chars_of(&text, start, MAX_TEXT_CHARS)
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// R44: the match is looked for in the text as the index normalizes it, made piece by piece.
+        #[test]
+        fn r44_the_pieces_of_a_text_normalize_as_the_whole_text(
+            bits in proptest::collection::vec(awkward_bit(), 0..4000),
+        ) {
+            let text = bits.concat();
+            proptest::prop_assert_eq!(normalized_in_pieces(&text).0, crate::text::normalize(&text));
         }
     }
 
