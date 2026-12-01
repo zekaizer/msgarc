@@ -467,7 +467,7 @@ pub struct SearchResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_sender_names: Vec<String>,
     /// The words that are part of the name of a container with a visible item, as the `query` of
-    /// `containers` matches it. Looked for like `words_in_sender_names`.
+    /// `containers` matches it. Looked for among `words_in_no_text` only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_container_names: Vec<String>,
     /// Where `hits` is empty: each change of the request that alone gives a keyword match, or the
@@ -1519,7 +1519,9 @@ impl Archive<'_> {
         } else {
             self.words_in_no_text(&visible, &words)?
         };
-        let named = if hits.is_empty() {
+        // A first name that a text mentions is still most useful as `sender`, while a container name
+        // that a text holds, such as a mail subject, is found by `query` already.
+        let senders_named = if hits.is_empty() {
             &words
         } else {
             &words_in_no_text
@@ -1529,8 +1531,9 @@ impl Archive<'_> {
             "SELECT c.name FROM containers c
              WHERE EXISTS (SELECT 1 FROM items i WHERE i.container_id = c.id AND {VISIBLE})"
         );
-        let words_in_sender_names = self.words_in_names(&visible, &senders, named)?;
-        let words_in_container_names = self.words_in_names(&visible, &containers, named)?;
+        let words_in_sender_names = self.words_in_names(&visible, &senders, senders_named)?;
+        let words_in_container_names =
+            self.words_in_names(&visible, &containers, &words_in_no_text)?;
         let would_match = if hits.is_empty() {
             self.would_match(&visible, args)?
         } else {
@@ -3910,6 +3913,61 @@ mod tests {
     }
 
     #[test]
+    fn r45_container_names_are_looked_up_only_for_the_words_no_text_holds() {
+        let mut f = Fixture::new();
+        let team = ("team", "팀방");
+        f.source(
+            "chat-main",
+            "chat",
+            vec![
+                item("c1", team, "27T09:00", "박부장", "회식 장소 정했습니다"),
+                item("c2", team, "27T09:10", "김철수", "예약 인원 알려주세요"),
+                item("c3", team, "27T09:20", "박부장", "김철수 씨 연락 주세요"),
+            ],
+            &[],
+        );
+        let mut mail = item(
+            "m1",
+            ("thread-2", "예약 확인"),
+            "27T10:00",
+            "Park",
+            "내일 갑니다",
+        );
+        mail.title = Some("예약 확인".to_string());
+        f.source("mail", "email", vec![mail], &[]);
+        for (args, expected) in [
+            (
+                json!({"query": "회식 예약 메뉴"}),
+                json!({"words_in_no_text": ["메뉴"], "would_match": [{"mode": "any"}]}),
+            ),
+            (
+                json!({"query": "확인 메뉴"}),
+                json!({"words_in_no_text": ["메뉴"], "would_match": [{"mode": "any"}]}),
+            ),
+            (
+                json!({"query": "팀방 메뉴"}),
+                json!({
+                    "words_in_no_text": ["팀방", "메뉴"],
+                    "words_in_container_names": ["팀방"]
+                }),
+            ),
+            (
+                json!({"query": "김철수 메뉴"}),
+                json!({
+                    "words_in_no_text": ["메뉴"],
+                    "words_in_sender_names": ["김철수"],
+                    "would_match": [{"mode": "any"}]
+                }),
+            ),
+        ] {
+            let mut expected = expected;
+            expected["semantic"] = json!("disabled");
+            expected["hits"] = json!([]);
+            assert_eq!(search_answer(&f, args.clone()).0, expected, "{args}");
+        }
+    }
+
+    #[test]
     fn r45_an_answer_with_hits_says_only_which_words_no_text_holds() {
         let f = office();
         let (all, count) = search_answer(&f, json!({"query": "연차"}));
@@ -4051,10 +4109,8 @@ mod tests {
             json!({
                 "semantic": "disabled",
                 "hits": [],
-                "words_in_container_names": ["회의"],
                 "would_match": [{"without": ["recipient"]}]
-            }),
-            "the thread is named Re: 회의"
+            })
         );
         assert_eq!(answer(true, nobody), answer(false, nobody));
         let shown = answer(true, sent_to);
