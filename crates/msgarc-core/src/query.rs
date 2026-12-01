@@ -1330,6 +1330,14 @@ impl Archive<'_> {
         }
         let visible = self.visible(allow)?;
         let (from, to) = self.bounds(args.from.as_ref(), args.to.as_ref())?;
+        if let (Some(start), Some(end), Some(from_text), Some(to_text)) =
+            (from, to, &args.from, &args.to)
+            && start >= end
+        {
+            return Err(QueryError::BadArgument(format!(
+                "from {from_text:?} is not earlier than to {to_text:?}, so the time span is empty"
+            )));
+        }
         for id in args.container_id.iter().flat_map(OneOrMany::to_vec) {
             self.visible_container(&visible, id)?;
         }
@@ -3397,6 +3405,43 @@ mod tests {
                 .call(&Allow::All, Tool::Search, json!({ "query": query }));
             assert!(answer.is_ok(), "{query:?}: {answer:?}");
         }
+    }
+
+    #[test]
+    fn a_from_not_earlier_than_to_is_a_tool_error_that_names_both() {
+        let f = archive();
+        let search = |from: &str, to: &str| {
+            f.archive().call(
+                &Allow::All,
+                Tool::Search,
+                json!({"query": "회의", "from": from, "to": to}),
+            )
+        };
+        for (from, to) in [
+            ("2026-11-28", "2026-11-27"),
+            ("2026-11-27T09:20:00+09:00", "2026-11-27T09:10:00+09:00"),
+            ("2026-11-27T09:10:00+09:00", "2026-11-27T09:10:00+09:00"),
+            ("2026-11-28", "2026-11-27T15:00:00Z"),
+        ] {
+            match search(from, to) {
+                Err(QueryError::BadArgument(message)) => assert_eq!(
+                    message,
+                    format!(
+                        "from {from:?} is not earlier than to {to:?}, so the time span is empty"
+                    )
+                ),
+                other => panic!("{from} to {to}: expected a bad argument, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            found(
+                &f,
+                &Allow::All,
+                &with("회의", json!({"from": "2026-11-27", "to": "2026-11-27"}))
+            ),
+            ["f1", "f3", "f5", "s1", "v1", "w1"],
+            "one day: from its start to its end"
+        );
     }
 
     #[test]
