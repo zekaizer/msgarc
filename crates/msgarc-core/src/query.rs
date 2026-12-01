@@ -3968,6 +3968,63 @@ mod tests {
     }
 
     #[test]
+    fn r45_an_answer_without_hits_lacks_would_match_only_when_no_text_holds_a_word() {
+        let f = office();
+        let team = f.container("team");
+        let in_some_text = ["연차", "저녁", "당첨"];
+        let queries = [
+            "연차 휴가",
+            "저녁 정하은",
+            "당첨 팀방",
+            "연차 저녁",
+            "휴가 출장",
+            "정하은 팀방",
+            "환불",
+            "휴가",
+        ];
+        let requests = [
+            json!({}),
+            json!({"mode": "any"}),
+            json!({"sender": "박부장"}),
+            json!({"container_id": team, "category": "auto"}),
+            json!({"source": "chat-main", "from": "2026-11-28"}),
+            json!({"category": "noise", "mode": "any", "sender": "엄마"}),
+        ];
+        let mut with_hits = Vec::new();
+        for query in queries {
+            for request in &requests {
+                let mut args = request.clone();
+                args["query"] = json!(query);
+                let (answer, _) = search_answer(&f, args.clone());
+                if !answer["hits"].as_array().unwrap().is_empty() {
+                    with_hits.push(args);
+                    continue;
+                }
+                let words: Vec<&str> = query.split(' ').collect();
+                let held = words.iter().any(|word| in_some_text.contains(word));
+                assert_eq!(answer["would_match"].is_array(), held, "{args}: {answer}");
+                if !held {
+                    assert_eq!(answer["words_in_no_text"], json!(words), "{args}");
+                }
+            }
+        }
+        assert_eq!(
+            with_hits,
+            [
+                json!({"query": "연차 휴가", "mode": "any"}),
+                json!({"query": "저녁 정하은", "mode": "any"}),
+                json!({"query": "연차 저녁", "mode": "any"}),
+            ],
+            "the other 45 requests find nothing"
+        );
+        assert_eq!(
+            search_answer(&f, json!({"query": "?! …"})).0,
+            json!({"semantic": "disabled", "hits": []}),
+            "a query with no word that the index searches"
+        );
+    }
+
+    #[test]
     fn r45_an_answer_with_hits_says_only_which_words_no_text_holds() {
         let f = office();
         let (all, count) = search_answer(&f, json!({"query": "연차"}));
