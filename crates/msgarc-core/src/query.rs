@@ -3582,6 +3582,204 @@ mod tests {
         }
     }
 
+    /// `text_offset`, `next_offset` and `text_chars` of a line, as JSON.
+    fn offsets(line: &serde_json::Value) -> serde_json::Value {
+        json!([line["text_offset"], line["next_offset"], line["text_chars"]])
+    }
+
+    #[test]
+    fn r44_a_line_holds_4000_characters_and_the_4001st_is_read_on() {
+        // The term ends a text of exactly 4,000 characters and one of 4,001, and starts a third.
+        let fits = format!("{}분기실적", "가".repeat(MAX_TEXT_CHARS - 4));
+        let over = format!("{}분기실적", "가".repeat(MAX_TEXT_CHARS - 3));
+        let first = format!("분기실적 {}", "가나다라 ".repeat(2000));
+        let f = mails_of(&[
+            ("fits", None, &fits),
+            ("over", None, &over),
+            ("first", None, &first),
+        ]);
+
+        let line = search_line(&f, "분기실적", "fits");
+        assert_eq!(
+            (
+                offsets(&line),
+                line["truncated"].clone(),
+                line["text"].clone()
+            ),
+            (json!([null, null, null]), json!(null), json!(fits))
+        );
+        let line = search_line(&f, "분기실적", "over");
+        assert_eq!(offsets(&line), json!([1, null, 4001]), "the last 4,000");
+        assert_eq!(line["text"], chars_of(&over, 1, MAX_TEXT_CHARS));
+        let line = search_line(&f, "분기실적", "first");
+        assert_eq!(
+            offsets(&line),
+            json!([null, 4000, 10_005]),
+            "the first 4,000"
+        );
+
+        let read = |id: &str, offset: Option<u32>| {
+            let mut args = json!({"item_id": f.id(id), "before": 0, "after": 0});
+            if let Some(offset) = offset {
+                args["offset"] = json!(offset);
+            }
+            answer(&f, Tool::Context, args)
+        };
+        let start = read("over", None).unwrap();
+        assert_eq!(
+            start,
+            read("over", Some(0)).unwrap(),
+            "offset 0 is the default"
+        );
+        assert_eq!(offsets(&start["items"][0]), json!([null, 4000, 4001]));
+        let last = &read("over", Some(4000)).unwrap()["items"][0];
+        assert_eq!(
+            (offsets(last), last["text"].clone()),
+            (json!([4000, null, 4001]), json!("적"))
+        );
+        assert!(
+            read("over", Some(4001))
+                .unwrap_err()
+                .contains("4001 characters")
+        );
+        let whole = &read("fits", None).unwrap()["items"][0];
+        assert_eq!(offsets(whole), json!([null, null, null]));
+        assert!(
+            read("fits", Some(4000))
+                .unwrap_err()
+                .contains("4000 characters")
+        );
+    }
+
+    #[test]
+    fn r44_lines_read_on_are_whole_characters_and_lose_none() {
+        use unicode_normalization::UnicodeNormalization;
+
+        // Characters of one to four bytes and decomposed syllables; the line at 8,000 starts inside
+        // one.
+        let text: String = "한글 e\u{301}a😀z ".nfd().collect::<String>().repeat(900);
+        let f = mails_of(&[("m", None, &text)]);
+        let mut pages = Vec::new();
+        let mut offset = 0;
+        loop {
+            let context = answer(
+                &f,
+                Tool::Context,
+                json!({"item_id": f.id("m"), "offset": offset}),
+            )
+            .unwrap();
+            let line = context["items"][0].clone();
+            pages.push(line["text"].as_str().unwrap().to_string());
+            let Some(next) = line["next_offset"].as_u64() else {
+                break;
+            };
+            assert_eq!(next, offset + MAX_TEXT_CHARS as u64);
+            offset = next;
+        }
+        assert_eq!(pages.concat(), text);
+        assert!(
+            pages[..pages.len() - 1]
+                .iter()
+                .all(|page| page.chars().count() == MAX_TEXT_CHARS)
+        );
+        assert_eq!(pages.len(), text.chars().count().div_ceil(MAX_TEXT_CHARS));
+    }
+
+    #[test]
+    fn r44_an_offset_does_not_tell_a_missing_deleted_or_hidden_item_apart() {
+        let f = archive();
+        let missing = |id: i64| format!("there is no item with id {id}");
+        for (allow, id) in [
+            (none(), 999_999),
+            (none(), f.id("f6")),
+            (none(), f.id("w2")),
+            (Allow::All, f.id("f6")),
+        ] {
+            for offset in [json!(null), json!(0), json!(1), json!(u32::MAX)] {
+                let error = f
+                    .archive()
+                    .call(
+                        &allow,
+                        Tool::Context,
+                        json!({"item_id": id, "offset": offset}),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(error, missing(id), "{allow:?} {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn r44_a_search_line_shows_the_earliest_term_of_any_mode_and_of_a_prefix() {
+        let filler = |n| "가나다라 ".repeat(n);
+        let text = format!(
+            "{}계약서 {}분기실적 {}",
+            filler(1500),
+            filler(1000),
+            filler(1000)
+        );
+        let contract = 7500;
+        let quarter = contract + 4 + 5000;
+        let f = mails_of(&[("m", None, &text)]);
+        for (args, at, term) in [
+            (
+                json!({"query": "분기실적 계약서", "mode": "any"}),
+                contract,
+                "계약서",
+            ),
+            (
+                json!({"query": "없는말 분기실적", "mode": "any"}),
+                quarter,
+                "분기실적",
+            ),
+            (json!({"query": "분기*"}), quarter, "분기실적"),
+            (json!({"query": "약"}), contract + 1, "계약서"),
+        ] {
+            let line = search_line_of(&f, args.clone(), "m");
+            assert_eq!(line["text_offset"], json!(at - LEAD_CHARS), "{args}");
+            assert!(line["text"].as_str().unwrap().contains(term), "{args}");
+        }
+    }
+
+    #[test]
+    fn r44_range_pages_of_long_texts_say_where_each_line_reads_on() {
+        let text = "가나다라 ".repeat(1000);
+        let mut f = Fixture::new();
+        let items = (0..30)
+            .map(|i| {
+                item(
+                    &format!("m{i:02}"),
+                    THREAD,
+                    &format!("27T09:{i:02}"),
+                    "Kim",
+                    &text,
+                )
+            })
+            .collect();
+        f.source("mail", "email", items, &[]);
+        let mut read = Vec::new();
+        let mut cursor = json!(null);
+        loop {
+            let mut args = json!({"container_id": f.container("thread-1")});
+            if !cursor.is_null() {
+                args["cursor"] = cursor;
+            }
+            let page = answer(&f, Tool::Range, args).unwrap();
+            assert!(page.to_string().chars().count() <= MAX_RESPONSE_CHARS);
+            for line in page["items"].as_array().unwrap() {
+                assert_eq!(offsets(line), json!([null, 4000, 5000]));
+                read.push(line["source_item_id"].as_str().unwrap().to_string());
+            }
+            cursor = page["next_cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        let all: Vec<String> = (0..30).map(|i| format!("m{i:02}")).collect();
+        assert_eq!(read, all, "every item once, in order");
+    }
+
     #[test]
     fn r44_context_reads_a_long_text_on_from_next_offset_without_gap_or_repeat() {
         let text: String = (0..1750).map(|i| format!("{i:04}가 ")).collect();
