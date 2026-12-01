@@ -106,8 +106,8 @@ There are five tools. Tool names and arguments do not change as source kinds are
 
 | Tool | Purpose | Requirements |
 |---|---|---|
-| `search` | Finds items by keyword and meaning | R4, R5, R7 |
-| `context` | Shows what surrounds one item, or its reply relations | R6, R24 |
+| `search` | Finds items by keyword and meaning | R4, R5, R7, R44 |
+| `context` | Shows what surrounds one item, or its reply relations, and reads a long text on | R6, R24, R44 |
 | `range` | Reads the items of one container in chronological order | R6 |
 | `sources` | Shows the source list and per-source aggregates | IC4 |
 | `containers` | Finds containers and yields their `container_id` | R7 |
@@ -138,6 +138,7 @@ The return value is the [Result format](search.md#result-format).
 | `item_id` | integer | required | The reference item |
 | `before`, `after` | integer | 10 (max 100) | Number of items to fetch before and after it in the same container |
 | `thread` | boolean | `false` | If true, `before` and `after` are ignored and the reply ancestors and descendants are returned in chronological order. At most 200 items |
+| `offset` | integer | 0 | The character of the reference item's text that its line starts from: the `next_offset` of a line, to read a long text on (R44). The other lines start at 0. An offset at or past the end of the text is a tool error that says how many characters the text has |
 
 **Arguments of `range`.**
 
@@ -173,14 +174,15 @@ Ordering uses the latest visible item of each container, computed per call. `con
 - `container_id` and `item_id` are integer ids. Names can change or collide, so they are not used as arguments.
 - A nonexistent `item_id` or `container_id` gets a tool error, not an empty result.
 - Deleted items do not appear in any tool.
+- A line shows at most 4,000 characters of its item's text (R44, [ADR 0012](../adr/0012-long-texts-show-the-match-and-are-read-on-with-an-offset-of-context.md)). When that is not the whole text, the line carries `text_offset`, the character its `text` starts at (absent at 0), `next_offset`, the `offset` of `context` that reads on after it (absent at the end of the text), and `text_chars`, the length of the whole text, and it is marked `truncated`. Characters are Unicode scalar values. A `search` line that matched shows the part of the text around the first match ([Result format](search.md#result-format)); every other line starts at 0, except the reference item of `context` with an `offset`. `range` takes no offset: its lines are read on with `context`.
 - A line carries `category`, as `class/name`, when its item has one ([Categories](plugins.md#categories)). Only `search` leaves items out by category, and only as hits: the lines around a hit, `context` and `range` show every item, `noise` included, so that a conversation is read as it was.
 - A `limit`, `before` or `after` above its maximum is lowered to it; a `limit` below 1 is raised to 1.
 - A `thread` lookup follows `reply_to` within the source of the item. A link to an item that is missing, deleted or hidden ends the walk in that direction.
 - `next_cursor` is opaque. A cursor of one tool is refused by the other.
-- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, "there is no container with id N" for a missing and for a hidden container alike, and "the cursor is not one that this tool returned" for a foreign cursor.
+- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, whatever the `offset`, "there is no container with id N" for a missing and for a hidden container alike, and "the cursor is not one that this tool returned" for a foreign cursor.
 - Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and restrictions](#scopes-and-restrictions-r26).
 
-The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result.
+The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result. It says that a text too long for a line shows the part where the query matched. The tool description of `context` says that the `next_offset` of a line, passed as `offset` with that line's `item_id`, reads its text on.
 
 ## Skills over MCP: not included
 

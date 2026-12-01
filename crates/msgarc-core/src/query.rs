@@ -181,6 +181,10 @@ pub struct ContextArgs {
     /// Return the reply ancestors and descendants instead, in time order, at most 200 items.
     #[serde(default)]
     pub thread: bool,
+    /// The character of the reference item's text to start from, 0 by default: pass the
+    /// next_offset of its line to read a long text on. The other items start at 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -265,7 +269,17 @@ pub struct Line {
     pub sender: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// At most `MAX_TEXT_CHARS` characters of the item's text.
     pub text: String,
+    /// Where `text` starts in the item's text, in characters.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub text_offset: usize,
+    /// The `offset` of `context` that reads the item's text on after `text`; absent at its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    /// The length of the item's text in characters, where `text` is not all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_chars: Option<usize>,
     /// The people a mail went to. Addresses only where the scope shows them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<LineRecipient>,
@@ -281,9 +295,13 @@ pub struct Line {
     /// The item matched the search terms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hit: bool,
-    /// The text, the title or the sender was cut at `MAX_TEXT_CHARS` characters.
+    /// `text` is not all of the item's text, or the title, the sender or the recipients were cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -804,6 +822,92 @@ fn cut(text: &str) -> (String, bool) {
     }
 }
 
+/// Characters a search line shows before the first match in a text longer than a line holds.
+const LEAD_CHARS: usize = 400;
+
+/// The terms of a search query as `text::normalize` leaves them, for finding where a text matched.
+fn match_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| crate::text::normalize(term.strip_suffix('*').unwrap_or(term)))
+        .filter(|term| term.chars().any(char::is_alphanumeric))
+        .collect()
+}
+
+/// The character of `text` at which a search line starts: `LEAD_CHARS` before the first match of
+/// `terms` where the text is longer than a line holds, so that the match is in the line; 0 where the
+/// text fits or holds no term.
+fn match_start(text: &str, terms: &[String]) -> usize {
+    if text.chars().nth(MAX_TEXT_CHARS).is_none() {
+        return 0;
+    }
+    let Some(at) = first_match(text, terms) else {
+        return 0;
+    };
+    at.saturating_sub(LEAD_CHARS)
+        .min(text.chars().count() - MAX_TEXT_CHARS)
+}
+
+/// The character of `text` where the earliest of `terms` begins, looked for in the text as the index
+/// sees it. A term that does not occur whole is looked for by its runs of letters and digits, which
+/// the index matches across any separator.
+fn first_match(text: &str, terms: &[String]) -> Option<usize> {
+    let (normalized, origin) = normalized_with_origin(text);
+    let earliest = |needles: &mut dyn Iterator<Item = &str>| {
+        needles
+            .filter(|needle| !needle.is_empty())
+            .filter_map(|needle| normalized.find(needle))
+            .min()
+    };
+    let at = earliest(&mut terms.iter().map(String::as_str)).or_else(|| {
+        earliest(
+            &mut terms
+                .iter()
+                .flat_map(|term| term.split(|c: char| !c.is_alphanumeric())),
+        )
+    })?;
+    Some(origin[normalized[..at].chars().count()])
+}
+
+/// `text::normalize(text)` and, for each of its characters, the character of `text` it comes from. A
+/// character is normalized together with those after it that compose with it or vanish: combining
+/// marks, vowels and finals of conjoining Hangul jamo, zero-width characters.
+fn normalized_with_origin(text: &str) -> (String, Vec<usize>) {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::canonical_combining_class;
+
+    let joins = |c: char| {
+        matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FF}')
+            || std::iter::once(c)
+                .nfkc()
+                .next()
+                .is_some_and(|first| canonical_combining_class(first) != 0)
+    };
+    let mut normalized = String::with_capacity(text.len());
+    let mut origin = Vec::with_capacity(text.len());
+    let (mut previous, mut repeats) = (None, 0);
+    let mut push = |segment: &str, from: usize| {
+        for c in crate::text::normalize(segment).chars() {
+            repeats = if previous == Some(c) { repeats + 1 } else { 1 };
+            previous = Some(c);
+            // `text::normalize` keeps at most two of a run of one compatibility jamo.
+            if repeats <= 2 || !matches!(c, '\u{3130}'..='\u{318F}') {
+                normalized.push(c);
+                origin.push(from);
+            }
+        }
+    };
+    let (mut byte, mut index) = (0, 0);
+    for (at, (next_byte, c)) in text.char_indices().enumerate() {
+        if at > 0 && !joins(c) {
+            push(&text[byte..next_byte], index);
+            (byte, index) = (next_byte, at);
+        }
+    }
+    push(&text[byte..], index);
+    (normalized, origin)
+}
+
 /// `value`, or `default` when absent, kept within `min..=max`.
 fn bounded(value: Option<u32>, default: u32, min: u32, max: u32) -> usize {
     value.unwrap_or(default).clamp(min, max) as usize
@@ -946,8 +1050,15 @@ impl Archive<'_> {
         ))
     }
 
-    fn line(&self, row: &ItemRow, hit: bool) -> QueryResult<Line> {
-        let (text, cut_text) = cut(&row.text);
+    /// The line of `row`, whose text starts at its character `start`, which is inside it or 0.
+    fn line(&self, row: &ItemRow, hit: bool, start: usize) -> QueryResult<Line> {
+        let begin = row
+            .text
+            .char_indices()
+            .nth(start)
+            .map_or(row.text.len(), |(at, _)| at);
+        let (text, more) = cut(&row.text[begin..]);
+        let whole = start == 0 && !more;
         let (sender, cut_sender) = cut(row.sender.as_deref().unwrap_or(""));
         let title = row.title.as_deref().map(cut);
         let mut statement = self.store.conn().prepare_cached(
@@ -975,12 +1086,15 @@ impl Archive<'_> {
             source_item_id: row.src_item_id.clone(),
             ts: self.ts(row.ts_ms),
             sender,
-            truncated: cut_text
+            truncated: !whole
                 || cut_sender
                 || cut_recipients
                 || title.as_ref().is_some_and(|(_, cut)| *cut),
             title: title.map(|(title, _)| title),
             text,
+            text_offset: start,
+            next_offset: more.then_some(start + MAX_TEXT_CHARS),
+            text_chars: (!whole).then(|| row.text.chars().count()),
             recipients,
             folder: row.folder.clone(),
             category: row.category.clone(),
@@ -1194,6 +1308,7 @@ impl Archive<'_> {
             )?
         };
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
+        let terms = match_terms(&args.query);
 
         // Fusion units, each with its best keyword rank and its semantic rank.
         let mut units: Vec<Unit> = Vec::new();
@@ -1279,7 +1394,15 @@ impl Archive<'_> {
                 ts_end: self.ts(rows.last().map_or(first.ts_ms, |last| last.ts_ms)),
                 lines: rows
                     .iter()
-                    .map(|line| self.line(line, matched.contains(&line.id)))
+                    .map(|row| {
+                        let hit = matched.contains(&row.id);
+                        let start = if hit {
+                            match_start(&row.text, &terms)
+                        } else {
+                            0
+                        };
+                        self.line(row, hit, start)
+                    })
                     .collect::<QueryResult<_>>()?,
             });
         }
@@ -1298,6 +1421,17 @@ impl Archive<'_> {
     pub fn context(&self, allow: &Allow, args: &ContextArgs) -> QueryResult<ContextResult> {
         let visible = self.visible(allow)?;
         let anchor = self.item(&visible, args.item_id)?;
+        let offset = args.offset.unwrap_or(0) as usize;
+        if offset > 0 {
+            let length = anchor.text.chars().count();
+            if offset >= length {
+                return Err(QueryError::BadArgument(format!(
+                    "offset {offset} is not inside the text of item {}, which has {length} characters: \
+                     pass a smaller offset, such as the next_offset of its line, or 0 to read from the start",
+                    anchor.id
+                )));
+            }
+        }
         let rows = if args.thread {
             self.thread(&visible, &anchor)?
         } else {
@@ -1316,7 +1450,7 @@ impl Archive<'_> {
         };
         let mut lines: Vec<Line> = rows
             .iter()
-            .map(|row| self.line(row, false))
+            .map(|row| self.line(row, false, if row.id == anchor.id { offset } else { 0 }))
             .collect::<QueryResult<_>>()?;
         // Over the limit, the items farthest from the reference item go first.
         let budget = budget(&result);
@@ -1477,7 +1611,7 @@ impl Archive<'_> {
         };
         let mut lines: Vec<Line> = rows
             .iter()
-            .map(|row| self.line(row, false))
+            .map(|row| self.line(row, false, 0))
             .collect::<QueryResult<_>>()?;
         let keep = fitting(&lines, budget(&result)).max(1).min(lines.len());
         result.truncated = keep < lines.len();
@@ -1896,6 +2030,7 @@ mod tests {
                     before: None,
                     after: None,
                     thread: false,
+                    offset: None,
                 },
             )
             .unwrap();
@@ -2139,6 +2274,7 @@ mod tests {
             before: Some(before),
             after: Some(after),
             thread: false,
+            offset: None,
         };
         let result = a.context(&Allow::All, &args(1, 1)).unwrap();
         assert_eq!(
@@ -2185,6 +2321,7 @@ mod tests {
                     before: None,
                     after: None,
                     thread: false,
+                    offset: None,
                 },
             )
             .unwrap();
@@ -2233,6 +2370,7 @@ mod tests {
             before: Some(1),
             after: Some(1),
             thread: false,
+            offset: None,
         };
         assert_eq!(
             f.names(
@@ -2256,6 +2394,7 @@ mod tests {
                 before: Some(0),
                 after: Some(0),
                 thread: true,
+                offset: None,
             };
             let result = f.archive().context(&Allow::All, &args).unwrap();
             f.names(result.items.iter().map(|l| l.item_id))
@@ -2286,6 +2425,7 @@ mod tests {
             before: None,
             after: None,
             thread: true,
+            offset: None,
         };
         let result = f.archive().context(&Allow::All, &args).unwrap();
         assert_eq!(f.names(result.items.iter().map(|l| l.item_id)), ["a", "b"]);
@@ -2637,6 +2777,7 @@ mod tests {
                     before: Some(5),
                     after: Some(5),
                     thread: false,
+                    offset: None,
                 },
             )
         };
@@ -2816,6 +2957,7 @@ mod tests {
                 before: None,
                 after: None,
                 thread: false,
+                offset: None,
             },
         );
         assert!(matches!(context, Err(QueryError::NotFound(m)) if m.contains("999999")));
@@ -2826,6 +2968,7 @@ mod tests {
                 before: None,
                 after: None,
                 thread: true,
+                offset: None,
             },
         );
         assert!(matches!(deleted, Err(QueryError::NotFound(_))));
@@ -2945,6 +3088,7 @@ mod tests {
                     before: Some(1000),
                     after: Some(1000),
                     thread: false,
+                    offset: None,
                 },
             )
             .unwrap();
@@ -3030,6 +3174,7 @@ mod tests {
                     before: Some(0),
                     after: Some(0),
                     thread: false,
+                    offset: None,
                 },
             )
             .unwrap();
@@ -3071,6 +3216,258 @@ mod tests {
             .unwrap();
         assert!(result.truncated);
         assert!(serde_json::to_string(&result).unwrap().chars().count() <= MAX_RESPONSE_CHARS);
+    }
+
+    /// Mails each alone in a thread of their own, as `(id, title, text)`.
+    fn mails_of(mails: &[(&str, Option<&str>, &str)]) -> Fixture {
+        let mut f = Fixture::new();
+        let items = mails
+            .iter()
+            .map(|(id, title, text)| {
+                let mut mail = item(id, (id, id), "27T09:00", "Kim", text);
+                mail.title = title.map(str::to_string);
+                mail
+            })
+            .collect();
+        f.source("mail", "email", items, &[]);
+        f
+    }
+
+    /// The JSON answer of `tool`, or the text of its error.
+    fn answer(
+        f: &Fixture,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        f.archive()
+            .call(&Allow::All, tool, args)
+            .map(|(answer, _)| answer)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The characters `from..from + count` of `text`.
+    fn chars_of(text: &str, from: usize, count: usize) -> String {
+        text.chars().skip(from).take(count).collect()
+    }
+
+    /// The search line of the item `id`, as JSON.
+    fn search_line(f: &Fixture, query: &str, id: &str) -> serde_json::Value {
+        let found = answer(f, Tool::Search, json!({"query": query})).unwrap();
+        found["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|hit| hit["lines"].as_array().unwrap().clone())
+            .find(|line| line["source_item_id"] == id)
+            .unwrap_or_else(|| panic!("{id} is no line of {found}"))
+    }
+
+    #[test]
+    fn r44_a_search_line_shows_where_a_long_text_matched() {
+        // 20,000 characters with the term at 9,000; a title that matches over a text that does not.
+        let text = format!(
+            "{}분기실적 {}",
+            "가나다라 ".repeat(1800),
+            "마바사아 ".repeat(2199)
+        );
+        let plain = "가나다라 ".repeat(1000);
+        let f = mails_of(&[
+            ("deep", None, &text),
+            ("titled", Some("분기실적 요약"), &plain),
+        ]);
+
+        let line = search_line(&f, "분기실적", "deep");
+        let shown = line["text"].as_str().unwrap();
+        let offset = line["text_offset"].as_u64().unwrap_or(0) as usize;
+        assert!(shown.contains("분기실적"), "from {offset}");
+        assert_eq!(shown, chars_of(&text, offset, MAX_TEXT_CHARS));
+        assert_eq!(line["next_offset"], json!(offset + MAX_TEXT_CHARS));
+        assert_eq!(line["text_chars"], json!(20_000));
+        assert_eq!(
+            (line["hit"].clone(), line["truncated"].clone()),
+            (json!(true), json!(true))
+        );
+        let line = search_line(&f, "분기실적,", "deep");
+        assert!(
+            line["text"].as_str().unwrap().contains("분기실적"),
+            "a term is found by its letters where its punctuation is not in the text"
+        );
+
+        let line = search_line(&f, "분기실적", "titled");
+        assert_eq!(
+            (
+                line["text_offset"].clone(),
+                line["next_offset"].clone(),
+                line["text_chars"].clone()
+            ),
+            (json!(null), json!(MAX_TEXT_CHARS), json!(5000)),
+            "a text without the term shows its start"
+        );
+        assert_eq!(line["text"], chars_of(&plain, 0, MAX_TEXT_CHARS));
+    }
+
+    #[test]
+    fn r44_the_match_is_shown_behind_text_that_normalization_shortens_or_lengthens() {
+        use unicode_normalization::UnicodeNormalization;
+
+        // Decomposed Hangul takes 9 characters for 5 normalized ones; ㎞ takes 1 for 2 (km); a run of
+        // one jamo is kept to two.
+        let decomposed: String = "가나다라 ".nfd().collect::<String>().repeat(1200);
+        let expanded = "㎞ ".repeat(4000);
+        let plain = "가나다라 ".repeat(2000);
+        let tail = "마바사아 ".repeat(1000);
+        let f = mails_of(&[
+            (
+                "decomposed",
+                None,
+                &format!("{decomposed}ＵＳＢ케이블 {tail}"),
+            ),
+            ("expanded", None, &format!("{expanded}분기실적 {tail}")),
+            ("jamo", None, &format!("{plain}웃겨ㅋㅋㅋㅋ진짜 {tail}")),
+        ]);
+        for (query, id, stored) in [
+            ("usb케이블", "decomposed", "ＵＳＢ케이블"),
+            ("분기실적", "expanded", "분기실적"),
+            ("웃겨ㅋㅋ진짜", "jamo", "웃겨ㅋㅋㅋㅋ진짜"),
+        ] {
+            let line = search_line(&f, query, id);
+            assert!(
+                line["text"].as_str().unwrap().contains(stored),
+                "{id}: from {}",
+                line["text_offset"]
+            );
+        }
+    }
+
+    #[test]
+    fn r44_context_reads_a_long_text_on_from_next_offset_without_gap_or_repeat() {
+        let text: String = (0..1750).map(|i| format!("{i:04}가 ")).collect();
+        let mut f = Fixture::new();
+        let mut reply = item("b", THREAD, "27T09:10", "Lee", &text);
+        reply.reply_to = Some("a".into());
+        f.source(
+            "mail",
+            "email",
+            vec![item("a", THREAD, "27T09:00", "Kim", &text), reply],
+            &[],
+        );
+
+        let mut read = String::new();
+        let mut offset = json!(null);
+        let mut pages = 0;
+        loop {
+            let mut args = json!({"item_id": f.id("b"), "before": 1, "after": 0});
+            if !offset.is_null() {
+                args["offset"] = offset;
+            }
+            let context = answer(&f, Tool::Context, args).unwrap();
+            let (before, line) = (&context["items"][0], &context["items"][1]);
+            assert_eq!(
+                (before["text_offset"].clone(), before["next_offset"].clone()),
+                (json!(null), json!(MAX_TEXT_CHARS)),
+                "the offset applies to the reference item only"
+            );
+            assert_eq!(
+                line["text_offset"],
+                if read.is_empty() {
+                    json!(null)
+                } else {
+                    json!(read.chars().count())
+                }
+            );
+            assert_eq!(line["text_chars"], json!(10_500));
+            read.push_str(line["text"].as_str().unwrap());
+            pages += 1;
+            offset = line["next_offset"].clone();
+            if offset.is_null() {
+                break;
+            }
+        }
+        assert_eq!((pages, read == text), (3, true), "no gap and no repeat");
+
+        let thread = answer(
+            &f,
+            Tool::Context,
+            json!({"item_id": f.id("b"), "thread": true, "offset": 8000}),
+        )
+        .unwrap();
+        let offsets: Vec<serde_json::Value> = thread["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["text_offset"].clone())
+            .collect();
+        assert_eq!(offsets, [json!(null), json!(8000)]);
+
+        let range = answer(
+            &f,
+            Tool::Range,
+            json!({"container_id": f.container("thread-1")}),
+        )
+        .unwrap();
+        let line = &range["items"][0];
+        assert_eq!(
+            (
+                line["text_offset"].clone(),
+                line["next_offset"].clone(),
+                line["text_chars"].clone()
+            ),
+            (json!(null), json!(MAX_TEXT_CHARS), json!(10_500)),
+            "range lines say where to read on with context"
+        );
+    }
+
+    #[test]
+    fn r44_a_short_text_has_no_offsets() {
+        let f = mails_of(&[("short", None, "분기실적 짧은 메일")]);
+        let line = search_line(&f, "분기실적", "short");
+        for field in ["text_offset", "next_offset", "text_chars", "truncated"] {
+            assert_eq!(line[field], json!(null), "{field}: {line}");
+        }
+    }
+
+    #[test]
+    fn r44_an_offset_outside_the_text_is_a_tool_error_that_gives_its_length() {
+        let text = "가".repeat(5000);
+        let mut f = mails_of(&[("long", None, &text)]);
+        f.source(
+            "hidden",
+            "email",
+            vec![item("h", ("h", "h"), "27T09:00", "Kim", &text)],
+            &[("h", "corp")],
+        );
+        let id = f.id("long");
+        let at = |offset: u32| answer(&f, Tool::Context, json!({"item_id": id, "offset": offset}));
+        let last = at(4999).unwrap();
+        assert_eq!(
+            (
+                last["items"][0]["text"].clone(),
+                last["items"][0]["next_offset"].clone()
+            ),
+            (json!("가"), json!(null))
+        );
+        let past = at(5000).unwrap_err();
+        assert!(
+            past.contains("5000 characters") && past.contains("offset"),
+            "{past}"
+        );
+        assert!(at(70_000).unwrap_err().contains("5000 characters"));
+        assert!(answer(&f, Tool::Context, json!({"item_id": id, "offset": -1})).is_err());
+
+        let hidden = f
+            .archive()
+            .call(
+                &none(),
+                Tool::Context,
+                json!({"item_id": f.id("h"), "offset": 9_999}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            hidden,
+            format!("there is no item with id {}", f.id("h")),
+            "a hidden id looks missing"
+        );
     }
 }
 

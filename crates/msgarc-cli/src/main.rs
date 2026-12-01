@@ -117,6 +117,9 @@ enum Command {
         /// Show the reply ancestors and descendants instead.
         #[arg(long)]
         thread: bool,
+        /// Start the text of the item at this character, to read a long text on.
+        #[arg(long, value_name = "N")]
+        offset: Option<u32>,
     },
     /// Serve MCP on standard input and output, for an MCP client that starts it. Tool calls go to the
     /// daemon.
@@ -904,12 +907,14 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             before,
             after,
             thread,
+            offset,
         } => {
             let args = query::ContextArgs {
                 item_id,
                 before,
                 after,
                 thread,
+                offset,
             };
             ask(
                 query::Tool::Context,
