@@ -278,6 +278,7 @@ restrictions = ["corp"]
 | `extra` | `message_id`, `to`, `cc` (addresses), `mailbox`, and `headers`: the whole header block as sent, encoded words and all, with LF line ends, cut at 100,000 characters. For PST it is the copy of the internet headers that Outlook keeps, when the message has one |
 
 - Quoted mail is removed in three forms: lines that start with `>`, the attribution line right before them that ends with `:`, and everything from a `-----Original Message-----` or `-----원본 메시지-----` line on. The mail quoted is usually in the archive as an item of its own.
+- A forward keeps its whole body: a mail whose subject starts with a forward prefix (`Fw`, `Fwd`, `WG` or `전달`), since the mail it forwards is usually not in the archive. Only the first prefix counts: `RE: FW:` is a reply, and its quotes are removed.
 - Mail deleted on the server stays in the archive: neither plugin writes `delete` records.
 - Mail stored before the plugins sent `recipients` and `folder` ([ADR 0007](../adr/0007-mail-recipients-and-folder-as-protocol-fields.md)) gets them with `msgarc run --source NAME --full`. Each such mail is stored again and indexed again; its chunks keep their vectors, because the chunk text holds neither field.
 - Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, a recipient's name 200, at most 1,000 recipients in each of To and Cc, at most 1,000 attachments with names of 255 characters.

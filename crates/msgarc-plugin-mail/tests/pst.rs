@@ -139,6 +139,20 @@ fn r20_an_archive_is_read_into_threads_with_the_shared_mapping() {
 }
 
 #[test]
+fn a_forward_keeps_the_mail_it_forwards_and_a_reply_loses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(&file, &[("Inbox", &[FORWARD, SECOND_REPLY])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        item(&run, "f1@example.com")["text"],
+        "참고하세요.\n\n-----Original Message-----\nFrom: 홍길동\n이번 주 회의는 목요일 3시입니다."
+    );
+    assert_eq!(item(&run, "t3@example.com")["text"], "감사합니다.");
+}
+
+#[test]
 fn r20_a_mail_in_two_files_of_a_folder_keeps_one_id() {
     let dir = tempfile::tempdir().unwrap();
     pst_file(&dir.path().join("a.pst"), &[("Inbox", &[FIRST, HTML])]);

@@ -19,10 +19,26 @@ const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
 const MAX_HEADER_CHARS: usize = 100_000;
 
+/// What a reply or forward prefix of a subject says of the mail.
+#[derive(Clone, Copy, PartialEq)]
+enum Prefix {
+    Reply,
+    Forward,
+}
+
 /// The words of the reply and forward prefixes removed from a subject to name its thread, in lower
 /// case. A prefix is one of them, an optional count such as `[2]` or `(2)`, and a colon.
-const PREFIXES: [&str; 10] = [
-    "re", "aw", "sv", "회신", "답장", "답변", "fw", "fwd", "wg", "전달",
+const PREFIXES: [(&str, Prefix); 10] = [
+    ("re", Prefix::Reply),
+    ("aw", Prefix::Reply),
+    ("sv", Prefix::Reply),
+    ("회신", Prefix::Reply),
+    ("답장", Prefix::Reply),
+    ("답변", Prefix::Reply),
+    ("fw", Prefix::Forward),
+    ("fwd", Prefix::Forward),
+    ("wg", Prefix::Forward),
+    ("전달", Prefix::Forward),
 ];
 
 /// Lines from which the rest of a body is an earlier mail that Outlook-style clients quote.
@@ -161,7 +177,18 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .or_else(|| address.clone())
         .unwrap_or_default();
     let subject = parts.subject.map(|s| first(&s, MAX_NAME_CHARS));
-    let mut text = strip_quotes(&parts.body);
+    // The mail a forward carries is usually not in the archive as an item of its own.
+    let mut text = if subject.as_deref().is_some_and(forwards) {
+        parts
+            .body
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string()
+    } else {
+        strip_quotes(&parts.body)
+    };
     let mut cut = text.chars().count() > MAX_TEXT_CHARS;
     if cut {
         text = text.chars().take(MAX_TEXT_CHARS).collect();
@@ -307,20 +334,24 @@ fn synthetic_id(fallback: &[String; 4]) -> String {
 /// `subject` without the reply and forward prefixes, however many and in whatever case.
 pub fn thread_name(subject: &str) -> String {
     let mut rest = subject.trim();
-    while let Some(after) = after_prefix(rest) {
+    while let Some((_, after)) = prefix(rest) {
         rest = after.trim_start();
     }
     rest.to_string()
 }
 
-/// `text` after the reply or forward prefix it starts with, if it starts with one.
-fn after_prefix(text: &str) -> Option<&str> {
+/// Whether the first prefix of `subject` is a forward one: the mail is about the mail it forwards.
+fn forwards(subject: &str) -> bool {
+    prefix(subject.trim()).is_some_and(|(prefix, _)| prefix == Prefix::Forward)
+}
+
+/// The reply or forward prefix that `text` starts with, if any, and the text after it.
+fn prefix(text: &str) -> Option<(Prefix, &str)> {
     let end = text
         .find(|c: char| !c.is_alphabetic())
         .unwrap_or(text.len());
-    if !PREFIXES.contains(&text[..end].to_lowercase().as_str()) {
-        return None;
-    }
+    let word = text[..end].to_lowercase();
+    let (_, prefix) = PREFIXES.iter().find(|(known, _)| *known == word)?;
     let mut rest = &text[end..];
     for (open, close) in [('[', ']'), ('(', ')')] {
         let Some(inner) = rest.strip_prefix(open) else {
@@ -335,6 +366,7 @@ fn after_prefix(text: &str) -> Option<&str> {
     }
     rest.trim_start_matches([' ', '\t'])
         .strip_prefix([':', '：'])
+        .map(|after| (*prefix, after))
 }
 
 /// `body` without the earlier mail it quotes: `>` lines with the attribution line before them, and
@@ -471,6 +503,36 @@ mod tests {
             colon,
             "a colon without a quote after it stays"
         );
+    }
+
+    /// The item of a mail with these header lines and this body.
+    fn mail(headers: &str, body: &str) -> Item<Value> {
+        let raw = format!(
+            "Message-ID: <m@example.com>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\n{headers}\r\n\r\n{body}"
+        );
+        item(raw.as_bytes(), "INBOX", None, None)
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn a_forward_keeps_the_mail_it_forwards() {
+        let body = "FYI\r\n\r\n-----Original Message-----\r\nFrom: Kim\r\n> 인용\r\n원문\r\n";
+        let whole = "FYI\n\n-----Original Message-----\nFrom: Kim\n> 인용\n원문";
+        for (subject, text) in [
+            ("FW: 주간 보고", whole),
+            ("Fwd: 주간 보고", whole),
+            ("WG: 주간 보고", whole),
+            ("전달: 주간 보고", whole),
+            ("Fwd: RE: 주간 보고", whole),
+            ("RE: FW: 주간 보고", "FYI"),
+            ("회신: 전달: 주간 보고", "FYI"),
+            ("주간 보고", "FYI"),
+        ] {
+            let found = mail(&format!("Subject: {subject}"), body);
+            assert_eq!(found.text, text, "{subject}");
+        }
     }
 
     #[test]

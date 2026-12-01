@@ -726,6 +726,21 @@ From: Tester
 참석하겠습니다.
 ";
 
+/// An Outlook forward: the mail it forwards follows a quote header.
+pub const FORWARD: &str = "Message-ID: <f1@example.com>
+From: Tester <tester@example.com>
+To: lee@example.com
+Subject: FW: 주간 회의 일정
+Date: Thu, 26 Nov 2026 12:00:00 +0900
+Content-Type: text/plain; charset=utf-8
+
+참고하세요.
+
+-----Original Message-----
+From: 홍길동
+이번 주 회의는 목요일 3시입니다.
+";
+
 /// EUC-KR in the subject (an RFC 2047 encoded word) and in the body (base64).
 pub const LEGACY: &str = "Message-ID: <k1@example.com>
 From: =?EUC-KR?B?utCx4iCw+MH2?= <notice@example.com>
