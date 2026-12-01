@@ -245,6 +245,31 @@ fn r20_legacy_charsets_html_and_attachments_are_decoded() {
 }
 
 #[test]
+fn r20_iso_2022_kr_is_decoded_in_headers_and_every_transfer_encoding() {
+    let server = server();
+    server.add("INBOX", ISO_2022_KR);
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let found = item(&run, "k2@example.com");
+    assert_eq!(found["title"], "분기 공지");
+    assert_eq!(found["container"]["name"], "분기 공지");
+    assert_eq!(found["sender"]["name"], "총무팀");
+    assert_eq!(
+        found["text"],
+        "안녕하세요.\n다음 주 월요일은 휴무입니다.\n감사합니다."
+    );
+    assert_eq!(found["attachments"][0]["name"], "보고서.txt");
+    assert!(
+        found["extra"]["headers"]
+            .as_str()
+            .unwrap()
+            .contains("Subject: =?ISO-2022-KR?B?GyQpQw46UDFiDyAOMHhBdg8=?="),
+        "the header block as sent: {}",
+        found["extra"]["headers"]
+    );
+}
+
+#[test]
 fn r20_the_next_run_fetches_only_new_mail_and_changes_nothing_on_the_server() {
     let server = server();
     server.add("INBOX", FIRST);

@@ -1,6 +1,11 @@
 //! One mail as one item of protocol v2 (`docs/design/plugins.md`, "The mapping of a mail to an item").
 
-use mail_parser::{AddressList, DateTime, MessageParser, PartKind, TextList, html_to_text};
+use std::borrow::Cow;
+
+use base64::Engine;
+use mail_parser::{
+    AddressList, DateTime, Message, MessageParser, MessagePart, PartKind, TextList, html_to_text,
+};
 use msgarc_protocol::{Attachment, Container, Item, Recipient, Role, Sender, Stored};
 use serde_json::{Value, json};
 
@@ -129,8 +134,24 @@ pub fn item(
     internal: Option<&str>,
     originals: Option<&crate::Originals>,
 ) -> Result<Option<(Item<Value>, bool)>, String> {
-    let Some(message) = MessageParser::default().parse(raw) else {
+    let parser = MessageParser::default();
+    let Some(parsed) = parser.parse(raw) else {
         return Ok(None);
+    };
+    let headers = parsed.root_part().raw_headers().to_vec();
+    // From the message as mail-parser reads it alone, so that the ids made before stay the same.
+    let fallback = [
+        parsed.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
+        addresses(parsed.from()).join(","),
+        parsed.subject().unwrap_or_default().to_string(),
+        parsed.body_text(0).unwrap_or_default().into_owned(),
+    ];
+    let message = match iso_2022_kr_words(raw, &parsed) {
+        Some(readable) => match parser.parse_owned(readable) {
+            Some(message) => message,
+            None => return Ok(None),
+        },
+        None => parsed,
     };
     let from = message.from().and_then(|list| list.mailboxes().next());
     let ts = message
@@ -168,11 +189,16 @@ pub fn item(
             content_id: part.content_id().map(|id| first(id, MAX_ADDRESS_CHARS)),
         });
     }
+    let text = |part: MessagePart| match part.content_type().and_then(|ct| ct.attribute("charset"))
+    {
+        Some(label) if is_iso_2022_kr(label) => Some(iso_2022_kr(&part.decoded())),
+        _ => part.text().map(Cow::into_owned),
+    };
     let body = message
         .text_body()
         .filter_map(|part| match part.kind() {
-            PartKind::Text => part.text().map(|text| Body::Text(text.into_owned())),
-            PartKind::Html => part.text().map(|html| Body::Html(html.into_owned())),
+            PartKind::Text => text(part).map(Body::Text),
+            PartKind::Html => text(part).map(Body::Html),
             _ => None,
         })
         .collect();
@@ -188,14 +214,8 @@ pub fn item(
         to: people(message.to()),
         cc: people(message.cc()),
         folder: mailbox.to_string(),
-        headers: Some(message.root_part().raw_headers().to_vec()),
-        fallback: [
-            message.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
-            addresses(message.from()).join(","),
-            message.subject().unwrap_or_default().to_string(),
-            // The first text part only, as before the body held them all: the ids stay the same.
-            message.body_text(0).unwrap_or_default().into_owned(),
-        ],
+        headers: Some(headers),
+        fallback,
         body,
         extra: serde_json::Map::from_iter([("mailbox".to_string(), json!(mailbox))]),
     };
@@ -337,6 +357,119 @@ fn readable(date: DateTime) -> Option<String> {
 pub fn header_block(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw).replace("\r\n", "\n");
     first(text.trim_end(), MAX_HEADER_CHARS)
+}
+
+/// The text of ISO-2022-KR bytes (RFC 1557), which mail-parser does not read. Between SO and SI
+/// they are KS X 1001 with the high bit cleared; set again, they are EUC-KR.
+pub fn iso_2022_kr(bytes: &[u8]) -> String {
+    const DESIGNATION: &[u8] = b"\x1b$)C";
+    let mut euc_kr = Vec::with_capacity(bytes.len());
+    let mut shifted = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(DESIGNATION) {
+            at += DESIGNATION.len();
+            continue;
+        }
+        let byte = bytes[at];
+        match byte {
+            0x0E => shifted = true,
+            0x0F => shifted = false,
+            // Each line starts in ASCII.
+            b'\n' => {
+                shifted = false;
+                euc_kr.push(byte);
+            }
+            0x21..=0x7E if shifted => euc_kr.push(byte | 0x80),
+            _ => euc_kr.push(byte),
+        }
+        at += 1;
+    }
+    encoding_rs::EUC_KR
+        .decode_without_bom_handling(&euc_kr)
+        .0
+        .into_owned()
+}
+
+/// Whether `label` names ISO-2022-KR, in any of the spellings mail-parser knows.
+fn is_iso_2022_kr(label: &str) -> bool {
+    let label = label.trim().to_ascii_lowercase().replace('_', "-");
+    label == "iso-2022-kr" || label == "csiso2022kr"
+}
+
+/// `raw` with every encoded word in ISO-2022-KR in the header blocks of `message`, its parse,
+/// written in UTF-8 instead; None when it has none. mail-parser reads such a word as U+FFFD.
+fn iso_2022_kr_words(raw: &[u8], message: &Message) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut copied = 0;
+    for part in message.root().parts() {
+        let mut at = (part.offset_header() as usize).max(copied);
+        let end = part.offset_body() as usize;
+        while let Some(found) = raw
+            .get(at..end)
+            .and_then(|block| block.windows(2).position(|pair| pair == b"=?"))
+        {
+            let start = at + found;
+            at = start + 2;
+            let Some((text, len)) = iso_2022_kr_word(&raw[start..end]) else {
+                continue;
+            };
+            out.extend_from_slice(&raw[copied..start]);
+            let utf8 = base64::engine::general_purpose::STANDARD.encode(text);
+            out.extend_from_slice(format!("=?UTF-8?B?{utf8}?=").as_bytes());
+            copied = start + len;
+            at = copied;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.extend_from_slice(&raw[copied..]);
+    Some(out)
+}
+
+/// The text and the length of the RFC 2047 encoded word that `header` starts with, when its
+/// charset is ISO-2022-KR.
+fn iso_2022_kr_word(header: &[u8]) -> Option<(String, usize)> {
+    let mut fields = header.strip_prefix(b"=?")?.splitn(3, |byte| *byte == b'?');
+    let (charset, encoding, rest) = (fields.next()?, fields.next()?, fields.next()?);
+    let encoded = &rest[..rest.windows(2).position(|pair| pair == b"?=")?];
+    // RFC 2231 may add a language: `ISO-2022-KR*ko`.
+    let label = std::str::from_utf8(charset).ok()?.split('*').next()?;
+    if !is_iso_2022_kr(label) || encoded.iter().any(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let bytes = match encoding {
+        b"B" | b"b" => base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()?,
+        b"Q" | b"q" => q_decoded(encoded),
+        _ => return None,
+    };
+    let len = 2 + charset.len() + 1 + encoding.len() + 1 + encoded.len() + 2;
+    Some((iso_2022_kr(&bytes), len))
+}
+
+/// The bytes of the Q encoding of RFC 2047: `_` is a space and `=` starts a byte in hex.
+fn q_decoded(encoded: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut at = 0;
+    while at < encoded.len() {
+        let hex = encoded
+            .get(at + 1..at + 3)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (encoded[at], hex) {
+            (b'_', _) => out.push(b' '),
+            (b'=', Some(byte)) => {
+                out.push(byte);
+                at += 2;
+            }
+            (byte, _) => out.push(byte),
+        }
+        at += 1;
+    }
+    out
 }
 
 /// The first message id of an `In-Reply-To` or `References` header.

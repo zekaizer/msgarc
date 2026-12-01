@@ -512,11 +512,19 @@ fn encoding(code_page: u32) -> &'static Encoding {
 fn text(value: &PropertyValue, code_page: u32) -> Option<String> {
     let text = match value {
         PropertyValue::Unicode(value) => String::from_utf16_lossy(value.buffer()),
-        PropertyValue::String8(value) => encoding(code_page).decode(value.buffer()).0.into_owned(),
-        PropertyValue::Binary(value) => encoding(code_page).decode(value.buffer()).0.into_owned(),
+        PropertyValue::String8(value) => decode(value.buffer(), code_page),
+        PropertyValue::Binary(value) => decode(value.buffer(), code_page),
         _ => return None,
     };
     Some(text.trim_end_matches('\0').to_string())
+}
+
+/// `bytes` in `code_page`. encoding_rs has no ISO-2022-KR (50225).
+fn decode(bytes: &[u8], code_page: u32) -> String {
+    match code_page {
+        50225 => mail::iso_2022_kr(bytes),
+        _ => encoding(code_page).decode(bytes).0.into_owned(),
+    }
 }
 
 /// A FILETIME in RFC 3339, when the host reads it.
@@ -759,4 +767,19 @@ fn stats(paths: &[String]) -> Result<(), String> {
         line(format!("years: {from}-{to}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use outlook_pst::ltp::prop_context::BinaryValue;
+
+    /// pstsmith writes every message with code page 65001, so a PST file of the tests cannot hold
+    /// this one.
+    #[test]
+    fn code_page_50225_is_read_as_iso_2022_kr() {
+        let html = b"<p>\x1b$)C\x0e0(;gGU4O4Y\x0f.</p>".to_vec();
+        let value = PropertyValue::Binary(BinaryValue::new(html));
+        assert_eq!(text(&value, 50225).as_deref(), Some("<p>감사합니다.</p>"));
+    }
 }

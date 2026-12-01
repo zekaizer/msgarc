@@ -753,6 +753,37 @@ Content-Transfer-Encoding: base64
 vsiz58fPvLy/5C4gtNnAvSDB1iC/+b/kwM/AuiDI3rmrwNS0z7TZLg==
 ";
 
+/// ISO-2022-KR (RFC 1557) in a B encoded word (the subject), a Q encoded word (the sender's name)
+/// and an encoded file name, and in body parts as they are, in base64 and in quoted-printable HTML.
+pub const ISO_2022_KR: &str = "Message-ID: <k2@example.com>
+From: =?ISO-2022-KR?Q?=1B=24=29C=0ECQ9=2BF=40=0F?= <notice@example.com>
+To: tester@example.com
+Subject: =?ISO-2022-KR?B?GyQpQw46UDFiDyAOMHhBdg8=?=
+Date: Fri, 27 Nov 2026 10:00:00 +0900
+Content-Type: multipart/mixed; boundary=\"b1\"
+
+--b1
+Content-Type: text/plain; charset=ISO-2022-KR
+
+\x1b$)C\x0e>H3gGO<<?d\x0f.
+--b1
+Content-Type: text/plain; charset=iso-2022-kr
+Content-Transfer-Encoding: base64
+
+GyQpQw40WUA9DyAOQVYPIA4/eT9kQE9AOg8gDkheOStAVDRPNFkPLg==
+--b1
+Content-Type: text/html; charset=\"iso-2022-kr\"
+Content-Transfer-Encoding: quoted-printable
+
+<p>=1B$)C=0E0(;gGU4O4Y=0F.</p>
+--b1
+Content-Type: text/plain; charset=utf-8
+Content-Disposition: attachment; filename=\"=?ISO-2022-KR?B?GyQpQw46ODBtPC0PLnR4dA==?=\"
+
+attached
+--b1--
+";
+
 /// HTML only, an attachment, and no Message-ID.
 pub const HTML: &str = "From: lunch@example.com
 To: tester@example.com
