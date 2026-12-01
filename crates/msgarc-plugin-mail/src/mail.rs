@@ -637,10 +637,36 @@ fn blockquotes_marked(html: &str) -> String {
     let (mut depth, mut copied, mut at) = (0usize, 0, 0);
     while let Some(found) = lower[at..].find('<') {
         let tag = at + found;
+        // Tags are found where `html_to_text` finds them: none in a comment or in a value in
+        // quotes, and a `<` starts the next one.
+        if lower[tag..].starts_with("<!--") {
+            at = lower[tag + 2..]
+                .find("-->")
+                .map_or(lower.len(), |close| tag + 2 + close + 3);
+            continue;
+        }
         at = tag + 1;
-        let (closing, name) = match lower[at..].strip_prefix('/') {
+        while let Some(&byte) = lower.as_bytes().get(at) {
+            if byte == b'<' {
+                break;
+            }
+            at += 1;
+            if byte == b'>' {
+                break;
+            }
+            if byte == b'=' {
+                let value = lower[at..].trim_ascii_start();
+                if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+                    let start = lower.len() - value.len() + 1;
+                    at = lower[start..]
+                        .find(quote)
+                        .map_or(lower.len(), |close| start + close + 1);
+                }
+            }
+        }
+        let (closing, name) = match lower[tag + 1..].strip_prefix('/') {
             Some(name) => (true, name),
-            None => (false, &lower[at..]),
+            None => (false, &lower[tag + 1..]),
         };
         let is_blockquote = name
             .strip_prefix("blockquote")
@@ -657,10 +683,7 @@ fn blockquotes_marked(html: &str) -> String {
             depth -= 1;
             if depth == 0 {
                 out.push_str(MARK);
-                copied = lower[tag..]
-                    .find('>')
-                    .map_or(lower.len(), |gt| tag + gt + 1);
-                at = copied;
+                copied = at;
             }
         }
     }
@@ -956,6 +979,26 @@ mod tests {
             (
                 "<p>답입니다.</p><p><blockquote-note>메모</blockquote-note></p><p>추신</p>",
                 "답입니다.\n메모\n추신",
+            ),
+            (
+                "<p title=\"a <blockquote> b\">답입니다.</p><p>추신</p>",
+                "답입니다.\n추신",
+            ),
+            (
+                "<p>답입니다.</p><!-- <blockquote> --><p>추신</p>",
+                "답입니다.\n추신",
+            ),
+            (
+                "<p>답입니다.</p><!--><blockquote><p>인용</p></blockquote><p>추신</p>",
+                "답입니다.\n추신",
+            ),
+            (
+                "<p>네.</p><blockquote><p>안건</p><!-- </blockquote> --><p>더</p></blockquote><p>추신</p>",
+                "네.\n추신",
+            ),
+            (
+                "<p>x<y<blockquote><p>인용</p></blockquote><p>추신</p>",
+                "x\n추신",
             ),
         ] {
             assert_eq!(mail(headers, html).text, text, "{html}");
