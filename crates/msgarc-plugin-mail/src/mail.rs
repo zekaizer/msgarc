@@ -423,14 +423,26 @@ pub fn strip_quotes(body: &str) -> String {
             while lines.last().is_some_and(|l| l.trim().is_empty()) {
                 lines.pop();
             }
-            if lines.last().is_some_and(|l| l.trim_end().ends_with(':')) {
-                lines.pop();
+            if let Some(attribution) = lines.pop_if(|l| l.trim_end().ends_with(':')) {
+                lines.pop_if(|above| folded_attribution(above, attribution));
             }
             continue;
         }
         lines.push(line);
     }
     lines.join("\n").trim().to_string()
+}
+
+/// Whether `first` and `second` are one attribution that a client folded over two lines, such as
+/// `On Tue, 1 Dec 2026 at 10:00, Kim <kim@example.com>` and `wrote:`: the first opens it with `On`
+/// and a date, the second ends it, and one of them holds the address.
+fn folded_attribution(first: &str, second: &str) -> bool {
+    let (first, second) = (first.trim(), second.trim());
+    first.starts_with("On ")
+        && first.contains(|c: char| c.is_ascii_digit())
+        && !second.starts_with("On ")
+        && second.ends_with("wrote:")
+        && (first.contains('@') || second.contains('@'))
 }
 
 /// Whether `lines` start with one of `HEADER_BLOCKS`.
@@ -616,6 +628,33 @@ mod tests {
             "From: 기획팀\n자료를 공유합니다.\nTo: 전원\n\n잘 부탁드립니다.",
             "a From: line without a time below it"
         );
+    }
+
+    #[test]
+    fn an_attribution_folded_over_two_lines_goes_with_its_quote() {
+        let reply = "Subject: Re: 회의";
+        for body in [
+            "좋습니다.\r\n\r\nOn Tue, 1 Dec 2026 at 10:00, Kim <kim@example.com>\r\nwrote:\r\n> 안건입니다\r\n",
+            "좋습니다.\r\n\r\nOn Tue, 1 Dec 2026 at 10:00, Kim Cheolsu <\r\nkim@example.com> wrote:\r\n> 안건입니다\r\n",
+        ] {
+            assert_eq!(mail(reply, body).text, "좋습니다.", "{body}");
+        }
+        for (body, text) in [
+            (
+                "On Friday we ship.\r\nKim wrote:\r\n> 안건입니다\r\n",
+                "On Friday we ship.",
+            ),
+            (
+                "Kim wrote the plan on 1 Dec, kim@example.com.\r\nHe wrote:\r\n> 안건입니다\r\n",
+                "Kim wrote the plan on 1 Dec, kim@example.com.",
+            ),
+            (
+                "On 1 Dec, ask kim@example.com.\r\nThe list:\r\n> 안건입니다\r\n",
+                "On 1 Dec, ask kim@example.com.",
+            ),
+        ] {
+            assert_eq!(mail(reply, body).text, text, "a sentence stays");
+        }
     }
 
     #[test]
