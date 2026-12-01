@@ -153,6 +153,35 @@ fn a_forward_keeps_the_mail_it_forwards_and_a_reply_loses_it() {
 }
 
 #[test]
+fn a_blockquote_is_quoted_mail_only_in_a_reply() {
+    let newsletter = "Message-ID: <n1@example.com>
+From: news@example.com
+To: tester@example.com
+Subject: 주간 소식
+Date: Fri, 27 Nov 2026 09:00:00 +0900
+Content-Type: text/html; charset=utf-8
+
+<p>이번 주 소식입니다.</p><blockquote><p>좋은 글은 짧다.</p></blockquote><p>다음 주에 뵙겠습니다.</p>
+";
+    let reply = newsletter
+        .replace("<n1@", "<n2@")
+        .replace("Subject:", "In-Reply-To: <n1@example.com>\nSubject:");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(&file, &[("Inbox", &[newsletter, &reply])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        item(&run, "n1@example.com")["text"],
+        "이번 주 소식입니다.\n좋은 글은 짧다.\n다음 주에 뵙겠습니다."
+    );
+    assert_eq!(
+        item(&run, "n2@example.com")["text"],
+        "이번 주 소식입니다.\n다음 주에 뵙겠습니다."
+    );
+}
+
+#[test]
 fn r20_a_mail_in_two_files_of_a_folder_keeps_one_id() {
     let dir = tempfile::tempdir().unwrap();
     pst_file(&dir.path().join("a.pst"), &[("Inbox", &[FIRST, HTML])]);

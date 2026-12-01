@@ -239,8 +239,9 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .clone()
         .map(bounded_id)
         .unwrap_or_else(|| synthetic_id(&parts.fallback));
-    let root = present(parts.references_root)
-        .map(bounded_id)
+    let references = present(parts.references_root).map(bounded_id);
+    let answers = references.is_some() || parent.is_some();
+    let root = references
         .or_else(|| parent.clone())
         .unwrap_or_else(|| id.clone());
     let address = parts
@@ -254,13 +255,16 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .or_else(|| address.clone())
         .unwrap_or_default();
     let subject = parts.subject.map(|s| first(&s, MAX_NAME_CHARS));
+    let lead = subject.as_deref().and_then(first_prefix);
     // The mail a forward carries is usually not in the archive as an item of its own.
-    let forward = subject.as_deref().is_some_and(forwards);
+    let forward = lead == Some(Prefix::Forward);
+    // Outside a reply a blockquote is text: a newsletter quotes with one.
+    let reply = !forward && (answers || lead == Some(Prefix::Reply));
     let body: Vec<String> = parts
         .body
         .iter()
         .map(|part| match part {
-            Body::Html(html) if !forward => html_to_text(&blockquotes_marked(html)),
+            Body::Html(html) if reply => html_to_text(&blockquotes_marked(html)),
             part => part.text(),
         })
         .collect();
@@ -554,14 +558,14 @@ pub fn thread_name(subject: &str) -> String {
     rest.to_string()
 }
 
-/// Whether the first prefix of `subject` is a forward one: the mail is about the mail it forwards.
-/// Tags in brackets before it, such as `[EXTERNAL]`, are passed over.
-fn forwards(subject: &str) -> bool {
+/// The first reply or forward prefix of `subject`: what the mail says it is. Tags in brackets
+/// before it, such as `[EXTERNAL]`, are passed over.
+fn first_prefix(subject: &str) -> Option<Prefix> {
     let mut rest = subject.trim();
     while let Some((_, after)) = rest.strip_prefix('[').and_then(|tag| tag.split_once(']')) {
         rest = after.trim_start();
     }
-    prefix(rest).is_some_and(|(prefix, _)| prefix == Prefix::Forward)
+    prefix(rest).map(|(prefix, _)| prefix)
 }
 
 /// The reply or forward prefix that `text` starts with, if any, and the text after it.
@@ -1012,6 +1016,40 @@ mod tests {
         assert!(
             forward.contains("안건입니다") && forward.contains("더 이전 메일"),
             "a forward keeps it: {forward}"
+        );
+    }
+
+    #[test]
+    fn a_blockquote_is_quoted_mail_only_in_a_reply() {
+        let html = "Content-Type: text/html; charset=utf-8";
+        let body = "<p>이번 주 소식입니다.</p><blockquote><p>좋은 글은 짧다.</p></blockquote><p>다음 주에 뵙겠습니다.</p>";
+        let whole = "이번 주 소식입니다.\n좋은 글은 짧다.\n다음 주에 뵙겠습니다.";
+        let quoted = "이번 주 소식입니다.\n다음 주에 뵙겠습니다.";
+        for (headers, text) in [
+            ("Subject: 주간 소식", whole),
+            ("Subject: [EXTERNAL] 주간 소식", whole),
+            (
+                "Subject: 주간 소식\r\nIn-Reply-To: <t1@example.com>",
+                quoted,
+            ),
+            ("Subject: 주간 소식\r\nReferences: <t1@example.com>", quoted),
+            ("Subject: RE: 주간 소식", quoted),
+            ("Subject: [EXTERNAL] RE: 주간 소식", quoted),
+            (
+                "Subject: FW: 주간 소식\r\nIn-Reply-To: <t1@example.com>",
+                whole,
+            ),
+        ] {
+            assert_eq!(
+                mail(&format!("{headers}\r\n{html}"), body).text,
+                text,
+                "{headers}"
+            );
+        }
+        assert_eq!(
+            mail("Subject: 주간 소식", "소식입니다.\r\n> 인용\r\n").text,
+            "소식입니다.",
+            "a > line goes in any mail but a forward, as before"
         );
     }
 
