@@ -1358,6 +1358,8 @@ impl Archive<'_> {
         let mut seen_texts = HashSet::new();
         // The hit that shows each item as a line.
         let mut shown: std::collections::HashMap<i64, usize> = Default::default();
+        // Where the line of each item that matched starts: once per item, which windows can share.
+        let mut starts: std::collections::HashMap<i64, usize> = Default::default();
         let mut hits: Vec<SearchHit> = Vec::new();
         for unit in units {
             if hits.len() == limit {
@@ -1417,7 +1419,9 @@ impl Archive<'_> {
                     .map(|row| {
                         let hit = matched.contains(&row.id);
                         let start = if hit {
-                            match_start(&row.text, &terms)
+                            *starts
+                                .entry(row.id)
+                                .or_insert_with(|| match_start(&row.text, &terms))
                         } else {
                             0
                         };
