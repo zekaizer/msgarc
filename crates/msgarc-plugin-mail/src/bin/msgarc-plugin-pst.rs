@@ -3,7 +3,7 @@
 //! hold without showing any of it. The keys of `[source.config]` and the cursor are described in
 //! `docs/design/plugins.md`, "Mail plugins".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -646,6 +646,10 @@ fn stats(paths: &[String]) -> Result<(), String> {
     }
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
     let mut years: Option<(i16, i16)> = None;
+    // The Message-IDs of the replies, and the In-Reply-To of each mail without References. They are
+    // matched once every file is read: a parent may come after its reply or in another file.
+    let mut replies: HashSet<String> = HashSet::new();
+    let mut parents: Vec<String> = Vec::new();
     let files = files(paths)?;
     for file in &files {
         let Ok((store, folders)) =
@@ -680,12 +684,13 @@ fn stats(paths: &[String]) -> Result<(), String> {
                 }
                 let properties = message.properties();
                 let code_page = code_page(&message);
-                let has = |id: u16| {
+                let get = |id: u16| {
                     properties
                         .get(id)
                         .and_then(|value| text(value, code_page))
-                        .is_some_and(|text| !text.trim().is_empty())
+                        .filter(|text| !text.trim().is_empty())
                 };
+                let has = |id: u16| get(id).is_some();
                 if has(tag::INTERNET_MESSAGE_ID) {
                     count("with Message-ID");
                 }
@@ -694,6 +699,15 @@ fn stats(paths: &[String]) -> Result<(), String> {
                 }
                 if has(tag::INTERNET_REFERENCES) {
                     count("with References");
+                }
+                if has(tag::IN_REPLY_TO) || has(tag::INTERNET_REFERENCES) {
+                    replies.extend(get(tag::INTERNET_MESSAGE_ID).map(|id| bare(&id)));
+                }
+                if let Some(parent) = get(tag::IN_REPLY_TO)
+                    && !has(tag::INTERNET_REFERENCES)
+                {
+                    count("with In-Reply-To but no References");
+                    parents.push(bare(&parent));
                 }
                 if has(tag::TRANSPORT_MESSAGE_HEADERS) {
                     count("with internet headers");
@@ -737,6 +751,14 @@ fn stats(paths: &[String]) -> Result<(), String> {
             }
         }
     }
+    let cut_off = parents
+        .iter()
+        .filter(|parent| replies.contains(*parent))
+        .count();
+    counts.insert(
+        "with In-Reply-To but no References, to a reply in the files",
+        cut_off as u64,
+    );
     let mut out = std::io::stdout().lock();
     let mut line = |text: String| writeln!(out, "{text}").map_err(|e| format!("writing: {e}"));
     line(format!("files: {}", files.len()))?;
@@ -750,6 +772,8 @@ fn stats(paths: &[String]) -> Result<(), String> {
         "with Message-ID",
         "with In-Reply-To",
         "with References",
+        "with In-Reply-To but no References",
+        "with In-Reply-To but no References, to a reply in the files",
         "with internet headers",
         "with attachments",
         "body plain text",

@@ -314,6 +314,55 @@ fn stats_count_without_showing_content() {
     }
 }
 
+/// A mail of the thread `a`, `b`, `c` with these reply headers.
+fn in_thread(id: &str, reply: &str) -> String {
+    format!(
+        "Message-ID: <{id}@example.com>\nFrom: a@example.com\nTo: b@example.com\nSubject: 일정\n\
+         Date: Fri, 27 Nov 2026 09:00:00 +0900\n{reply}Content-Type: text/plain; charset=utf-8\n\n본문\n"
+    )
+}
+
+#[test]
+fn stats_count_the_replies_cut_off_from_their_thread_wherever_they_are() {
+    let a = in_thread("a", "");
+    let b = in_thread("b", "In-Reply-To: <a@example.com>\n");
+    let c = in_thread("c", "In-Reply-To: <b@example.com>\n");
+    let referenced = in_thread(
+        "c",
+        "In-Reply-To: <b@example.com>\nReferences: <a@example.com> <b@example.com>\n",
+    );
+    let counts = |files: &[&[&str]]| {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, mails) in files.iter().enumerate() {
+            pst_file(&dir.path().join(format!("{i}.pst")), &[("Inbox", mails)]);
+        }
+        let (ok, out, err) = pst_command(&[std::path::Path::new("--stats"), dir.path()]);
+        assert!(ok, "{err}");
+        for private in ["example.com", "일정", "본문"] {
+            assert!(!out.contains(private), "{private} shown: {out}");
+        }
+        let count = |key: &str| {
+            out.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap_or_else(|| panic!("no {key}: {out}"))
+                .parse::<u64>()
+                .unwrap()
+        };
+        (
+            count("with In-Reply-To but no References: "),
+            count("with In-Reply-To but no References, to a reply in the files: "),
+        )
+    };
+    assert_eq!(counts(&[&[&a, &b, &c]]), (2, 1));
+    assert_eq!(
+        counts(&[&[&c], &[&b, &a]]),
+        (2, 1),
+        "the parent read later, in another file"
+    );
+    assert_eq!(counts(&[&[&a, &b, &referenced]]), (1, 0));
+    assert_eq!(counts(&[&[&c]]), (1, 0), "a parent outside the files");
+}
+
 #[test]
 fn a_missing_path_fails_the_run() {
     let dir = tempfile::tempdir().unwrap();

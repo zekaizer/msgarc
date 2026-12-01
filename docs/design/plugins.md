@@ -259,7 +259,7 @@ restrictions = ["corp"]
 - A file that is not a readable PST is passed over with a `log` record and tried again on the next run, so that one broken archive does not stop the others. A path that does not exist fails the run.
 - Times are written in UTC.
 
-`msgarc-plugin-pst --stats FILE_OR_FOLDER...` reads the files and prints counts only, never a subject, a name or a body: files it could not read, folders, messages, messages it could not open, items that are not mail, messages in Deleted Items, and how many have a `Message-ID`, reply headers, internet headers, attachments, a plain, HTML or only an RTF body, and an SMTP or an Exchange sender address, with the range of years. Run it on a real archive before the first ingest.
+`msgarc-plugin-pst --stats FILE_OR_FOLDER...` reads the files and prints counts only, never a subject, a name or a body: files it could not read, folders, messages, messages it could not open, items that are not mail, messages in Deleted Items, and how many have a `Message-ID`, reply headers, internet headers, attachments, a plain, HTML or only an RTF body, and an SMTP or an Exchange sender address, with the range of years. It also counts the mails with `In-Reply-To` but no `References`, and of those the ones whose parent, the mail that `In-Reply-To` names, is in the files and is itself a reply (has `In-Reply-To` or `References`). Since the thread root is the first id of `References`, else `In-Reply-To`, each of the second count is put in a thread of its parent's id, apart from the thread its parent is in. A parent outside the files is not counted; the order of the mails and the files they are in do not change either count. Run it on a real archive before the first ingest.
 
 ### The mapping of a mail to an item
 
