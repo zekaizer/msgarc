@@ -21,6 +21,23 @@ const MIGRATIONS: &[&str] = &[
 /// `restrictions.id` is a bit position, and SQLite integers are signed.
 const MAX_RESTRICTIONS: i64 = 63;
 
+/// The file names of the attachments of the item `i`, in their order, as a JSON array: every
+/// attachment the item arrived with, inline ones and those whose original the user removed among
+/// them. A line shows these names.
+macro_rules! attachment_names_sql {
+    () => {
+        "(SELECT json_group_array(name) FROM (SELECT name FROM item_attachments WHERE item_id = i.id ORDER BY pos))"
+    };
+}
+pub(crate) use attachment_names_sql;
+
+/// The names that `attachment_names_sql` gives, read from the column `index` of `row`.
+pub(crate) fn attachment_names(row: &rusqlite::Row, index: usize) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str(&row.get::<_, String>(index)?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, e.into())
+    })
+}
+
 pub struct Store {
     conn: Connection,
 }

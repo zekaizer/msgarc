@@ -959,9 +959,11 @@ fn json_ids(ids: impl Iterator<Item = i64>) -> String {
 }
 
 /// The columns `ItemRow::read` takes, from `items i`.
-const ITEM: &str = "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, \
-     (SELECT json_group_array(name) FROM (SELECT name FROM item_attachments WHERE item_id = i.id ORDER BY pos)), i.folder, \
-     i.category || '/' || i.category_name";
+const ITEM: &str = concat!(
+    "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, ",
+    crate::store::attachment_names_sql!(),
+    ", i.folder, i.category || '/' || i.category_name"
+);
 
 /// The condition every query adds: not deleted, no blocked restriction, a visible source. ?1 is the JSON
 /// array of the visible source ids and ?2 the mask of blocked restrictions.
@@ -1028,9 +1030,7 @@ impl ItemRow {
             title: row.get(7)?,
             text: row.get(8)?,
             reply_to: row.get(9)?,
-            attachments: serde_json::from_str(&row.get::<_, String>(10)?).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, e.into())
-            })?,
+            attachments: crate::store::attachment_names(row, 10)?,
             folder: row.get(11)?,
             category: row.get(12)?,
         })
