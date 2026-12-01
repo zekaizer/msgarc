@@ -433,13 +433,13 @@ fn item(
             ts.clone(),
             sender_address.clone().unwrap_or_default().to_lowercase(),
             subject.clone().unwrap_or_default(),
-            body.clone(),
+            body.as_ref().map(mail::Body::text).unwrap_or_default(),
         ],
         sender_name,
         sender_address,
         ts,
         subject,
-        body,
+        body: body.into_iter().collect(),
         attachments: attachments(message, code_page),
         to,
         cc,
@@ -528,16 +528,16 @@ fn time(filetime: i64) -> Option<String> {
         .map(|ts| ts.to_string())
 }
 
-/// The plain body, else the text of the HTML body; and whether only an RTF body was there.
-fn body(message: &Rc<dyn Message>, code_page: u32) -> (String, bool) {
+/// The plain body, else the HTML body; and whether only an RTF body was there.
+fn body(message: &Rc<dyn Message>, code_page: u32) -> (Option<mail::Body>, bool) {
     let properties = message.properties();
     if let Some(body) = properties.get(tag::BODY).and_then(|v| text(v, code_page)) {
-        return (body, false);
+        return (Some(mail::Body::Text(body)), false);
     }
     if let Some(html) = properties.get(tag::HTML).and_then(|v| text(v, code_page)) {
-        return (mail_parser::decoders::html::html_to_text(&html), false);
+        return (Some(mail::Body::Html(html)), false);
     }
-    (String::new(), properties.get(tag::RTF_COMPRESSED).is_some())
+    (None, properties.get(tag::RTF_COMPRESSED).is_some())
 }
 
 fn sender_address(message: &Rc<dyn Message>, code_page: u32) -> Option<String> {

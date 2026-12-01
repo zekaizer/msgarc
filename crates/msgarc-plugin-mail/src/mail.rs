@@ -1,6 +1,6 @@
 //! One mail as one item of protocol v2 (`docs/design/plugins.md`, "The mapping of a mail to an item").
 
-use mail_parser::{AddressList, DateTime, MessageParser, TextList};
+use mail_parser::{AddressList, DateTime, MessageParser, PartKind, TextList, html_to_text};
 use msgarc_protocol::{Attachment, Container, Item, Recipient, Role, Sender, Stored};
 use serde_json::{Value, json};
 
@@ -81,8 +81,8 @@ pub struct Parts {
     /// RFC 3339 that the host reads.
     pub ts: String,
     pub subject: Option<String>,
-    /// The body with the quoted earlier mail still in it.
-    pub body: String,
+    /// The parts of the body in reading order, with the quoted earlier mail still in them.
+    pub body: Vec<Body>,
     pub attachments: Vec<Attachment>,
     pub to: Vec<Person>,
     pub cc: Vec<Person>,
@@ -94,6 +94,22 @@ pub struct Parts {
     pub fallback: [String; 4],
     /// What the source adds to `extra`, such as `mailbox`.
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// A part of a mail's body that is text.
+pub enum Body {
+    Text(String),
+    Html(String),
+}
+
+impl Body {
+    /// The text of the part, an HTML part converted.
+    pub fn text(&self) -> String {
+        match self {
+            Body::Text(text) => text.clone(),
+            Body::Html(html) => html_to_text(html),
+        }
+    }
 }
 
 /// A recipient as the mail names it; either part may be missing.
@@ -152,7 +168,14 @@ pub fn item(
             content_id: part.content_id().map(|id| first(id, MAX_ADDRESS_CHARS)),
         });
     }
-    let body = message.text_bodies().collect::<Vec<_>>().join("\n");
+    let body = message
+        .text_body()
+        .filter_map(|part| match part.kind() {
+            PartKind::Text => part.text().map(|text| Body::Text(text.into_owned())),
+            PartKind::Html => part.text().map(|html| Body::Html(html.into_owned())),
+            _ => None,
+        })
+        .collect();
     let parts = Parts {
         message_id: message.message_id().map(str::to_string),
         in_reply_to: first_id(message.in_reply_to()),
@@ -204,16 +227,24 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .unwrap_or_default();
     let subject = parts.subject.map(|s| first(&s, MAX_NAME_CHARS));
     // The mail a forward carries is usually not in the archive as an item of its own.
-    let mut text = if subject.as_deref().is_some_and(forwards) {
-        parts
-            .body
-            .lines()
+    let forward = subject.as_deref().is_some_and(forwards);
+    let body: Vec<String> = parts
+        .body
+        .iter()
+        .map(|part| match part {
+            Body::Html(html) if !forward => html_to_text(&blockquotes_marked(html)),
+            part => part.text(),
+        })
+        .collect();
+    let body = body.join("\n");
+    let mut text = if forward {
+        body.lines()
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
             .to_string()
     } else {
-        strip_quotes(&parts.body)
+        strip_quotes(&body)
     };
     let mut cut = text.chars().count() > MAX_TEXT_CHARS;
     if cut {
@@ -431,6 +462,51 @@ pub fn strip_quotes(body: &str) -> String {
         lines.push(line);
     }
     lines.join("\n").trim().to_string()
+}
+
+/// `html` with each outermost blockquote, the earlier mail that an HTML reply quotes, replaced by a
+/// line `>`, so that `strip_quotes` removes it with the attribution above it as in plain text.
+fn blockquotes_marked(html: &str) -> String {
+    const MARK: &str = "<br>&gt;<br>";
+    // ASCII lower case keeps every byte where it was, so offsets hold in `html` as well.
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let (mut depth, mut copied, mut at) = (0usize, 0, 0);
+    while let Some(found) = lower[at..].find('<') {
+        let tag = at + found;
+        at = tag + 1;
+        let (closing, name) = match lower[at..].strip_prefix('/') {
+            Some(name) => (true, name),
+            None => (false, &lower[at..]),
+        };
+        let is_blockquote = name
+            .strip_prefix("blockquote")
+            .is_some_and(|after| after.starts_with(['>', '/', ' ', '\t', '\r', '\n']));
+        if !is_blockquote {
+            continue;
+        }
+        if !closing {
+            if depth == 0 {
+                out.push_str(&html[copied..tag]);
+            }
+            depth += 1;
+        } else if depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                out.push_str(MARK);
+                copied = lower[tag..]
+                    .find('>')
+                    .map_or(lower.len(), |gt| tag + gt + 1);
+                at = copied;
+            }
+        }
+    }
+    if depth > 0 {
+        out.push_str(MARK);
+    } else {
+        out.push_str(&html[copied..]);
+    }
+    out
 }
 
 /// Whether `first` and `second` are one attribution that a client folded over two lines, such as
@@ -655,6 +731,27 @@ mod tests {
         ] {
             assert_eq!(mail(reply, body).text, text, "a sentence stays");
         }
+    }
+
+    #[test]
+    fn the_blockquote_of_an_html_reply_goes_with_its_attribution() {
+        let html = "Content-Type: text/html; charset=utf-8";
+        let gmail = "<div dir=\"ltr\">좋습니다.</div><br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On Tue, Dec 1, 2026 at 10:00 AM Kim &lt;<a href=\"mailto:kim@example.com\">kim@example.com</a>&gt; wrote:<br></div><BlockQuote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex\"><div dir=\"ltr\">안건입니다<blockquote>더 이전 메일</blockquote> 끝</div></BLOCKQUOTE></div>\r\n";
+        let apple = "<html><body><div>네.</div><div><br><blockquote type=\"cite\"><div>On Dec 1, 2026, at 10:00, Kim &lt;kim@example.com&gt; wrote:</div><br><div>안건입니다</div></blockquote></div><p>추신</p></body></html>\r\n";
+        assert_eq!(
+            mail(&format!("Subject: Re: 회의\r\n{html}"), gmail).text,
+            "좋습니다."
+        );
+        assert_eq!(
+            mail(&format!("Subject: Re: 회의\r\n{html}"), apple).text,
+            "네.\n추신",
+            "the text after the quote stays"
+        );
+        let forward = mail(&format!("Subject: Fwd: 회의\r\n{html}"), gmail).text;
+        assert!(
+            forward.contains("안건입니다") && forward.contains("더 이전 메일"),
+            "a forward keeps it: {forward}"
+        );
     }
 
     #[test]
