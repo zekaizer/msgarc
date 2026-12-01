@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-cli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-plugin-mail"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-protocol"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "serde",
  "serde_json",

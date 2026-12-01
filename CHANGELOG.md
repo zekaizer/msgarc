@@ -4,6 +4,8 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-02
+
 ### Added
 
 - A long text is read whole ([ADR 0012](docs/adr/0012-long-texts-show-the-match-and-are-read-on-with-an-offset-of-context.md)). A `search` line whose text is longer than the 4,000 characters of a line shows the part that matched, not the start. A line that does not hold the whole text carries `text_offset`, `next_offset` and `text_chars`, and `context` takes `offset`, as `msgarc context` takes `--offset`, to read on.
@@ -60,5 +62,6 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.3]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.3
 [0.0.2]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.2
 [0.0.1]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.1
