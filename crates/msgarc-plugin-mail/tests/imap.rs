@@ -245,6 +245,31 @@ fn r20_legacy_charsets_html_and_attachments_are_decoded() {
 }
 
 #[test]
+fn r20_iso_2022_kr_is_decoded_in_headers_and_every_transfer_encoding() {
+    let server = server();
+    server.add("INBOX", ISO_2022_KR);
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let found = item(&run, "k2@example.com");
+    assert_eq!(found["title"], "분기 공지");
+    assert_eq!(found["container"]["name"], "분기 공지");
+    assert_eq!(found["sender"]["name"], "총무팀");
+    assert_eq!(
+        found["text"],
+        "안녕하세요.\n다음 주 월요일은 휴무입니다.\n감사합니다."
+    );
+    assert_eq!(found["attachments"][0]["name"], "보고서.txt");
+    assert!(
+        found["extra"]["headers"]
+            .as_str()
+            .unwrap()
+            .contains("Subject: =?ISO-2022-KR?B?GyQpQw46UDFiDyAOMHhBdg8=?="),
+        "the header block as sent: {}",
+        found["extra"]["headers"]
+    );
+}
+
+#[test]
 fn r20_the_next_run_fetches_only_new_mail_and_changes_nothing_on_the_server() {
     let server = server();
     server.add("INBOX", FIRST);
@@ -279,7 +304,10 @@ fn r20_the_next_run_fetches_only_new_mail_and_changes_nothing_on_the_server() {
         commands
             .iter()
             .filter(|c| c.to_ascii_uppercase().starts_with("UID FETCH"))
-            .all(|c| c.to_ascii_uppercase().contains("BODY.PEEK[]")),
+            .all(|c| {
+                let c = c.to_ascii_uppercase();
+                c.contains("BODY.PEEK[]") || c.ends_with("(UID RFC822.SIZE)")
+            }),
         "the \\Seen flag stays as it is: {commands:?}"
     );
 }
@@ -330,6 +358,259 @@ fn a_cursor_follows_every_hundred_mails_and_each_mailbox() {
             (251, json!(250))
         ]
     );
+}
+
+/// A mail of about `bytes` bytes, most of them an attached file.
+fn large(id: &str, bytes: usize) -> String {
+    let line = "A".repeat(76);
+    format!(
+        "Message-ID: <{id}>\nFrom: a@example.com\nDate: Fri, 27 Nov 2026 11:30:00 +0900\n\
+         Content-Type: multipart/mixed; boundary=\"b1\"\n\n--b1\nContent-Type: text/plain\n\nbody\n--b1\n\
+         Content-Type: application/octet-stream; name=\"big.bin\"\nContent-Disposition: attachment; filename=\"big.bin\"\n\
+         Content-Transfer-Encoding: base64\n\n{}\n--b1--\n",
+        vec![line; bytes / 78].join("\n")
+    )
+}
+
+/// The UID sets of the commands that fetched whole messages.
+fn body_fetches(server: &FakeImap) -> Vec<Vec<u32>> {
+    server
+        .commands()
+        .iter()
+        .filter(|c| c.to_ascii_uppercase().starts_with("UID FETCH") && c.contains("BODY"))
+        .map(|c| {
+            let set = c.split(' ').nth(2).unwrap();
+            set.split(',').map(|uid| uid.parse().unwrap()).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_fetch_stays_under_a_size_limit_and_a_larger_mail_comes_alone() {
+    const MIB: usize = 1024 * 1024;
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", &large("b1@example.com", 5 * MIB));
+    server.add("INBOX", &large("b2@example.com", 5 * MIB));
+    server.add("INBOX", &large("b3@example.com", 9 * MIB));
+    let mut config = server.config();
+    config["attachments"] = json!(false);
+    let run = plugin("fetch", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        [
+            "t1@example.com",
+            "b1@example.com",
+            "b2@example.com",
+            "b3@example.com"
+        ]
+    );
+    assert_eq!(body_fetches(&server), [vec![1, 2], vec![3], vec![4]]);
+    let cursors: Vec<Value> = run
+        .records
+        .iter()
+        .filter(|r| r["type"] == "cursor")
+        .map(|r| r["value"]["mailboxes"]["INBOX"]["uid"].clone())
+        .collect();
+    assert_eq!(
+        cursors[..3],
+        [json!(2), json!(3), json!(4)],
+        "one after each"
+    );
+}
+
+#[test]
+fn a_mail_the_server_refuses_to_send_is_logged_and_passed_over() {
+    let server = server();
+    for mailbox in ["INBOX", "Archive"] {
+        server.add(mailbox, FIRST);
+        server.add(mailbox, REPLY);
+        server.add(mailbox, SECOND_REPLY);
+        server.add(mailbox, LEGACY);
+        server.refuse(mailbox, 2, "NO");
+        server.refuse(mailbox, 4, "BAD");
+    }
+    server.state.lock().unwrap().mailboxes[2].refuse_sizes = true;
+    let mut config = server.config();
+    config["mailboxes"] = json!(["INBOX", "Archive"]);
+    let run = plugin("fetch", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        [
+            "t1@example.com",
+            "t3@example.com",
+            "t1@example.com",
+            "t3@example.com"
+        ]
+    );
+    let warnings: Vec<&str> = run
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    for (warning, (mailbox, uid)) in
+        warnings
+            .iter()
+            .zip([("INBOX", 2), ("INBOX", 4), ("Archive", 2), ("Archive", 4)])
+    {
+        assert!(
+            warning.contains(mailbox) && warning.contains(&format!("UID {uid}")),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("example.com") && !warning.contains("회의"),
+            "no address and no subject: {warning}"
+        );
+    }
+    assert_eq!(
+        run.last_cursor()["mailboxes"],
+        json!({"INBOX": {"uidvalidity": 7, "uid": 4}, "Archive": {"uidvalidity": 11, "uid": 4}}),
+        "the cursor passes them"
+    );
+
+    let commands: Vec<String> = server
+        .commands()
+        .into_iter()
+        .filter(|c| c.contains("BODY"))
+        .collect();
+    assert!(
+        commands[0].contains("UID FETCH 1,2,3,4 "),
+        "the batch first: {commands:?}"
+    );
+}
+
+#[test]
+fn a_connection_lost_during_a_fetch_fails_the_run() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.refuse("INBOX", 2, "DROP");
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(!run.success);
+    assert!(run.ids().is_empty(), "{:?}", run.ids());
+    assert!(
+        run.records.iter().all(|r| r["type"] != "log"),
+        "nothing is passed over: {:?}",
+        run.records
+    );
+    assert_eq!(run.last_cursor(), Value::Null);
+}
+
+/// A mail of exactly `bytes` bytes as the server holds it, with CRLF line ends: `large` with text
+/// after its closing boundary, where MIME has none.
+fn exactly(id: &str, bytes: usize) -> String {
+    let mail = large(id, bytes / 2);
+    let held = mail.replace('\n', "\r\n").len();
+    format!("{mail}{}", "x".repeat(bytes - held))
+}
+
+#[test]
+fn mails_of_exactly_the_size_limit_are_one_fetch() {
+    const MIB: usize = 1024 * 1024;
+    let server = server();
+    server.add("INBOX", &exactly("b1@example.com", 3 * MIB));
+    server.add("INBOX", &exactly("b2@example.com", 5 * MIB));
+    server.add("INBOX", FIRST);
+    let mut config = server.config();
+    config["attachments"] = json!(false);
+    let run = plugin("fetch", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        ["b1@example.com", "b2@example.com", "t1@example.com"]
+    );
+    assert_eq!(body_fetches(&server), [vec![1, 2], vec![3]]);
+}
+
+#[test]
+fn a_mail_left_out_of_the_answer_of_sizes_is_still_read() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.add("INBOX", SECOND_REPLY);
+    server.state.lock().unwrap().mailboxes[0].sizeless = vec![2];
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        ["t1@example.com", "t2@example.com", "t3@example.com"]
+    );
+    assert!(
+        run.records.iter().all(|r| r["type"] != "log"),
+        "{:?}",
+        run.records
+    );
+}
+
+#[test]
+fn a_batch_the_server_refuses_whole_is_passed_over_and_not_asked_for_again() {
+    let server = server();
+    for raw in [FIRST, REPLY, SECOND_REPLY] {
+        let uid = server.add("INBOX", raw);
+        server.refuse("INBOX", uid, "NO");
+    }
+    let first = plugin("fetch", &server.config(), &Value::Null);
+    assert!(first.success, "{}", first.stderr);
+    assert!(first.ids().is_empty(), "{:?}", first.ids());
+    let warnings: Vec<&str> = first
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    for (warning, uid) in warnings.iter().zip(1..) {
+        assert!(warning.contains(&format!("INBOX UID {uid}")), "{warning}");
+    }
+    let cursor = first.last_cursor();
+    assert_eq!(
+        cursor["mailboxes"]["INBOX"],
+        json!({"uidvalidity": 7, "uid": 3}),
+        "the cursor passes the last of them"
+    );
+
+    let fetched = body_fetches(&server).len();
+    let next = plugin("fetch", &server.config(), &cursor);
+    assert!(next.success, "{}", next.stderr);
+    assert!(
+        next.records
+            .iter()
+            .all(|r| r["type"] == "cursor" || r["type"] == "done"),
+        "{:?}",
+        next.records
+    );
+    assert_eq!(next.last_cursor(), cursor);
+    assert_eq!(
+        body_fetches(&server).len(),
+        fetched,
+        "only --full asks again"
+    );
+}
+
+#[test]
+fn a_connection_lost_while_mails_are_asked_for_alone_fails_the_run() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.add("INBOX", SECOND_REPLY);
+    server.refuse("INBOX", 2, "NO");
+    server.refuse("INBOX", 3, "DROP");
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(!run.success);
+    assert_eq!(
+        body_fetches(&server),
+        [vec![1, 2, 3], vec![1], vec![2], vec![3]]
+    );
+    assert_eq!(
+        run.last_cursor(),
+        Value::Null,
+        "the next run asks for the batch again"
+    );
+    assert!(run.records.iter().all(|r| r["type"] != "done"));
 }
 
 #[test]

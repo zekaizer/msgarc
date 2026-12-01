@@ -118,7 +118,7 @@ path = 'C:\Users\me\msgarc-sample'
 
 Replace `/home/me` or `C:\Users\me` with your home folder. `[source.config]` goes to the plugin exactly as written, so write an absolute path there: msgarc expands `${VAR}` only in its own path settings, such as `plugin`. On Windows, write a path in single quotes so that its backslashes stay as they are.
 
-A source's `name` is its identity in the archive: a renamed source is ingested again from the beginning, under the new name. Choose names you will keep.
+A source's `name` is its identity in the archive: a renamed source is ingested again from the beginning, under the new name. Choose names you will keep. To stop reading a source, set `enabled = false` in its block instead of deleting the block: the restrictions of a source live in its block, so the archived items of a deleted block are shown only to the CLI and to an MCP scope with `clearances = ["*"]`.
 
 Start the daemon, ingest and index the sample, and wait for the run to finish:
 

@@ -65,6 +65,7 @@ A restriction is a name that expresses the sensitivity of an item. `corp` is an 
 
 - Restrictions from the three locations are combined. The user is the one who chooses and configures the plugin, so the plugin's declaration and the configuration's declaration carry the same weight. Neither can remove the other's restrictions.
 - Source restrictions are applied at query time. Items ingested before the restriction was declared are therefore hidden as well.
+- The restrictions of a `[[source]]` block are not stored, so a source whose block is removed has lost them. Its items are seen only by the CLI and by a scope with `clearances = ["*"]`. A source that should stop reading keeps its block with `enabled = false` ([Configuration changes](daemon.md#configuration-changes)).
 - An item's restrictions change only when that item is ingested again. Incremental ingest does not emit old items again. To add restrictions to old items, re-ingest with `--full`.
 - Restrictions attached by a plugin are only ever added automatically. To remove them, pass `--reset-restrictions`. The reason is in [Plugin execution](security.md#plugin-execution).
 - Restriction names use lowercase ASCII letters, digits, `-` and `_`.
@@ -85,7 +86,7 @@ The access path determines the scope a request belongs to.
 - `show_addresses = true` lets a scope see the addresses of mail recipients (R34). Without it, a line lists each recipient by role and name only, and the `recipient` filter matches names only, so that a request cannot test for an address either. The CLI sees them. The sender's address is never in an answer.
 - The MCP tools have no argument that selects a scope. The stdio scope is fixed by the launch arguments in the MCP client configuration, so the LLM cannot change the scope through a tool call.
 
-**How filtering works.** For each request, the host builds the bit set of restrictions that the scope blocks. A source whose source restrictions hit this set is excluded entirely. Items of the remaining sources are filtered with the condition `(items.restriction_mask & :deny) = 0`. Every query of the five tools applies this condition.
+**How filtering works.** For each request, the host builds the bit set of restrictions that the scope blocks. A source whose source restrictions hit this set is excluded entirely, and so is a source that is not in the configuration, unless the scope allows every restriction. Items of the remaining sources are filtered with the condition `(items.restriction_mask & :deny) = 0`. Every query of the five tools applies this condition.
 
 - `search`: hidden items are removed from keyword results and context lines. In semantic search, a chunk that contains even one hidden item is discarded. A chunk is embedded from its whole text, so removing only some items would leave the hidden content reflected in the ranking. Chunks end where restrictions change ([Chunking](embedding.md#chunking)), so such a chunk holds hidden items only.
 - The chunk decision is made at query time through `chunk_items`. Restrictions are not stored on chunks; a change of an item's restrictions marks its container, and the next embed stage chunks it again so that chunks still end where restrictions change.
@@ -105,8 +106,8 @@ There are five tools. Tool names and arguments do not change as source kinds are
 
 | Tool | Purpose | Requirements |
 |---|---|---|
-| `search` | Finds items by keyword and meaning | R4, R5, R7 |
-| `context` | Shows what surrounds one item, or its reply relations | R6, R24 |
+| `search` | Finds items by keyword and meaning | R4, R5, R7, R44 |
+| `context` | Shows what surrounds one item, or its reply relations, and reads a long text on | R6, R24, R44 |
 | `range` | Reads the items of one container in chronological order | R6 |
 | `sources` | Shows the source list and per-source aggregates | IC4 |
 | `containers` | Finds containers and yields their `container_id` | R7 |
@@ -137,6 +138,7 @@ The return value is the [Result format](search.md#result-format).
 | `item_id` | integer | required | The reference item |
 | `before`, `after` | integer | 10 (max 100) | Number of items to fetch before and after it in the same container |
 | `thread` | boolean | `false` | If true, `before` and `after` are ignored and the reply ancestors and descendants are returned in chronological order. At most 200 items |
+| `offset` | integer | 0 | The character of the reference item's text that its line starts from: the `next_offset` of a line, to read a long text on (R44). The other lines start at 0. An offset at or past the end of the text is a tool error that says how many characters the text has |
 
 **Arguments of `range`.**
 
@@ -172,14 +174,15 @@ Ordering uses the latest visible item of each container, computed per call. `con
 - `container_id` and `item_id` are integer ids. Names can change or collide, so they are not used as arguments.
 - A nonexistent `item_id` or `container_id` gets a tool error, not an empty result.
 - Deleted items do not appear in any tool.
+- A line shows at most 4,000 characters of its item's text (R44, [ADR 0012](../adr/0012-long-texts-show-the-match-and-are-read-on-with-an-offset-of-context.md)). When that is not the whole text, the line carries `text_offset`, the character its `text` starts at (absent at 0), `next_offset`, the `offset` of `context` that reads on after it (absent at the end of the text), and `text_chars`, the length of the whole text, and it is marked `truncated`. Characters are Unicode scalar values. A `search` line that matched shows the part of the text around the first match ([Result format](search.md#result-format)); every other line starts at 0, except the reference item of `context` with an `offset`. `range` takes no offset: its lines are read on with `context`.
 - A line carries `category`, as `class/name`, when its item has one ([Categories](plugins.md#categories)). Only `search` leaves items out by category, and only as hits: the lines around a hit, `context` and `range` show every item, `noise` included, so that a conversation is read as it was.
 - A `limit`, `before` or `after` above its maximum is lowered to it; a `limit` below 1 is raised to 1.
 - A `thread` lookup follows `reply_to` within the source of the item. A link to an item that is missing, deleted or hidden ends the walk in that direction.
 - `next_cursor` is opaque. A cursor of one tool is refused by the other.
-- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, "there is no container with id N" for a missing and for a hidden container alike, and "the cursor is not one that this tool returned" for a foreign cursor.
+- Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, whatever the `offset`, "there is no container with id N" for a missing and for a hidden container alike, and "the cursor is not one that this tool returned" for a foreign cursor.
 - Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and restrictions](#scopes-and-restrictions-r26).
 
-The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result.
+The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result. It says that a text too long for a line shows the part where the query matched. The tool description of `context` says that the `next_offset` of a line, passed as `offset` with that line's `item_id`, reads its text on.
 
 ## Skills over MCP: not included
 

@@ -1,6 +1,12 @@
 //! One mail as one item of protocol v2 (`docs/design/plugins.md`, "The mapping of a mail to an item").
 
-use mail_parser::{AddressList, DateTime, MessageParser, TextList};
+use std::borrow::Cow;
+
+use base64::Engine;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use mail_parser::{
+    AddressList, DateTime, Message, MessageParser, MessagePart, PartKind, TextList, html_to_text,
+};
 use msgarc_protocol::{Attachment, Container, Item, Recipient, Role, Sender, Stored};
 use serde_json::{Value, json};
 
@@ -17,13 +23,62 @@ const MAX_ADDRESS_CHARS: usize = 320;
 const MAX_RECIPIENT_NAME_CHARS: usize = 200;
 const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
+/// RFC 6838 allows 127 characters for a type and for a subtype.
+const MAX_MIME_CHARS: usize = 255;
+/// A message id longer than this is replaced by its hash. RFC 5322 caps a header line at 998
+/// characters.
+const MAX_ID_CHARS: usize = 1_000;
 const MAX_HEADER_CHARS: usize = 100_000;
 
-/// Reply and forward prefixes removed from a subject to name its thread.
-const PREFIXES: [&str; 6] = ["re:", "fwd:", "fw:", "회신:", "답장:", "전달:"];
+/// What a reply or forward prefix of a subject says of the mail.
+#[derive(Clone, Copy, PartialEq)]
+enum Prefix {
+    Reply,
+    Forward,
+}
+
+/// The words of the reply and forward prefixes removed from a subject to name its thread, in lower
+/// case. A prefix is one of them, an optional count such as `[2]` or `(2)`, and a colon.
+const PREFIXES: [(&str, Prefix); 10] = [
+    ("re", Prefix::Reply),
+    ("aw", Prefix::Reply),
+    ("sv", Prefix::Reply),
+    ("회신", Prefix::Reply),
+    ("답장", Prefix::Reply),
+    ("답변", Prefix::Reply),
+    ("fw", Prefix::Forward),
+    ("fwd", Prefix::Forward),
+    ("wg", Prefix::Forward),
+    ("전달", Prefix::Forward),
+];
 
 /// Lines from which the rest of a body is an earlier mail that Outlook-style clients quote.
 const QUOTE_HEADERS: [&str; 2] = ["-----original message-----", "-----원본 메시지-----"];
+
+/// The labels of a header block with which Outlook starts the earlier mail of a reply, in lower
+/// case: a line with `from`, then within `HEADER_LINES` lines one with `sent` and one with either of
+/// `rest`.
+struct HeaderBlock {
+    from: &'static str,
+    sent: &'static str,
+    rest: [&'static str; 2],
+}
+
+const HEADER_BLOCKS: [HeaderBlock; 2] = [
+    HeaderBlock {
+        from: "from:",
+        sent: "sent:",
+        rest: ["to:", "subject:"],
+    },
+    HeaderBlock {
+        from: "보낸 사람:",
+        sent: "보낸 날짜:",
+        rest: ["받는 사람:", "제목:"],
+    },
+];
+
+/// The lines after the `from` line in which the others of a header block are looked for.
+const HEADER_LINES: usize = 5;
 
 /// What a mail holds, from its MIME text or from the properties Outlook keeps, before the rules of
 /// this module make an item of it.
@@ -37,8 +92,8 @@ pub struct Parts {
     /// RFC 3339 that the host reads.
     pub ts: String,
     pub subject: Option<String>,
-    /// The body with the quoted earlier mail still in it.
-    pub body: String,
+    /// The parts of the body in reading order, with the quoted earlier mail still in them.
+    pub body: Vec<Body>,
     pub attachments: Vec<Attachment>,
     pub to: Vec<Person>,
     pub cc: Vec<Person>,
@@ -50,6 +105,22 @@ pub struct Parts {
     pub fallback: [String; 4],
     /// What the source adds to `extra`, such as `mailbox`.
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// A part of a mail's body that is text.
+pub enum Body {
+    Text(String),
+    Html(String),
+}
+
+impl Body {
+    /// The text of the part, an HTML part converted.
+    pub fn text(&self) -> String {
+        match self {
+            Body::Text(text) => text.clone(),
+            Body::Html(html) => html_to_text(html),
+        }
+    }
 }
 
 /// A recipient as the mail names it; either part may be missing.
@@ -69,8 +140,24 @@ pub fn item(
     internal: Option<&str>,
     originals: Option<&crate::Originals>,
 ) -> Result<Option<(Item<Value>, bool)>, String> {
-    let Some(message) = MessageParser::default().parse(raw) else {
+    let parser = MessageParser::default();
+    let Some(parsed) = parser.parse(raw) else {
         return Ok(None);
+    };
+    let headers = parsed.root_part().raw_headers().to_vec();
+    // From the message as mail-parser reads it alone, so that the ids made before stay the same.
+    let fallback = [
+        parsed.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
+        addresses(parsed.from()).join(","),
+        parsed.subject().unwrap_or_default().to_string(),
+        parsed.body_text(0).unwrap_or_default().into_owned(),
+    ];
+    let message = match iso_2022_kr_words(raw, &parsed) {
+        Some(readable) => match parser.parse_owned(readable) {
+            Some(message) => message,
+            None => return Ok(None),
+        },
+        None => parsed,
     };
     let from = message.from().and_then(|list| list.mailboxes().next());
     let ts = message
@@ -108,7 +195,19 @@ pub fn item(
             content_id: part.content_id().map(|id| first(id, MAX_ADDRESS_CHARS)),
         });
     }
-    let body = message.body_text(0).unwrap_or_default().into_owned();
+    let text = |part: MessagePart| match part.content_type().and_then(|ct| ct.attribute("charset"))
+    {
+        Some(label) if is_iso_2022_kr(label) => Some(iso_2022_kr(&part.decoded())),
+        _ => part.text().map(Cow::into_owned),
+    };
+    let body = message
+        .text_body()
+        .filter_map(|part| match part.kind() {
+            PartKind::Text => text(part).map(Body::Text),
+            PartKind::Html => text(part).map(Body::Html),
+            _ => None,
+        })
+        .collect();
     let parts = Parts {
         message_id: message.message_id().map(str::to_string),
         in_reply_to: first_id(message.in_reply_to()),
@@ -121,13 +220,8 @@ pub fn item(
         to: people(message.to()),
         cc: people(message.cc()),
         folder: mailbox.to_string(),
-        headers: Some(message.root_part().raw_headers().to_vec()),
-        fallback: [
-            message.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
-            addresses(message.from()).join(","),
-            message.subject().unwrap_or_default().to_string(),
-            body.clone(),
-        ],
+        headers: Some(headers),
+        fallback,
         body,
         extra: serde_json::Map::from_iter([("mailbox".to_string(), json!(mailbox))]),
     };
@@ -140,11 +234,14 @@ pub fn item(
 pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
     let present = |id: Option<String>| id.filter(|id| !id.is_empty());
     let message_id = present(parts.message_id);
-    let parent = present(parts.in_reply_to);
+    let parent = present(parts.in_reply_to).map(bounded_id);
     let id = message_id
         .clone()
+        .map(bounded_id)
         .unwrap_or_else(|| synthetic_id(&parts.fallback));
-    let root = present(parts.references_root)
+    let references = present(parts.references_root).map(bounded_id);
+    let answers = references.is_some() || parent.is_some();
+    let root = references
         .or_else(|| parent.clone())
         .unwrap_or_else(|| id.clone());
     let address = parts
@@ -158,7 +255,29 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .or_else(|| address.clone())
         .unwrap_or_default();
     let subject = parts.subject.map(|s| first(&s, MAX_NAME_CHARS));
-    let mut text = strip_quotes(&parts.body);
+    let lead = subject.as_deref().and_then(first_prefix);
+    // The mail a forward carries is usually not in the archive as an item of its own.
+    let forward = lead == Some(Prefix::Forward);
+    // Outside a reply a blockquote is text: a newsletter quotes with one.
+    let reply = !forward && (answers || lead == Some(Prefix::Reply));
+    let body: Vec<String> = parts
+        .body
+        .iter()
+        .map(|part| match part {
+            Body::Html(html) if reply => html_to_text(&blockquotes_marked(html)),
+            part => part.text(),
+        })
+        .collect();
+    let body = body.join("\n");
+    let mut text = if forward {
+        body.lines()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string()
+    } else {
+        strip_quotes(&body)
+    };
     let mut cut = text.chars().count() > MAX_TEXT_CHARS;
     if cut {
         text = text.chars().take(MAX_TEXT_CHARS).collect();
@@ -169,6 +288,7 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .take(MAX_ATTACHMENTS)
         .map(|attachment| Attachment {
             name: first(&attachment.name, MAX_ATTACHMENT_NAME_CHARS),
+            mime: attachment.mime.map(|mime| first(&mime, MAX_MIME_CHARS)),
             ..attachment
         })
         .collect();
@@ -194,7 +314,10 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
     let to = extra_addresses(Role::To, &parts.to);
     let cc = extra_addresses(Role::Cc, &parts.cc);
     let mut extra = serde_json::Map::from_iter([
-        ("message_id".to_string(), json!(message_id)),
+        (
+            "message_id".to_string(),
+            json!(message_id.map(|id| first(&id, MAX_ID_CHARS))),
+        ),
         ("to".to_string(), json!(to)),
         ("cc".to_string(), json!(cc)),
     ]);
@@ -252,6 +375,122 @@ pub fn header_block(raw: &[u8]) -> String {
     first(text.trim_end(), MAX_HEADER_CHARS)
 }
 
+/// The text of ISO-2022-KR bytes (RFC 1557), which mail-parser does not read. Between SO and SI
+/// they are KS X 1001 with the high bit cleared; set again, they are EUC-KR.
+pub fn iso_2022_kr(bytes: &[u8]) -> String {
+    const DESIGNATION: &[u8] = b"\x1b$)C";
+    let mut euc_kr = Vec::with_capacity(bytes.len());
+    let mut shifted = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(DESIGNATION) {
+            at += DESIGNATION.len();
+            continue;
+        }
+        let byte = bytes[at];
+        match byte {
+            0x0E => shifted = true,
+            0x0F => shifted = false,
+            // Each line starts in ASCII.
+            b'\n' => {
+                shifted = false;
+                euc_kr.push(byte);
+            }
+            0x21..=0x7E if shifted => euc_kr.push(byte | 0x80),
+            _ => euc_kr.push(byte),
+        }
+        at += 1;
+    }
+    encoding_rs::EUC_KR
+        .decode_without_bom_handling(&euc_kr)
+        .0
+        .into_owned()
+}
+
+/// Whether `label` names ISO-2022-KR, in any of the spellings mail-parser knows.
+fn is_iso_2022_kr(label: &str) -> bool {
+    let label = label.trim().to_ascii_lowercase().replace('_', "-");
+    label == "iso-2022-kr" || label == "csiso2022kr"
+}
+
+/// `raw` with every encoded word in ISO-2022-KR in the header blocks of `message`, its parse,
+/// written in UTF-8 instead; None when it has none. mail-parser reads such a word as U+FFFD.
+fn iso_2022_kr_words(raw: &[u8], message: &Message) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut copied = 0;
+    for part in message.root().parts() {
+        let mut at = (part.offset_header() as usize).max(copied);
+        let end = part.offset_body() as usize;
+        while let Some(found) = raw
+            .get(at..end)
+            .and_then(|block| block.windows(2).position(|pair| pair == b"=?"))
+        {
+            let start = at + found;
+            at = start + 2;
+            let Some((text, len)) = iso_2022_kr_word(&raw[start..end]) else {
+                continue;
+            };
+            out.extend_from_slice(&raw[copied..start]);
+            let utf8 = base64::engine::general_purpose::STANDARD.encode(text);
+            out.extend_from_slice(format!("=?UTF-8?B?{utf8}?=").as_bytes());
+            copied = start + len;
+            at = copied;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.extend_from_slice(&raw[copied..]);
+    Some(out)
+}
+
+/// The text and the length of the RFC 2047 encoded word that `header` starts with, when its
+/// charset is ISO-2022-KR.
+fn iso_2022_kr_word(header: &[u8]) -> Option<(String, usize)> {
+    let mut fields = header.strip_prefix(b"=?")?.splitn(3, |byte| *byte == b'?');
+    let (charset, encoding, rest) = (fields.next()?, fields.next()?, fields.next()?);
+    let encoded = &rest[..rest.windows(2).position(|pair| pair == b"?=")?];
+    // RFC 2231 may add a language: `ISO-2022-KR*ko`.
+    let label = std::str::from_utf8(charset).ok()?.split('*').next()?;
+    if !is_iso_2022_kr(label) || encoded.iter().any(u8::is_ascii_whitespace) {
+        return None;
+    }
+    // mail-parser reads a word of any other charset with or without the padding of base64.
+    const BASE64: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let bytes = match encoding {
+        b"B" | b"b" => BASE64.decode(encoded).ok()?,
+        b"Q" | b"q" => q_decoded(encoded),
+        _ => return None,
+    };
+    let len = 2 + charset.len() + 1 + encoding.len() + 1 + encoded.len() + 2;
+    Some((iso_2022_kr(&bytes), len))
+}
+
+/// The bytes of the Q encoding of RFC 2047: `_` is a space and `=` starts a byte in hex.
+fn q_decoded(encoded: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut at = 0;
+    while at < encoded.len() {
+        let hex = encoded
+            .get(at + 1..at + 3)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (encoded[at], hex) {
+            (b'_', _) => out.push(b' '),
+            (b'=', Some(byte)) => {
+                out.push(byte);
+                at += 2;
+            }
+            (byte, _) => out.push(byte),
+        }
+        at += 1;
+    }
+    out
+}
+
 /// The first message id of an `In-Reply-To` or `References` header.
 fn first_id(header: Option<TextList>) -> Option<String> {
     header.and_then(|ids| ids.first()).map(str::to_string)
@@ -291,6 +530,15 @@ fn people(header: Option<AddressList>) -> Vec<Person> {
         .unwrap_or_default()
 }
 
+/// `id` as it is, or `sha:` and its hash when it is longer than `MAX_ID_CHARS`: the same id gives
+/// the same value in every field and on every run, so that threads hold.
+fn bounded_id(id: String) -> String {
+    if id.chars().count() <= MAX_ID_CHARS {
+        return id;
+    }
+    format!("sha:{}", &blake3::hash(id.as_bytes()).to_hex()[..32])
+}
+
 /// An id for a mail without `Message-ID`, the same on every run.
 fn synthetic_id(fallback: &[String; 4]) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -304,40 +552,187 @@ fn synthetic_id(fallback: &[String; 4]) -> String {
 /// `subject` without the reply and forward prefixes, however many and in whatever case.
 pub fn thread_name(subject: &str) -> String {
     let mut rest = subject.trim();
-    'strip: loop {
-        for prefix in PREFIXES {
-            let head = rest.get(..prefix.len());
-            if head.is_some_and(|head| head.to_lowercase() == prefix) {
-                rest = rest[prefix.len()..].trim_start();
-                continue 'strip;
-            }
-        }
-        return rest.to_string();
+    while let Some((_, after)) = prefix(rest) {
+        rest = after.trim_start();
     }
+    rest.to_string()
+}
+
+/// The first reply or forward prefix of `subject`: what the mail says it is. Tags in brackets
+/// before it, such as `[EXTERNAL]`, are passed over.
+fn first_prefix(subject: &str) -> Option<Prefix> {
+    let mut rest = subject.trim();
+    while let Some((_, after)) = rest.strip_prefix('[').and_then(|tag| tag.split_once(']')) {
+        rest = after.trim_start();
+    }
+    prefix(rest).map(|(prefix, _)| prefix)
+}
+
+/// The reply or forward prefix that `text` starts with, if any, and the text after it.
+fn prefix(text: &str) -> Option<(Prefix, &str)> {
+    let end = text
+        .find(|c: char| !c.is_alphabetic())
+        .unwrap_or(text.len());
+    let word = text[..end].to_lowercase();
+    let (_, prefix) = PREFIXES.iter().find(|(known, _)| *known == word)?;
+    let mut rest = &text[end..];
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        let Some(inner) = rest.strip_prefix(open) else {
+            continue;
+        };
+        let digits = inner
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(inner.len());
+        if digits > 0 && inner[digits..].starts_with(close) {
+            rest = &inner[digits + 1..];
+        }
+    }
+    rest.trim_start_matches([' ', '\t'])
+        .strip_prefix([':', '：'])
+        .map(|after| (*prefix, after))
 }
 
 /// `body` without the earlier mail it quotes: `>` lines with the attribution line before them, and
-/// everything from an Outlook-style quote header on.
+/// everything from an Outlook-style quote header or header block on.
 pub fn strip_quotes(body: &str) -> String {
+    let all: Vec<&str> = body.lines().collect();
     let mut lines: Vec<&str> = Vec::new();
-    for line in body.lines() {
+    // Whether the last line that is not blank starts with `>`: the next one continues that quote.
+    let mut quoting = false;
+    for (at, line) in all.iter().enumerate() {
         let trimmed = line.trim();
         if QUOTE_HEADERS.contains(&trimmed.to_lowercase().as_str()) {
             break;
         }
-        if trimmed.starts_with('>') {
-            // The attribution line, such as "On ... wrote:", ends with a colon.
+        if starts_header_block(&all[at..]) {
+            // Outlook draws a line of underscores above the block.
             while lines.last().is_some_and(|l| l.trim().is_empty()) {
                 lines.pop();
             }
-            if lines.last().is_some_and(|l| l.trim_end().ends_with(':')) {
+            if lines
+                .last()
+                .is_some_and(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '_'))
+            {
                 lines.pop();
             }
+            break;
+        }
+        if trimmed.starts_with('>') {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            // The attribution line, such as "On ... wrote:", ends with a colon. Only the first line
+            // of a quote has one above it.
+            if !quoting && let Some(attribution) = lines.pop_if(|l| l.trim_end().ends_with(':')) {
+                lines.pop_if(|above| folded_attribution(above, attribution));
+            }
+            quoting = true;
             continue;
         }
+        quoting &= trimmed.is_empty();
         lines.push(line);
     }
     lines.join("\n").trim().to_string()
+}
+
+/// `html` with each outermost blockquote, the earlier mail that an HTML reply quotes, replaced by a
+/// line `>`, so that `strip_quotes` removes it with the attribution above it as in plain text.
+fn blockquotes_marked(html: &str) -> String {
+    const MARK: &str = "<br>&gt;<br>";
+    // ASCII lower case keeps every byte where it was, so offsets hold in `html` as well.
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let (mut depth, mut copied, mut at) = (0usize, 0, 0);
+    while let Some(found) = lower[at..].find('<') {
+        let tag = at + found;
+        // Tags are found where `html_to_text` finds them: none in a comment or in a value in
+        // quotes, and a `<` starts the next one.
+        if lower[tag..].starts_with("<!--") {
+            at = lower[tag + 2..]
+                .find("-->")
+                .map_or(lower.len(), |close| tag + 2 + close + 3);
+            continue;
+        }
+        at = tag + 1;
+        while let Some(&byte) = lower.as_bytes().get(at) {
+            if byte == b'<' {
+                break;
+            }
+            at += 1;
+            if byte == b'>' {
+                break;
+            }
+            if byte == b'=' {
+                let value = lower[at..].trim_ascii_start();
+                if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+                    let start = lower.len() - value.len() + 1;
+                    at = lower[start..]
+                        .find(quote)
+                        .map_or(lower.len(), |close| start + close + 1);
+                }
+            }
+        }
+        let (closing, name) = match lower[tag + 1..].strip_prefix('/') {
+            Some(name) => (true, name),
+            None => (false, &lower[tag + 1..]),
+        };
+        let is_blockquote = name
+            .strip_prefix("blockquote")
+            .is_some_and(|after| after.starts_with(['>', '/', ' ', '\t', '\r', '\n']));
+        if !is_blockquote {
+            continue;
+        }
+        if !closing {
+            if depth == 0 {
+                out.push_str(&html[copied..tag]);
+            }
+            depth += 1;
+        } else if depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                out.push_str(MARK);
+                copied = at;
+            }
+        }
+    }
+    if depth > 0 {
+        out.push_str(MARK);
+    } else {
+        out.push_str(&html[copied..]);
+    }
+    out
+}
+
+/// Whether `first` and `second` are one attribution that a client folded over two lines, such as
+/// `On Tue, 1 Dec 2026 at 10:00, Kim <kim@example.com>` and `wrote:`: the first opens it with `On`
+/// and a date, the second ends it, and one of them holds the address.
+fn folded_attribution(first: &str, second: &str) -> bool {
+    let (first, second) = (first.trim(), second.trim());
+    first.starts_with("On ")
+        && first.contains(|c: char| c.is_ascii_digit())
+        && !second.starts_with("On ")
+        && second.ends_with("wrote:")
+        && (first.contains('@') || second.contains('@'))
+}
+
+/// Whether `lines` start with one of `HEADER_BLOCKS`.
+fn starts_header_block(lines: &[&str]) -> bool {
+    let labeled = |line: &str, label: &str| {
+        line.trim_start()
+            .get(..label.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(label))
+    };
+    let Some((first, next)) = lines.split_first() else {
+        return false;
+    };
+    let next = &next[..next.len().min(HEADER_LINES)];
+    HEADER_BLOCKS.iter().any(|block| {
+        labeled(first, block.from)
+            && next.iter().any(|line| labeled(line, block.sent))
+            && next
+                .iter()
+                .any(|line| block.rest.iter().any(|label| labeled(line, label)))
+    })
 }
 
 #[cfg(test)]
@@ -414,7 +809,28 @@ mod tests {
             ("RE: Fwd: 회의", "회의"),
             ("회신: 답장: 회의", "회의"),
             ("  fw:회의  ", "회의"),
+            ("Re: Fwd: RE: FW: 회의", "회의"),
+            ("AW: WG: Termin", "Termin"),
+            ("SV: Möte", "Möte"),
+            ("답변: 전달: 회의", "회의"),
+            ("Re[2]: 회의", "회의"),
+            ("RE(3): Fwd: 회의", "회의"),
+            ("RE : 회의", "회의"),
+            ("RE： 회의", "회의"),
+            ("회신 ： 회의", "회의"),
+            ("RE: [EXTERNAL] 회의", "[EXTERNAL] 회의"),
+            ("[EXTERNAL] 회의", "[EXTERNAL] 회의"),
+            ("[EXTERNAL] FW: 회의", "[EXTERNAL] FW: 회의"),
             ("Report: Q4", "Report: Q4"),
+            ("Review: Q4", "Review: Q4"),
+            ("Reply needed", "Reply needed"),
+            ("Re-check: plan", "Re-check: plan"),
+            ("Re[x]: plan", "Re[x]: plan"),
+            ("Re(): plan", "Re(): plan"),
+            ("Re[2] : 회의", "회의"),
+            ("Re[2] 회의", "Re[2] 회의"),
+            ("전달사항: 회의", "전달사항: 회의"),
+            ("회신율: 90%", "회신율: 90%"),
         ] {
             assert_eq!(thread_name(subject), name, "{subject}");
         }
@@ -434,6 +850,274 @@ mod tests {
             colon,
             "a colon without a quote after it stays"
         );
+    }
+
+    /// The item of a mail with these header lines and this body.
+    fn mail(headers: &str, body: &str) -> Item<Value> {
+        let raw = format!(
+            "Message-ID: <m@example.com>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\n{headers}\r\n\r\n{body}"
+        );
+        item(raw.as_bytes(), "INBOX", None, None)
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn a_forward_keeps_the_mail_it_forwards() {
+        let body = "FYI\r\n\r\n-----Original Message-----\r\nFrom: Kim\r\n> 인용\r\n원문\r\n";
+        let whole = "FYI\n\n-----Original Message-----\nFrom: Kim\n> 인용\n원문";
+        for (subject, text) in [
+            ("FW: 주간 보고", whole),
+            ("Fwd: 주간 보고", whole),
+            ("WG: 주간 보고", whole),
+            ("전달: 주간 보고", whole),
+            ("Fwd: RE: 주간 보고", whole),
+            ("RE: FW: 주간 보고", "FYI"),
+            ("회신: 전달: 주간 보고", "FYI"),
+            ("주간 보고", "FYI"),
+            ("[EXTERNAL] FW: 주간 보고", whole),
+            ("[EXTERNAL] [Secure]Fwd: 주간 보고", whole),
+            ("[EXTERNAL] RE: FW: 주간 보고", "FYI"),
+            ("[EXTERNAL] 주간 보고", "FYI"),
+            ("[EXTERNAL FW: 주간 보고", "FYI"),
+        ] {
+            let found = mail(&format!("Subject: {subject}"), body);
+            assert_eq!(found.text, text, "{subject}");
+        }
+    }
+
+    #[test]
+    fn the_header_block_of_an_outlook_reply_starts_the_quote() {
+        let english = "확인했습니다.\r\n\r\n________________________________\r\nFrom: Kim <kim@example.com>\r\nSent: Tuesday, December 1, 2026 10:00 AM\r\nTo: Lee <lee@example.com>\r\nSubject: 주간 보고\r\n\r\n원문입니다.\r\n";
+        let korean = "네, 알겠습니다.\r\n\r\n보낸 사람: 김철수 <kim@example.com>\r\n보낸 날짜: 2026년 12월 1일 화요일 오전 10:00\r\n받는 사람: 이영희 <lee@example.com>\r\n제목: 주간 보고\r\n\r\n원문입니다.\r\n";
+        let reply = "Subject: RE: 주간 보고";
+        assert_eq!(mail(reply, english).text, "확인했습니다.");
+        assert_eq!(mail(reply, korean).text, "네, 알겠습니다.");
+        assert!(
+            mail("Subject: FW: 주간 보고", english)
+                .text
+                .ends_with("원문입니다."),
+            "a forward keeps it"
+        );
+
+        let not_a_block =
+            "From: 기획팀\r\n자료를 공유합니다.\r\nTo: 전원\r\n\r\n잘 부탁드립니다.\r\n";
+        assert_eq!(
+            mail(reply, not_a_block).text,
+            "From: 기획팀\n자료를 공유합니다.\nTo: 전원\n\n잘 부탁드립니다.",
+            "a From: line without a time below it"
+        );
+    }
+
+    #[test]
+    fn a_header_block_needs_its_lines_within_five_lines_of_from() {
+        let reply = "Subject: RE: 주간 보고";
+        let block = |between: usize, rest: &str| {
+            format!(
+                "확인했습니다.\r\n\r\nFrom: Kim <kim@example.com>\r\nTo: Lee <lee@example.com>\r\n{}{rest}\r\n\r\n원문입니다.\r\n",
+                "Cc: Park <park@example.com>\r\n".repeat(between)
+            )
+        };
+        let sent = "Sent: Tuesday, December 1, 2026 10:00 AM";
+        assert_eq!(
+            mail(reply, &block(3, sent)).text,
+            "확인했습니다.",
+            "Sent: on the fifth line"
+        );
+        let sixth = block(4, sent);
+        assert_eq!(
+            mail(reply, &sixth).text,
+            sixth.replace("\r\n", "\n").trim(),
+            "Sent: on the sixth line"
+        );
+        let undated = block(0, "Cc: Park <park@example.com>");
+        assert_eq!(
+            mail(reply, &undated).text,
+            undated.replace("\r\n", "\n").trim(),
+            "no Sent: line"
+        );
+        let unaddressed = "확인했습니다.\r\n\r\nFrom: 기획팀\r\nSent: 어제\r\n\r\n원문입니다.\r\n";
+        assert_eq!(
+            mail(reply, unaddressed).text,
+            "확인했습니다.\n\nFrom: 기획팀\nSent: 어제\n\n원문입니다.",
+            "neither To: nor Subject:"
+        );
+        assert_eq!(
+            mail(reply, &block(0, sent).replace("확인했습니다.\r\n\r\n", "")).text,
+            "",
+            "a reply that adds nothing"
+        );
+    }
+
+    #[test]
+    fn an_attribution_folded_over_two_lines_goes_with_its_quote() {
+        let reply = "Subject: Re: 회의";
+        for body in [
+            "좋습니다.\r\n\r\nOn Tue, 1 Dec 2026 at 10:00, Kim <kim@example.com>\r\nwrote:\r\n> 안건입니다\r\n",
+            "좋습니다.\r\n\r\nOn Tue, 1 Dec 2026 at 10:00, Kim Cheolsu <\r\nkim@example.com> wrote:\r\n> 안건입니다\r\n",
+        ] {
+            assert_eq!(mail(reply, body).text, "좋습니다.", "{body}");
+        }
+        for (body, text) in [
+            (
+                "On Friday we ship.\r\nKim wrote:\r\n> 안건입니다\r\n",
+                "On Friday we ship.",
+            ),
+            (
+                "Kim wrote the plan on 1 Dec, kim@example.com.\r\nHe wrote:\r\n> 안건입니다\r\n",
+                "Kim wrote the plan on 1 Dec, kim@example.com.",
+            ),
+            (
+                "On 1 Dec, ask kim@example.com.\r\nThe list:\r\n> 안건입니다\r\n",
+                "On 1 Dec, ask kim@example.com.",
+            ),
+        ] {
+            assert_eq!(mail(reply, body).text, text, "a sentence stays");
+        }
+    }
+
+    #[test]
+    fn one_attribution_goes_with_each_run_of_quoted_lines() {
+        let reply = "Subject: Re: 회의";
+        for (body, text) in [
+            (
+                "아래 내용 확인 부탁드립니다:\r\n\r\nOn Thu, Nov 26, 2026, Hong <hong@example.com> wrote:\r\n> 안건\r\n> 홍길동\r\n",
+                "아래 내용 확인 부탁드립니다:",
+            ),
+            (
+                "정리하면:\r\n\r\n의견:\r\n\r\nKim wrote:\r\n> 첫째\r\n\r\n> 둘째\r\n>\r\n> 셋째\r\n",
+                "정리하면:\n\n의견:",
+            ),
+            (
+                "Kim wrote:\r\n> 질문 1\r\n답 1\r\nLee wrote:\r\n> 질문 2\r\n답 2\r\n",
+                "답 1\n답 2",
+            ),
+        ] {
+            assert_eq!(mail(reply, body).text, text, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_blockquote_of_an_html_reply_goes_with_its_attribution() {
+        let html = "Content-Type: text/html; charset=utf-8";
+        let gmail = "<div dir=\"ltr\">좋습니다.</div><br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On Tue, Dec 1, 2026 at 10:00 AM Kim &lt;<a href=\"mailto:kim@example.com\">kim@example.com</a>&gt; wrote:<br></div><BlockQuote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex\"><div dir=\"ltr\">안건입니다<blockquote>더 이전 메일</blockquote> 끝</div></BLOCKQUOTE></div>\r\n";
+        let apple = "<html><body><div>네.</div><div><br><blockquote type=\"cite\"><div>On Dec 1, 2026, at 10:00, Kim &lt;kim@example.com&gt; wrote:</div><br><div>안건입니다</div></blockquote></div><p>추신</p></body></html>\r\n";
+        assert_eq!(
+            mail(&format!("Subject: Re: 회의\r\n{html}"), gmail).text,
+            "좋습니다."
+        );
+        assert_eq!(
+            mail(&format!("Subject: Re: 회의\r\n{html}"), apple).text,
+            "네.\n추신",
+            "the text after the quote stays"
+        );
+        let forward = mail(&format!("Subject: Fwd: 회의\r\n{html}"), gmail).text;
+        assert!(
+            forward.contains("안건입니다") && forward.contains("더 이전 메일"),
+            "a forward keeps it: {forward}"
+        );
+    }
+
+    #[test]
+    fn a_blockquote_is_quoted_mail_only_in_a_reply() {
+        let html = "Content-Type: text/html; charset=utf-8";
+        let body = "<p>이번 주 소식입니다.</p><blockquote><p>좋은 글은 짧다.</p></blockquote><p>다음 주에 뵙겠습니다.</p>";
+        let whole = "이번 주 소식입니다.\n좋은 글은 짧다.\n다음 주에 뵙겠습니다.";
+        let quoted = "이번 주 소식입니다.\n다음 주에 뵙겠습니다.";
+        for (headers, text) in [
+            ("Subject: 주간 소식", whole),
+            ("Subject: [EXTERNAL] 주간 소식", whole),
+            (
+                "Subject: 주간 소식\r\nIn-Reply-To: <t1@example.com>",
+                quoted,
+            ),
+            ("Subject: 주간 소식\r\nReferences: <t1@example.com>", quoted),
+            ("Subject: RE: 주간 소식", quoted),
+            ("Subject: [EXTERNAL] RE: 주간 소식", quoted),
+            (
+                "Subject: FW: 주간 소식\r\nIn-Reply-To: <t1@example.com>",
+                whole,
+            ),
+        ] {
+            assert_eq!(
+                mail(&format!("{headers}\r\n{html}"), body).text,
+                text,
+                "{headers}"
+            );
+        }
+        assert_eq!(
+            mail("Subject: 주간 소식", "소식입니다.\r\n> 인용\r\n").text,
+            "소식입니다.",
+            "a > line goes in any mail but a forward, as before"
+        );
+    }
+
+    #[test]
+    fn only_a_blockquote_element_is_quoted_mail() {
+        let headers = "Subject: Re: 회의\r\nContent-Type: text/html; charset=utf-8";
+        for (html, text) in [
+            ("<p>네.</p><p>Kim wrote:</p><blockquote><p>안건</p>", "네."),
+            (
+                "<p>답입니다.</p></blockquote><p>추신</p>",
+                "답입니다.\n추신",
+            ),
+            (
+                "<p>답입니다.</p><p><blockquote-note>메모</blockquote-note></p><p>추신</p>",
+                "답입니다.\n메모\n추신",
+            ),
+            (
+                "<p title=\"a <blockquote> b\">답입니다.</p><p>추신</p>",
+                "답입니다.\n추신",
+            ),
+            (
+                "<p>답입니다.</p><!-- <blockquote> --><p>추신</p>",
+                "답입니다.\n추신",
+            ),
+            (
+                "<p>답입니다.</p><!--><blockquote><p>인용</p></blockquote><p>추신</p>",
+                "답입니다.\n추신",
+            ),
+            (
+                "<p>네.</p><blockquote><p>안건</p><!-- </blockquote> --><p>더</p></blockquote><p>추신</p>",
+                "네.\n추신",
+            ),
+            (
+                "<p>x<y<blockquote><p>인용</p></blockquote><p>추신</p>",
+                "x\n추신",
+            ),
+        ] {
+            assert_eq!(mail(headers, html).text, text, "{html}");
+        }
+    }
+
+    #[test]
+    fn every_text_part_of_the_body_is_read_in_order() {
+        let image = "Content-Type: image/png; name=\"a.png\"\r\nContent-Disposition: inline; filename=\"a.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n";
+        let text =
+            |words: &str| format!("Content-Type: text/plain; charset=utf-8\r\n\r\n{words}\r\n");
+        let html = "Content-Type: text/html; charset=utf-8\r\n\r\n<p>셋째 <b>부분</b></p>\r\n";
+        let file = "Content-Type: text/plain; name=\"notes.txt\"\r\nContent-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n첨부 파일\r\n";
+        let multipart = |parts: &[&str]| {
+            let mut body = String::new();
+            for part in parts {
+                body.push_str(&format!("--b\r\n{part}"));
+            }
+            body + "--b--\r\n"
+        };
+        let headers = "Subject: 사진\r\nContent-Type: multipart/mixed; boundary=\"b\"";
+
+        let found = mail(
+            headers,
+            &multipart(&[&text("첫 부분"), image, &text("둘째 부분"), html, file]),
+        );
+        assert_eq!(
+            found.text, "첫 부분\n둘째 부분\n셋째 부분",
+            "not the attached file"
+        );
+
+        let found = mail(headers, &multipart(&[image, &text("사진 뒤의 글")]));
+        assert_eq!(found.text, "사진 뒤의 글", "a first part that is not text");
     }
 
     #[test]
@@ -490,6 +1174,41 @@ mod tests {
     }
 
     #[test]
+    fn oversized_ids_and_types_make_a_line_the_host_takes_with_stable_ids() {
+        let id = |c: &str| format!("{}@example.com", c.repeat(3_000_000));
+        let (own, root, parent) = (id("m"), id("r"), id("p"));
+        let raw = format!(
+            "Message-ID: <{own}>\r\nReferences: <{root}>\r\nIn-Reply-To: <{parent}>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nbody\r\n--b\r\nContent-Type: application/{}\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\n\r\nx\r\n--b--\r\n",
+            "x".repeat(3_000_000)
+        );
+        let (found, _) = item(raw.as_bytes(), "INBOX", None, None).unwrap().unwrap();
+        acceptable(&found);
+        let line =
+            serde_json::to_string(&msgarc_protocol::Record::Item(Box::new(found.clone()))).unwrap();
+        assert!(
+            line.len() < msgarc_protocol::MAX_LINE_BYTES,
+            "{} bytes",
+            line.len()
+        );
+        assert_eq!(found.text, "body");
+
+        let (again, _) = item(raw.as_bytes(), "INBOX", None, None).unwrap().unwrap();
+        assert_eq!(
+            (&again.id, &again.container.id, &again.reply_to),
+            (&found.id, &found.container.id, &found.reply_to),
+            "the same mail, the same ids"
+        );
+        let root_mail = format!(
+            "Message-ID: <{root}>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 08:00:00 +0900\r\n\r\nroot\r\n"
+        );
+        let (root_item, _) = item(root_mail.as_bytes(), "INBOX", None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.container.id, root_item.id, "the thread holds");
+        assert_ne!(found.id, found.container.id);
+    }
+
+    #[test]
     fn a_mail_without_a_valid_date_takes_the_server_time() {
         let raw =
             b"Message-ID: <nd@example.com>\r\nFrom: a@example.com\r\nDate: someday\r\n\r\nbody\r\n";
@@ -504,5 +1223,97 @@ mod tests {
         let received = b"Message-ID: <rc@example.com>\r\nReceived: from b by c; Fri, 27 Nov 2026 08:00:00 +0900\r\nReceived: from a by b; Fri, 27 Nov 2026 07:59:00 +0900\r\nFrom: a@example.com\r\n\r\nbody\r\n";
         let (found, _) = item(received, "INBOX", None, None).unwrap().unwrap();
         assert_eq!(found.ts, "2026-11-27T08:00:00+09:00", "the newest Received");
+    }
+
+    // In ISO-2022-KR, ESC $ ) C designates KS X 1001, SO (\x0e) and SI (\x0f) shift into it and
+    // out, and between them `0(` is 감 and `;g` is 사.
+
+    #[test]
+    fn an_iso_2022_kr_body_is_read_whatever_its_shifts() {
+        let body = |bytes: &str| mail("Content-Type: text/plain; charset=ISO-2022-KR", bytes).text;
+        assert_eq!(body("\x0e0(;g"), "감사", "no designation and no SI");
+        assert_eq!(
+            body("\x0e0(\r\n0(\x0f"),
+            "감\n0(",
+            "each line starts in ASCII"
+        );
+        assert_eq!(body("\x0e0(;\x0f."), "감\u{FFFD}.", "half a character");
+    }
+
+    #[test]
+    fn iso_2022_kr_words_are_decoded_in_the_header_block_alone() {
+        use base64::Engine;
+        let word = |shifted: &str| {
+            let bytes = format!("\x1b$)C\x0e{shifted}\x0f");
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            format!("=?ISO-2022-KR?B?{encoded}?=")
+        };
+        let title = |subject: &str| mail(&format!("Subject: {subject}"), "본문").title.unwrap();
+        assert_eq!(
+            title(&format!("{} {}", word("0("), word(";g"))),
+            "감사",
+            "two words in a row are one text"
+        );
+        assert_eq!(
+            title(&format!(
+                "{} =?Iso-2022-Kr?q?=1B$)C=0E;g=0F?=",
+                word("0(").replace("ISO-2022-KR?B", "iso-2022-kr?b")
+            )),
+            "감사",
+            "in any case"
+        );
+        assert!(
+            title(&format!("=?ISO-2022-KR?B?!!!?= {}", word(";g"))).ends_with('사'),
+            "a word that is not base64 leaves the others"
+        );
+        assert_eq!(
+            title(&word("0(").replace("=?=", "?=")),
+            "감",
+            "without the padding of base64, as mail-parser reads other charsets"
+        );
+        let text = format!(
+            "{} is the subject.",
+            word("0(").replace("ISO-2022-KR?B", "iso-2022-kr?b")
+        );
+        assert_eq!(
+            mail("Subject: x\r\nContent-Type: text/plain", &text).text,
+            text,
+            "the body as it is"
+        );
+    }
+
+    #[test]
+    fn a_message_id_is_replaced_by_its_hash_only_past_a_thousand_characters() {
+        let of = |id: &str, headers: &str| {
+            let raw = format!(
+                "Message-ID: <{id}>\r\n{headers}From: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\n\r\nbody\r\n"
+            );
+            item(raw.as_bytes(), "INBOX", None, None)
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        let id = |c: &str, chars: usize| {
+            format!("{}@example.com", c.repeat(chars - "@example.com".len()))
+        };
+        for whole in [id("a", 1_000), id("가", 1_000)] {
+            let found = of(&whole, "");
+            assert_eq!((&found.id, &found.container.id), (&whole, &whole));
+            assert_eq!(found.extra.unwrap()["message_id"], whole);
+        }
+        for long in [id("a", 1_001), id("가", 1_001)] {
+            let found = of(&long, "");
+            assert!(found.id.starts_with("sha:"), "{}", found.id);
+            assert_eq!(
+                found.extra.as_ref().unwrap()["message_id"],
+                long.chars().take(1_000).collect::<String>()
+            );
+            let reply = of("r@example.com", &format!("In-Reply-To: <{long}>\r\n"));
+            assert_eq!(
+                (reply.reply_to.as_ref(), &reply.container.id),
+                (Some(&found.id), &found.id),
+                "a reply joins the thread by In-Reply-To alone"
+            );
+        }
     }
 }

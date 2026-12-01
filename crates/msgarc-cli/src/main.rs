@@ -117,6 +117,9 @@ enum Command {
         /// Show the reply ancestors and descendants instead.
         #[arg(long)]
         thread: bool,
+        /// Start the text of the item at this character, to read a long text on.
+        #[arg(long, value_name = "N")]
+        offset: Option<u32>,
     },
     /// Serve MCP on standard input and output, for an MCP client that starts it. Tool calls go to the
     /// daemon.
@@ -131,7 +134,7 @@ enum Command {
         command: EmbedCommand,
     },
     /// Score keyword, semantic and hybrid search side by side on an evaluation set: recall@10 over
-    /// the lines and the anchors of the hits, and MRR.
+    /// the lines of the hits and over the items they mark as matched, and MRR.
     Eval {
         /// JSON Lines of questions, as in eval/corpus/queries/; may be given several times.
         #[arg(long, value_name = "FILE", required = true)]
@@ -904,12 +907,14 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             before,
             after,
             thread,
+            offset,
         } => {
             let args = query::ContextArgs {
                 item_id,
                 before,
                 after,
                 thread,
+                offset,
             };
             ask(
                 query::Tool::Context,
@@ -1107,7 +1112,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
     }
 }
 
-/// A table per ranking and question type: recall@10 over lines and anchors, and MRR.
+/// A table per ranking and question type: recall@10 over lines and over matched items, and MRR.
 fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
     let questions = result["questions"].as_array().cloned().unwrap_or_default();
     let mut types: Vec<String> = questions
@@ -1123,7 +1128,7 @@ fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
         "ranking",
         "questions",
         "recall@10 lines",
-        "recall@10 anchors",
+        "recall@10 matched",
         "MRR"
     );
     for kind in &types {
@@ -1149,7 +1154,7 @@ fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
                 "{kind:<12} {ranking:<9} {:>9} {:>14.3} {:>16.3} {:>7.3}",
                 scores.len(),
                 mean("recall_lines"),
-                mean("recall_anchors"),
+                mean("recall_matched"),
                 mean("reciprocal_rank")
             );
         }
@@ -1383,17 +1388,24 @@ fn ask<A: serde::Serialize, R: serde::de::DeserializeOwned>(
     Ok(sent.unwrap_or(code))
 }
 
-/// One line per hit: the item that matched, with its id, time, container and sender.
+/// One line per item that matched, with its id, time, container and sender: hit by hit, the anchor
+/// first, then the other items of the hit that matched; each item once.
 fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
+    let mut printed = std::collections::HashSet::new();
     for hit in &result.hits {
-        let Some(line) = hit
+        let anchor = hit
             .lines
             .iter()
-            .find(|line| line.item_id == hit.anchor_item_id)
-        else {
-            continue;
-        };
-        print_line(line, hit.container.name.as_deref().unwrap_or_default())?;
+            .filter(|line| line.item_id == hit.anchor_item_id);
+        let others = hit
+            .lines
+            .iter()
+            .filter(|line| line.hit && line.item_id != hit.anchor_item_id);
+        for line in anchor.chain(others) {
+            if printed.insert(line.item_id) {
+                print_line(line, hit.container.name.as_deref().unwrap_or_default())?;
+            }
+        }
     }
     if result.truncated {
         out!("(more hits than fit in one answer)");

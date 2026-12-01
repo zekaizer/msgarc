@@ -3,7 +3,7 @@
 //! hold without showing any of it. The keys of `[source.config]` and the cursor are described in
 //! `docs/design/plugins.md`, "Mail plugins".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -433,13 +433,13 @@ fn item(
             ts.clone(),
             sender_address.clone().unwrap_or_default().to_lowercase(),
             subject.clone().unwrap_or_default(),
-            body.clone(),
+            body.as_ref().map(mail::Body::text).unwrap_or_default(),
         ],
         sender_name,
         sender_address,
         ts,
         subject,
-        body,
+        body: body.into_iter().collect(),
         attachments: attachments(message, code_page),
         to,
         cc,
@@ -512,11 +512,19 @@ fn encoding(code_page: u32) -> &'static Encoding {
 fn text(value: &PropertyValue, code_page: u32) -> Option<String> {
     let text = match value {
         PropertyValue::Unicode(value) => String::from_utf16_lossy(value.buffer()),
-        PropertyValue::String8(value) => encoding(code_page).decode(value.buffer()).0.into_owned(),
-        PropertyValue::Binary(value) => encoding(code_page).decode(value.buffer()).0.into_owned(),
+        PropertyValue::String8(value) => decode(value.buffer(), code_page),
+        PropertyValue::Binary(value) => decode(value.buffer(), code_page),
         _ => return None,
     };
     Some(text.trim_end_matches('\0').to_string())
+}
+
+/// `bytes` in `code_page`. encoding_rs has no ISO-2022-KR (50225).
+fn decode(bytes: &[u8], code_page: u32) -> String {
+    match code_page {
+        50225 => mail::iso_2022_kr(bytes),
+        _ => encoding(code_page).decode(bytes).0.into_owned(),
+    }
 }
 
 /// A FILETIME in RFC 3339, when the host reads it.
@@ -528,16 +536,16 @@ fn time(filetime: i64) -> Option<String> {
         .map(|ts| ts.to_string())
 }
 
-/// The plain body, else the text of the HTML body; and whether only an RTF body was there.
-fn body(message: &Rc<dyn Message>, code_page: u32) -> (String, bool) {
+/// The plain body, else the HTML body; and whether only an RTF body was there.
+fn body(message: &Rc<dyn Message>, code_page: u32) -> (Option<mail::Body>, bool) {
     let properties = message.properties();
     if let Some(body) = properties.get(tag::BODY).and_then(|v| text(v, code_page)) {
-        return (body, false);
+        return (Some(mail::Body::Text(body)), false);
     }
     if let Some(html) = properties.get(tag::HTML).and_then(|v| text(v, code_page)) {
-        return (mail_parser::decoders::html::html_to_text(&html), false);
+        return (Some(mail::Body::Html(html)), false);
     }
-    (String::new(), properties.get(tag::RTF_COMPRESSED).is_some())
+    (None, properties.get(tag::RTF_COMPRESSED).is_some())
 }
 
 fn sender_address(message: &Rc<dyn Message>, code_page: u32) -> Option<String> {
@@ -638,6 +646,10 @@ fn stats(paths: &[String]) -> Result<(), String> {
     }
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
     let mut years: Option<(i16, i16)> = None;
+    // The Message-IDs of the replies, and the In-Reply-To of each mail without References. They are
+    // matched once every file is read: a parent may come after its reply or in another file.
+    let mut replies: HashSet<String> = HashSet::new();
+    let mut parents: Vec<String> = Vec::new();
     let files = files(paths)?;
     for file in &files {
         let Ok((store, folders)) =
@@ -672,12 +684,13 @@ fn stats(paths: &[String]) -> Result<(), String> {
                 }
                 let properties = message.properties();
                 let code_page = code_page(&message);
-                let has = |id: u16| {
+                let get = |id: u16| {
                     properties
                         .get(id)
                         .and_then(|value| text(value, code_page))
-                        .is_some_and(|text| !text.trim().is_empty())
+                        .filter(|text| !text.trim().is_empty())
                 };
+                let has = |id: u16| get(id).is_some();
                 if has(tag::INTERNET_MESSAGE_ID) {
                     count("with Message-ID");
                 }
@@ -686,6 +699,15 @@ fn stats(paths: &[String]) -> Result<(), String> {
                 }
                 if has(tag::INTERNET_REFERENCES) {
                     count("with References");
+                }
+                if has(tag::IN_REPLY_TO) || has(tag::INTERNET_REFERENCES) {
+                    replies.extend(get(tag::INTERNET_MESSAGE_ID).map(|id| bare(&id)));
+                }
+                if let Some(parent) = get(tag::IN_REPLY_TO)
+                    && !has(tag::INTERNET_REFERENCES)
+                {
+                    count("with In-Reply-To but no References");
+                    parents.push(bare(&parent));
                 }
                 if has(tag::TRANSPORT_MESSAGE_HEADERS) {
                     count("with internet headers");
@@ -729,6 +751,14 @@ fn stats(paths: &[String]) -> Result<(), String> {
             }
         }
     }
+    let cut_off = parents
+        .iter()
+        .filter(|parent| replies.contains(*parent))
+        .count();
+    counts.insert(
+        "with In-Reply-To but no References, to a reply in the files",
+        cut_off as u64,
+    );
     let mut out = std::io::stdout().lock();
     let mut line = |text: String| writeln!(out, "{text}").map_err(|e| format!("writing: {e}"));
     line(format!("files: {}", files.len()))?;
@@ -742,6 +772,8 @@ fn stats(paths: &[String]) -> Result<(), String> {
         "with Message-ID",
         "with In-Reply-To",
         "with References",
+        "with In-Reply-To but no References",
+        "with In-Reply-To but no References, to a reply in the files",
         "with internet headers",
         "with attachments",
         "body plain text",
@@ -759,4 +791,19 @@ fn stats(paths: &[String]) -> Result<(), String> {
         line(format!("years: {from}-{to}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use outlook_pst::ltp::prop_context::BinaryValue;
+
+    /// pstsmith writes every message with code page 65001, so a PST file of the tests cannot hold
+    /// this one.
+    #[test]
+    fn code_page_50225_is_read_as_iso_2022_kr() {
+        let html = b"<p>\x1b$)C\x0e0(;gGU4O4Y\x0f.</p>".to_vec();
+        let value = PropertyValue::Binary(BinaryValue::new(html));
+        assert_eq!(text(&value, 50225).as_deref(), Some("<p>감사합니다.</p>"));
+    }
 }

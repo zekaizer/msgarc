@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
-# Decodes the ANSI strings and HTML bodies of PST files by their code page.
+# Decodes the ANSI strings and HTML bodies of PST files by their code page, and ISO-2022-KR as EUC-KR.
 encoding_rs = "0.8.44"
 # The host parses `ts` with jiff; a time it would refuse is not written.
 jiff.workspace = true

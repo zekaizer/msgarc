@@ -10,8 +10,9 @@ the corpus, evaluates through `msgarc mcp` (the stdio MCP server), stops the dae
 instance. Results go to target/eval/<run>/: retrieval.json or agent.json, and report.md.
 
 retrieval: each query's `search` arguments go to the `search` tool in the query's scope. It reports
-recall@10 over the hit anchors and over every line the hits carry, MRR of the first relevant anchor,
-answer size and latency, and for `hidden` queries whether any item of the hidden sources came back.
+recall@10 over the items the hits mark as matched (each hit's anchor and its lines with `hit`) and over
+every line the hits carry, MRR of the first hit that marks a relevant item as matched, answer size and
+latency, and for `hidden` queries whether any item of the hidden sources came back.
 
 agent: Claude Code (`claude -p`) answers each question with the five msgarc tools only, in the query's
 scope. The answer is correct when it contains every `must_include` group, or for `hidden` when it says
@@ -245,13 +246,15 @@ def retrieval(instance, chosen):
         if not error:
             hits = json.loads(text)["hits"]
             anchors = [h["anchor_item_id"] for h in hits]
+            # A hit shows the matches next to its anchor as its lines with `hit` set.
+            matched = [{h["anchor_item_id"]} | {line["item_id"] for line in h["lines"] if line.get("hit")} for h in hits]
             lines = {line["item_id"] for h in hits for line in h["lines"]}
             relevant = {instance.ids[(r["source"], r["id"])] for r in q.get("relevant", [])}
             row["anchors"] = anchors
             if relevant:
-                row["recall_anchor"] = len(relevant & set(anchors)) / len(relevant)
+                row["recall_matched"] = len(relevant & set().union(*matched)) / len(relevant)
                 row["recall_lines"] = len(relevant & lines) / len(relevant)
-                ranks = [i + 1 for i, a in enumerate(anchors) if a in relevant]
+                ranks = [i + 1 for i, found in enumerate(matched) if relevant & found]
                 row["rr"] = 1 / ranks[0] if ranks else 0.0
             if q["scope"] == "cloud":
                 row["leaked"] = sorted(i for i in lines if forbidden(instance, i))
@@ -379,11 +382,11 @@ def fmt(value, digits=3):
 
 def retrieval_report(rows):
     lines = ["## Retrieval through the search tool", "",
-             "| Type | Queries | recall@10 (anchors) | recall@10 (lines) | MRR |", "|---|---|---|---|---|"]
+             "| Type | Queries | recall@10 (matched) | recall@10 (lines) | MRR |", "|---|---|---|---|---|"]
     types = sorted({r["type"] for r in rows if r["type"] not in UNANSWERED})
     for t in types + ["all"]:
         group = [r for r in rows if r["type"] not in UNANSWERED and (t == "all" or r["type"] == t)]
-        lines.append(f"| {t} | {len(group)} | {fmt(mean(r.get('recall_anchor') for r in group))} | "
+        lines.append(f"| {t} | {len(group)} | {fmt(mean(r.get('recall_matched') for r in group))} | "
                      f"{fmt(mean(r.get('recall_lines') for r in group))} | {fmt(mean(r.get('rr') for r in group))} |")
     hidden = [r for r in rows if r["scope"] == "cloud"]
     leaks = [r["id"] for r in hidden if r.get("leaked")]
@@ -392,8 +395,8 @@ def retrieval_report(rows):
               f"- Tool errors: {len(errors)} {errors or ''}",
               f"- Answer size: median {sorted(r['chars'] for r in rows)[len(rows) // 2]} characters, "
               f"max {max(r['chars'] for r in rows)}; latency median {sorted(r['ms'] for r in rows)[len(rows) // 2]} ms",
-              "", "Missed (no relevant anchor in the top 10):", ""]
-    missed = [r for r in rows if r["type"] not in UNANSWERED and not r.get("error") and r.get("recall_anchor", 0) == 0]
+              "", "Missed (no relevant item matched in the top 10):", ""]
+    missed = [r for r in rows if r["type"] not in UNANSWERED and not r.get("error") and r.get("recall_matched", 0) == 0]
     for r in missed[:40]:
         lines.append(f"- `{r['id']}` ({r['type']}): `{json.dumps(r['search'], ensure_ascii=False)}`")
     if len(missed) > 40:

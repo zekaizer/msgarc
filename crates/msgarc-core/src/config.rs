@@ -1,6 +1,7 @@
 //! The configuration file (`docs/design/overview.md`, "Configuration file").
 //!
-//! Only the sections that the implemented stages use are interpreted; other tables are left alone.
+//! A key or table it does not define is refused by name, at every level; only `[source.config]`
+//! takes any key, as the plugin's own.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -42,12 +43,13 @@ pub struct EmbedConfig {
     pub batch_size: usize,
     /// Requests in flight at once during the embed stage.
     pub concurrency: usize,
-    /// 0 means no limit (NFR5).
+    /// Of the embed stage and searches together; 0 means no limit (NFR5).
     pub requests_per_minute: u32,
     pub max_runtime: Option<Duration>,
     /// Per document request.
     pub timeout: Duration,
-    /// Per search; past it, search answers with keywords only.
+    /// Per search, the wait for a turn of `requests_per_minute` included; past it, search answers
+    /// with keywords only.
     pub query_timeout: Duration,
     /// The in-memory vector index is dropped after this long without a semantic search.
     pub index_idle: Duration,
@@ -171,6 +173,7 @@ pub struct SourceConfig {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Raw {
     #[serde(default)]
     storage: RawStorage,
@@ -1072,6 +1075,73 @@ nested = {{ on = true, names = ['a'] }}
         let timeout =
             format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nidle_timeout_minutes = 0\n");
         assert!(config_error(&timeout).contains("idle_timeout_minutes"));
+    }
+
+    #[test]
+    fn an_unknown_top_level_key_is_refused_by_name() {
+        // Ignored, each would leave its sources, schedule or embedding out without a word.
+        for (text, key) in [
+            (
+                format!("{BASE}[[sources]]\nname = 's'\nplugin = '/p'\n"),
+                "sources",
+            ),
+            (
+                format!("{BASE}[schedules]\nname = 'n'\nat = ['02:30']\n"),
+                "schedules",
+            ),
+            (
+                format!("{BASE}[embedding]\nbase_url = 'http://127.0.0.1:8080/v1'\n"),
+                "embedding",
+            ),
+            (format!("db = '{}/a.db'\n{BASE}", root!()), "db"),
+        ] {
+            let parsed = parse(&text);
+            assert!(
+                matches!(&parsed, Err(Error::Config(message)) if message.contains(&format!("`{key}`"))),
+                "{key}: {:?}",
+                parsed.map(|_| ())
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_unknown_in_any_table_is_refused_by_name_and_line_and_the_plugins_table_takes_any() {
+        for (text, key, line) in [
+            (
+                format!("{BASE}[[schedule]]\nname = 'n'\nat = ['02:30']\natx = 1\n"),
+                "atx",
+                6,
+            ),
+            (
+                format!("{BASE}[[mcp.scope]]\nname = 'cloud'\nclearance = []\n"),
+                "clearance",
+                5,
+            ),
+            (format!("{BASE}[storage.extra]\nx = 1\n"), "extra", 3),
+            (format!("{BASE}[Embed]\nbase_url = 'x'\n"), "Embed", 3),
+            (
+                format!("{BASE}[[Source]]\nname = 's'\nplugin = '/p'\n"),
+                "Source",
+                3,
+            ),
+        ] {
+            let message = config_error(&text);
+            assert!(
+                message.contains(&format!("`{key}`")) && message.contains(&format!("line {line}")),
+                "{key}: {message}"
+            );
+        }
+        assert!(
+            config_error(&format!("source = 's'\n{BASE}")).contains("line 1"),
+            "a known key of the wrong type"
+        );
+        let plugin = format!(
+            "{BASE}[[source]]\nname = 's'\nplugin = '/p'\n[source.config]\nanything = 1\n[source.config.deeper]\nx = 2\n"
+        );
+        assert_eq!(
+            parse(&plugin).unwrap().sources[0].config,
+            serde_json::json!({"anything": 1, "deeper": {"x": 2}})
+        );
     }
 
     #[test]

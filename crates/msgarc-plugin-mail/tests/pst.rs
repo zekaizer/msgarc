@@ -139,6 +139,49 @@ fn r20_an_archive_is_read_into_threads_with_the_shared_mapping() {
 }
 
 #[test]
+fn a_forward_keeps_the_mail_it_forwards_and_a_reply_loses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(&file, &[("Inbox", &[FORWARD, SECOND_REPLY])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        item(&run, "f1@example.com")["text"],
+        "참고하세요.\n\n-----Original Message-----\nFrom: 홍길동\n이번 주 회의는 목요일 3시입니다."
+    );
+    assert_eq!(item(&run, "t3@example.com")["text"], "감사합니다.");
+}
+
+#[test]
+fn a_blockquote_is_quoted_mail_only_in_a_reply() {
+    let newsletter = "Message-ID: <n1@example.com>
+From: news@example.com
+To: tester@example.com
+Subject: 주간 소식
+Date: Fri, 27 Nov 2026 09:00:00 +0900
+Content-Type: text/html; charset=utf-8
+
+<p>이번 주 소식입니다.</p><blockquote><p>좋은 글은 짧다.</p></blockquote><p>다음 주에 뵙겠습니다.</p>
+";
+    let reply = newsletter
+        .replace("<n1@", "<n2@")
+        .replace("Subject:", "In-Reply-To: <n1@example.com>\nSubject:");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(&file, &[("Inbox", &[newsletter, &reply])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        item(&run, "n1@example.com")["text"],
+        "이번 주 소식입니다.\n좋은 글은 짧다.\n다음 주에 뵙겠습니다."
+    );
+    assert_eq!(
+        item(&run, "n2@example.com")["text"],
+        "이번 주 소식입니다.\n다음 주에 뵙겠습니다."
+    );
+}
+
+#[test]
 fn r20_a_mail_in_two_files_of_a_folder_keeps_one_id() {
     let dir = tempfile::tempdir().unwrap();
     pst_file(&dir.path().join("a.pst"), &[("Inbox", &[FIRST, HTML])]);
@@ -269,6 +312,55 @@ fn stats_count_without_showing_content() {
     for private in ["주간", "홍길동", "example.com", "점심", "Inbox"] {
         assert!(!out.contains(private), "{private} shown: {out}");
     }
+}
+
+/// A mail of the thread `a`, `b`, `c` with these reply headers.
+fn in_thread(id: &str, reply: &str) -> String {
+    format!(
+        "Message-ID: <{id}@example.com>\nFrom: a@example.com\nTo: b@example.com\nSubject: 일정\n\
+         Date: Fri, 27 Nov 2026 09:00:00 +0900\n{reply}Content-Type: text/plain; charset=utf-8\n\n본문\n"
+    )
+}
+
+#[test]
+fn stats_count_the_replies_cut_off_from_their_thread_wherever_they_are() {
+    let a = in_thread("a", "");
+    let b = in_thread("b", "In-Reply-To: <a@example.com>\n");
+    let c = in_thread("c", "In-Reply-To: <b@example.com>\n");
+    let referenced = in_thread(
+        "c",
+        "In-Reply-To: <b@example.com>\nReferences: <a@example.com> <b@example.com>\n",
+    );
+    let counts = |files: &[&[&str]]| {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, mails) in files.iter().enumerate() {
+            pst_file(&dir.path().join(format!("{i}.pst")), &[("Inbox", mails)]);
+        }
+        let (ok, out, err) = pst_command(&[std::path::Path::new("--stats"), dir.path()]);
+        assert!(ok, "{err}");
+        for private in ["example.com", "일정", "본문"] {
+            assert!(!out.contains(private), "{private} shown: {out}");
+        }
+        let count = |key: &str| {
+            out.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap_or_else(|| panic!("no {key}: {out}"))
+                .parse::<u64>()
+                .unwrap()
+        };
+        (
+            count("with In-Reply-To but no References: "),
+            count("with In-Reply-To but no References, to a reply in the files: "),
+        )
+    };
+    assert_eq!(counts(&[&[&a, &b, &c]]), (2, 1));
+    assert_eq!(
+        counts(&[&[&c], &[&b, &a]]),
+        (2, 1),
+        "the parent read later, in another file"
+    );
+    assert_eq!(counts(&[&[&a, &b, &referenced]]), (1, 0));
+    assert_eq!(counts(&[&[&c]]), (1, 0), "a parent outside the files");
 }
 
 #[test]

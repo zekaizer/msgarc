@@ -92,7 +92,7 @@ The numbers are Proposed values.
 | Restriction name | 32 characters | Ingest fails |
 | Category | One of the host's classes, and a name of 32 characters | Ingest fails |
 | Search query | 1,000 characters, 32 words | Tool error |
-| Item body, title and sender, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated` |
+| Item body, title and sender, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated`. A body shows the part that matched, or the part from the `offset` of `context`, and says where to read on (R44) |
 | Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |
 | HTTP request body | 1MB | Rejected with 413 |
 | One control channel request line | 1MB | The connection is closed |

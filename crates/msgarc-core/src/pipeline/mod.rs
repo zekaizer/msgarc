@@ -5,10 +5,13 @@ pub mod embed;
 pub mod index;
 pub mod ingest;
 
+use std::sync::Arc;
+
 use crate::clock::Clock;
 use crate::config::Config;
+use crate::embed::{Embedder, Pace};
 use crate::plugin::ProcessPlugin;
-use crate::store::Store;
+use crate::store::{JobStatus, Store};
 use crate::{Error, Result};
 
 pub use crate::store::Stage;
@@ -125,13 +128,15 @@ impl Job<'_> {
 
 /// Runs the stages on `store`. A source whose ingest fails does not stop the other sources or the
 /// index stage; the failure is in the report and in `job_runs`. A cancelled job stops after the source
-/// or batch in progress and skips what is left.
+/// or batch in progress and skips what is left. The embed stage sends its requests in the slots of
+/// `pace`, which the daemon's searches share.
 pub fn run_stages(
     store: &Store,
     config: &Config,
     clock: &dyn Clock,
     options: &RunOptions,
     job: &Job<'_>,
+    pace: &Arc<Pace>,
 ) -> Result<RunReport> {
     let wants = |stage: Stage| options.stages.is_empty() || options.stages.contains(&stage);
     if let Some(name) = &options.source {
@@ -157,9 +162,27 @@ pub fn run_stages(
                 report.cancelled = true;
                 return Ok(report);
             }
-            let plugin = ProcessPlugin::for_source(config, source)?.cancelled_by(job.cancel);
-            let outcome =
-                ingest::ingest_source(store, clock, &source.name, &plugin, options.ingest, job)?;
+            let outcome = match ProcessPlugin::for_source(config, source) {
+                Ok(plugin) => ingest::ingest_source(
+                    store,
+                    clock,
+                    &source.name,
+                    &plugin.cancelled_by(job.cancel),
+                    options.ingest,
+                    job,
+                )?,
+                // A plugin that cannot start fails its source's run, as one that fails while it runs.
+                Err(error) => {
+                    let known = store.source(&source.name)?.map(|row| row.id);
+                    let run = store.start_job(Stage::Ingest, known, job.trigger, clock.now_ms())?;
+                    let error = error.to_string();
+                    store.finish_job(run, JobStatus::Failed, 0, Some(&error), clock.now_ms())?;
+                    IngestReport {
+                        items: 0,
+                        error: Some(error),
+                    }
+                }
+            };
             report.ingest.push((source.name.clone(), outcome));
             // What the plugin kept again of removed items, and what an earlier removal could not
             // have deleted (ADR 0009). What fails again stays on the list.
@@ -181,7 +204,7 @@ pub fn run_stages(
         && !job.cancelled()
         && let Some(settings) = &config.embed
     {
-        let outcome = crate::embed::Embedder::from_config(settings).and_then(|embedder| {
+        let outcome = Embedder::sharing(settings, pace.clone()).and_then(|embedder| {
             embed::embed(
                 store,
                 config,

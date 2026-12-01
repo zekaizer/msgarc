@@ -220,6 +220,76 @@ fn a_mail_with_no_time_at_all_is_logged_and_passed_over() {
 }
 
 #[test]
+fn a_mail_the_server_refuses_to_send_is_logged_and_passed_over() {
+    let server = FakePop3::start();
+    server.add(FIRST);
+    server.add(SECOND_REPLY);
+    server.add(LEGACY);
+    server.state.lock().unwrap().refused.push("u2".to_string());
+    let run = pop3("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t1@example.com", "k1@example.com"]);
+    let warnings: Vec<&str> = run
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("u2"), "{}", warnings[0]);
+    assert!(
+        !warnings[0].contains("example.com") && !warnings[0].contains("회의"),
+        "no address and no subject: {}",
+        warnings[0]
+    );
+    assert_eq!(
+        run.last_cursor(),
+        json!({"v": 1, "recent": ["u1", "u2", "u3"]}),
+        "the cursor passes it"
+    );
+}
+
+#[test]
+fn messages_the_server_refuses_are_not_asked_for_again() {
+    let server = FakePop3::start();
+    for raw in [FIRST, SECOND_REPLY, LEGACY] {
+        let uidl = server.add(raw);
+        server.state.lock().unwrap().refused.push(uidl);
+    }
+    let first = pop3("fetch", &server.config(), &Value::Null);
+    assert!(first.success, "{}", first.stderr);
+    assert!(first.ids().is_empty(), "{:?}", first.ids());
+    let warnings: Vec<&str> = first
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    let cursor = first.last_cursor();
+    assert_eq!(cursor, json!({"v": 1, "recent": ["u1", "u2", "u3"]}));
+
+    let retrieved = |server: &FakePop3| {
+        server
+            .commands()
+            .iter()
+            .filter(|c| c.starts_with("RETR"))
+            .count()
+    };
+    let asked = retrieved(&server);
+    let next = pop3("fetch", &server.config(), &cursor);
+    assert!(next.success, "{}", next.stderr);
+    assert_eq!(
+        next.records,
+        [
+            json!({"type": "cursor", "value": cursor}),
+            json!({"type": "done"})
+        ]
+    );
+    assert_eq!(retrieved(&server), asked, "only --full asks again");
+}
+
+#[test]
 fn a_line_break_in_the_credentials_never_reaches_the_server() {
     let server = FakePop3::start();
     server.add(FIRST);

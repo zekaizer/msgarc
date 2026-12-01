@@ -1,8 +1,9 @@
 //! Fake IMAP and POP3 servers, runners for the two plugin binaries, and the mails they read.
 //!
 //! The server speaks the part of IMAP4rev1 the plugin uses: `CAPABILITY`, `LOGIN`, `LIST`,
-//! `EXAMINE`, `SELECT`, `UID SEARCH UID <n>:*`, `UID FETCH <set> (...)` and `LOGOUT`, over plain TCP
-//! on loopback. Its mailboxes can change between runs, and it records every command it received.
+//! `EXAMINE`, `SELECT`, `UID SEARCH UID <n>:*`, `UID FETCH <set> (...)` (the whole message when the
+//! items name a body, else its `RFC822.SIZE`) and `LOGOUT`, over plain TCP on loopback. Its
+//! mailboxes can change between runs, and it records every command it received.
 
 #![allow(dead_code)]
 
@@ -23,6 +24,13 @@ pub struct Mailbox {
     pub uidvalidity: u32,
     /// UID and raw message, in UID order.
     pub mails: Vec<(u32, String)>,
+    /// A fetch of messages whose set holds one of these UIDs gets the answer `NO` or `BAD`, or with
+    /// `DROP` the connection ends.
+    pub refused: Vec<(u32, &'static str)>,
+    /// Every fetch of `RFC822.SIZE` gets the answer `NO`.
+    pub refuse_sizes: bool,
+    /// UIDs whose `RFC822.SIZE` the answer leaves out, as for a mail expunged meanwhile.
+    pub sizeless: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -58,7 +66,21 @@ impl FakeImap {
             attributes: attributes.iter().map(|a| a.to_string()).collect(),
             uidvalidity,
             mails: Vec::new(),
+            refused: Vec::new(),
+            refuse_sizes: false,
+            sizeless: Vec::new(),
         });
+    }
+
+    /// A fetch of the message `uid` gets `answer`: `NO`, `BAD` or `DROP` (see `Mailbox::refused`).
+    pub fn refuse(&self, mailbox: &str, uid: u32, answer: &'static str) {
+        let mut state = self.state.lock().unwrap();
+        let mailbox = state
+            .mailboxes
+            .iter_mut()
+            .find(|m| m.name == mailbox)
+            .unwrap();
+        mailbox.refused.push((uid, answer));
     }
 
     /// Adds a mail with the next UID of the mailbox.
@@ -259,13 +281,40 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
                         );
                     }
                     Some("FETCH") => {
-                        for uid in in_set(&args[2], &uids) {
+                        let body = args[3].to_ascii_uppercase().contains("BODY");
+                        let set = in_set(&args[2], &uids);
+                        let refusal = match body {
+                            true => mailbox
+                                .refused
+                                .iter()
+                                .find(|(uid, _)| set.contains(uid))
+                                .map(|(_, answer)| *answer),
+                            false => mailbox.refuse_sizes.then_some("NO"),
+                        };
+                        match refusal {
+                            Some("DROP") => return,
+                            Some(answer) => {
+                                let _ = out.write_all(
+                                    format!("{tag} {answer} cannot fetch\r\n").as_bytes(),
+                                );
+                                continue;
+                            }
+                            None => {}
+                        }
+                        for uid in set {
                             let seq = uids.iter().position(|u| *u == uid).unwrap() + 1;
                             let raw = &mailbox.mails[seq - 1].1;
-                            reply.push_str(&format!(
-                                "* {seq} FETCH (UID {uid} INTERNALDATE \"28-Nov-2026 09:00:00 +0900\" BODY[] {{{}}}\r\n{raw})\r\n",
-                                raw.len()
-                            ));
+                            if body {
+                                reply.push_str(&format!(
+                                    "* {seq} FETCH (UID {uid} INTERNALDATE \"28-Nov-2026 09:00:00 +0900\" BODY[] {{{}}}\r\n{raw})\r\n",
+                                    raw.len()
+                                ));
+                            } else if !mailbox.sizeless.contains(&uid) {
+                                reply.push_str(&format!(
+                                    "* {seq} FETCH (UID {uid} RFC822.SIZE {})\r\n",
+                                    raw.len()
+                                ));
+                            }
                         }
                     }
                     other => panic!("unexpected UID command {other:?}"),
@@ -296,6 +345,8 @@ pub struct Pop3State {
     /// The connection ends at this RETR, counted over the server's life.
     pub drop_at_retr: Option<usize>,
     retrieved: usize,
+    /// A RETR of a message with one of these UIDLs gets `-ERR`.
+    pub refused: Vec<String>,
 }
 
 /// A POP3 server: `USER`, `PASS`, `STAT`, `UIDL`, `RETR`, `DELE`, `QUIT`, in plain text on loopback.
@@ -402,6 +453,9 @@ fn serve_pop3(stream: TcpStream, state: &Mutex<Pop3State>) {
                     .ok()
                     .and_then(|n| state.mails.get(n.wrapping_sub(1)))
                 {
+                    Some((uidl, _)) if state.refused.contains(uidl) => {
+                        "-ERR cannot read the message\r\n".to_string()
+                    }
                     Some((_, raw)) => {
                         let mut reply = format!("+OK {} octets\r\n", raw.len());
                         for line in raw.trim_end_matches("\r\n").split("\r\n") {
@@ -726,6 +780,21 @@ From: Tester
 참석하겠습니다.
 ";
 
+/// An Outlook forward: the mail it forwards follows a quote header.
+pub const FORWARD: &str = "Message-ID: <f1@example.com>
+From: Tester <tester@example.com>
+To: lee@example.com
+Subject: FW: 주간 회의 일정
+Date: Thu, 26 Nov 2026 12:00:00 +0900
+Content-Type: text/plain; charset=utf-8
+
+참고하세요.
+
+-----Original Message-----
+From: 홍길동
+이번 주 회의는 목요일 3시입니다.
+";
+
 /// EUC-KR in the subject (an RFC 2047 encoded word) and in the body (base64).
 pub const LEGACY: &str = "Message-ID: <k1@example.com>
 From: =?EUC-KR?B?utCx4iCw+MH2?= <notice@example.com>
@@ -736,6 +805,37 @@ Content-Type: text/plain; charset=euc-kr
 Content-Transfer-Encoding: base64
 
 vsiz58fPvLy/5C4gtNnAvSDB1iC/+b/kwM/AuiDI3rmrwNS0z7TZLg==
+";
+
+/// ISO-2022-KR (RFC 1557) in a B encoded word (the subject), a Q encoded word (the sender's name)
+/// and an encoded file name, and in body parts as they are, in base64 and in quoted-printable HTML.
+pub const ISO_2022_KR: &str = "Message-ID: <k2@example.com>
+From: =?ISO-2022-KR?Q?=1B=24=29C=0ECQ9=2BF=40=0F?= <notice@example.com>
+To: tester@example.com
+Subject: =?ISO-2022-KR?B?GyQpQw46UDFiDyAOMHhBdg8=?=
+Date: Fri, 27 Nov 2026 10:00:00 +0900
+Content-Type: multipart/mixed; boundary=\"b1\"
+
+--b1
+Content-Type: text/plain; charset=ISO-2022-KR
+
+\x1b$)C\x0e>H3gGO<<?d\x0f.
+--b1
+Content-Type: text/plain; charset=iso-2022-kr
+Content-Transfer-Encoding: base64
+
+GyQpQw40WUA9DyAOQVYPIA4/eT9kQE9AOg8gDkheOStAVDRPNFkPLg==
+--b1
+Content-Type: text/html; charset=\"iso-2022-kr\"
+Content-Transfer-Encoding: quoted-printable
+
+<p>=1B$)C=0E0(;gGU4O4Y=0F.</p>
+--b1
+Content-Type: text/plain; charset=utf-8
+Content-Disposition: attachment; filename=\"=?ISO-2022-KR?B?GyQpQw46ODBtPC0PLnR4dA==?=\"
+
+attached
+--b1--
 ";
 
 /// HTML only, an attachment, and no Message-ID.

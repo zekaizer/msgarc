@@ -181,6 +181,10 @@ pub struct ContextArgs {
     /// Return the reply ancestors and descendants instead, in time order, at most 200 items.
     #[serde(default)]
     pub thread: bool,
+    /// The character of the reference item's text to start from, 0 by default: pass the
+    /// next_offset of its line to read a long text on. The other items start at 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -265,7 +269,17 @@ pub struct Line {
     pub sender: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// At most `MAX_TEXT_CHARS` characters of the item's text.
     pub text: String,
+    /// Where `text` starts in the item's text, in characters.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub text_offset: usize,
+    /// The `offset` of `context` that reads the item's text on after `text`; absent at its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    /// The length of the item's text in characters, where `text` is not all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_chars: Option<usize>,
     /// The people a mail went to. Addresses only where the scope shows them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<LineRecipient>,
@@ -281,9 +295,13 @@ pub struct Line {
     /// The item matched the search terms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hit: bool,
-    /// The text, the title or the sender was cut at `MAX_TEXT_CHARS` characters.
+    /// `text` is not all of the item's text, or the title, the sender or the recipients were cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,7 +328,7 @@ pub enum Semantic {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Matched {
     Keyword,
@@ -457,8 +475,9 @@ pub struct EvalScore {
     pub ranking: Ranking,
     /// The share of the relevant items among the lines of the hits.
     pub recall_lines: f64,
-    /// The share of the relevant items among the anchors of the hits.
-    pub recall_anchors: f64,
+    /// The share of the relevant items that the hits mark as matched: their anchors and their lines
+    /// with `hit`.
+    pub recall_matched: f64,
     /// The reciprocal rank of the first hit whose lines hold a relevant item.
     pub reciprocal_rank: f64,
     pub semantic: Semantic,
@@ -497,7 +516,17 @@ impl Archive<'_> {
                 .iter()
                 .flat_map(|hit| hit.lines.iter().map(|line| line.item_id))
                 .collect();
-            let anchors: HashSet<i64> = result.hits.iter().map(|hit| hit.anchor_item_id).collect();
+            let matched: HashSet<i64> = result
+                .hits
+                .iter()
+                .flat_map(|hit| {
+                    hit.lines
+                        .iter()
+                        .filter(|line| line.hit)
+                        .map(|line| line.item_id)
+                        .chain([hit.anchor_item_id])
+                })
+                .collect();
             let first = result.hits.iter().position(|hit| {
                 hit.lines
                     .iter()
@@ -509,7 +538,7 @@ impl Archive<'_> {
             scores.push(EvalScore {
                 ranking,
                 recall_lines: share(&lines),
-                recall_anchors: share(&anchors),
+                recall_matched: share(&matched),
                 reciprocal_rank: first.map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0)),
                 semantic: result.semantic,
             });
@@ -629,7 +658,7 @@ impl Visible {
 
 /// What `allow` may see of the archive now: the mask of blocked restriction bits, which holds every bit
 /// that names no allowed restriction, and the sources that no source restriction of the plugin or the
-/// configuration hides.
+/// configuration hides. A source that is not in the configuration is seen by `Allow::All` alone.
 fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::Result<Visible> {
     let conn = store.conn();
     // Every bit that names no allowed restriction is blocked, so a restriction created after this read is too.
@@ -661,17 +690,16 @@ fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::
     let mut sources = Vec::new();
     for row in rows {
         let (id, name, kind, mask) = row?;
-        // Restrictions of the configuration are not stored; they apply to every item of the source.
-        let configured = configured
-            .iter()
-            .find(|source| source.name == name)
-            .is_some_and(|source| {
-                source
-                    .restrictions
-                    .iter()
-                    .any(|restriction| !allow.allows(restriction))
-            });
-        if mask & deny == 0 && !configured {
+        // Restrictions of the configuration apply to every item of the source and are not stored: a
+        // source gone from the configuration has lost them.
+        let hidden = match configured.iter().find(|source| source.name == name) {
+            Some(source) => source
+                .restrictions
+                .iter()
+                .any(|restriction| !allow.allows(restriction)),
+            None => allow != &Allow::All,
+        };
+        if mask & deny == 0 && !hidden {
             sources.push(SourceInfo { id, name, kind });
         }
     }
@@ -803,6 +831,124 @@ fn cut(text: &str) -> (String, bool) {
         Some((end, _)) => (text[..end].to_string(), true),
         None => (text.to_string(), false),
     }
+}
+
+/// Characters a search line shows before the first match in a text longer than a line holds.
+const LEAD_CHARS: usize = 400;
+
+/// The terms of a search query as `text::normalize` leaves them, for finding where a text matched.
+fn match_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| crate::text::normalize(term.strip_suffix('*').unwrap_or(term)))
+        .filter(|term| term.chars().any(char::is_alphanumeric))
+        .collect()
+}
+
+/// The character of `text` at which a search line starts: `LEAD_CHARS` before the first match of
+/// `terms` where the text is longer than a line holds, so that the match is in the line; 0 where the
+/// text fits or holds no term.
+fn match_start(text: &str, terms: &[String]) -> usize {
+    if text.chars().nth(MAX_TEXT_CHARS).is_none() {
+        return 0;
+    }
+    let Some(at) = first_match(text, terms) else {
+        return 0;
+    };
+    at.saturating_sub(LEAD_CHARS)
+        .min(text.chars().count() - MAX_TEXT_CHARS)
+}
+
+/// The character of `text` where the earliest of `terms` begins in `text::normalize(text)`, the text
+/// as the index sees it. A term that does not occur whole is looked for by its runs of letters and
+/// digits, which the index matches across any separator.
+fn first_match(text: &str, terms: &[String]) -> Option<usize> {
+    let (normalized, pieces) = normalized_in_pieces(text);
+    let earliest = |needles: &mut dyn Iterator<Item = &str>| {
+        needles
+            .filter(|needle| !needle.is_empty())
+            .filter_map(|needle| normalized.find(needle))
+            .min()
+    };
+    let at = earliest(&mut terms.iter().map(String::as_str)).or_else(|| {
+        earliest(
+            &mut terms
+                .iter()
+                .flat_map(|term| term.split(|c: char| !c.is_alphanumeric())),
+        )
+    })?;
+    let index = pieces.partition_point(|piece| piece.normalized <= at) - 1;
+    let piece = &pieces[index];
+    let end = pieces.get(index + 1).map_or(text.len(), |next| next.byte);
+    let mut part = &text[piece.byte..end];
+    let mut before = normalized[piece.normalized..at].chars().count();
+    // A long piece is counted in parts that start with an ASCII character: nothing composes with one
+    // and none is a jamo, so the parts normalize to as many characters as the piece.
+    let (mut from, mut skipped) = (0, 0);
+    for (char, (byte, c)) in part.char_indices().enumerate() {
+        if c.is_ascii() && byte - from >= PIECE_BYTES {
+            let count = crate::text::normalize(&part[from..byte]).chars().count();
+            if count > before {
+                part = &part[..byte];
+                break;
+            }
+            (before, from, skipped) = (before - count, byte, char);
+        }
+    }
+    let part = &part[from..];
+    // The normalized length of a prefix of the part never shrinks as the prefix grows, so the match
+    // starts at the first character whose prefix normalizes past it.
+    let ends: Vec<usize> = part
+        .char_indices()
+        .skip(1)
+        .map(|(byte, _)| byte)
+        .chain([part.len()])
+        .collect();
+    let within =
+        ends.partition_point(|&end| crate::text::normalize(&part[..end]).chars().count() <= before);
+    Some(piece.char + skipped + within)
+}
+
+/// Bytes a piece of `normalized_in_pieces` holds at least before it ends.
+const PIECE_BYTES: usize = 256;
+
+/// Where a piece of a text starts: its byte and its character in the text, and its byte in the text
+/// normalized.
+struct Piece {
+    byte: usize,
+    char: usize,
+    normalized: usize,
+}
+
+/// `text::normalize(text)`, made piece by piece, with where each piece starts. A piece ends before
+/// whitespace, an ASCII digit, a Hangul syllable or a CJK ideograph, which `text::normalize` does not
+/// look past: none composes with what comes before it, none is a jamo of a run, and none is a cased
+/// letter or a case-ignorable mark, which decide whether a sigma is final.
+fn normalized_in_pieces(text: &str) -> (String, Vec<Piece>) {
+    let mut normalized = String::with_capacity(text.len());
+    let mut pieces = Vec::new();
+    let mut start = Piece {
+        byte: 0,
+        char: 0,
+        normalized: 0,
+    };
+    for (char, (byte, c)) in text.char_indices().enumerate() {
+        let boundary = c.is_whitespace()
+            || c.is_ascii_digit()
+            || matches!(c, '\u{AC00}'..='\u{D7A3}' | '\u{4E00}'..='\u{9FFF}');
+        if boundary && byte - start.byte >= PIECE_BYTES {
+            normalized.push_str(&crate::text::normalize(&text[start.byte..byte]));
+            pieces.push(start);
+            start = Piece {
+                byte,
+                char,
+                normalized: normalized.len(),
+            };
+        }
+    }
+    normalized.push_str(&crate::text::normalize(&text[start.byte..]));
+    pieces.push(start);
+    (normalized, pieces)
 }
 
 /// `value`, or `default` when absent, kept within `min..=max`.
@@ -947,8 +1093,15 @@ impl Archive<'_> {
         ))
     }
 
-    fn line(&self, row: &ItemRow, hit: bool) -> QueryResult<Line> {
-        let (text, cut_text) = cut(&row.text);
+    /// The line of `row`, whose text starts at its character `start`, which is inside it or 0.
+    fn line(&self, row: &ItemRow, hit: bool, start: usize) -> QueryResult<Line> {
+        let begin = row
+            .text
+            .char_indices()
+            .nth(start)
+            .map_or(row.text.len(), |(at, _)| at);
+        let (text, more) = cut(&row.text[begin..]);
+        let whole = start == 0 && !more;
         let (sender, cut_sender) = cut(row.sender.as_deref().unwrap_or(""));
         let title = row.title.as_deref().map(cut);
         let mut statement = self.store.conn().prepare_cached(
@@ -976,12 +1129,15 @@ impl Archive<'_> {
             source_item_id: row.src_item_id.clone(),
             ts: self.ts(row.ts_ms),
             sender,
-            truncated: cut_text
+            truncated: !whole
                 || cut_sender
                 || cut_recipients
                 || title.as_ref().is_some_and(|(_, cut)| *cut),
             title: title.map(|(title, _)| title),
             text,
+            text_offset: start,
+            next_offset: more.then_some(start + MAX_TEXT_CHARS),
+            text_chars: (!whole).then(|| row.text.chars().count()),
             recipients,
             folder: row.folder.clone(),
             category: row.category.clone(),
@@ -1183,18 +1339,14 @@ impl Archive<'_> {
             }
         }
         let fusing = semantic == Semantic::Ok;
+        // More than `limit` even without fusion: a unit that folds into an earlier hit takes no place.
         let found = if ranking == Ranking::Semantic {
             Vec::new()
         } else {
-            search::keyword_search(
-                self.store,
-                &args.query,
-                args.mode,
-                &filter,
-                if fusing { CANDIDATES } else { limit },
-            )?
+            search::keyword_search(self.store, &args.query, args.mode, &filter, CANDIDATES)?
         };
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
+        let terms = match_terms(&args.query);
 
         // Fusion units, each with its best keyword rank and its semantic rank.
         let mut units: Vec<Unit> = Vec::new();
@@ -1229,9 +1381,11 @@ impl Archive<'_> {
         // Stable: a tie keeps the keyword order, then the semantic order.
         units.sort_by(|a, b| score(b).total_cmp(&score(a)));
         let mut seen_texts = HashSet::new();
-        // The pieces of a split item are different texts with the same lines.
-        let mut seen_lines: HashSet<Vec<i64>> = HashSet::new();
-        let mut hits = Vec::new();
+        // The hit that shows each item as a line.
+        let mut shown: std::collections::HashMap<i64, usize> = Default::default();
+        // Where the line of each item that matched starts: once per item, which windows can share.
+        let mut starts: std::collections::HashMap<i64, usize> = Default::default();
+        let mut hits: Vec<SearchHit> = Vec::new();
         for unit in units {
             if hits.len() == limit {
                 break;
@@ -1250,11 +1404,6 @@ impl Archive<'_> {
                 }
             };
             let Some(first) = rows.first() else { continue };
-            if matches!(unit, Unit::Chunk(_))
-                && !seen_lines.insert(rows.iter().map(|row| row.id).collect())
-            {
-                continue;
-            }
             let anchor = match unit {
                 Unit::Item(id) => rows.iter().find(|row| row.id == id).unwrap_or(first),
                 Unit::Chunk(_) => found
@@ -1269,6 +1418,18 @@ impl Archive<'_> {
             if semantic_rank.contains_key(&unit) {
                 how.push(Matched::Semantic);
             }
+            // A unit whose anchor an earlier hit shows adds its rankings to that hit, so that no hit
+            // grows past its window and a run of matches does not take every place of the limit.
+            if let Some(&earlier) = shown.get(&anchor.id) {
+                let matched = &mut hits[earlier].matched;
+                matched.extend(how);
+                matched.sort();
+                matched.dedup();
+                continue;
+            }
+            for row in &rows {
+                shown.entry(row.id).or_insert(hits.len());
+            }
             let (source, kind) = self.source_of(&visible, anchor);
             hits.push(SearchHit {
                 anchor_item_id: anchor.id,
@@ -1280,7 +1441,17 @@ impl Archive<'_> {
                 ts_end: self.ts(rows.last().map_or(first.ts_ms, |last| last.ts_ms)),
                 lines: rows
                     .iter()
-                    .map(|line| self.line(line, matched.contains(&line.id)))
+                    .map(|row| {
+                        let hit = matched.contains(&row.id);
+                        let start = if hit {
+                            *starts
+                                .entry(row.id)
+                                .or_insert_with(|| match_start(&row.text, &terms))
+                        } else {
+                            0
+                        };
+                        self.line(row, hit, start)
+                    })
                     .collect::<QueryResult<_>>()?,
             });
         }
@@ -1299,6 +1470,17 @@ impl Archive<'_> {
     pub fn context(&self, allow: &Allow, args: &ContextArgs) -> QueryResult<ContextResult> {
         let visible = self.visible(allow)?;
         let anchor = self.item(&visible, args.item_id)?;
+        let offset = args.offset.unwrap_or(0) as usize;
+        if offset > 0 {
+            let length = anchor.text.chars().count();
+            if offset >= length {
+                return Err(QueryError::BadArgument(format!(
+                    "offset {offset} is not inside the text of item {}, which has {length} characters: \
+                     pass a smaller offset, such as the next_offset of its line, or 0 to read from the start",
+                    anchor.id
+                )));
+            }
+        }
         let rows = if args.thread {
             self.thread(&visible, &anchor)?
         } else {
@@ -1317,7 +1499,7 @@ impl Archive<'_> {
         };
         let mut lines: Vec<Line> = rows
             .iter()
-            .map(|row| self.line(row, false))
+            .map(|row| self.line(row, false, if row.id == anchor.id { offset } else { 0 }))
             .collect::<QueryResult<_>>()?;
         // Over the limit, the items farthest from the reference item go first.
         let budget = budget(&result);
@@ -1478,7 +1660,7 @@ impl Archive<'_> {
         };
         let mut lines: Vec<Line> = rows
             .iter()
-            .map(|row| self.line(row, false))
+            .map(|row| self.line(row, false, 0))
             .collect::<QueryResult<_>>()?;
         let keep = fitting(&lines, budget(&result)).max(1).min(lines.len());
         result.truncated = keep < lines.len();
@@ -1666,7 +1848,8 @@ mod tests {
             }
         }
 
-        /// Adds a source with `items`, restricting each item whose id is in `restricted` with its restriction.
+        /// Adds a configured source with `items`, restricting each item whose id is in `restricted`
+        /// with its restriction.
         fn source(
             &mut self,
             name: &str,
@@ -1674,6 +1857,8 @@ mod tests {
             items: Vec<NewItem>,
             restricted: &[(&str, &str)],
         ) -> i64 {
+            self.configured
+                .push(crate::config::tests::source(name, &[]));
             let source = self.store.create_source(name, kind, "fake", 0).unwrap().id;
             let tx = self.store.begin().unwrap();
             for mut item in items {
@@ -1689,9 +1874,14 @@ mod tests {
             source
         }
 
+        /// Gives the configured source `name` these configuration restrictions.
         fn configure(&mut self, name: &str, restrictions: &[&str]) {
-            self.configured
-                .push(crate::config::tests::source(name, restrictions));
+            let source = self
+                .configured
+                .iter_mut()
+                .find(|source| source.name == name)
+                .unwrap();
+            *source = crate::config::tests::source(name, restrictions);
         }
 
         fn archive(&self) -> Archive<'_> {
@@ -1831,10 +2021,17 @@ mod tests {
         serde_json::from_value(json!({ "query": query })).unwrap()
     }
 
+    /// The items that matched: those of the lines with `hit` set.
     fn found(f: &Fixture, allow: &Allow, args: &SearchArgs) -> Vec<String> {
         let result = f.archive().search(allow, args).unwrap();
-        let mut names = f.names(result.hits.iter().map(|hit| hit.anchor_item_id));
+        let mut names = f.names(result.hits.iter().flat_map(|hit| {
+            hit.lines
+                .iter()
+                .filter(|line| line.hit)
+                .map(|line| line.item_id)
+        }));
         names.sort();
+        names.dedup();
         names
     }
 
@@ -1889,6 +2086,7 @@ mod tests {
                     before: None,
                     after: None,
                     thread: false,
+                    offset: None,
                 },
             )
             .unwrap();
@@ -2015,15 +2213,7 @@ mod tests {
     #[test]
     fn r43_search_leaves_noise_out_unless_the_request_names_it() {
         let f = categorized();
-        let find = |extra| {
-            let result = f
-                .archive()
-                .search(&Allow::All, &with("회의", extra))
-                .unwrap();
-            let mut names = f.names(result.hits.iter().map(|hit| hit.anchor_item_id));
-            names.sort();
-            names
-        };
+        let find = |extra| found(&f, &Allow::All, &with("회의", extra));
         assert_eq!(find(json!({})), ["m1", "m2"], "everything but noise");
         assert_eq!(find(json!({"category": "none"})), ["m1"]);
         assert_eq!(find(json!({"category": "auto"})), ["m2"]);
@@ -2132,6 +2322,7 @@ mod tests {
             before: Some(before),
             after: Some(after),
             thread: false,
+            offset: None,
         };
         let result = a.context(&Allow::All, &args(1, 1)).unwrap();
         assert_eq!(
@@ -2178,6 +2369,7 @@ mod tests {
                     before: None,
                     after: None,
                     thread: false,
+                    offset: None,
                 },
             )
             .unwrap();
@@ -2226,6 +2418,7 @@ mod tests {
             before: Some(1),
             after: Some(1),
             thread: false,
+            offset: None,
         };
         assert_eq!(
             f.names(
@@ -2249,6 +2442,7 @@ mod tests {
                 before: Some(0),
                 after: Some(0),
                 thread: true,
+                offset: None,
             };
             let result = f.archive().context(&Allow::All, &args).unwrap();
             f.names(result.items.iter().map(|l| l.item_id))
@@ -2279,6 +2473,7 @@ mod tests {
             before: None,
             after: None,
             thread: true,
+            offset: None,
         };
         let result = f.archive().context(&Allow::All, &args).unwrap();
         assert_eq!(f.names(result.items.iter().map(|l| l.item_id)), ["a", "b"]);
@@ -2294,12 +2489,12 @@ mod tests {
             Semantic::Disabled,
             "R23: embedding is not built"
         );
-        assert_eq!(result.hits.len(), 3);
-        let hit = result
-            .hits
-            .iter()
-            .find(|hit| hit.anchor_item_id == f.id("f3"))
-            .unwrap();
+        assert_eq!(
+            f.names(result.hits.iter().map(|hit| hit.anchor_item_id)),
+            ["f3"],
+            "f3 is the best match, and f1 and f5 are lines of its hit"
+        );
+        let hit = &result.hits[0];
         assert_eq!(hit.matched, [Matched::Keyword]);
         assert_eq!(
             (hit.source.as_str(), hit.kind.as_str()),
@@ -2376,6 +2571,132 @@ mod tests {
         assert_eq!(any("저녁 보고서", "any"), ["f4", "w2"]);
         assert_eq!(any("저녁 보고서", "all"), Vec::<String>::new());
         assert_eq!(any("회의 점심", "all"), ["f3"]);
+    }
+
+    #[test]
+    fn a_keyword_hit_that_an_earlier_hit_shows_is_folded_into_it_and_leaves_its_place() {
+        // Twelve matches in a row in one chat, then one in each of five other chats.
+        let rooms: Vec<String> = (0..5).map(|i| format!("o{i}")).collect();
+        let mut items: Vec<NewItem> = (0..12)
+            .map(|i| {
+                item(
+                    &format!("r{i:02}"),
+                    FAMILY,
+                    &format!("27T09:{i:02}"),
+                    "x",
+                    "회의",
+                )
+            })
+            .collect();
+        items.extend(
+            rooms
+                .iter()
+                .map(|room| item(room, (room, "다른방"), "27T10:00", "x", "회의")),
+        );
+        let mut f = Fixture::new();
+        f.source("chat", "chat", items, &[]);
+        let result = f
+            .archive()
+            .search(&Allow::All, &search_args("회의"))
+            .unwrap();
+
+        let mut shown = HashSet::new();
+        for hit in &result.hits {
+            assert!(
+                !shown.contains(&hit.anchor_item_id),
+                "{} is a line of an earlier hit",
+                f.names([hit.anchor_item_id])[0]
+            );
+            shown.extend(hit.lines.iter().map(|line| line.item_id));
+        }
+        assert_eq!(
+            found(&f, &Allow::All, &search_args("회의")).len(),
+            17,
+            "every match is a line with hit set"
+        );
+        assert_eq!(
+            result.hits.len(),
+            4 + 5,
+            "the twelve take four windows of five, and the other chats are reached"
+        );
+    }
+
+    #[test]
+    fn a_search_of_limit_1_shows_the_matches_next_to_its_anchor() {
+        let mut f = Fixture::new();
+        f.source(
+            "chat",
+            "chat",
+            vec![
+                item("a", FAMILY, "27T09:00", "x", "회의"),
+                item("b", FAMILY, "27T09:01", "x", "회의"),
+                item("c", FAMILY, "27T09:02", "x", "회의"),
+                item("d", WORK, "27T09:03", "x", "회의"),
+            ],
+            &[],
+        );
+        let a = f.archive();
+        let one = a
+            .search(&Allow::All, &with("회의", json!({"limit": 1})))
+            .unwrap();
+        assert_eq!((one.hits.len(), one.truncated), (1, false));
+        let matched = one.hits[0]
+            .lines
+            .iter()
+            .filter(|line| line.hit)
+            .map(|line| line.item_id);
+        assert_eq!(f.names(matched), ["a", "b", "c"]);
+
+        let all = a.search(&Allow::All, &search_args("회의")).unwrap();
+        assert_eq!(
+            f.names(all.hits.iter().map(|hit| hit.anchor_item_id)),
+            ["a", "d"],
+            "b and c fold into the hit of a"
+        );
+        for hit in &all.hits {
+            let args = json!({"item_id": hit.anchor_item_id});
+            let (context, _) = a.call(&Allow::All, Tool::Context, args).unwrap();
+            assert_eq!(context["item_id"], json!(hit.anchor_item_id));
+        }
+    }
+
+    #[test]
+    fn the_evaluation_counts_a_relevant_item_that_a_hit_marks_as_matched() {
+        // `a` and `b` match next to each other and share one hit; `c` is only a line of it.
+        let mut f = Fixture::new();
+        f.source(
+            "chat",
+            "chat",
+            vec![
+                item("a", FAMILY, "27T09:00", "x", "회의 시간"),
+                item("b", FAMILY, "27T09:01", "x", "회의 장소"),
+                item("c", FAMILY, "27T09:02", "x", "점심"),
+            ],
+            &[],
+        );
+        let query: EvalQuery = serde_json::from_value(json!({
+            "id": "q",
+            "search": {"query": "회의"},
+            "relevant": [
+                {"source": "chat", "id": "a"},
+                {"source": "chat", "id": "b"},
+                {"source": "chat", "id": "c"}
+            ]
+        }))
+        .unwrap();
+        let a = f.archive();
+        assert_eq!(a.search(&Allow::All, &query.search).unwrap().hits.len(), 1);
+        let scores = a.evaluate(&Allow::All, &query).unwrap().unwrap();
+        let keyword = serde_json::to_value(&scores[0]).unwrap();
+        assert_eq!(keyword["ranking"], "keyword");
+        assert_eq!(
+            (
+                keyword["recall_lines"].clone(),
+                keyword["recall_matched"].clone()
+            ),
+            (json!(1.0), json!(2.0 / 3.0)),
+            "a and b matched; c is only shown"
+        );
     }
 
     #[test]
@@ -2630,6 +2951,7 @@ mod tests {
                     before: Some(5),
                     after: Some(5),
                     thread: false,
+                    offset: None,
                 },
             )
         };
@@ -2734,6 +3056,82 @@ mod tests {
         assert_eq!(found(&f, &Allow::All, &search_args("회의")), ["p", "u"]);
     }
 
+    /// What each of the five tools answers `allow` where the source `secret` would show, as the JSON
+    /// of the answer or the text of the tool error.
+    fn secret_answers(f: &Fixture, allow: &Allow) -> Vec<String> {
+        let a = f.archive();
+        [
+            (Tool::Search, json!({"query": "평가"})),
+            (Tool::Context, json!({"item_id": f.id("s1")})),
+            (Tool::Range, json!({"container_id": f.container("hr")})),
+            (Tool::Sources, json!(null)),
+            (Tool::Containers, json!({})),
+        ]
+        .into_iter()
+        .map(|(tool, args)| match a.call(allow, tool, args) {
+            Ok((answer, _)) => answer.to_string(),
+            Err(error) => error.to_string(),
+        })
+        .collect()
+    }
+
+    fn shows_secret(answer: &str) -> bool {
+        answer.contains("인사") || answer.contains("secret")
+    }
+
+    #[test]
+    fn r26_a_source_gone_from_the_configuration_is_seen_only_without_a_scope() {
+        // `secret` was restricted hr by its block of the configuration, which is gone.
+        let mut f = archive();
+        f.configured.retain(|source| source.name != "secret");
+        for allow in [none(), restrictions(&["hr"]), restrictions(&["corp", "hr"])] {
+            let answers = secret_answers(&f, &allow);
+            for answer in &answers {
+                assert!(!shows_secret(answer), "{allow:?}: {answer}");
+            }
+            assert_eq!(
+                answers[1..3],
+                [
+                    format!("there is no item with id {}", f.id("s1")),
+                    format!("there is no container with id {}", f.container("hr"))
+                ],
+                "{allow:?}: its ids look missing"
+            );
+        }
+        for answer in secret_answers(&f, &Allow::All) {
+            assert!(shows_secret(&answer), "the CLI and `*` see it: {answer}");
+        }
+    }
+
+    #[test]
+    fn r26_a_disabled_source_keeps_its_configuration_restrictions() {
+        let mut f = archive();
+        let secret = f
+            .configured
+            .iter_mut()
+            .find(|source| source.name == "secret")
+            .unwrap();
+        secret.enabled = false;
+        for answer in secret_answers(&f, &none()) {
+            assert!(!shows_secret(&answer), "{answer}");
+        }
+        for answer in secret_answers(&f, &restrictions(&["hr"])) {
+            assert!(shows_secret(&answer), "{answer}");
+        }
+    }
+
+    #[test]
+    fn r26_a_source_gone_from_the_configuration_is_hidden_where_its_plugin_restriction_is_allowed()
+    {
+        // `vendor` has the plugin restriction corp and no configuration restriction.
+        let mut f = archive();
+        let vendor = |f: &Fixture, allow: &Allow| found(f, allow, &search_args("일정"));
+        assert_eq!(vendor(&f, &restrictions(&["corp"])), ["v1"]);
+        f.configured.retain(|source| source.name != "vendor");
+        assert!(vendor(&f, &restrictions(&["corp"])).is_empty());
+        assert_eq!(vendor(&f, &Allow::All), ["v1"]);
+    }
+
     #[test]
     fn missing_ids_are_errors_not_empty_answers() {
         let f = archive();
@@ -2745,6 +3143,7 @@ mod tests {
                 before: None,
                 after: None,
                 thread: false,
+                offset: None,
             },
         );
         assert!(matches!(context, Err(QueryError::NotFound(m)) if m.contains("999999")));
@@ -2755,6 +3154,7 @@ mod tests {
                 before: None,
                 after: None,
                 thread: true,
+                offset: None,
             },
         );
         assert!(matches!(deleted, Err(QueryError::NotFound(_))));
@@ -2831,20 +3231,27 @@ mod tests {
     #[test]
     fn limits_are_clamped_to_their_maximum() {
         let mut f = Fixture::new();
-        let items = (0..250)
+        let mut items: Vec<NewItem> = (0..250)
             .map(|i| item(&format!("i{i:03}"), FAMILY, "27T09:00", "x", "회의"))
             .collect();
+        // Matches in rooms of their own, so that no hit holds another.
+        let rooms: Vec<String> = (0..60).map(|i| format!("s{i:02}")).collect();
+        items.extend(
+            rooms
+                .iter()
+                .map(|room| item(room, (room, "방"), "27T09:00", "x", "보고서")),
+        );
         f.source("chat", "chat", items, &[]);
         let a = f.archive();
         assert_eq!(
-            a.search(&Allow::All, &with("회의", json!({"limit": 500})))
+            a.search(&Allow::All, &with("보고서", json!({"limit": 500})))
                 .unwrap()
                 .hits
                 .len(),
             50
         );
         assert_eq!(
-            a.search(&Allow::All, &search_args("회의"))
+            a.search(&Allow::All, &search_args("보고서"))
                 .unwrap()
                 .hits
                 .len(),
@@ -2874,6 +3281,7 @@ mod tests {
                     before: Some(1000),
                     after: Some(1000),
                     thread: false,
+                    offset: None,
                 },
             )
             .unwrap();
@@ -2959,6 +3367,7 @@ mod tests {
                     before: Some(0),
                     after: Some(0),
                     thread: false,
+                    offset: None,
                 },
             )
             .unwrap();
@@ -3000,6 +3409,588 @@ mod tests {
             .unwrap();
         assert!(result.truncated);
         assert!(serde_json::to_string(&result).unwrap().chars().count() <= MAX_RESPONSE_CHARS);
+    }
+
+    /// Mails each alone in a thread of their own, as `(id, title, text)`.
+    fn mails_of(mails: &[(&str, Option<&str>, &str)]) -> Fixture {
+        let mut f = Fixture::new();
+        let items = mails
+            .iter()
+            .map(|(id, title, text)| {
+                let mut mail = item(id, (id, id), "27T09:00", "Kim", text);
+                mail.title = title.map(str::to_string);
+                mail
+            })
+            .collect();
+        f.source("mail", "email", items, &[]);
+        f
+    }
+
+    /// The JSON answer of `tool`, or the text of its error.
+    fn answer(
+        f: &Fixture,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        f.archive()
+            .call(&Allow::All, tool, args)
+            .map(|(answer, _)| answer)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The characters `from..from + count` of `text`.
+    fn chars_of(text: &str, from: usize, count: usize) -> String {
+        text.chars().skip(from).take(count).collect()
+    }
+
+    /// The search line of the item `id`, as JSON.
+    fn search_line(f: &Fixture, query: &str, id: &str) -> serde_json::Value {
+        search_line_of(f, json!({"query": query}), id)
+    }
+
+    /// The line of the item `id` in the answer of `search` to `args`, as JSON.
+    fn search_line_of(f: &Fixture, args: serde_json::Value, id: &str) -> serde_json::Value {
+        let found = answer(f, Tool::Search, args).unwrap();
+        found["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|hit| hit["lines"].as_array().unwrap().clone())
+            .find(|line| line["source_item_id"] == id)
+            .unwrap_or_else(|| panic!("{id} is no line of {found}"))
+    }
+
+    #[test]
+    fn r44_a_search_line_shows_where_a_long_text_matched() {
+        // 20,000 characters with the term at 9,000; a title that matches over a text that does not.
+        let text = format!(
+            "{}분기실적 {}",
+            "가나다라 ".repeat(1800),
+            "마바사아 ".repeat(2199)
+        );
+        let plain = "가나다라 ".repeat(1000);
+        let f = mails_of(&[
+            ("deep", None, &text),
+            ("titled", Some("분기실적 요약"), &plain),
+        ]);
+
+        let line = search_line(&f, "분기실적", "deep");
+        let shown = line["text"].as_str().unwrap();
+        let offset = line["text_offset"].as_u64().unwrap_or(0) as usize;
+        assert!(shown.contains("분기실적"), "from {offset}");
+        assert_eq!(shown, chars_of(&text, offset, MAX_TEXT_CHARS));
+        assert_eq!(line["next_offset"], json!(offset + MAX_TEXT_CHARS));
+        assert_eq!(line["text_chars"], json!(20_000));
+        assert_eq!(
+            (line["hit"].clone(), line["truncated"].clone()),
+            (json!(true), json!(true))
+        );
+        let line = search_line(&f, "분기실적,", "deep");
+        assert!(
+            line["text"].as_str().unwrap().contains("분기실적"),
+            "a term is found by its letters where its punctuation is not in the text"
+        );
+
+        let line = search_line(&f, "분기실적", "titled");
+        assert_eq!(
+            (
+                line["text_offset"].clone(),
+                line["next_offset"].clone(),
+                line["text_chars"].clone()
+            ),
+            (json!(null), json!(MAX_TEXT_CHARS), json!(5000)),
+            "a text without the term shows its start"
+        );
+        assert_eq!(line["text"], chars_of(&plain, 0, MAX_TEXT_CHARS));
+    }
+
+    #[test]
+    fn r44_the_match_is_shown_behind_text_that_normalization_shortens_or_lengthens() {
+        use unicode_normalization::UnicodeNormalization;
+
+        // Decomposed Hangul takes 9 characters for 5 normalized ones; ㎞ takes 1 for 2 (km); a run of
+        // one jamo is kept to two.
+        let decomposed: String = "가나다라 ".nfd().collect::<String>().repeat(1200);
+        let expanded = "㎞ ".repeat(4000);
+        let plain = "가나다라 ".repeat(2000);
+        let tail = "마바사아 ".repeat(1000);
+        let f = mails_of(&[
+            (
+                "decomposed",
+                None,
+                &format!("{decomposed}ＵＳＢ케이블 {tail}"),
+            ),
+            ("expanded", None, &format!("{expanded}분기실적 {tail}")),
+            ("jamo", None, &format!("{plain}웃겨ㅋㅋㅋㅋ진짜 {tail}")),
+        ]);
+        for (query, id, stored) in [
+            ("usb케이블", "decomposed", "ＵＳＢ케이블"),
+            ("분기실적", "expanded", "분기실적"),
+            ("웃겨ㅋㅋ진짜", "jamo", "웃겨ㅋㅋㅋㅋ진짜"),
+        ] {
+            let line = search_line(&f, query, id);
+            assert!(
+                line["text"].as_str().unwrap().contains(stored),
+                "{id}: from {}",
+                line["text_offset"]
+            );
+        }
+    }
+
+    #[test]
+    fn r44_the_match_is_shown_where_normalization_depends_on_the_characters_around_it() {
+        // A capital sigma at the end of a word becomes a final sigma; a Bengali vowel sign written as
+        // two characters composes into one.
+        let filler = "가나다라 ".repeat(1800);
+        let tail = "마바사아 ".repeat(1000);
+        let f = mails_of(&[
+            ("greek", None, &format!("{filler}ΟΔΟΣ {tail}")),
+            (
+                "bengali",
+                None,
+                &format!("{filler}\u{995}\u{9C7}\u{9BE}\u{9A8} {tail}"),
+            ),
+            ("digit", None, &format!("{filler}ΟΔΟΣ1 {tail}계약 {tail}")),
+        ]);
+        for (query, id, stored) in [
+            ("οδος", "greek", "ΟΔΟΣ"),
+            (
+                "\u{995}\u{9CB}\u{9A8}",
+                "bengali",
+                "\u{995}\u{9C7}\u{9BE}\u{9A8}",
+            ),
+        ] {
+            let line = search_line(&f, query, id);
+            assert!(
+                line["text"].as_str().unwrap().contains(stored),
+                "{id}: from {}",
+                line["text_offset"]
+            );
+        }
+        // The index holds `οδος1`, so `οδοσ1` is no match there, and the line shows the term that is.
+        let line = search_line_of(&f, json!({"query": "οδοσ1 계약", "mode": "any"}), "digit");
+        assert!(
+            line["text"].as_str().unwrap().contains("계약"),
+            "digit: from {}",
+            line["text_offset"]
+        );
+    }
+
+    /// Bits of text that normalization shortens, lengthens, drops or changes by what stands next to
+    /// them, and whitespace.
+    fn awkward_bit() -> impl proptest::strategy::Strategy<Value = &'static str> {
+        proptest::sample::select(vec![
+            "가나다라",
+            "\u{1100}\u{1161}\u{1102}\u{1161}",
+            "\u{1100}\u{1161}\u{11A8}",
+            "東京",
+            "12",
+            "ΟΔΟΣ",
+            "ΣΑ",
+            "\u{995}\u{9C7}\u{9BE}",
+            "㎞",
+            "ﬁ",
+            "ㅋㅋㅋㅋ",
+            "e\u{301}",
+            "\u{200B}",
+            "İ",
+            "Ａ",
+            "x",
+            " ",
+            "\n",
+            "\u{3000}",
+            "\u{A0}",
+        ])
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        /// R44: whatever text stands around a term, its line starts 400 characters before it, or
+        /// shows the last 4,000 characters, or the whole text.
+        #[test]
+        fn r44_a_term_behind_any_text_is_shown_from_400_characters_before_it(
+            before in proptest::collection::vec(awkward_bit(), 0..2500),
+            after in proptest::collection::vec(awkward_bit(), 0..2500),
+        ) {
+            let before = before.concat();
+            let text = format!("{before}계약서{}", after.concat());
+            let at = before.chars().count();
+            let length = text.chars().count();
+            let line = search_line(&mails_of(&[("m", None, &text)]), "계약서", "m");
+            let start = if length > MAX_TEXT_CHARS {
+                at.saturating_sub(LEAD_CHARS).min(length - MAX_TEXT_CHARS)
+            } else {
+                0
+            };
+            proptest::prop_assert_eq!(
+                line["text_offset"].as_u64().unwrap_or(0),
+                start as u64
+            );
+            proptest::prop_assert_eq!(
+                line["text"].as_str().unwrap(),
+                chars_of(&text, start, MAX_TEXT_CHARS)
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// R44: the match is looked for in the text as the index normalizes it, made piece by piece.
+        #[test]
+        fn r44_the_pieces_of_a_text_normalize_as_the_whole_text(
+            bits in proptest::collection::vec(awkward_bit(), 0..4000),
+        ) {
+            let text = bits.concat();
+            proptest::prop_assert_eq!(normalized_in_pieces(&text).0, crate::text::normalize(&text));
+        }
+    }
+
+    /// `text_offset`, `next_offset` and `text_chars` of a line, as JSON.
+    fn offsets(line: &serde_json::Value) -> serde_json::Value {
+        json!([line["text_offset"], line["next_offset"], line["text_chars"]])
+    }
+
+    #[test]
+    fn r44_a_line_holds_4000_characters_and_the_4001st_is_read_on() {
+        // The term ends a text of exactly 4,000 characters and one of 4,001, and starts a third.
+        let fits = format!("{}분기실적", "가".repeat(MAX_TEXT_CHARS - 4));
+        let over = format!("{}분기실적", "가".repeat(MAX_TEXT_CHARS - 3));
+        let first = format!("분기실적 {}", "가나다라 ".repeat(2000));
+        let f = mails_of(&[
+            ("fits", None, &fits),
+            ("over", None, &over),
+            ("first", None, &first),
+        ]);
+
+        let line = search_line(&f, "분기실적", "fits");
+        assert_eq!(
+            (
+                offsets(&line),
+                line["truncated"].clone(),
+                line["text"].clone()
+            ),
+            (json!([null, null, null]), json!(null), json!(fits))
+        );
+        let line = search_line(&f, "분기실적", "over");
+        assert_eq!(offsets(&line), json!([1, null, 4001]), "the last 4,000");
+        assert_eq!(line["text"], chars_of(&over, 1, MAX_TEXT_CHARS));
+        let line = search_line(&f, "분기실적", "first");
+        assert_eq!(
+            offsets(&line),
+            json!([null, 4000, 10_005]),
+            "the first 4,000"
+        );
+
+        let read = |id: &str, offset: Option<u32>| {
+            let mut args = json!({"item_id": f.id(id), "before": 0, "after": 0});
+            if let Some(offset) = offset {
+                args["offset"] = json!(offset);
+            }
+            answer(&f, Tool::Context, args)
+        };
+        let start = read("over", None).unwrap();
+        assert_eq!(
+            start,
+            read("over", Some(0)).unwrap(),
+            "offset 0 is the default"
+        );
+        assert_eq!(offsets(&start["items"][0]), json!([null, 4000, 4001]));
+        let last = &read("over", Some(4000)).unwrap()["items"][0];
+        assert_eq!(
+            (offsets(last), last["text"].clone()),
+            (json!([4000, null, 4001]), json!("적"))
+        );
+        assert!(
+            read("over", Some(4001))
+                .unwrap_err()
+                .contains("4001 characters")
+        );
+        let whole = &read("fits", None).unwrap()["items"][0];
+        assert_eq!(offsets(whole), json!([null, null, null]));
+        assert!(
+            read("fits", Some(4000))
+                .unwrap_err()
+                .contains("4000 characters")
+        );
+    }
+
+    #[test]
+    fn r44_lines_read_on_are_whole_characters_and_lose_none() {
+        use unicode_normalization::UnicodeNormalization;
+
+        // Characters of one to four bytes and decomposed syllables; the line at 8,000 starts inside
+        // one.
+        let text: String = "한글 e\u{301}a😀z ".nfd().collect::<String>().repeat(900);
+        let f = mails_of(&[("m", None, &text)]);
+        let mut pages = Vec::new();
+        let mut offset = 0;
+        loop {
+            let context = answer(
+                &f,
+                Tool::Context,
+                json!({"item_id": f.id("m"), "offset": offset}),
+            )
+            .unwrap();
+            let line = context["items"][0].clone();
+            pages.push(line["text"].as_str().unwrap().to_string());
+            let Some(next) = line["next_offset"].as_u64() else {
+                break;
+            };
+            assert_eq!(next, offset + MAX_TEXT_CHARS as u64);
+            offset = next;
+        }
+        assert_eq!(pages.concat(), text);
+        assert!(
+            pages[..pages.len() - 1]
+                .iter()
+                .all(|page| page.chars().count() == MAX_TEXT_CHARS)
+        );
+        assert_eq!(pages.len(), text.chars().count().div_ceil(MAX_TEXT_CHARS));
+    }
+
+    #[test]
+    fn r44_an_offset_does_not_tell_a_missing_deleted_or_hidden_item_apart() {
+        let f = archive();
+        let missing = |id: i64| format!("there is no item with id {id}");
+        for (allow, id) in [
+            (none(), 999_999),
+            (none(), f.id("f6")),
+            (none(), f.id("w2")),
+            (Allow::All, f.id("f6")),
+        ] {
+            for offset in [json!(null), json!(0), json!(1), json!(u32::MAX)] {
+                let error = f
+                    .archive()
+                    .call(
+                        &allow,
+                        Tool::Context,
+                        json!({"item_id": id, "offset": offset}),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(error, missing(id), "{allow:?} {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn r44_a_search_line_shows_the_earliest_term_of_any_mode_and_of_a_prefix() {
+        let filler = |n| "가나다라 ".repeat(n);
+        let text = format!(
+            "{}계약서 {}분기실적 {}",
+            filler(1500),
+            filler(1000),
+            filler(1000)
+        );
+        let contract = 7500;
+        let quarter = contract + 4 + 5000;
+        let f = mails_of(&[("m", None, &text)]);
+        for (args, at, term) in [
+            (
+                json!({"query": "분기실적 계약서", "mode": "any"}),
+                contract,
+                "계약서",
+            ),
+            (
+                json!({"query": "없는말 분기실적", "mode": "any"}),
+                quarter,
+                "분기실적",
+            ),
+            (json!({"query": "분기*"}), quarter, "분기실적"),
+            (json!({"query": "약"}), contract + 1, "계약서"),
+        ] {
+            let line = search_line_of(&f, args.clone(), "m");
+            assert_eq!(line["text_offset"], json!(at - LEAD_CHARS), "{args}");
+            assert!(line["text"].as_str().unwrap().contains(term), "{args}");
+        }
+    }
+
+    #[test]
+    fn r44_a_match_deep_in_a_long_word_is_shown_from_400_characters_before_it() {
+        // A word of 14,004 characters with no space, digit or syllable, and `kern` 7,000 characters
+        // into it; `kern*` makes a hit of the word `kernel` after it.
+        let unit = "Αβγδ\u{301}eﬁ";
+        let word = format!("{}kern{}", unit.repeat(1000), unit.repeat(1000));
+        let text = format!("{}{word} kernel 끝", "가나다라 ".repeat(200));
+        let f = mails_of(&[("m", None, &text)]);
+        let line = search_line(&f, "kern*", "m");
+        let at = 1000 + unit.chars().count() * 1000;
+        assert_eq!(line["text_offset"], json!(at - LEAD_CHARS));
+        assert_eq!(
+            line["text"],
+            chars_of(&text, at - LEAD_CHARS, MAX_TEXT_CHARS)
+        );
+    }
+
+    #[test]
+    fn r44_range_pages_of_long_texts_say_where_each_line_reads_on() {
+        let text = "가나다라 ".repeat(1000);
+        let mut f = Fixture::new();
+        let items = (0..30)
+            .map(|i| {
+                item(
+                    &format!("m{i:02}"),
+                    THREAD,
+                    &format!("27T09:{i:02}"),
+                    "Kim",
+                    &text,
+                )
+            })
+            .collect();
+        f.source("mail", "email", items, &[]);
+        let mut read = Vec::new();
+        let mut cursor = json!(null);
+        loop {
+            let mut args = json!({"container_id": f.container("thread-1")});
+            if !cursor.is_null() {
+                args["cursor"] = cursor;
+            }
+            let page = answer(&f, Tool::Range, args).unwrap();
+            assert!(page.to_string().chars().count() <= MAX_RESPONSE_CHARS);
+            for line in page["items"].as_array().unwrap() {
+                assert_eq!(offsets(line), json!([null, 4000, 5000]));
+                read.push(line["source_item_id"].as_str().unwrap().to_string());
+            }
+            cursor = page["next_cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        let all: Vec<String> = (0..30).map(|i| format!("m{i:02}")).collect();
+        assert_eq!(read, all, "every item once, in order");
+    }
+
+    #[test]
+    fn r44_context_reads_a_long_text_on_from_next_offset_without_gap_or_repeat() {
+        let text: String = (0..1750).map(|i| format!("{i:04}가 ")).collect();
+        let mut f = Fixture::new();
+        let mut reply = item("b", THREAD, "27T09:10", "Lee", &text);
+        reply.reply_to = Some("a".into());
+        f.source(
+            "mail",
+            "email",
+            vec![item("a", THREAD, "27T09:00", "Kim", &text), reply],
+            &[],
+        );
+
+        let mut read = String::new();
+        let mut offset = json!(null);
+        let mut pages = 0;
+        loop {
+            let mut args = json!({"item_id": f.id("b"), "before": 1, "after": 0});
+            if !offset.is_null() {
+                args["offset"] = offset;
+            }
+            let context = answer(&f, Tool::Context, args).unwrap();
+            let (before, line) = (&context["items"][0], &context["items"][1]);
+            assert_eq!(
+                (before["text_offset"].clone(), before["next_offset"].clone()),
+                (json!(null), json!(MAX_TEXT_CHARS)),
+                "the offset applies to the reference item only"
+            );
+            assert_eq!(
+                line["text_offset"],
+                if read.is_empty() {
+                    json!(null)
+                } else {
+                    json!(read.chars().count())
+                }
+            );
+            assert_eq!(line["text_chars"], json!(10_500));
+            read.push_str(line["text"].as_str().unwrap());
+            pages += 1;
+            offset = line["next_offset"].clone();
+            if offset.is_null() {
+                break;
+            }
+        }
+        assert_eq!((pages, read == text), (3, true), "no gap and no repeat");
+
+        let thread = answer(
+            &f,
+            Tool::Context,
+            json!({"item_id": f.id("b"), "thread": true, "offset": 8000}),
+        )
+        .unwrap();
+        let offsets: Vec<serde_json::Value> = thread["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["text_offset"].clone())
+            .collect();
+        assert_eq!(offsets, [json!(null), json!(8000)]);
+
+        let range = answer(
+            &f,
+            Tool::Range,
+            json!({"container_id": f.container("thread-1")}),
+        )
+        .unwrap();
+        let line = &range["items"][0];
+        assert_eq!(
+            (
+                line["text_offset"].clone(),
+                line["next_offset"].clone(),
+                line["text_chars"].clone()
+            ),
+            (json!(null), json!(MAX_TEXT_CHARS), json!(10_500)),
+            "range lines say where to read on with context"
+        );
+    }
+
+    #[test]
+    fn r44_a_short_text_has_no_offsets() {
+        let f = mails_of(&[("short", None, "분기실적 짧은 메일")]);
+        let line = search_line(&f, "분기실적", "short");
+        for field in ["text_offset", "next_offset", "text_chars", "truncated"] {
+            assert_eq!(line[field], json!(null), "{field}: {line}");
+        }
+    }
+
+    #[test]
+    fn r44_an_offset_outside_the_text_is_a_tool_error_that_gives_its_length() {
+        let text = "가".repeat(5000);
+        let mut f = mails_of(&[("long", None, &text)]);
+        f.source(
+            "hidden",
+            "email",
+            vec![item("h", ("h", "h"), "27T09:00", "Kim", &text)],
+            &[("h", "corp")],
+        );
+        let id = f.id("long");
+        let at = |offset: u32| answer(&f, Tool::Context, json!({"item_id": id, "offset": offset}));
+        let last = at(4999).unwrap();
+        assert_eq!(
+            (
+                last["items"][0]["text"].clone(),
+                last["items"][0]["next_offset"].clone()
+            ),
+            (json!("가"), json!(null))
+        );
+        let past = at(5000).unwrap_err();
+        assert!(
+            past.contains("5000 characters") && past.contains("offset"),
+            "{past}"
+        );
+        assert!(at(70_000).unwrap_err().contains("5000 characters"));
+        assert!(answer(&f, Tool::Context, json!({"item_id": id, "offset": -1})).is_err());
+
+        let hidden = f
+            .archive()
+            .call(
+                &none(),
+                Tool::Context,
+                json!({"item_id": f.id("h"), "offset": 9_999}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            hidden,
+            format!("there is no item with id {}", f.id("h")),
+            "a hidden id looks missing"
+        );
     }
 }
 
@@ -3425,6 +4416,25 @@ mod hybrid_tests {
     }
 
     #[test]
+    fn r26_a_source_gone_from_the_configuration_is_left_out_of_semantic_search() {
+        // `진료` is in no text, so every hit is a semantic one.
+        let mut w = world(&of(&[
+            plain("a", "정형외과 예약함"),
+            plain("b", "저녁 뭐 먹지"),
+        ]));
+        let found = |w: &World, allow: &Allow| {
+            let result = w.search(allow, json!({"query": "진료"}));
+            assert_eq!(result.semantic, Semantic::Ok);
+            result.hits.len()
+        };
+        let cleared = Allow::Restrictions(vec!["corp".into()]);
+        assert_eq!(found(&w, &cleared), 2);
+        w.config.sources.clear();
+        assert_eq!(found(&w, &cleared), 0);
+        assert_eq!(found(&w, &Allow::All), 2);
+    }
+
+    #[test]
     fn the_pieces_of_a_long_item_are_one_hit() {
         let long = (0..40)
             .map(|i| format!("병원 검진 안내 {i}번째 문단입니다. 금식은 전날 밤부터."))
@@ -3464,5 +4474,69 @@ mod hybrid_tests {
         assert_eq!(result.semantic, Semantic::Unavailable);
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.hits[0].matched, [Matched::Keyword]);
+    }
+
+    #[test]
+    fn a_fused_hit_that_an_earlier_hit_shows_is_folded_into_it() {
+        // Twelve matches in a row that arrived after the embed stage ran, so that no chunk holds them.
+        let w = world(&of(&[plain("a", "점심 메뉴"), plain("b", "여행 숙소")]));
+        let source = w.store.source("chat-main").unwrap().unwrap().id;
+        let tx = w.store.begin().unwrap();
+        for i in 0..12 {
+            let late = NewItem {
+                src_item_id: format!("r{i:02}"),
+                container_id: "room".into(),
+                container_name: Some("가족방".into()),
+                sender_id: None,
+                sender_name: "홍길동".into(),
+                ts_ms: DAY + 10 * HOUR + i * 60_000,
+                seq: None,
+                title: None,
+                text: "회의 안건".into(),
+                reply_to: None,
+                attachments: vec![],
+                extra: None,
+                recipients: vec![],
+                folder: None,
+                restriction_mask: 0,
+                category: None,
+            };
+            tx.upsert_item(source, &late, 0, false).unwrap();
+        }
+        tx.commit().unwrap();
+        index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+
+        let result = w.search(&Allow::All, json!({"query": "회의"}));
+        assert_eq!(result.semantic, Semantic::Ok);
+        let mut shown = HashSet::new();
+        for hit in &result.hits {
+            assert!(
+                !shown.contains(&hit.anchor_item_id),
+                "{} is a line of an earlier hit",
+                w.text(hit.anchor_item_id)
+            );
+            shown.extend(hit.lines.iter().map(|line| line.item_id));
+        }
+        let matched: HashSet<i64> = result
+            .hits
+            .iter()
+            .flat_map(|hit| hit.lines.iter().filter(|line| line.hit))
+            .map(|line| line.item_id)
+            .collect();
+        assert_eq!(matched.len(), 12, "every match is a line with hit set");
+        let both = result
+            .hits
+            .iter()
+            .find(|hit| {
+                hit.lines
+                    .iter()
+                    .any(|line| w.text(line.item_id) == "여행 숙소")
+            })
+            .unwrap();
+        assert_eq!(
+            both.matched,
+            [Matched::Keyword, Matched::Semantic],
+            "the chunk of 여행 숙소 is folded into the window that shows it"
+        );
     }
 }

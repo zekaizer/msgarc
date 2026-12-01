@@ -23,9 +23,11 @@ Every run builds the dev binaries, starts a daemon of its own under `/tmp/msgarc
 
 **retrieval** sends each query's `search` arguments to the `search` tool, in the query's scope, with `limit` 10.
 
-- recall@10 (anchors): the share of the relevant items that are anchors of the 10 hits.
-- recall@10 (lines): the same over every line the hits carry, the anchor and the items around it. This is what the client actually reads.
-- MRR: the reciprocal rank of the first relevant anchor.
+- recall@10 (matched): the share of the relevant items that the 10 hits mark as matched: the anchor of each hit and its lines with `hit` set. A hit holds the matches next to its anchor as such lines ([Procedure](../docs/design/search.md#procedure)).
+- recall@10 (lines): the same over every line the hits carry, the matches and the items around them. This is what the client actually reads.
+- MRR: the reciprocal rank of the first hit that marks a relevant item as matched.
+
+Results measured before 2026-12-02 give recall@10 (anchors), the share of the relevant items that are anchors, and an MRR of the first relevant anchor. Since matches next to each other share one hit, a match is not always an anchor, and those columns count less than the hits mark.
 - Leaks: items of a source or with a restriction that scope `cloud` does not allow, found in any line of a `cloud` answer. Must be 0.
 
 The `search` arguments are fixed, so retrieval measures the tool, not an agent's ability to rephrase.
@@ -48,22 +50,22 @@ The agent runs with `--strict-mcp-config`, `--setting-sources project` and `--no
 
 ## Results
 
-2026-11-28, build `8343abf` (Phase 3 with its hardening), corpus as committed.
+Retrieval, keyword search only, 2026-12-02, build `8e6c88e`, corpus as committed:
 
-Retrieval, keyword search only:
-
-| Type | Queries | recall@10 (anchors) | recall@10 (lines) | MRR |
+| Type | Queries | recall@10 (matched) | recall@10 (lines) | MRR |
 |---|---|---|---|---|
-| keyword | 13 | 0.687 | 0.841 | 0.772 |
-| filter | 6 | 0.667 | 0.889 | 0.524 |
-| thread | 6 | 0.507 | 0.651 | 0.444 |
-| multi | 6 | 0.300 | 0.521 | 0.361 |
-| paraphrase | 8 | 0.279 | 0.475 | 0.479 |
-| all | 39 | 0.513 | 0.695 | 0.560 |
+| keyword | 13 | 0.687 | 0.841 | 0.833 |
+| filter | 6 | 0.667 | 0.889 | 0.542 |
+| thread | 6 | 0.507 | 0.651 | 0.667 |
+| multi | 6 | 0.487 | 0.583 | 0.574 |
+| paraphrase | 8 | 0.279 | 0.475 | 0.542 |
+| all | 39 | 0.542 | 0.704 | 0.663 |
 
-No `cloud` answer held a hidden item. The median answer was 2,648 characters, the largest 8,770, and the median latency 1.6 ms. The lines around each hit raise recall by about 0.18 over the anchors alone. A `paraphrase` question finds its answer in the first search less than half the time: the answering line shares no word with the question (`정산` asked, `n빵하면 304,000원씩` written).
+No `cloud` answer held a hidden item. The median answer was 2,437 characters, the largest 8,682, and the median latency 2.4 ms. The lines around the matches raise recall by about 0.16 over the matches alone. A `paraphrase` question finds its answer in the first search less than half the time: the answering line shares no word with the question (`정산` asked, `n빵하면 304,000원씩` written).
 
-Agent, Claude Code with `--model sonnet`, one full run:
+The same harness on build `6550e3f`, before matches next to each other shared a hit, gives 0.513, 0.695 and 0.632 for all 39 queries. Two queries changed. In `fam-q08` two hits folded into earlier ones, and the places they left reach a relevant item in a hit of its own. In `mail-q04` a relevant item that the first hit showed is now marked as matched: a line is marked when its item is among the top 100 keyword matches, where it was among the top 10.
+
+Agent, 2026-11-28, build `8343abf` (Phase 3 with its hardening), Claude Code with `--model sonnet`, one full run:
 
 | Type | Questions | Correct | Citation recall | Tool calls (mean) |
 |---|---|---|---|---|
@@ -138,7 +140,7 @@ python3 -I eval/mcp_eval.py rankings --embed-url http://127.0.0.1:8090/v1 --corp
 
 `msgarc embed check` against it reported dimension 1024, an input read to 5,482 characters, batches of 256 or more, 0.6 chunks of 1,200 characters per second, and a cosine of 0.9996 between a text embedded alone and inside a batch.
 
-`msgarc eval` scores each ranking by the lines of its 10 hits, the anchors, and the reciprocal rank of the first hit whose lines hold a relevant item. That rank counts lines, so its MRR is higher than the anchor MRR of `retrieval` above. 2026-11-28, build `947434a`.
+`msgarc eval` scores each ranking by the lines of its 10 hits, the items they mark as matched (the anchors, before 2026-12-02), and the reciprocal rank of the first hit whose lines hold a relevant item. That rank counts lines, so its MRR is at least the MRR of `retrieval` above. 2026-11-28, build `947434a`.
 
 Synthetic corpus, 366 chunks, 39 answerable questions:
 

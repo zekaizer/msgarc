@@ -4,6 +4,30 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-02
+
+### Added
+
+- A long text is read whole ([ADR 0012](docs/adr/0012-long-texts-show-the-match-and-are-read-on-with-an-offset-of-context.md)). A `search` line whose text is longer than the 4,000 characters of a line shows the part that matched, not the start. A line that does not hold the whole text carries `text_offset`, `next_offset` and `text_chars`, and `context` takes `offset`, as `msgarc context` takes `--offset`, to read on.
+- `msgarc-plugin-pst --stats` counts the mail with `In-Reply-To` and no `References`, and those of them whose parent in the files is a reply too: the mail that falls out of its thread.
+
+### Changed
+
+- **Breaking**: a source without an entry in the configuration is seen by the CLI and by a scope with `clearances = ["*"]` only. The restrictions of its entry were lost with the entry, and it showed in every scope. Keep the entry of a source that is retired, with `enabled = false`.
+- **Breaking**: the daemon does not start with a configuration that holds an unknown top-level key or table, such as `[[sources]]`; the error names it.
+- Matches that an earlier hit already shows are marked in that hit and take no place of their own, so matches next to each other no longer fill `limit`. `msgarc search` prints each item that matched once, which can be more lines than `--limit`. `msgarc eval` and `eval/mcp_eval.py` count the items a hit marks as matched: the column `recall@10 anchors` is `recall@10 matched`.
+- `requests_per_minute` is one limit for the embed stage and the searches of a daemon. A search whose turn is not within `query_timeout_ms` answers with keyword results at once instead of waiting; at 20 requests a minute or fewer, with the default timeout, that is the first search after the start and after an embed job.
+- The mail plugins name a thread without `AW:`, `SV:`, `WG:`, `답변:`, counts such as `Re[2]:` and repeated prefixes. A thread whose name changes is chunked and embedded again once.
+- The mail plugins keep the body of a forward whole, read every text part, and remove the earlier mail below an Outlook header block, under an attribution folded over two lines and in the `<blockquote>` of an HTML reply. Mail in ISO-2022-KR is decoded. Stored mail gets the new text with `msgarc run ingest --source NAME --full`.
+- `msgarc-plugin-imap` asks for the sizes of new mail and fetches it in batches of at most 8 MiB.
+
+### Fixed
+
+- A source whose plugin cannot be started fails alone, with its reason in `job_runs` and `status`; the other sources and the later stages run.
+- A mail that an IMAP or POP3 server refuses to send is passed over with a warning instead of stopping its source at that mail on every run.
+- A `Message-ID` or MIME type of any length no longer makes a line the host refuses.
+- A line of a reply that ends with a colon is no longer removed above a quote of several lines.
+
 ## [0.0.2] - 2026-11-30
 
 ### Added
@@ -38,5 +62,6 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.3]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.3
 [0.0.2]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.2
 [0.0.1]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.1
