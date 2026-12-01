@@ -263,14 +263,14 @@ restrictions = ["corp"]
 
 | Item field | From the mail |
 |---|---|
-| `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, `From`, `Subject` and body |
+| `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, `From`, `Subject` and the first text part of its body |
 | `container.id` | The thread root: the first id of `References`, else `In-Reply-To`, else the mail's own `id` |
 | `container.name` | `Subject` without its leading reply and forward prefixes, however many: one of the words `Re`, `AW`, `SV`, `회신`, `답장`, `답변`, `Fw`, `Fwd`, `WG` and `전달` in any case, an optional count such as `[2]` or `(2)`, and a colon, also after a space and also the full-width `：`. A tag in brackets such as `[EXTERNAL]` is part of the name, and so is a prefix after it |
 | `reply_to` | The first id of `In-Reply-To` |
 | `sender` | `name`: the display name of `From`, else its address; `id`: the address in lower case |
 | `ts` | `Date`; else the server's `INTERNALDATE` (IMAP); else the date of the newest `Received` header. A mail with none of them is skipped with a `log` record |
 | `title` | `Subject` |
-| `text` | The first text part, or the text of the first HTML part, with the quoted earlier mail removed. Cut at 1,000,000 characters, and shorter when the item's line would still reach 8 MB, with a `log` record |
+| `text` | Every part of the body that is text, in reading order and each on lines of its own, an HTML part as its text, with the quoted earlier mail removed. A text file attached to the mail is not part of the body. Cut at 1,000,000 characters, and shorter when the item's line would still reach 8 MB, with a `log` record |
 | `attachments` | Name, MIME type and size of every attachment, `inline` and `content_id` for a part shown inside the body, and for IMAP and POP3 `stored: "owned"` with the `hash` of the copy the plugin kept |
 | `recipients` | `To`, then `Cc`: each with its display name and its address in lower case, whichever the mail has; a name equal to the address is left out. PST takes them from the recipient table, the address from the SMTP address Outlook kept |
 | `folder` | The mailbox (IMAP), `INBOX` (POP3), or the folder path below the top of the file (PST), as `extra.mailbox` has it |

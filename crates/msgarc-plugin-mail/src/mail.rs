@@ -127,7 +127,7 @@ pub fn item(
             content_id: part.content_id().map(|id| first(id, MAX_ADDRESS_CHARS)),
         });
     }
-    let body = message.body_text(0).unwrap_or_default().into_owned();
+    let body = message.text_bodies().collect::<Vec<_>>().join("\n");
     let parts = Parts {
         message_id: message.message_id().map(str::to_string),
         in_reply_to: first_id(message.in_reply_to()),
@@ -145,7 +145,8 @@ pub fn item(
             message.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
             addresses(message.from()).join(","),
             message.subject().unwrap_or_default().to_string(),
-            body.clone(),
+            // The first text part only, as before the body held them all: the ids stay the same.
+            message.body_text(0).unwrap_or_default().into_owned(),
         ],
         body,
         extra: serde_json::Map::from_iter([("mailbox".to_string(), json!(mailbox))]),
@@ -533,6 +534,35 @@ mod tests {
             let found = mail(&format!("Subject: {subject}"), body);
             assert_eq!(found.text, text, "{subject}");
         }
+    }
+
+    #[test]
+    fn every_text_part_of_the_body_is_read_in_order() {
+        let image = "Content-Type: image/png; name=\"a.png\"\r\nContent-Disposition: inline; filename=\"a.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n";
+        let text =
+            |words: &str| format!("Content-Type: text/plain; charset=utf-8\r\n\r\n{words}\r\n");
+        let html = "Content-Type: text/html; charset=utf-8\r\n\r\n<p>셋째 <b>부분</b></p>\r\n";
+        let file = "Content-Type: text/plain; name=\"notes.txt\"\r\nContent-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n첨부 파일\r\n";
+        let multipart = |parts: &[&str]| {
+            let mut body = String::new();
+            for part in parts {
+                body.push_str(&format!("--b\r\n{part}"));
+            }
+            body + "--b--\r\n"
+        };
+        let headers = "Subject: 사진\r\nContent-Type: multipart/mixed; boundary=\"b\"";
+
+        let found = mail(
+            headers,
+            &multipart(&[&text("첫 부분"), image, &text("둘째 부분"), html, file]),
+        );
+        assert_eq!(
+            found.text, "첫 부분\n둘째 부분\n셋째 부분",
+            "not the attached file"
+        );
+
+        let found = mail(headers, &multipart(&[image, &text("사진 뒤의 글")]));
+        assert_eq!(found.text, "사진 뒤의 글", "a first part that is not text");
     }
 
     #[test]
