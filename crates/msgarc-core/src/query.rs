@@ -629,7 +629,7 @@ impl Visible {
 
 /// What `allow` may see of the archive now: the mask of blocked restriction bits, which holds every bit
 /// that names no allowed restriction, and the sources that no source restriction of the plugin or the
-/// configuration hides.
+/// configuration hides. A source that is not in the configuration is seen by `Allow::All` alone.
 fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::Result<Visible> {
     let conn = store.conn();
     // Every bit that names no allowed restriction is blocked, so a restriction created after this read is too.
@@ -661,17 +661,16 @@ fn visible(store: &Store, configured: &[SourceConfig], allow: &Allow) -> crate::
     let mut sources = Vec::new();
     for row in rows {
         let (id, name, kind, mask) = row?;
-        // Restrictions of the configuration are not stored; they apply to every item of the source.
-        let configured = configured
-            .iter()
-            .find(|source| source.name == name)
-            .is_some_and(|source| {
-                source
-                    .restrictions
-                    .iter()
-                    .any(|restriction| !allow.allows(restriction))
-            });
-        if mask & deny == 0 && !configured {
+        // Restrictions of the configuration apply to every item of the source and are not stored: a
+        // source gone from the configuration has lost them.
+        let hidden = match configured.iter().find(|source| source.name == name) {
+            Some(source) => source
+                .restrictions
+                .iter()
+                .any(|restriction| !allow.allows(restriction)),
+            None => allow != &Allow::All,
+        };
+        if mask & deny == 0 && !hidden {
             sources.push(SourceInfo { id, name, kind });
         }
     }
@@ -1666,7 +1665,8 @@ mod tests {
             }
         }
 
-        /// Adds a source with `items`, restricting each item whose id is in `restricted` with its restriction.
+        /// Adds a configured source with `items`, restricting each item whose id is in `restricted`
+        /// with its restriction.
         fn source(
             &mut self,
             name: &str,
@@ -1674,6 +1674,8 @@ mod tests {
             items: Vec<NewItem>,
             restricted: &[(&str, &str)],
         ) -> i64 {
+            self.configured
+                .push(crate::config::tests::source(name, &[]));
             let source = self.store.create_source(name, kind, "fake", 0).unwrap().id;
             let tx = self.store.begin().unwrap();
             for mut item in items {
@@ -1689,9 +1691,14 @@ mod tests {
             source
         }
 
+        /// Gives the configured source `name` these configuration restrictions.
         fn configure(&mut self, name: &str, restrictions: &[&str]) {
-            self.configured
-                .push(crate::config::tests::source(name, restrictions));
+            let source = self
+                .configured
+                .iter_mut()
+                .find(|source| source.name == name)
+                .unwrap();
+            *source = crate::config::tests::source(name, restrictions);
         }
 
         fn archive(&self) -> Archive<'_> {
@@ -2732,6 +2739,70 @@ mod tests {
         );
         assert_eq!(found(&f, &none(), &search_args("회의")), ["p"]);
         assert_eq!(found(&f, &Allow::All, &search_args("회의")), ["p", "u"]);
+    }
+
+    /// What each of the five tools answers `allow` where the source `secret` would show, as the JSON
+    /// of the answer or the text of the tool error.
+    fn secret_answers(f: &Fixture, allow: &Allow) -> Vec<String> {
+        let a = f.archive();
+        [
+            (Tool::Search, json!({"query": "평가"})),
+            (Tool::Context, json!({"item_id": f.id("s1")})),
+            (Tool::Range, json!({"container_id": f.container("hr")})),
+            (Tool::Sources, json!(null)),
+            (Tool::Containers, json!({})),
+        ]
+        .into_iter()
+        .map(|(tool, args)| match a.call(allow, tool, args) {
+            Ok((answer, _)) => answer.to_string(),
+            Err(error) => error.to_string(),
+        })
+        .collect()
+    }
+
+    fn shows_secret(answer: &str) -> bool {
+        answer.contains("인사") || answer.contains("secret")
+    }
+
+    #[test]
+    fn r26_a_source_gone_from_the_configuration_is_seen_only_without_a_scope() {
+        // `secret` was restricted hr by its block of the configuration, which is gone.
+        let mut f = archive();
+        f.configured.retain(|source| source.name != "secret");
+        for allow in [none(), restrictions(&["hr"]), restrictions(&["corp", "hr"])] {
+            let answers = secret_answers(&f, &allow);
+            for answer in &answers {
+                assert!(!shows_secret(answer), "{allow:?}: {answer}");
+            }
+            assert_eq!(
+                answers[1..3],
+                [
+                    format!("there is no item with id {}", f.id("s1")),
+                    format!("there is no container with id {}", f.container("hr"))
+                ],
+                "{allow:?}: its ids look missing"
+            );
+        }
+        for answer in secret_answers(&f, &Allow::All) {
+            assert!(shows_secret(&answer), "the CLI and `*` see it: {answer}");
+        }
+    }
+
+    #[test]
+    fn r26_a_disabled_source_keeps_its_configuration_restrictions() {
+        let mut f = archive();
+        let secret = f
+            .configured
+            .iter_mut()
+            .find(|source| source.name == "secret")
+            .unwrap();
+        secret.enabled = false;
+        for answer in secret_answers(&f, &none()) {
+            assert!(!shows_secret(&answer), "{answer}");
+        }
+        for answer in secret_answers(&f, &restrictions(&["hr"])) {
+            assert!(shows_secret(&answer), "{answer}");
+        }
     }
 
     #[test]

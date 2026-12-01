@@ -15,7 +15,8 @@
 
 - The daemon reads the configuration once at startup. After changing the configuration, restart with `msgarc stop` and `msgarc start`.
 - A source's `name` is its identifier. If the name changes, the host treats it as a new source and ingests from the beginning. The same items are then stored twice, under the old name and the new name. Do not rename sources.
-- Removing a source from the configuration or setting `enabled = false` only stops ingest. Items already stored remain and are searchable.
+- Setting `enabled = false` only stops ingest. Items already stored remain and are searchable, under the restrictions the source's block declares.
+- Removing a source's block from the configuration stops ingest too, and its items remain, but the restrictions of the block are gone with it: they are not stored. The items are then seen only by the CLI and by a scope with `clearances = ["*"]`. To retire a source, keep its block and set `enabled = false`; to let scopes see the items of a removed source again, put its block back with `enabled = false`.
 - A schedule entry's `name` is also an identifier. If the name changes, it is registered as a new entry.
 - Source restrictions and scopes in the configuration take effect as soon as the daemon restarts. No re-ingest is needed. Restrictions declared by a plugin take effect at the next ingest.
 
