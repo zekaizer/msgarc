@@ -4025,6 +4025,225 @@ mod tests {
     }
 
     #[test]
+    fn r45_leaving_out_a_category_that_excludes_the_matches_would_match() {
+        let f = office();
+        assert_eq!(
+            search_answer(&f, json!({"query": "연차", "category": "auto"})).0,
+            json!({
+                "semantic": "disabled",
+                "hits": [],
+                "would_match": [{"without": ["category"]}]
+            })
+        );
+    }
+
+    #[test]
+    fn r45_leaving_out_each_filter_alone_would_match() {
+        let mut f = Fixture::new();
+        f.source(
+            "chat-main",
+            "chat",
+            vec![item("c1", FAMILY, "27T09:00", "홍길동", "출장 일정 공유")],
+            &[],
+        );
+        let mut mail = item("m1", THREAD, "28T09:00", "Park", "보고서 보냅니다");
+        mail.folder = Some("Sent Items".into());
+        mail.recipients = vec![to(Some("Kim Minsu"), "kim@corp.example")];
+        f.source("mail", "email", vec![mail], &[]);
+        for (args, without) in [
+            (json!({"query": "출장", "kind": "email"}), "kind"),
+            (json!({"query": "출장", "source": "mail"}), "source"),
+            (json!({"query": "보고서", "folder": "INBOX"}), "folder"),
+            (json!({"query": "보고서", "to": "2026-11-27"}), "to"),
+            (
+                json!({"query": "보고서", "recipient": "lee@corp.example"}),
+                "recipient",
+            ),
+        ] {
+            assert_eq!(
+                search_answer(&f, args.clone()).0,
+                json!({
+                    "semantic": "disabled",
+                    "hits": [],
+                    "would_match": [{"without": [without]}]
+                }),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn r45_an_answer_whose_hits_were_all_cut_names_no_change() {
+        let mut f = Fixture::new();
+        // A quote takes two characters of JSON, so five lines of them pass the size limit.
+        let quotes = "\"".repeat(MAX_TEXT_CHARS);
+        let items = (0..5)
+            .map(|i| {
+                let text = if i == 2 {
+                    format!("회의 {quotes}")
+                } else {
+                    quotes.clone()
+                };
+                let mut line = item(
+                    &format!("q{i}"),
+                    FAMILY,
+                    &format!("27T09:0{i}"),
+                    &quotes,
+                    &text,
+                );
+                line.title = Some(quotes.clone());
+                line
+            })
+            .collect();
+        f.source("chat-main", "chat", items, &[]);
+        for (args, words_in_no_text) in [
+            (json!({"query": "회의", "source": "chat-main"}), json!(null)),
+            (
+                json!({"query": "회의 휴가", "mode": "any", "source": "chat-main"}),
+                json!(["휴가"]),
+            ),
+        ] {
+            let mut expected = json!({"semantic": "disabled", "hits": [], "truncated": true});
+            if !words_in_no_text.is_null() {
+                expected["words_in_no_text"] = words_in_no_text;
+            }
+            let (answer, count) = search_answer(&f, args.clone());
+            assert_eq!(answer, expected, "{args}");
+            assert_eq!(count, 0, "{args}");
+        }
+    }
+
+    #[test]
+    fn r45_the_evaluation_ranking_computes_none_of_the_fields() {
+        let f = office();
+        let a = f.archive();
+        for args in [
+            json!({"query": "정하은 가족방 휴가"}),
+            json!({"query": "연차 휴가 정하은", "mode": "any"}),
+            json!({"query": "연차", "sender": "박부장"}),
+        ] {
+            let args: SearchArgs = serde_json::from_value(args).unwrap();
+            let searched = a.search(&none(), &args).unwrap();
+            assert!(
+                !searched.words_in_no_text.is_empty() || !searched.would_match.is_empty(),
+                "{searched:?}"
+            );
+            let ranked = a.search_as(&none(), &args, Ranking::Keyword).unwrap();
+            assert_eq!(
+                ranked,
+                SearchResult {
+                    words_in_no_text: vec![],
+                    words_in_sender_names: vec![],
+                    words_in_container_names: vec![],
+                    would_match: vec![],
+                    ..searched
+                },
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r45_a_word_without_a_term_is_named_nowhere() {
+        let f = office();
+        for (args, expected) in [
+            (
+                json!({"query": "회식 ?! 휴가"}),
+                json!({"words_in_no_text": ["휴가"], "would_match": [{"mode": "any"}]}),
+            ),
+            (
+                json!({"query": "?! 휴가"}),
+                json!({"words_in_no_text": ["휴가"]}),
+            ),
+            (
+                json!({"query": "— 정하은 …", "mode": "any"}),
+                json!({"words_in_no_text": ["정하은"], "words_in_sender_names": ["정하은"]}),
+            ),
+        ] {
+            let mut expected = expected;
+            expected["semantic"] = json!("disabled");
+            expected["hits"] = json!([]);
+            assert_eq!(search_answer(&f, args.clone()).0, expected, "{args}");
+        }
+    }
+
+    #[test]
+    fn r45_a_word_that_differs_from_a_text_only_in_case_or_form_is_in_a_text() {
+        let mut f = Fixture::new();
+        f.source(
+            "chat-main",
+            "chat",
+            vec![
+                item("a1", FAMILY, "27T09:00", "홍길동", "Meeting notes"),
+                item("a2", FAMILY, "27T09:10", "김철수", "회의 끝"),
+            ],
+            &[],
+        );
+        use unicode_normalization::UnicodeNormalization;
+
+        let decomposed: String = "회의".nfd().collect();
+        assert_ne!(decomposed, "회의");
+        for word in ["MEETING", "meeting", "Ｍｅｅｔｉｎｇ", decomposed.as_str()] {
+            let (answer, _) =
+                search_answer(&f, json!({"query": format!("{word} 휴가"), "mode": "any"}));
+            assert_eq!(
+                answer["hits"].as_array().unwrap().len(),
+                1,
+                "{word}: {answer}"
+            );
+            assert_eq!(answer["words_in_no_text"], json!(["휴가"]), "{word}");
+            let (alone, _) = search_answer(&f, json!({"query": format!("{word} 휴가")}));
+            assert_eq!(
+                alone,
+                json!({
+                    "semantic": "disabled",
+                    "hits": [],
+                    "words_in_no_text": ["휴가"],
+                    "would_match": [{"mode": "any"}]
+                }),
+                "{word}"
+            );
+        }
+    }
+
+    #[test]
+    fn r45_the_same_request_gives_the_same_answer_in_query_order() {
+        let f = office();
+        let team = f.container("team");
+        let answer = |query: &str| {
+            let args =
+                json!({"query": query, "mode": "any", "sender": "엄마", "container_id": team});
+            let first = search_answer(&f, args.clone()).0.to_string();
+            assert_eq!(search_answer(&f, args).0.to_string(), first, "{query}");
+            first
+        };
+        assert_eq!(
+            answer("저녁 정하은 팀방 엄마 가족방"),
+            json!({
+                "semantic": "disabled",
+                "hits": [],
+                "words_in_no_text": ["정하은", "팀방", "엄마", "가족방"],
+                "words_in_sender_names": ["정하은", "엄마"],
+                "words_in_container_names": ["팀방", "가족방"],
+                "would_match": [{"without": ["container_id"]}, {"without": ["sender"]}]
+            })
+            .to_string()
+        );
+        assert_eq!(
+            answer("가족방 엄마 팀방 정하은 저녁"),
+            json!({
+                "semantic": "disabled",
+                "hits": [],
+                "words_in_no_text": ["가족방", "엄마", "팀방", "정하은"],
+                "words_in_sender_names": ["엄마", "정하은"],
+                "words_in_container_names": ["가족방", "팀방"],
+                "would_match": [{"without": ["container_id"]}, {"without": ["sender"]}]
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
     fn r45_an_answer_with_hits_says_only_which_words_no_text_holds() {
         let f = office();
         let (all, count) = search_answer(&f, json!({"query": "연차"}));
@@ -5343,6 +5562,42 @@ mod hybrid_tests {
         let by_keyword = w.search(&Allow::All, json!({"query": "정형외과 예약"}));
         assert!(by_keyword.hits[0].matched.contains(&Matched::Keyword));
         assert_eq!(by_keyword.words_in_no_text, Vec::<String>::new());
+    }
+
+    #[test]
+    fn r45_the_evaluation_rankings_with_embedding_compute_none_of_the_fields() {
+        let items = [
+            plain("a", "아빠 정형외과 예약 화요일 4시로 바꿨어"),
+            plain("b", "주말에 저녁 같이 먹자"),
+        ];
+        let w = world(&of(&items));
+        let archive = Archive {
+            store: &w.store,
+            sources: &w.config.sources,
+            tz: KST,
+            semantic: Some(&w.source),
+            addresses: true,
+        };
+        let args: SearchArgs = serde_json::from_value(json!({"query": "정형외과 병원"})).unwrap();
+        let searched = w.search(&Allow::All, json!({"query": "정형외과 병원"}));
+        assert_eq!(searched.words_in_no_text, ["병원"]);
+        for ranking in [Ranking::Semantic, Ranking::Keyword] {
+            let ranked = archive.search_as(&Allow::All, &args, ranking).unwrap();
+            assert_eq!(
+                (
+                    ranked.words_in_no_text,
+                    ranked.words_in_sender_names,
+                    ranked.words_in_container_names,
+                    ranked.would_match
+                ),
+                (vec![], vec![], vec![], vec![]),
+                "{ranking:?}"
+            );
+        }
+        let by_meaning = archive
+            .search_as(&Allow::All, &args, Ranking::Semantic)
+            .unwrap();
+        assert!(!by_meaning.hits.is_empty(), "{by_meaning:?}");
     }
 
     #[test]
