@@ -1,6 +1,7 @@
 //! The configuration file (`docs/design/overview.md`, "Configuration file").
 //!
-//! Only the sections that the implemented stages use are interpreted; other tables are left alone.
+//! A key or table it does not define is refused by name, at every level; only `[source.config]`
+//! takes any key, as the plugin's own.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -171,6 +172,7 @@ pub struct SourceConfig {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Raw {
     #[serde(default)]
     storage: RawStorage,
@@ -1072,6 +1074,33 @@ nested = {{ on = true, names = ['a'] }}
         let timeout =
             format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nidle_timeout_minutes = 0\n");
         assert!(config_error(&timeout).contains("idle_timeout_minutes"));
+    }
+
+    #[test]
+    fn an_unknown_top_level_key_is_refused_by_name() {
+        // Ignored, each would leave its sources, schedule or embedding out without a word.
+        for (text, key) in [
+            (
+                format!("{BASE}[[sources]]\nname = 's'\nplugin = '/p'\n"),
+                "sources",
+            ),
+            (
+                format!("{BASE}[schedules]\nname = 'n'\nat = ['02:30']\n"),
+                "schedules",
+            ),
+            (
+                format!("{BASE}[embedding]\nbase_url = 'http://127.0.0.1:8080/v1'\n"),
+                "embedding",
+            ),
+            (format!("db = '{}/a.db'\n{BASE}", root!()), "db"),
+        ] {
+            let parsed = parse(&text);
+            assert!(
+                matches!(&parsed, Err(Error::Config(message)) if message.contains(&format!("`{key}`"))),
+                "{key}: {:?}",
+                parsed.map(|_| ())
+            );
+        }
     }
 
     #[test]

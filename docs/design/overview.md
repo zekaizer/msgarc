@@ -240,6 +240,8 @@ show_addresses = true                     # answers carry mail recipients' addre
 
 The example is not exhaustive. The remaining `[embed]` keys are in [embedding.md](embedding.md#serving-only-c6-d3), the per-source `state_dir` in [plugins.md](plugins.md#execution-and-format-rules), the per-source `env` in [Plugin execution](security.md#plugin-execution), and `audit.log_queries` in [Audit log](security.md#audit-log).
 
+A key or table that msgarc does not know, at the top level as in any table, makes the configuration fail with its name, so the daemon does not start. A misspelt `[[sources]]` therefore cannot leave every source out unnoticed. Only `[source.config]` takes any key, since the plugin reads it.
+
 ## Module layout
 
 The repository is a Cargo workspace with four crates under `crates/`. The dependency direction is `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`; `msgarc-plugin-mail`, with the binaries `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`, depends on `msgarc-protocol` only.
