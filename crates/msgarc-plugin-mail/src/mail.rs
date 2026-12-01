@@ -818,7 +818,11 @@ mod tests {
             ("Reply needed", "Reply needed"),
             ("Re-check: plan", "Re-check: plan"),
             ("Re[x]: plan", "Re[x]: plan"),
+            ("Re(): plan", "Re(): plan"),
+            ("Re[2] : 회의", "회의"),
+            ("Re[2] 회의", "Re[2] 회의"),
             ("전달사항: 회의", "전달사항: 회의"),
+            ("회신율: 90%", "회신율: 90%"),
         ] {
             assert_eq!(thread_name(subject), name, "{subject}");
         }
@@ -895,6 +899,46 @@ mod tests {
             mail(reply, not_a_block).text,
             "From: 기획팀\n자료를 공유합니다.\nTo: 전원\n\n잘 부탁드립니다.",
             "a From: line without a time below it"
+        );
+    }
+
+    #[test]
+    fn a_header_block_needs_its_lines_within_five_lines_of_from() {
+        let reply = "Subject: RE: 주간 보고";
+        let block = |between: usize, rest: &str| {
+            format!(
+                "확인했습니다.\r\n\r\nFrom: Kim <kim@example.com>\r\nTo: Lee <lee@example.com>\r\n{}{rest}\r\n\r\n원문입니다.\r\n",
+                "Cc: Park <park@example.com>\r\n".repeat(between)
+            )
+        };
+        let sent = "Sent: Tuesday, December 1, 2026 10:00 AM";
+        assert_eq!(
+            mail(reply, &block(3, sent)).text,
+            "확인했습니다.",
+            "Sent: on the fifth line"
+        );
+        let sixth = block(4, sent);
+        assert_eq!(
+            mail(reply, &sixth).text,
+            sixth.replace("\r\n", "\n").trim(),
+            "Sent: on the sixth line"
+        );
+        let undated = block(0, "Cc: Park <park@example.com>");
+        assert_eq!(
+            mail(reply, &undated).text,
+            undated.replace("\r\n", "\n").trim(),
+            "no Sent: line"
+        );
+        let unaddressed = "확인했습니다.\r\n\r\nFrom: 기획팀\r\nSent: 어제\r\n\r\n원문입니다.\r\n";
+        assert_eq!(
+            mail(reply, unaddressed).text,
+            "확인했습니다.\n\nFrom: 기획팀\nSent: 어제\n\n원문입니다.",
+            "neither To: nor Subject:"
+        );
+        assert_eq!(
+            mail(reply, &block(0, sent).replace("확인했습니다.\r\n\r\n", "")).text,
+            "",
+            "a reply that adds nothing"
         );
     }
 
