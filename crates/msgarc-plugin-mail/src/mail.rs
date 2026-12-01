@@ -551,8 +551,13 @@ pub fn thread_name(subject: &str) -> String {
 }
 
 /// Whether the first prefix of `subject` is a forward one: the mail is about the mail it forwards.
+/// Tags in brackets before it, such as `[EXTERNAL]`, are passed over.
 fn forwards(subject: &str) -> bool {
-    prefix(subject.trim()).is_some_and(|(prefix, _)| prefix == Prefix::Forward)
+    let mut rest = subject.trim();
+    while let Some((_, after)) = rest.strip_prefix('[').and_then(|tag| tag.split_once(']')) {
+        rest = after.trim_start();
+    }
+    prefix(rest).is_some_and(|(prefix, _)| prefix == Prefix::Forward)
 }
 
 /// The reply or forward prefix that `text` starts with, if any, and the text after it.
@@ -779,6 +784,7 @@ mod tests {
             ("회신 ： 회의", "회의"),
             ("RE: [EXTERNAL] 회의", "[EXTERNAL] 회의"),
             ("[EXTERNAL] 회의", "[EXTERNAL] 회의"),
+            ("[EXTERNAL] FW: 회의", "[EXTERNAL] FW: 회의"),
             ("Report: Q4", "Report: Q4"),
             ("Review: Q4", "Review: Q4"),
             ("Reply needed", "Reply needed"),
@@ -830,6 +836,11 @@ mod tests {
             ("RE: FW: 주간 보고", "FYI"),
             ("회신: 전달: 주간 보고", "FYI"),
             ("주간 보고", "FYI"),
+            ("[EXTERNAL] FW: 주간 보고", whole),
+            ("[EXTERNAL] [Secure]Fwd: 주간 보고", whole),
+            ("[EXTERNAL] RE: FW: 주간 보고", "FYI"),
+            ("[EXTERNAL] 주간 보고", "FYI"),
+            ("[EXTERNAL FW: 주간 보고", "FYI"),
         ] {
             let found = mail(&format!("Subject: {subject}"), body);
             assert_eq!(found.text, text, "{subject}");
