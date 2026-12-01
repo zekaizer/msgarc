@@ -24,6 +24,11 @@ pub struct Mailbox {
     pub uidvalidity: u32,
     /// UID and raw message, in UID order.
     pub mails: Vec<(u32, String)>,
+    /// A fetch of messages whose set holds one of these UIDs gets the answer `NO` or `BAD`, or with
+    /// `DROP` the connection ends.
+    pub refused: Vec<(u32, &'static str)>,
+    /// Every fetch of `RFC822.SIZE` gets the answer `NO`.
+    pub refuse_sizes: bool,
 }
 
 #[derive(Default)]
@@ -59,7 +64,20 @@ impl FakeImap {
             attributes: attributes.iter().map(|a| a.to_string()).collect(),
             uidvalidity,
             mails: Vec::new(),
+            refused: Vec::new(),
+            refuse_sizes: false,
         });
+    }
+
+    /// A fetch of the message `uid` gets `answer`: `NO`, `BAD` or `DROP` (see `Mailbox::refused`).
+    pub fn refuse(&self, mailbox: &str, uid: u32, answer: &'static str) {
+        let mut state = self.state.lock().unwrap();
+        let mailbox = state
+            .mailboxes
+            .iter_mut()
+            .find(|m| m.name == mailbox)
+            .unwrap();
+        mailbox.refused.push((uid, answer));
     }
 
     /// Adds a mail with the next UID of the mailbox.
@@ -261,7 +279,26 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
                     }
                     Some("FETCH") => {
                         let body = args[3].to_ascii_uppercase().contains("BODY");
-                        for uid in in_set(&args[2], &uids) {
+                        let set = in_set(&args[2], &uids);
+                        let refusal = match body {
+                            true => mailbox
+                                .refused
+                                .iter()
+                                .find(|(uid, _)| set.contains(uid))
+                                .map(|(_, answer)| *answer),
+                            false => mailbox.refuse_sizes.then_some("NO"),
+                        };
+                        match refusal {
+                            Some("DROP") => return,
+                            Some(answer) => {
+                                let _ = out.write_all(
+                                    format!("{tag} {answer} cannot fetch\r\n").as_bytes(),
+                                );
+                                continue;
+                            }
+                            None => {}
+                        }
+                        for uid in set {
                             let seq = uids.iter().position(|u| *u == uid).unwrap() + 1;
                             let raw = &mailbox.mails[seq - 1].1;
                             if body {

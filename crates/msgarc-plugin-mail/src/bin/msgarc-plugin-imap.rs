@@ -305,45 +305,32 @@ fn fetch(
             .collect();
         uids.sort_unstable();
         for chunk in uids.chunks(CURSOR_EVERY) {
-            let sizes: HashMap<u32, u64> = session
-                .uid_fetch(set(chunk), "(UID RFC822.SIZE)")
-                .map_err(|e| format!("fetching sizes from mailbox {name}: {e}"))?
-                .iter()
-                .filter_map(|f| Some((f.uid?, u64::from(f.size?))))
-                .collect();
-            for batch in batches(chunk, &sizes) {
-                let fetches = session
-                    .uid_fetch(set(batch), "(UID INTERNALDATE BODY.PEEK[])")
-                    .map_err(|e| format!("fetching from mailbox {name}: {e}"))?;
-                let mut fetched: Vec<_> = fetches.iter().filter(|f| f.uid.is_some()).collect();
-                fetched.sort_by_key(|f| f.uid);
-                for message in fetched {
-                    let uid = message.uid.expect("filtered above");
-                    let internal = message.internal_date().map(|date| date.to_rfc3339());
-                    let item = match message.body() {
-                        Some(raw) => mail::item(raw, &name, internal.as_deref(), originals)?,
-                        None => None,
-                    };
-                    match item {
-                        Some((mut item, cut)) => {
-                            if cut {
-                                log(
-                                    out,
-                                    "warn",
-                                    &format!(
-                                        "the body of {name} UID {uid} was cut at {} characters",
-                                        mail::MAX_TEXT_CHARS
-                                    ),
-                                )?;
-                            }
-                            item.category = rules.category(&item);
-                            write(out, &Record::Item(Box::new(item)))?;
+            let batches = match session.uid_fetch(set(chunk), "(UID RFC822.SIZE)") {
+                Ok(fetches) => {
+                    let sizes: HashMap<u32, u64> = fetches
+                        .iter()
+                        .filter_map(|f| Some((f.uid?, u64::from(f.size?))))
+                        .collect();
+                    batches(chunk, &sizes)
+                }
+                // Without sizes, a batch of one mail is as small as a batch gets.
+                Err(e) if refused(&e) => chunk.chunks(1).collect(),
+                Err(e) => return Err(format!("fetching sizes from mailbox {name}: {e}")),
+            };
+            for batch in batches {
+                if !read(session, batch, &name, originals, rules, out)? {
+                    // Each mail is asked for alone, and one refused alone is passed over, so that
+                    // the cursor gets past it.
+                    for uid in batch {
+                        let alone = std::slice::from_ref(uid);
+                        if batch.len() > 1 && read(session, alone, &name, originals, rules, out)? {
+                            continue;
                         }
-                        None => log(
+                        log(
                             out,
                             "warn",
-                            &format!("{name} UID {uid} is not a readable mail; skipped"),
-                        )?,
+                            &format!("the server refuses to send {name} UID {uid}; passed over"),
+                        )?;
                     }
                 }
                 let last = *batch.last().expect("batches are not empty");
@@ -369,6 +356,60 @@ fn fetch(
         }
     }
     Ok(())
+}
+
+/// Writes the items of the mails `uids` of the open mailbox `name`. False when the server refuses
+/// to send them; a failure of the connection is an error.
+fn read(
+    session: &mut Session,
+    uids: &[u32],
+    name: &str,
+    originals: Option<&Originals>,
+    rules: &Rules,
+    out: &mut impl Write,
+) -> Result<bool, String> {
+    let fetches = match session.uid_fetch(set(uids), "(UID INTERNALDATE BODY.PEEK[])") {
+        Ok(fetches) => fetches,
+        Err(e) if refused(&e) => return Ok(false),
+        Err(e) => return Err(format!("fetching from mailbox {name}: {e}")),
+    };
+    let mut fetched: Vec<_> = fetches.iter().filter(|f| f.uid.is_some()).collect();
+    fetched.sort_by_key(|f| f.uid);
+    for message in fetched {
+        let uid = message.uid.expect("filtered above");
+        let internal = message.internal_date().map(|date| date.to_rfc3339());
+        let item = match message.body() {
+            Some(raw) => mail::item(raw, name, internal.as_deref(), originals)?,
+            None => None,
+        };
+        match item {
+            Some((mut item, cut)) => {
+                if cut {
+                    log(
+                        out,
+                        "warn",
+                        &format!(
+                            "the body of {name} UID {uid} was cut at {} characters",
+                            mail::MAX_TEXT_CHARS
+                        ),
+                    )?;
+                }
+                item.category = rules.category(&item);
+                write(out, &Record::Item(Box::new(item)))?;
+            }
+            None => log(
+                out,
+                "warn",
+                &format!("{name} UID {uid} is not a readable mail; skipped"),
+            )?,
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the server answered `NO` or `BAD`: it refuses the command, and the connection is fine.
+fn refused(e: &imap::Error) -> bool {
+    matches!(e, imap::Error::No(_) | imap::Error::Bad(_))
 }
 
 /// `uids` as an IMAP sequence set.

@@ -421,6 +421,86 @@ fn a_fetch_stays_under_a_size_limit_and_a_larger_mail_comes_alone() {
 }
 
 #[test]
+fn a_mail_the_server_refuses_to_send_is_logged_and_passed_over() {
+    let server = server();
+    for mailbox in ["INBOX", "Archive"] {
+        server.add(mailbox, FIRST);
+        server.add(mailbox, REPLY);
+        server.add(mailbox, SECOND_REPLY);
+        server.add(mailbox, LEGACY);
+        server.refuse(mailbox, 2, "NO");
+        server.refuse(mailbox, 4, "BAD");
+    }
+    server.state.lock().unwrap().mailboxes[2].refuse_sizes = true;
+    let mut config = server.config();
+    config["mailboxes"] = json!(["INBOX", "Archive"]);
+    let run = plugin("fetch", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        [
+            "t1@example.com",
+            "t3@example.com",
+            "t1@example.com",
+            "t3@example.com"
+        ]
+    );
+    let warnings: Vec<&str> = run
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    for (warning, (mailbox, uid)) in
+        warnings
+            .iter()
+            .zip([("INBOX", 2), ("INBOX", 4), ("Archive", 2), ("Archive", 4)])
+    {
+        assert!(
+            warning.contains(mailbox) && warning.contains(&format!("UID {uid}")),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("example.com") && !warning.contains("회의"),
+            "no address and no subject: {warning}"
+        );
+    }
+    assert_eq!(
+        run.last_cursor()["mailboxes"],
+        json!({"INBOX": {"uidvalidity": 7, "uid": 4}, "Archive": {"uidvalidity": 11, "uid": 4}}),
+        "the cursor passes them"
+    );
+
+    let commands: Vec<String> = server
+        .commands()
+        .into_iter()
+        .filter(|c| c.contains("BODY"))
+        .collect();
+    assert!(
+        commands[0].contains("UID FETCH 1,2,3,4 "),
+        "the batch first: {commands:?}"
+    );
+}
+
+#[test]
+fn a_connection_lost_during_a_fetch_fails_the_run() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.refuse("INBOX", 2, "DROP");
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(!run.success);
+    assert!(run.ids().is_empty(), "{:?}", run.ids());
+    assert!(
+        run.records.iter().all(|r| r["type"] != "log"),
+        "nothing is passed over: {:?}",
+        run.records
+    );
+    assert_eq!(run.last_cursor(), Value::Null);
+}
+
+#[test]
 fn the_configured_mailboxes_are_read_in_their_order() {
     let server = server();
     server.add("INBOX", FIRST);
