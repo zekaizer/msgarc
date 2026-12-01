@@ -880,10 +880,24 @@ fn first_match(text: &str, terms: &[String]) -> Option<usize> {
     let index = pieces.partition_point(|piece| piece.normalized <= at) - 1;
     let piece = &pieces[index];
     let end = pieces.get(index + 1).map_or(text.len(), |next| next.byte);
-    let part = &text[piece.byte..end];
-    // The normalized length of a prefix of the piece never shrinks as the prefix grows, so the match
+    let mut part = &text[piece.byte..end];
+    let mut before = normalized[piece.normalized..at].chars().count();
+    // A long piece is counted in parts that start with an ASCII character: nothing composes with one
+    // and none is a jamo, so the parts normalize to as many characters as the piece.
+    let (mut from, mut skipped) = (0, 0);
+    for (char, (byte, c)) in part.char_indices().enumerate() {
+        if c.is_ascii() && byte - from >= PIECE_BYTES {
+            let count = crate::text::normalize(&part[from..byte]).chars().count();
+            if count > before {
+                part = &part[..byte];
+                break;
+            }
+            (before, from, skipped) = (before - count, byte, char);
+        }
+    }
+    let part = &part[from..];
+    // The normalized length of a prefix of the part never shrinks as the prefix grows, so the match
     // starts at the first character whose prefix normalizes past it.
-    let before = normalized[piece.normalized..at].chars().count();
     let ends: Vec<usize> = part
         .char_indices()
         .skip(1)
@@ -892,7 +906,7 @@ fn first_match(text: &str, terms: &[String]) -> Option<usize> {
         .collect();
     let within =
         ends.partition_point(|&end| crate::text::normalize(&part[..end]).chars().count() <= before);
-    Some(piece.char + within)
+    Some(piece.char + skipped + within)
 }
 
 /// Bytes a piece of `normalized_in_pieces` holds at least before it ends.
@@ -3791,6 +3805,23 @@ mod tests {
             assert_eq!(line["text_offset"], json!(at - LEAD_CHARS), "{args}");
             assert!(line["text"].as_str().unwrap().contains(term), "{args}");
         }
+    }
+
+    #[test]
+    fn r44_a_match_deep_in_a_long_word_is_shown_from_400_characters_before_it() {
+        // A word of 14,004 characters with no space, digit or syllable, and `kern` 7,000 characters
+        // into it; `kern*` makes a hit of the word `kernel` after it.
+        let unit = "Αβγδ\u{301}eﬁ";
+        let word = format!("{}kern{}", unit.repeat(1000), unit.repeat(1000));
+        let text = format!("{}{word} kernel 끝", "가나다라 ".repeat(200));
+        let f = mails_of(&[("m", None, &text)]);
+        let line = search_line(&f, "kern*", "m");
+        let at = 1000 + unit.chars().count() * 1000;
+        assert_eq!(line["text_offset"], json!(at - LEAD_CHARS));
+        assert_eq!(
+            line["text"],
+            chars_of(&text, at - LEAD_CHARS, MAX_TEXT_CHARS)
+        );
     }
 
     #[test]
