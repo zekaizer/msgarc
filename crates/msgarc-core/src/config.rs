@@ -1105,6 +1105,46 @@ nested = {{ on = true, names = ['a'] }}
     }
 
     #[test]
+    fn a_key_unknown_in_any_table_is_refused_by_name_and_line_and_the_plugins_table_takes_any() {
+        for (text, key, line) in [
+            (
+                format!("{BASE}[[schedule]]\nname = 'n'\nat = ['02:30']\natx = 1\n"),
+                "atx",
+                6,
+            ),
+            (
+                format!("{BASE}[[mcp.scope]]\nname = 'cloud'\nclearance = []\n"),
+                "clearance",
+                5,
+            ),
+            (format!("{BASE}[storage.extra]\nx = 1\n"), "extra", 3),
+            (format!("{BASE}[Embed]\nbase_url = 'x'\n"), "Embed", 3),
+            (
+                format!("{BASE}[[Source]]\nname = 's'\nplugin = '/p'\n"),
+                "Source",
+                3,
+            ),
+        ] {
+            let message = config_error(&text);
+            assert!(
+                message.contains(&format!("`{key}`")) && message.contains(&format!("line {line}")),
+                "{key}: {message}"
+            );
+        }
+        assert!(
+            config_error(&format!("source = 's'\n{BASE}")).contains("line 1"),
+            "a known key of the wrong type"
+        );
+        let plugin = format!(
+            "{BASE}[[source]]\nname = 's'\nplugin = '/p'\n[source.config]\nanything = 1\n[source.config.deeper]\nx = 2\n"
+        );
+        assert_eq!(
+            parse(&plugin).unwrap().sources[0].config,
+            serde_json::json!({"anything": 1, "deeper": {"x": 2}})
+        );
+    }
+
+    #[test]
     fn an_idle_timeout_must_be_a_positive_duration_that_fits() {
         for value in ["-1", "1e300", "nan", "inf", "'ten'"] {
             let text = format!(
