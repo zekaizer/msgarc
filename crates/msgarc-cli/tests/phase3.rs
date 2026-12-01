@@ -223,7 +223,7 @@ fn r8_ic2_stdio_legacy_protocol_search_then_context() {
         json!({"query": "회의", "limit": 2}),
         None,
     )));
-    assert_eq!(found["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(matched_items(&found), 2);
     let anchor = found["hits"][0]["anchor_item_id"].clone();
     let context = tool_json(&mcp.send(call(3, "context", json!({"item_id": anchor}), None)));
     assert!(!context["items"].as_array().unwrap().is_empty());
@@ -644,6 +644,19 @@ fn mcp_post(address: &str, token: Option<&str>, message: &Value, extra: &[(&str,
     http(address, "POST", &headers, &message.to_string())
 }
 
+/// The items a search answer marks as matched. Matches next to each other share one hit.
+fn matched_items(answer: &Value) -> usize {
+    answer["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|hit| hit["lines"].as_array().unwrap())
+        .filter(|line| line["hit"] == true)
+        .map(|line| line["item_id"].as_i64().unwrap())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
 fn hits_over_http(address: &str, token: Option<&str>, query: &str) -> usize {
     let reply = mcp_post(
         address,
@@ -652,7 +665,7 @@ fn hits_over_http(address: &str, token: Option<&str>, query: &str) -> usize {
         &[],
     );
     assert_eq!(reply.status, 200, "{}", reply.body);
-    tool_json(&reply.json())["hits"].as_array().unwrap().len()
+    matched_items(&tool_json(&reply.json()))
 }
 
 #[test]

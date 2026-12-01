@@ -10,8 +10,10 @@
 3. Determine the fusion units. If a keyword item belongs to a chunk, that chunk is the unit; if it does not, that single item is the unit. When one item is split into several chunks, as with a long mail, the chunk with the smallest `part_no` is used.
    - The keyword rank of a unit is the highest rank among the items that belong to it. Several items of the same chunk do not take up several rank positions.
    - Units with the same `text_hash` are merged into one.
-4. Fuse the two rankings with RRF (k = 60) and pick the top `limit`. The two rankings have equal weight. If there is no semantic ranking, the keyword ranking is the result as is.
-5. Return: for a chunk unit, the lines are the items of the chunk; for an item unit, the lines are that item and the 2 items before and after it in the same container. Items matched by keyword are marked. `anchor_item_id` is the highest-ranked item among those matched by keyword. If no item is matched by keyword, it is the first item of the unit.
+4. Fuse the two rankings with RRF (k = 60). The two rankings have equal weight. If there is no semantic ranking, the keyword ranking is the result as is.
+5. Make hits from the units in the order of the ranking until there are `limit` of them. For a chunk unit, the lines are the items of the chunk; for an item unit, the lines are that item and the 2 items before and after it in the same container. Items matched by keyword are marked. `anchor_item_id` is the highest-ranked item among those matched by keyword. If no item is matched by keyword, it is the first item of the unit.
+   - A unit whose anchor is already a line of an earlier hit makes no hit: its rankings join that hit's `matched`, and it does not count toward `limit`. A unit whose anchor is not shown yet makes a hit of its own, even when its lines overlap an earlier hit. So no hit grows past its window, and a conversation in which many items in a row match takes one hit per window, not every place of the limit. This holds with and without semantic search.
+   - The units come from the top 100 keyword items and the top 100 chunks, so a search whose units fold into fewer than `limit` hits returns fewer.
 
 Weights and a reranker model are not included. If the evaluation query set (U3) shows that the fused results fall short, the weights are then opened as configuration, and if a served reranker model is available, a step that applies it to the top candidates is considered.
 

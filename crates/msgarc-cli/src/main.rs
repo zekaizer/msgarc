@@ -1388,17 +1388,24 @@ fn ask<A: serde::Serialize, R: serde::de::DeserializeOwned>(
     Ok(sent.unwrap_or(code))
 }
 
-/// One line per hit: the item that matched, with its id, time, container and sender.
+/// One line per item that matched, with its id, time, container and sender: hit by hit, the anchor
+/// first, then the other items of the hit that matched; each item once.
 fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
+    let mut printed = std::collections::HashSet::new();
     for hit in &result.hits {
-        let Some(line) = hit
+        let anchor = hit
             .lines
             .iter()
-            .find(|line| line.item_id == hit.anchor_item_id)
-        else {
-            continue;
-        };
-        print_line(line, hit.container.name.as_deref().unwrap_or_default())?;
+            .filter(|line| line.item_id == hit.anchor_item_id);
+        let others = hit
+            .lines
+            .iter()
+            .filter(|line| line.hit && line.item_id != hit.anchor_item_id);
+        for line in anchor.chain(others) {
+            if printed.insert(line.item_id) {
+                print_line(line, hit.container.name.as_deref().unwrap_or_default())?;
+            }
+        }
     }
     if result.truncated {
         out!("(more hits than fit in one answer)");

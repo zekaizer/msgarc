@@ -328,7 +328,7 @@ pub enum Semantic {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Matched {
     Keyword,
@@ -1296,16 +1296,11 @@ impl Archive<'_> {
             }
         }
         let fusing = semantic == Semantic::Ok;
+        // More than `limit` even without fusion: a unit that folds into an earlier hit takes no place.
         let found = if ranking == Ranking::Semantic {
             Vec::new()
         } else {
-            search::keyword_search(
-                self.store,
-                &args.query,
-                args.mode,
-                &filter,
-                if fusing { CANDIDATES } else { limit },
-            )?
+            search::keyword_search(self.store, &args.query, args.mode, &filter, CANDIDATES)?
         };
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
         let terms = match_terms(&args.query);
@@ -1343,9 +1338,9 @@ impl Archive<'_> {
         // Stable: a tie keeps the keyword order, then the semantic order.
         units.sort_by(|a, b| score(b).total_cmp(&score(a)));
         let mut seen_texts = HashSet::new();
-        // The pieces of a split item are different texts with the same lines.
-        let mut seen_lines: HashSet<Vec<i64>> = HashSet::new();
-        let mut hits = Vec::new();
+        // The hit that shows each item as a line.
+        let mut shown: std::collections::HashMap<i64, usize> = Default::default();
+        let mut hits: Vec<SearchHit> = Vec::new();
         for unit in units {
             if hits.len() == limit {
                 break;
@@ -1364,11 +1359,6 @@ impl Archive<'_> {
                 }
             };
             let Some(first) = rows.first() else { continue };
-            if matches!(unit, Unit::Chunk(_))
-                && !seen_lines.insert(rows.iter().map(|row| row.id).collect())
-            {
-                continue;
-            }
             let anchor = match unit {
                 Unit::Item(id) => rows.iter().find(|row| row.id == id).unwrap_or(first),
                 Unit::Chunk(_) => found
@@ -1382,6 +1372,18 @@ impl Archive<'_> {
             }
             if semantic_rank.contains_key(&unit) {
                 how.push(Matched::Semantic);
+            }
+            // A unit whose anchor an earlier hit shows adds its rankings to that hit, so that no hit
+            // grows past its window and a run of matches does not take every place of the limit.
+            if let Some(&earlier) = shown.get(&anchor.id) {
+                let matched = &mut hits[earlier].matched;
+                matched.extend(how);
+                matched.sort();
+                matched.dedup();
+                continue;
+            }
+            for row in &rows {
+                shown.entry(row.id).or_insert(hits.len());
             }
             let (source, kind) = self.source_of(&visible, anchor);
             hits.push(SearchHit {
@@ -1972,10 +1974,17 @@ mod tests {
         serde_json::from_value(json!({ "query": query })).unwrap()
     }
 
+    /// The items that matched: those of the lines with `hit` set.
     fn found(f: &Fixture, allow: &Allow, args: &SearchArgs) -> Vec<String> {
         let result = f.archive().search(allow, args).unwrap();
-        let mut names = f.names(result.hits.iter().map(|hit| hit.anchor_item_id));
+        let mut names = f.names(result.hits.iter().flat_map(|hit| {
+            hit.lines
+                .iter()
+                .filter(|line| line.hit)
+                .map(|line| line.item_id)
+        }));
         names.sort();
+        names.dedup();
         names
     }
 
@@ -2157,15 +2166,7 @@ mod tests {
     #[test]
     fn r43_search_leaves_noise_out_unless_the_request_names_it() {
         let f = categorized();
-        let find = |extra| {
-            let result = f
-                .archive()
-                .search(&Allow::All, &with("회의", extra))
-                .unwrap();
-            let mut names = f.names(result.hits.iter().map(|hit| hit.anchor_item_id));
-            names.sort();
-            names
-        };
+        let find = |extra| found(&f, &Allow::All, &with("회의", extra));
         assert_eq!(find(json!({})), ["m1", "m2"], "everything but noise");
         assert_eq!(find(json!({"category": "none"})), ["m1"]);
         assert_eq!(find(json!({"category": "auto"})), ["m2"]);
@@ -2441,12 +2442,12 @@ mod tests {
             Semantic::Disabled,
             "R23: embedding is not built"
         );
-        assert_eq!(result.hits.len(), 3);
-        let hit = result
-            .hits
-            .iter()
-            .find(|hit| hit.anchor_item_id == f.id("f3"))
-            .unwrap();
+        assert_eq!(
+            f.names(result.hits.iter().map(|hit| hit.anchor_item_id)),
+            ["f3"],
+            "f3 is the best match, and f1 and f5 are lines of its hit"
+        );
+        let hit = &result.hits[0];
         assert_eq!(hit.matched, [Matched::Keyword]);
         assert_eq!(
             (hit.source.as_str(), hit.kind.as_str()),
@@ -2523,6 +2524,54 @@ mod tests {
         assert_eq!(any("저녁 보고서", "any"), ["f4", "w2"]);
         assert_eq!(any("저녁 보고서", "all"), Vec::<String>::new());
         assert_eq!(any("회의 점심", "all"), ["f3"]);
+    }
+
+    #[test]
+    fn a_keyword_hit_that_an_earlier_hit_shows_is_folded_into_it_and_leaves_its_place() {
+        // Twelve matches in a row in one chat, then one in each of five other chats.
+        let rooms: Vec<String> = (0..5).map(|i| format!("o{i}")).collect();
+        let mut items: Vec<NewItem> = (0..12)
+            .map(|i| {
+                item(
+                    &format!("r{i:02}"),
+                    FAMILY,
+                    &format!("27T09:{i:02}"),
+                    "x",
+                    "회의",
+                )
+            })
+            .collect();
+        items.extend(
+            rooms
+                .iter()
+                .map(|room| item(room, (room, "다른방"), "27T10:00", "x", "회의")),
+        );
+        let mut f = Fixture::new();
+        f.source("chat", "chat", items, &[]);
+        let result = f
+            .archive()
+            .search(&Allow::All, &search_args("회의"))
+            .unwrap();
+
+        let mut shown = HashSet::new();
+        for hit in &result.hits {
+            assert!(
+                !shown.contains(&hit.anchor_item_id),
+                "{} is a line of an earlier hit",
+                f.names([hit.anchor_item_id])[0]
+            );
+            shown.extend(hit.lines.iter().map(|line| line.item_id));
+        }
+        assert_eq!(
+            found(&f, &Allow::All, &search_args("회의")).len(),
+            17,
+            "every match is a line with hit set"
+        );
+        assert_eq!(
+            result.hits.len(),
+            4 + 5,
+            "the twelve take four windows of five, and the other chats are reached"
+        );
     }
 
     #[test]
@@ -3045,20 +3094,27 @@ mod tests {
     #[test]
     fn limits_are_clamped_to_their_maximum() {
         let mut f = Fixture::new();
-        let items = (0..250)
+        let mut items: Vec<NewItem> = (0..250)
             .map(|i| item(&format!("i{i:03}"), FAMILY, "27T09:00", "x", "회의"))
             .collect();
+        // Matches in rooms of their own, so that no hit holds another.
+        let rooms: Vec<String> = (0..60).map(|i| format!("s{i:02}")).collect();
+        items.extend(
+            rooms
+                .iter()
+                .map(|room| item(room, (room, "방"), "27T09:00", "x", "보고서")),
+        );
         f.source("chat", "chat", items, &[]);
         let a = f.archive();
         assert_eq!(
-            a.search(&Allow::All, &with("회의", json!({"limit": 500})))
+            a.search(&Allow::All, &with("보고서", json!({"limit": 500})))
                 .unwrap()
                 .hits
                 .len(),
             50
         );
         assert_eq!(
-            a.search(&Allow::All, &search_args("회의"))
+            a.search(&Allow::All, &search_args("보고서"))
                 .unwrap()
                 .hits
                 .len(),
@@ -3932,5 +3988,69 @@ mod hybrid_tests {
         assert_eq!(result.semantic, Semantic::Unavailable);
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.hits[0].matched, [Matched::Keyword]);
+    }
+
+    #[test]
+    fn a_fused_hit_that_an_earlier_hit_shows_is_folded_into_it() {
+        // Twelve matches in a row that arrived after the embed stage ran, so that no chunk holds them.
+        let w = world(&of(&[plain("a", "점심 메뉴"), plain("b", "여행 숙소")]));
+        let source = w.store.source("chat-main").unwrap().unwrap().id;
+        let tx = w.store.begin().unwrap();
+        for i in 0..12 {
+            let late = NewItem {
+                src_item_id: format!("r{i:02}"),
+                container_id: "room".into(),
+                container_name: Some("가족방".into()),
+                sender_id: None,
+                sender_name: "홍길동".into(),
+                ts_ms: DAY + 10 * HOUR + i * 60_000,
+                seq: None,
+                title: None,
+                text: "회의 안건".into(),
+                reply_to: None,
+                attachments: vec![],
+                extra: None,
+                recipients: vec![],
+                folder: None,
+                restriction_mask: 0,
+                category: None,
+            };
+            tx.upsert_item(source, &late, 0, false).unwrap();
+        }
+        tx.commit().unwrap();
+        index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+
+        let result = w.search(&Allow::All, json!({"query": "회의"}));
+        assert_eq!(result.semantic, Semantic::Ok);
+        let mut shown = HashSet::new();
+        for hit in &result.hits {
+            assert!(
+                !shown.contains(&hit.anchor_item_id),
+                "{} is a line of an earlier hit",
+                w.text(hit.anchor_item_id)
+            );
+            shown.extend(hit.lines.iter().map(|line| line.item_id));
+        }
+        let matched: HashSet<i64> = result
+            .hits
+            .iter()
+            .flat_map(|hit| hit.lines.iter().filter(|line| line.hit))
+            .map(|line| line.item_id)
+            .collect();
+        assert_eq!(matched.len(), 12, "every match is a line with hit set");
+        let both = result
+            .hits
+            .iter()
+            .find(|hit| {
+                hit.lines
+                    .iter()
+                    .any(|line| w.text(line.item_id) == "여행 숙소")
+            })
+            .unwrap();
+        assert_eq!(
+            both.matched,
+            [Matched::Keyword, Matched::Semantic],
+            "the chunk of 여행 숙소 is folded into the window that shows it"
+        );
     }
 }
