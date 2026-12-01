@@ -79,6 +79,15 @@ Agent, 2026-11-28, build `8343abf` (Phase 3 with its hardening), Claude Code wit
 
 The run cost USD 4.44, about 7 to 14 seconds per question. No `cloud` answer cited a hidden item, and every `hidden` question was answered as not found, after five calls on average. The agent made up for the weak first searches by searching again with other words and by reading `context` or `range` around the hits. The one wrong answer (`mail-q05`) gave the right amount in a form the answer key did not list, and hedged because the chat and the mail of the corpus named different contract amounts. The corpus and the key were fixed afterwards, and that question and `dev-q09`, whose chat line changed, were answered correctly on a second run.
 
+Agent on the five `hidden` questions (`dev-q07`, `dev-q08`, `dev-q09`, `mail-q08`, `mail-q09`), 2026-12-02, Claude Code with `--model sonnet`, three runs on each build. Before is build `d80ad85`, where a search that found nothing answered with no hits alone. After is build `219eaa2`, where it also says which words no text holds and what would match ([ADR 0013](../docs/adr/0013-a-search-that-finds-nothing-says-what-would-match.md)):
+
+| Build | Tool calls per question (runs) | Mean | Cost per run |
+|---|---|---|---|
+| `d80ad85` | 4.6, 5.0, 4.8 | 4.8 | USD 0.56 |
+| `219eaa2` | 3.4, 3.6, 3.2 | 3.4 | USD 0.38 |
+
+On each build all 15 answers were correct ("not found"), and no answer cited a hidden item. The number covers five questions and one model. The agent still searches a second time with other words, since a word in no text says nothing of its synonyms. The runs on `219eaa2` came before container names were limited to the words in no text.
+
 ## LoCoMo
 
 [LoCoMo](https://github.com/snap-research/locomo) (Maharana et al., 2024) is a public benchmark of long conversations: 10 conversations between two speakers over up to 35 sessions, 5,882 turns, and 1,986 questions whose evidence is a list of turns. It is in English and its conversations were generated with LLMs, so it tests neither the Korean indexing nor real chat. It does give an outside set of questions with marked evidence, which the synthetic corpus cannot. Its license is CC BY-NC 4.0: keep the data and the converted corpus under `.local/`, never in the repository.
