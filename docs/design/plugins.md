@@ -266,7 +266,7 @@ restrictions = ["corp"]
 
 | Item field | From the mail |
 |---|---|
-| `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, `From`, `Subject` and the first text part of its body |
+| `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, `From`, `Subject` and the first text part of its body. An id longer than 1,000 characters is replaced by `sha:` and its BLAKE3, here and in `container.id` and `reply_to` alike, so that a thread holds |
 | `container.id` | The thread root: the first id of `References`, else `In-Reply-To`, else the mail's own `id` |
 | `container.name` | `Subject` without its leading reply and forward prefixes, however many: one of the words `Re`, `AW`, `SV`, `회신`, `답장`, `답변`, `Fw`, `Fwd`, `WG` and `전달` in any case, an optional count such as `[2]` or `(2)`, and a colon, also after a space and also the full-width `：`. A tag in brackets such as `[EXTERNAL]` is part of the name, and so is a prefix after it |
 | `reply_to` | The first id of `In-Reply-To` |
@@ -287,7 +287,7 @@ restrictions = ["corp"]
 - ISO-2022-KR, which the MIME parser reads as a single U+FFFD, is decoded by the plugins: a body part with that charset in any transfer encoding, an encoded word in that charset in the header block of the mail or of a part (subject, names, file names), and a PST message with code page 50225. `extra.headers` keeps the encoded words as sent. The id of such a mail without `Message-ID` is made from the subject as the parser reads it, so that it stays the id it was stored with.
 - Mail deleted on the server stays in the archive: neither plugin writes `delete` records.
 - Mail stored before the plugins sent `recipients` and `folder` ([ADR 0007](../adr/0007-mail-recipients-and-folder-as-protocol-fields.md)) gets them with `msgarc run --source NAME --full`. Each such mail is stored again and indexed again; its chunks keep their vectors, because the chunk text holds neither field.
-- Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, a recipient's name 200, at most 1,000 recipients in each of To and Cc, at most 1,000 attachments with names of 255 characters.
+- Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, a recipient's name 200, at most 1,000 recipients in each of To and Cc, at most 1,000 attachments with names and MIME types of 255 characters, `extra.message_id` 1,000 characters.
 - A time is written only when the host reads it as RFC 3339: a `Date` such as the 31st of February falls back to the next time in the order above.
 
 ### Categories of a mail

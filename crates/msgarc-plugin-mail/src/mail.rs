@@ -22,6 +22,11 @@ const MAX_ADDRESS_CHARS: usize = 320;
 const MAX_RECIPIENT_NAME_CHARS: usize = 200;
 const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
+/// RFC 6838 allows 127 characters for a type and for a subtype.
+const MAX_MIME_CHARS: usize = 255;
+/// A message id longer than this is replaced by its hash. RFC 5322 caps a header line at 998
+/// characters.
+const MAX_ID_CHARS: usize = 1_000;
 const MAX_HEADER_CHARS: usize = 100_000;
 
 /// What a reply or forward prefix of a subject says of the mail.
@@ -228,11 +233,13 @@ pub fn item(
 pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
     let present = |id: Option<String>| id.filter(|id| !id.is_empty());
     let message_id = present(parts.message_id);
-    let parent = present(parts.in_reply_to);
+    let parent = present(parts.in_reply_to).map(bounded_id);
     let id = message_id
         .clone()
+        .map(bounded_id)
         .unwrap_or_else(|| synthetic_id(&parts.fallback));
     let root = present(parts.references_root)
+        .map(bounded_id)
         .or_else(|| parent.clone())
         .unwrap_or_else(|| id.clone());
     let address = parts
@@ -276,6 +283,7 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .take(MAX_ATTACHMENTS)
         .map(|attachment| Attachment {
             name: first(&attachment.name, MAX_ATTACHMENT_NAME_CHARS),
+            mime: attachment.mime.map(|mime| first(&mime, MAX_MIME_CHARS)),
             ..attachment
         })
         .collect();
@@ -301,7 +309,10 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
     let to = extra_addresses(Role::To, &parts.to);
     let cc = extra_addresses(Role::Cc, &parts.cc);
     let mut extra = serde_json::Map::from_iter([
-        ("message_id".to_string(), json!(message_id)),
+        (
+            "message_id".to_string(),
+            json!(message_id.map(|id| first(&id, MAX_ID_CHARS))),
+        ),
         ("to".to_string(), json!(to)),
         ("cc".to_string(), json!(cc)),
     ]);
@@ -509,6 +520,15 @@ fn people(header: Option<AddressList>) -> Vec<Person> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `id` as it is, or `sha:` and its hash when it is longer than `MAX_ID_CHARS`: the same id gives
+/// the same value in every field and on every run, so that threads hold.
+fn bounded_id(id: String) -> String {
+    if id.chars().count() <= MAX_ID_CHARS {
+        return id;
+    }
+    format!("sha:{}", &blake3::hash(id.as_bytes()).to_hex()[..32])
 }
 
 /// An id for a mail without `Message-ID`, the same on every run.
@@ -967,6 +987,41 @@ mod tests {
             "{} bytes",
             line.len()
         );
+    }
+
+    #[test]
+    fn oversized_ids_and_types_make_a_line_the_host_takes_with_stable_ids() {
+        let id = |c: &str| format!("{}@example.com", c.repeat(3_000_000));
+        let (own, root, parent) = (id("m"), id("r"), id("p"));
+        let raw = format!(
+            "Message-ID: <{own}>\r\nReferences: <{root}>\r\nIn-Reply-To: <{parent}>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nbody\r\n--b\r\nContent-Type: application/{}\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\n\r\nx\r\n--b--\r\n",
+            "x".repeat(3_000_000)
+        );
+        let (found, _) = item(raw.as_bytes(), "INBOX", None, None).unwrap().unwrap();
+        acceptable(&found);
+        let line =
+            serde_json::to_string(&msgarc_protocol::Record::Item(Box::new(found.clone()))).unwrap();
+        assert!(
+            line.len() < msgarc_protocol::MAX_LINE_BYTES,
+            "{} bytes",
+            line.len()
+        );
+        assert_eq!(found.text, "body");
+
+        let (again, _) = item(raw.as_bytes(), "INBOX", None, None).unwrap().unwrap();
+        assert_eq!(
+            (&again.id, &again.container.id, &again.reply_to),
+            (&found.id, &found.container.id, &found.reply_to),
+            "the same mail, the same ids"
+        );
+        let root_mail = format!(
+            "Message-ID: <{root}>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 08:00:00 +0900\r\n\r\nroot\r\n"
+        );
+        let (root_item, _) = item(root_mail.as_bytes(), "INBOX", None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.container.id, root_item.id, "the thread holds");
+        assert_ne!(found.id, found.container.id);
     }
 
     #[test]
