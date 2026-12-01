@@ -4,6 +4,10 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- A `search` answer says what the items the scope sees hold of its request ([ADR 0013](docs/adr/0013-a-search-that-finds-nothing-says-what-would-match.md)). `words_in_no_text` lists the words of the query that no text holds, also beside hits, and `words_in_sender_names` and `words_in_container_names` the words that are part of a sender's or a container's name, which `query` does not search. An answer without hits lists in `would_match` each change of the arguments that finds items by keyword, such as `{"mode": "any"}`, `{"category": "noise"}` or `{"without": ["sender"]}`, or the first combined change that does when no single one does. Hidden items count for nothing. `msgarc search` prints the same facts after its hits.
+
 ### Changed
 
 - **Breaking**: `search` and `containers` answer a `source` or `kind` that no source of the scope has with a tool error that lists the sources or kinds the scope sees, instead of an empty answer. `search` answers a `container_id` that names no container the scope sees with the error of `range`, and an empty query with an error that points to `range`. A hidden source gets the same error as a missing one. `msgarc search` exits with 1 for a name, kind or container that does not exist, and with 2 for an empty query.

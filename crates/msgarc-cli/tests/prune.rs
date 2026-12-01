@@ -97,12 +97,14 @@ impl Archive {
         serde_json::from_str(&self.world.msgarc(&all).ok().stdout).unwrap()
     }
 
+    /// The items `msgarc search` prints for `query`: its lines that are not a note in parentheses.
     fn found(&self, query: &str) -> usize {
         self.world
             .msgarc(&["search", query])
             .ok()
             .stdout
             .lines()
+            .filter(|line| !line.starts_with('('))
             .count()
     }
 

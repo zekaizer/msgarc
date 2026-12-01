@@ -54,9 +54,45 @@ pub(crate) fn keyword_search(
     filter: &ItemFilter,
     limit: usize,
 ) -> Result<Vec<KeywordHit>> {
+    let mut hits = Vec::new();
+    if limit > 0 {
+        scan(store, query, mode, filter, true, |hit| {
+            hits.push(hit);
+            hits.len() < limit
+        })?;
+    }
+    Ok(hits)
+}
+
+/// Whether `keyword_search` finds at least one item. Reads the matches in no order, up to the first
+/// one it keeps.
+pub(crate) fn has_match(
+    store: &Store,
+    query: &str,
+    mode: Mode,
+    filter: &ItemFilter,
+) -> Result<bool> {
+    let mut found = false;
+    scan(store, query, mode, filter, false, |_| {
+        found = true;
+        false
+    })?;
+    Ok(found)
+}
+
+/// Hands the visible items that `filter` selects and the terms of `query` match to `visit` until it
+/// returns false: best match first where `ranked`, in no order and without a score otherwise.
+fn scan(
+    store: &Store,
+    query: &str,
+    mode: Mode,
+    filter: &ItemFilter,
+    ranked: bool,
+    mut visit: impl FnMut(KeywordHit) -> bool,
+) -> Result<()> {
     let terms = translate_query(query);
     if terms.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let expr = match mode {
         Mode::All => match_expr(&terms),
@@ -65,9 +101,14 @@ pub(crate) fn keyword_search(
     // Terms whose phrase is exact need no check against the text; under `any` one of them may be what
     // matched, which only the index can tell.
     let exact = or_expr(terms.iter().filter(|term| term.must_contain.is_empty()));
+    let (score, order) = if ranked {
+        ("bm25(items_fts, 2.0, 1.0)", "ORDER BY score, i.id")
+    } else {
+        ("0.0", "")
+    };
     let conn = store.conn();
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT i.id, i.title, i.text, i.sender_name, bm25(items_fts, 2.0, 1.0) AS score, i.folder
+        "SELECT i.id, i.title, i.text, i.sender_name, {score} AS score, i.folder
          FROM items_fts
          JOIN items i ON i.id = items_fts.rowid
          WHERE items_fts MATCH ?1
@@ -78,7 +119,7 @@ pub(crate) fn keyword_search(
            AND (?5 IS NULL OR i.ts_ms >= ?5)
            AND (?6 IS NULL OR i.ts_ms < ?6)
            AND {}
-         ORDER BY score, i.id",
+         {order}",
         category_sql(7)
     ))?;
     let mut rows = statement.query(rusqlite::params![
@@ -90,9 +131,7 @@ pub(crate) fn keyword_search(
         filter.to,
         filter.categories
     ])?;
-    let mut hits = Vec::new();
-    while hits.len() < limit {
-        let Some(row) = rows.next()? else { break };
+    while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let title: Option<String> = row.get(1)?;
         let text: String = row.get(2)?;
@@ -124,14 +163,16 @@ pub(crate) fn keyword_search(
                             )?
                             .exists(rusqlite::params![exact, id])?),
             };
-        if kept {
-            hits.push(KeywordHit {
+        if kept
+            && !visit(KeywordHit {
                 id,
                 score: row.get(4)?,
-            });
+            })
+        {
+            break;
         }
     }
-    Ok(hits)
+    Ok(())
 }
 
 /// The conditions on one item besides its source, container and time. Each part is normalized with

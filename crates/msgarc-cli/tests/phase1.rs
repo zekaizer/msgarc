@@ -102,10 +102,13 @@ fn r4_a_korean_term_finds_particles_and_compounds() {
             .count(),
         1
     );
-    assert_eq!(world.msgarc(&["search", "저녁"]).ok().stdout, "");
+    assert_eq!(
+        world.msgarc(&["search", "저녁"]).ok().stdout,
+        "(in no text: 저녁)\n"
+    );
     assert_eq!(
         world.msgarc(&["search", "회의\" OR \"점심"]).ok().stdout,
-        "",
+        "(in no text: OR)\n(would match with --any)\n",
         "FTS syntax is not interpreted"
     );
 }
@@ -117,7 +120,7 @@ fn index_runs_separately_from_ingest() {
     world.msgarc(&["run", "ingest"]).ok();
     assert_eq!(
         world.msgarc(&["search", "회의"]).ok().stdout,
-        "",
+        "(in no text: 회의)\n",
         "not indexed yet"
     );
     let run = world.msgarc(&["run", "index"]).ok();
@@ -375,7 +378,10 @@ fn deletion_removes_an_item_from_search_and_a_later_item_record_brings_it_back()
         &["{\"type\": \"delete\", \"id\": \"1\"}".to_string()],
     );
     world.msgarc(&["run"]).ok();
-    assert_eq!(world.msgarc(&["search", "회의"]).ok().stdout, "");
+    assert_eq!(
+        world.msgarc(&["search", "회의"]).ok().stdout,
+        "(in no text: 회의)\n"
+    );
     assert_eq!(world.items(), 2, "the row stays as a tombstone");
     world.write("c.jsonl", &[item("1", "주간회의 자료")]);
     world.msgarc(&["run"]).ok();
@@ -936,7 +942,7 @@ fn a_second_daemon_is_refused_and_identical_requests_are_merged() {
 
     let searching = world.msgarc(&["search", "메시지"]).ok();
     assert_eq!(
-        searching.stdout, "",
+        searching.stdout, "(in no text: 메시지)\n",
         "search reads while the daemon writes; nothing is indexed yet"
     );
 

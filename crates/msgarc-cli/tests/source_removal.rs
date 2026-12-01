@@ -107,9 +107,11 @@ fn answers(world: &World, args: &[&str]) -> Vec<Result<String, String>> {
     ]
 }
 
+/// Whether `answer` holds the text of the item, its container or its source. Not the word searched
+/// for: a search that finds nothing names it among the words no text holds.
 fn shows_the_source(answer: &Result<String, String>) -> bool {
     let text = answer.as_ref().unwrap_or_else(|error| error);
-    text.contains("보고서") || text.contains("가족방") || text.contains("chat-main")
+    text.contains("실적") || text.contains("가족방") || text.contains("chat-main")
 }
 
 #[test]

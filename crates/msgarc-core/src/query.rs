@@ -166,6 +166,121 @@ impl SearchArgs {
             limit: None,
         }
     }
+
+    /// The filter arguments this request sets, in the order of `FilterArg`.
+    fn filters(&self) -> Vec<FilterArg> {
+        // No `..`: an argument added to SearchArgs does not compile here until it is classed.
+        let SearchArgs {
+            query: _,
+            mode: _,
+            semantic: _,
+            limit: _,
+            source,
+            kind,
+            container_id,
+            sender,
+            recipient,
+            folder,
+            category,
+            from,
+            to,
+        } = self;
+        [
+            (FilterArg::Source, source.is_some()),
+            (FilterArg::Kind, kind.is_some()),
+            (FilterArg::ContainerId, container_id.is_some()),
+            (FilterArg::Sender, sender.is_some()),
+            (FilterArg::Recipient, recipient.is_some()),
+            (FilterArg::Folder, folder.is_some()),
+            (FilterArg::Category, category.is_some()),
+            (FilterArg::From, from.is_some()),
+            (FilterArg::To, to.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(arg, set)| set.then_some(arg))
+        .collect()
+    }
+}
+
+impl Change {
+    /// `args` with this change made.
+    fn applied_to(&self, args: &SearchArgs) -> SearchArgs {
+        let mut changed = args.clone();
+        for arg in &self.without {
+            match arg {
+                FilterArg::Source => changed.source = None,
+                FilterArg::Kind => changed.kind = None,
+                FilterArg::ContainerId => changed.container_id = None,
+                FilterArg::Sender => changed.sender = None,
+                FilterArg::Recipient => changed.recipient = None,
+                FilterArg::Folder => changed.folder = None,
+                FilterArg::Category => changed.category = None,
+                FilterArg::From => changed.from = None,
+                FilterArg::To => changed.to = None,
+            }
+        }
+        if let Some(mode) = self.mode {
+            changed.mode = mode;
+        }
+        if let Some(category) = &self.category {
+            changed.category = Some(OneOrMany::One(category.clone()));
+        }
+        changed
+    }
+}
+
+/// The changes that `would_match` tries on `args`, a request without hits: the single changes, in
+/// the order an answer lists them, and the combined changes, in the order they are tried. Together
+/// the combined ones search every category without a filter, under `any` where `all` was asked, so
+/// that none of them matches only when no word of the query is in a text.
+fn changes(args: &SearchArgs) -> (Vec<Change>, Vec<Change>) {
+    let filters = args.filters();
+    let any = (args.mode == Mode::All && query_words(&args.query).len() >= 2).then_some(Mode::Any);
+    let noise = || Some("noise".to_string());
+    let mut single = Vec::new();
+    if any.is_some() {
+        single.push(Change {
+            mode: any,
+            ..Change::default()
+        });
+    }
+    if args.category.is_none() {
+        single.push(Change {
+            category: noise(),
+            ..Change::default()
+        });
+    }
+    single.extend(filters.iter().map(|arg| Change {
+        without: vec![*arg],
+        ..Change::default()
+    }));
+    let mut combined: Vec<Change> = Vec::new();
+    for change in [
+        Change {
+            without: filters.clone(),
+            ..Change::default()
+        },
+        Change {
+            mode: any,
+            without: filters.clone(),
+            ..Change::default()
+        },
+        Change {
+            mode: any,
+            category: noise(),
+            without: filters
+                .iter()
+                .copied()
+                .filter(|arg| *arg != FilterArg::Category)
+                .collect(),
+        },
+    ] {
+        // The request itself and a change already tried found nothing.
+        if change != Change::default() && !single.contains(&change) && !combined.contains(&change) {
+            combined.push(change);
+        }
+    }
+    (single, combined)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -336,12 +451,62 @@ pub enum Matched {
     Semantic,
 }
 
+/// What a search found, and what the items the scope sees hold of the words and the arguments of its
+/// request. Every field besides `hits` is decided by visible items alone (R26).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResult {
     pub semantic: Semantic,
     pub hits: Vec<SearchHit>,
+    /// The words of the query, as written, that the title and the text of no visible item hold, in
+    /// any source, container, time and category. Not looked for under `mode` `all` when a hit
+    /// matched by keyword, which holds every word.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words_in_no_text: Vec<String>,
+    /// The words that are part of the sender name of a visible item, as `sender` matches it. Looked
+    /// for among `words_in_no_text`, and among every word when `hits` is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words_in_sender_names: Vec<String>,
+    /// The words that are part of the name of a container with a visible item, as the `query` of
+    /// `containers` matches it. Looked for like `words_in_sender_names`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words_in_container_names: Vec<String>,
+    /// Where `hits` is empty: each change of the request that alone gives a keyword match, or the
+    /// first combined change that does when none alone does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_match: Vec<Change>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+/// A change to a search request: the arguments a client sends next.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    /// Only ever `any`, for a request of `all` with two words or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    /// Only ever `noise`, which a request without `category` leaves out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The filter arguments to leave out, in the order of `FilterArg`. Leaving out `category` searches
+    /// everything but `noise`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<FilterArg>,
+}
+
+/// A `search` argument that narrows the items searched, by its name. The order is the order in which
+/// an answer lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterArg {
+    Source,
+    Kind,
+    ContainerId,
+    Sender,
+    Recipient,
+    Folder,
+    Category,
+    From,
+    To,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,6 +764,22 @@ fn categories(wanted: Option<&OneOrMany<String>>) -> QueryResult<String> {
 }
 
 impl ItemFilter {
+    /// Every item `visible` holds, of every category.
+    fn everything(visible: &Visible) -> ItemFilter {
+        ItemFilter {
+            deny: visible.deny,
+            sources: visible.all(),
+            containers: None,
+            from: None,
+            to: None,
+            sender: None,
+            recipient: None,
+            folder: None,
+            categories: search::EVERY_CATEGORY.to_string(),
+            addresses: false,
+        }
+    }
+
     pub(crate) fn item(&self) -> search::ItemMatch<'_> {
         search::ItemMatch {
             sender: self.sender.as_deref(),
@@ -872,6 +1053,18 @@ fn cut(text: &str) -> (String, bool) {
 /// Characters a search line shows before the first match in a text longer than a line holds.
 const LEAD_CHARS: usize = 400;
 
+/// The words of a query that an answer names: whitespace-separated as written, each once, in query
+/// order, those that have a term to search.
+fn query_words(query: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for word in query.split_whitespace() {
+        if !words.contains(&word) && !crate::text::translate_query(word).is_empty() {
+            words.push(word);
+        }
+    }
+    words
+}
+
 /// The terms of a search query as `text::normalize` leaves them, for finding where a text matched.
 fn match_terms(query: &str) -> Vec<String> {
     query
@@ -1016,6 +1209,17 @@ fn chars<T: Serialize>(value: &T) -> usize {
 /// a cursor, which the envelope may not hold yet.
 fn budget<T: Serialize>(envelope: &T) -> usize {
     MAX_RESPONSE_CHARS.saturating_sub(chars(envelope) + 100)
+}
+
+/// `result` without the trailing hits that do not fit beside its other fields, marked `truncated`
+/// where it lost any.
+fn fit(mut result: SearchResult) -> SearchResult {
+    let mut hits = std::mem::take(&mut result.hits);
+    let keep = fitting(&hits, budget(&result));
+    result.truncated = keep < hits.len();
+    hits.truncate(keep);
+    result.hits = hits;
+    result
 }
 
 fn bad_cursor() -> QueryError {
@@ -1301,17 +1505,185 @@ impl Archive<'_> {
             .unwrap_or_default()
     }
 
+    /// The `search` tool: the hits of both rankings, and what the items the scope sees say about the
+    /// words and the arguments of the request (R45).
     pub fn search(&self, allow: &Allow, args: &SearchArgs) -> QueryResult<SearchResult> {
-        self.search_as(allow, args, Ranking::Hybrid)
+        let visible = self.visible(allow)?;
+        let (semantic, hits) = self.ranked(&visible, args, Ranking::Hybrid)?;
+        let words = query_words(&args.query);
+        let keyword_hit = hits
+            .iter()
+            .any(|hit| hit.matched.contains(&Matched::Keyword));
+        let words_in_no_text = if args.mode == Mode::All && keyword_hit {
+            Vec::new()
+        } else {
+            self.words_in_no_text(&visible, &words)?
+        };
+        let named = if hits.is_empty() {
+            &words
+        } else {
+            &words_in_no_text
+        };
+        let senders = format!("SELECT DISTINCT i.sender_name FROM items i WHERE {VISIBLE}");
+        let containers = format!(
+            "SELECT c.name FROM containers c
+             WHERE EXISTS (SELECT 1 FROM items i WHERE i.container_id = c.id AND {VISIBLE})"
+        );
+        let words_in_sender_names = self.words_in_names(&visible, &senders, named)?;
+        let words_in_container_names = self.words_in_names(&visible, &containers, named)?;
+        let would_match = if hits.is_empty() {
+            self.would_match(&visible, args)?
+        } else {
+            Vec::new()
+        };
+        Ok(fit(SearchResult {
+            semantic,
+            hits,
+            words_in_no_text: words_in_no_text.into_iter().map(str::to_string).collect(),
+            words_in_sender_names,
+            words_in_container_names,
+            would_match,
+            truncated: false,
+        }))
     }
 
-    /// `search` with one ranking or both, for the evaluation.
+    /// `search` with one ranking or both and nothing but its hits, for the evaluation, which scores
+    /// the ranking of the request as sent.
     pub fn search_as(
         &self,
         allow: &Allow,
         args: &SearchArgs,
         ranking: Ranking,
     ) -> QueryResult<SearchResult> {
+        let visible = self.visible(allow)?;
+        let (semantic, hits) = self.ranked(&visible, args, ranking)?;
+        Ok(fit(SearchResult {
+            semantic,
+            hits,
+            words_in_no_text: Vec::new(),
+            words_in_sender_names: Vec::new(),
+            words_in_container_names: Vec::new(),
+            would_match: Vec::new(),
+            truncated: false,
+        }))
+    }
+
+    /// The filter that the request `args` searches with, or the tool error of an argument that is
+    /// malformed or names nothing the scope sees.
+    fn item_filter(&self, visible: &Visible, args: &SearchArgs) -> QueryResult<ItemFilter> {
+        let (from, to) = self.bounds(args.from.as_ref(), args.to.as_ref())?;
+        if let (Some(start), Some(end), Some(from_text), Some(to_text)) =
+            (from, to, &args.from, &args.to)
+            && start >= end
+        {
+            return Err(QueryError::BadArgument(format!(
+                "from {from_text:?} is not earlier than to {to_text:?}, so the time span is empty"
+            )));
+        }
+        for id in args.container_id.iter().flat_map(OneOrMany::to_vec) {
+            self.visible_container(visible, id)?;
+        }
+        Ok(ItemFilter {
+            deny: visible.deny,
+            sources: visible.select(args.source.as_ref(), args.kind.as_ref())?,
+            containers: args
+                .container_id
+                .as_ref()
+                .map(|ids| json_ids(ids.to_vec().into_iter())),
+            from,
+            to,
+            sender: args.sender.as_deref().map(crate::text::normalize),
+            recipient: args.recipient.as_deref().map(crate::text::normalize),
+            folder: args.folder.as_deref().map(crate::text::normalize),
+            categories: categories(args.category.as_ref())?,
+            addresses: self.addresses,
+        })
+    }
+
+    /// The words that the title and the text of no visible item hold, in any category.
+    fn words_in_no_text<'w>(
+        &self,
+        visible: &Visible,
+        words: &[&'w str],
+    ) -> QueryResult<Vec<&'w str>> {
+        let everything = ItemFilter::everything(visible);
+        let mut absent = Vec::new();
+        for word in words {
+            if !search::has_match(self.store, word, Mode::All, &everything)? {
+                absent.push(*word);
+            }
+        }
+        Ok(absent)
+    }
+
+    /// The words that are part of a name the statement `sql` lists for the visible sources (?1) and
+    /// the blocked restrictions (?2), as the `sender` filter matches a name: both normalized.
+    fn words_in_names(
+        &self,
+        visible: &Visible,
+        sql: &str,
+        words: &[&str],
+    ) -> QueryResult<Vec<String>> {
+        let wanted: Vec<String> = words
+            .iter()
+            .map(|word| crate::text::normalize(word))
+            .collect();
+        let mut found = vec![false; words.len()];
+        let mut statement = self.store.conn().prepare_cached(sql)?;
+        let mut names = statement.query(params![visible.all(), visible.deny])?;
+        while found.contains(&false) {
+            let Some(row) = names.next()? else { break };
+            let name: Option<String> = row.get(0)?;
+            let name = crate::text::normalize(name.as_deref().unwrap_or(""));
+            for (found, wanted) in found.iter_mut().zip(&wanted) {
+                *found |= name.contains(wanted.as_str());
+            }
+        }
+        Ok(words
+            .iter()
+            .zip(found)
+            .filter(|(_, found)| *found)
+            .map(|(word, _)| word.to_string())
+            .collect())
+    }
+
+    /// The changes of `args`, a request without hits, that give a keyword match: every single change
+    /// that does, or else the first combined change that does.
+    fn would_match(&self, visible: &Visible, args: &SearchArgs) -> QueryResult<Vec<Change>> {
+        let matches = |change: &Change| -> QueryResult<bool> {
+            let changed = change.applied_to(args);
+            let filter = self.item_filter(visible, &changed)?;
+            Ok(search::has_match(
+                self.store,
+                &changed.query,
+                changed.mode,
+                &filter,
+            )?)
+        };
+        let (single, combined) = changes(args);
+        let mut matching = Vec::new();
+        for change in single {
+            if matches(&change)? {
+                matching.push(change);
+            }
+        }
+        if matching.is_empty() {
+            for change in combined {
+                if matches(&change)? {
+                    return Ok(vec![change]);
+                }
+            }
+        }
+        Ok(matching)
+    }
+
+    /// The hits of `args` under `ranking`, before the size limit.
+    fn ranked(
+        &self,
+        visible: &Visible,
+        args: &SearchArgs,
+        ranking: Ranking,
+    ) -> QueryResult<(Semantic, Vec<SearchHit>)> {
         if args.query.trim().is_empty() {
             return Err(QueryError::BadArgument(
                 "the query is empty: give at least one search term; to read a container without a query, call range"
@@ -1328,34 +1700,7 @@ impl Archive<'_> {
                 "the query has more than {MAX_QUERY_WORDS} words"
             )));
         }
-        let visible = self.visible(allow)?;
-        let (from, to) = self.bounds(args.from.as_ref(), args.to.as_ref())?;
-        if let (Some(start), Some(end), Some(from_text), Some(to_text)) =
-            (from, to, &args.from, &args.to)
-            && start >= end
-        {
-            return Err(QueryError::BadArgument(format!(
-                "from {from_text:?} is not earlier than to {to_text:?}, so the time span is empty"
-            )));
-        }
-        for id in args.container_id.iter().flat_map(OneOrMany::to_vec) {
-            self.visible_container(&visible, id)?;
-        }
-        let filter = ItemFilter {
-            deny: visible.deny,
-            sources: visible.select(args.source.as_ref(), args.kind.as_ref())?,
-            containers: args
-                .container_id
-                .as_ref()
-                .map(|ids| json_ids(ids.to_vec().into_iter())),
-            from,
-            to,
-            sender: args.sender.as_deref().map(crate::text::normalize),
-            recipient: args.recipient.as_deref().map(crate::text::normalize),
-            folder: args.folder.as_deref().map(crate::text::normalize),
-            categories: categories(args.category.as_ref())?,
-            addresses: self.addresses,
-        };
+        let filter = self.item_filter(visible, args)?;
         let limit = bounded(args.limit, 10, 1, 50);
 
         // The semantic ranking, when embedding is on and the request wants it.
@@ -1374,8 +1719,8 @@ impl Archive<'_> {
                     let chunk_filter = search::vector::ChunkFilter {
                         sources: &sources,
                         containers: containers.as_deref(),
-                        from,
-                        to,
+                        from: filter.from,
+                        to: filter.to,
                         deny: visible.deny,
                         categories: &filter.categories,
                         item: filter.item(),
@@ -1445,15 +1790,15 @@ impl Archive<'_> {
             }
             let rows = match unit {
                 Unit::Item(id) => {
-                    let row = self.item(&visible, id)?;
-                    self.window(&visible, &row, 2, 2)?
+                    let row = self.item(visible, id)?;
+                    self.window(visible, &row, 2, 2)?
                 }
                 Unit::Chunk(chunk) => {
                     // Units with the same text are one.
                     if !seen_texts.insert(self.text_hash(chunk)?) {
                         continue;
                     }
-                    self.chunk_rows(&visible, chunk)?
+                    self.chunk_rows(visible, chunk)?
                 }
             };
             let Some(first) = rows.first() else { continue };
@@ -1483,7 +1828,7 @@ impl Archive<'_> {
             for row in &rows {
                 shown.entry(row.id).or_insert(hits.len());
             }
-            let (source, kind) = self.source_of(&visible, anchor);
+            let (source, kind) = self.source_of(visible, anchor);
             hits.push(SearchHit {
                 anchor_item_id: anchor.id,
                 matched: how,
@@ -1508,16 +1853,7 @@ impl Archive<'_> {
                     .collect::<QueryResult<_>>()?,
             });
         }
-        let mut result = SearchResult {
-            semantic,
-            hits: Vec::new(),
-            truncated: false,
-        };
-        let keep = fitting(&hits, budget(&result));
-        result.truncated = keep < hits.len();
-        hits.truncate(keep);
-        result.hits = hits;
-        Ok(result)
+        Ok((semantic, hits))
     }
 
     pub fn context(&self, allow: &Allow, args: &ContextArgs) -> QueryResult<ContextResult> {
@@ -3444,6 +3780,288 @@ mod tests {
         );
     }
 
+    /// One chat source with a team room and a family room, a noise item and a deleted item: the
+    /// words, senders and rooms of the empty answers measured on the evaluation corpus.
+    fn office() -> Fixture {
+        let mut f = Fixture::new();
+        let team = ("team", "팀방");
+        let mut spam = item("e7", team, "27T10:30", "Lotto", "경품 당첨 안내");
+        spam.category = Some("noise/spam".into());
+        f.source(
+            "chat-main",
+            "chat",
+            vec![
+                item("e1", team, "27T09:00", "정하은", "다음 주 연차 쓰겠습니다"),
+                item("e2", team, "27T09:10", "박부장", "회식 장소 정했습니다"),
+                item("e3", team, "27T09:20", "김철수", "예약 인원 알려주세요"),
+                item("e4", team, "27T09:30", "이영희", "메뉴는 고기로"),
+                item("e5", team, "27T09:40", "홍길동", "주간 회의 자료"),
+                item("e6", FAMILY, "27T19:00", "엄마", "저녁 먹자"),
+                item("e8", team, "27T19:10", "정하은", "저녁 회식 어때요"),
+                spam,
+                item("e9", ("old", "지난방"), "27T08:00", "퇴사자", "환불 요청"),
+            ],
+            &[],
+        );
+        let chat = f.store.source("chat-main").unwrap().unwrap().id;
+        let tx = f.store.begin().unwrap();
+        assert!(tx.delete_item(chat, "e9", 0).unwrap());
+        tx.commit().unwrap();
+        f
+    }
+
+    /// The answer of `search` to `args` in a scope without clearances, as its JSON, and the count the
+    /// audit log records.
+    fn search_answer(f: &Fixture, args: serde_json::Value) -> (serde_json::Value, usize) {
+        f.archive().call(&none(), Tool::Search, args).unwrap()
+    }
+
+    #[test]
+    fn r45_an_empty_answer_says_what_would_match_and_which_words_no_text_holds() {
+        let f = office();
+        for (args, expected) in [
+            (
+                json!({"query": "회식 장소 예약 인원 메뉴"}),
+                json!({"would_match": [{"mode": "any"}]}),
+            ),
+            (
+                json!({"query": "연차", "sender": "정하은씨"}),
+                json!({"would_match": [{"without": ["sender"]}]}),
+            ),
+            (
+                json!({"query": "정하은 연차"}),
+                json!({
+                    "words_in_no_text": ["정하은"],
+                    "words_in_sender_names": ["정하은"],
+                    "would_match": [{"mode": "any"}]
+                }),
+            ),
+            (
+                json!({"query": "정하은"}),
+                json!({"words_in_no_text": ["정하은"], "words_in_sender_names": ["정하은"]}),
+            ),
+            (
+                json!({"query": "가족방 저녁"}),
+                json!({
+                    "words_in_no_text": ["가족방"],
+                    "words_in_container_names": ["가족방"],
+                    "would_match": [{"mode": "any"}]
+                }),
+            ),
+            (
+                json!({"query": "\"주간 회의\" OR 회식"}),
+                json!({"words_in_no_text": ["OR"], "would_match": [{"mode": "any"}]}),
+            ),
+            (
+                json!({"query": "당첨"}),
+                json!({"would_match": [{"category": "noise"}]}),
+            ),
+            (
+                json!({"query": "휴가 출장"}),
+                json!({"words_in_no_text": ["휴가", "출장"]}),
+            ),
+        ] {
+            let mut expected = expected;
+            expected["semantic"] = json!("disabled");
+            expected["hits"] = json!([]);
+            let (answer, count) = search_answer(&f, args.clone());
+            assert_eq!(answer, expected, "{args}");
+            assert_eq!(count, 0, "{args}: the audit log counts hits");
+        }
+    }
+
+    #[test]
+    fn r45_each_change_that_alone_matches_is_listed_in_the_order_of_the_arguments() {
+        let f = office();
+        let team = f.container("team");
+        let family = f.container("family");
+        let would_match = |args| search_answer(&f, args).0["would_match"].clone();
+        assert_eq!(
+            would_match(json!({"query": "저녁", "sender": "엄마", "container_id": team})),
+            json!([{"without": ["container_id"]}, {"without": ["sender"]}])
+        );
+        assert_eq!(
+            would_match(json!({"query": "저녁 회식", "container_id": family})),
+            json!([{"mode": "any"}, {"without": ["container_id"]}])
+        );
+        assert_eq!(
+            would_match(json!({"query": "당첨", "category": "auto"})),
+            json!([{"category": "noise"}]),
+            "noise replaces the category the request named"
+        );
+        assert_eq!(
+            would_match(json!({"query": "연차", "sender": "박부장", "container_id": family})),
+            json!([{"without": ["container_id", "sender"]}]),
+            "two filters that each exclude the matches"
+        );
+        assert_eq!(
+            would_match(json!({"query": "연차 휴가", "sender": "박부장"})),
+            json!([{"mode": "any", "without": ["sender"]}])
+        );
+        assert_eq!(
+            would_match(json!({"query": "당첨", "sender": "박부장"})),
+            json!([{"category": "noise", "without": ["sender"]}])
+        );
+        assert_eq!(
+            would_match(json!({"query": "휴가", "sender": "박부장", "to": "2026-11-28"})),
+            json!(null),
+            "no word is in a text"
+        );
+    }
+
+    #[test]
+    fn r45_an_answer_with_hits_says_only_which_words_no_text_holds() {
+        let f = office();
+        let (all, count) = search_answer(&f, json!({"query": "연차"}));
+        assert_eq!(count, 1);
+        let keys: Vec<&String> = all.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["hits", "semantic"], "{all}");
+
+        let (any, count) = search_answer(&f, json!({"query": "연차 휴가 정하은", "mode": "any"}));
+        assert_eq!(count, 1);
+        assert_eq!(any["words_in_no_text"], json!(["휴가", "정하은"]));
+        assert_eq!(any["words_in_sender_names"], json!(["정하은"]));
+        assert_eq!(any["words_in_container_names"], json!(null));
+        assert_eq!(any["would_match"], json!(null));
+    }
+
+    #[test]
+    fn r45_a_deleted_item_counts_for_nothing() {
+        let f = office();
+        let (answer, _) = f
+            .archive()
+            .call(
+                &Allow::All,
+                Tool::Search,
+                json!({"query": "환불 퇴사자 지난방"}),
+            )
+            .unwrap();
+        assert_eq!(
+            answer,
+            json!({
+                "semantic": "disabled",
+                "hits": [],
+                "words_in_no_text": ["환불", "퇴사자", "지난방"]
+            })
+        );
+    }
+
+    /// Two items every scope sees and, with `hidden`, the word 기밀, the sender 기밀요원 and the room
+    /// 기밀방 in items that a scope without clearances does not see: a noise item restricted corp, a
+    /// source restricted hr by its configuration and a source gone from the configuration.
+    fn twin(hidden: bool) -> Fixture {
+        let mut f = Fixture::new();
+        let room = ("x", "기밀방");
+        let mut items = vec![
+            item("p1", FAMILY, "27T09:00", "홍길동", "회의 자료"),
+            item("p2", WORK, "27T09:10", "박부장", "보고서 마감"),
+        ];
+        if !hidden {
+            f.source("chat-main", "chat", items, &[]);
+            return f;
+        }
+        let mut noise = item("h1", room, "27T08:00", "기밀요원", "기밀 회의 자료");
+        noise.category = Some("noise/spam".into());
+        items.push(noise);
+        f.source("chat-main", "chat", items, &[("h1", "corp")]);
+        f.source(
+            "secret",
+            "chat",
+            vec![item("h2", room, "27T08:10", "기밀요원", "기밀 회의 자료")],
+            &[],
+        );
+        f.configure("secret", &["hr"]);
+        f.source(
+            "gone",
+            "chat",
+            vec![item("h3", room, "27T08:20", "기밀요원", "기밀 회의 자료")],
+            &[],
+        );
+        f.configured.retain(|source| source.name != "gone");
+        f
+    }
+
+    #[test]
+    fn r45_r26_what_only_hidden_items_hold_reads_as_what_no_item_holds() {
+        let (seen, unseen) = (twin(false), twin(true));
+        let family = seen.container("family");
+        assert_eq!(family, unseen.container("family"));
+        for args in [
+            json!({"query": "기밀"}),
+            json!({"query": "기밀요원"}),
+            json!({"query": "기밀방"}),
+            json!({"query": "기밀 기밀요원 기밀방", "mode": "any"}),
+            json!({"query": "회의 기밀"}),
+            json!({"query": "회의 기밀 기밀요원", "mode": "any"}),
+            json!({"query": "회의", "sender": "기밀요원"}),
+            json!({"query": "기밀", "sender": "홍길동"}),
+            json!({"query": "자료", "container_id": family, "sender": "박부장"}),
+        ] {
+            let (expected, _) = search_answer(&seen, args.clone());
+            let (answer, _) = search_answer(&unseen, args.clone());
+            assert_eq!(answer, expected, "{args}");
+        }
+        for word in ["기밀", "기밀요원", "기밀방"] {
+            assert_eq!(
+                search_answer(&unseen, json!({"query": word})).0,
+                json!({"semantic": "disabled", "hits": [], "words_in_no_text": [word]}),
+            );
+        }
+        let (everything, _) = unseen
+            .archive()
+            .call(
+                &Allow::All,
+                Tool::Search,
+                json!({"query": "기밀요원 기밀방"}),
+            )
+            .unwrap();
+        assert_eq!(
+            everything,
+            json!({
+                "semantic": "disabled",
+                "hits": [],
+                "words_in_no_text": ["기밀요원", "기밀방"],
+                "words_in_sender_names": ["기밀요원"],
+                "words_in_container_names": ["기밀방"]
+            }),
+            "a scope that sees them"
+        );
+    }
+
+    #[test]
+    fn r45_r34_an_address_in_recipient_is_probed_only_where_addresses_are_shown() {
+        let f = mails();
+        let answer = |addresses: bool, recipient: &str| {
+            Archive {
+                addresses,
+                ..f.archive()
+            }
+            .call(
+                &none(),
+                Tool::Search,
+                json!({"query": "회의", "recipient": recipient}),
+            )
+            .unwrap()
+            .0
+        };
+        let (sent_to, nobody) = ("kim@corp.example", "nobody@corp.example");
+        assert_eq!(answer(false, sent_to), answer(false, nobody));
+        assert_eq!(
+            answer(false, nobody),
+            json!({
+                "semantic": "disabled",
+                "hits": [],
+                "words_in_container_names": ["회의"],
+                "would_match": [{"without": ["recipient"]}]
+            }),
+            "the thread is named Re: 회의"
+        );
+        assert_eq!(answer(true, nobody), answer(false, nobody));
+        let shown = answer(true, sent_to);
+        assert_eq!(shown["hits"].as_array().unwrap().len(), 1, "{shown}");
+        assert_eq!(shown["would_match"], json!(null));
+    }
+
     #[test]
     fn malformed_arguments_are_refused() {
         let f = archive();
@@ -4584,6 +5202,34 @@ mod hybrid_tests {
             (keyword_only.semantic, keyword_only.hits.len()),
             (Semantic::Disabled, 0)
         );
+    }
+
+    #[test]
+    fn r45_a_hit_found_by_meaning_alone_comes_with_the_words_no_text_holds() {
+        let items = [
+            plain("a", "아빠 정형외과 예약 화요일 4시로 바꿨어"),
+            plain("b", "주말에 저녁 같이 먹자"),
+        ];
+        let w = world(&of(&items));
+        let by_meaning = w.search(&Allow::All, json!({"query": "정형외과 병원 진료"}));
+        assert_eq!(by_meaning.semantic, Semantic::Ok);
+        assert!(
+            !by_meaning.hits.is_empty()
+                && by_meaning
+                    .hits
+                    .iter()
+                    .all(|hit| hit.matched == [Matched::Semantic]),
+            "{by_meaning:?}"
+        );
+        assert_eq!(by_meaning.words_in_no_text, ["병원", "진료"]);
+        assert_eq!(
+            by_meaning.would_match,
+            [],
+            "an answer with hits names no change"
+        );
+        let by_keyword = w.search(&Allow::All, json!({"query": "정형외과 예약"}));
+        assert!(by_keyword.hits[0].matched.contains(&Matched::Keyword));
+        assert_eq!(by_keyword.words_in_no_text, Vec::<String>::new());
     }
 
     #[test]
