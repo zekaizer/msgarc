@@ -19,8 +19,11 @@ const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
 const MAX_HEADER_CHARS: usize = 100_000;
 
-/// Reply and forward prefixes removed from a subject to name its thread.
-const PREFIXES: [&str; 6] = ["re:", "fwd:", "fw:", "회신:", "답장:", "전달:"];
+/// The words of the reply and forward prefixes removed from a subject to name its thread, in lower
+/// case. A prefix is one of them, an optional count such as `[2]` or `(2)`, and a colon.
+const PREFIXES: [&str; 10] = [
+    "re", "aw", "sv", "회신", "답장", "답변", "fw", "fwd", "wg", "전달",
+];
 
 /// Lines from which the rest of a body is an earlier mail that Outlook-style clients quote.
 const QUOTE_HEADERS: [&str; 2] = ["-----original message-----", "-----원본 메시지-----"];
@@ -304,16 +307,34 @@ fn synthetic_id(fallback: &[String; 4]) -> String {
 /// `subject` without the reply and forward prefixes, however many and in whatever case.
 pub fn thread_name(subject: &str) -> String {
     let mut rest = subject.trim();
-    'strip: loop {
-        for prefix in PREFIXES {
-            let head = rest.get(..prefix.len());
-            if head.is_some_and(|head| head.to_lowercase() == prefix) {
-                rest = rest[prefix.len()..].trim_start();
-                continue 'strip;
-            }
-        }
-        return rest.to_string();
+    while let Some(after) = after_prefix(rest) {
+        rest = after.trim_start();
     }
+    rest.to_string()
+}
+
+/// `text` after the reply or forward prefix it starts with, if it starts with one.
+fn after_prefix(text: &str) -> Option<&str> {
+    let end = text
+        .find(|c: char| !c.is_alphabetic())
+        .unwrap_or(text.len());
+    if !PREFIXES.contains(&text[..end].to_lowercase().as_str()) {
+        return None;
+    }
+    let mut rest = &text[end..];
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        let Some(inner) = rest.strip_prefix(open) else {
+            continue;
+        };
+        let digits = inner
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(inner.len());
+        if digits > 0 && inner[digits..].starts_with(close) {
+            rest = &inner[digits + 1..];
+        }
+    }
+    rest.trim_start_matches([' ', '\t'])
+        .strip_prefix([':', '：'])
 }
 
 /// `body` without the earlier mail it quotes: `>` lines with the attribution line before them, and
@@ -414,7 +435,23 @@ mod tests {
             ("RE: Fwd: 회의", "회의"),
             ("회신: 답장: 회의", "회의"),
             ("  fw:회의  ", "회의"),
+            ("Re: Fwd: RE: FW: 회의", "회의"),
+            ("AW: WG: Termin", "Termin"),
+            ("SV: Möte", "Möte"),
+            ("답변: 전달: 회의", "회의"),
+            ("Re[2]: 회의", "회의"),
+            ("RE(3): Fwd: 회의", "회의"),
+            ("RE : 회의", "회의"),
+            ("RE： 회의", "회의"),
+            ("회신 ： 회의", "회의"),
+            ("RE: [EXTERNAL] 회의", "[EXTERNAL] 회의"),
+            ("[EXTERNAL] 회의", "[EXTERNAL] 회의"),
             ("Report: Q4", "Report: Q4"),
+            ("Review: Q4", "Review: Q4"),
+            ("Reply needed", "Reply needed"),
+            ("Re-check: plan", "Re-check: plan"),
+            ("Re[x]: plan", "Re[x]: plan"),
+            ("전달사항: 회의", "전달사항: 회의"),
         ] {
             assert_eq!(thread_name(subject), name, "{subject}");
         }

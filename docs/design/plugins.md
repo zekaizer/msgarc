@@ -265,7 +265,7 @@ restrictions = ["corp"]
 |---|---|
 | `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, `From`, `Subject` and body |
 | `container.id` | The thread root: the first id of `References`, else `In-Reply-To`, else the mail's own `id` |
-| `container.name` | `Subject` without leading `Re:`, `Fwd:`, `Fw:`, `회신:`, `답장:` and `전달:` prefixes |
+| `container.name` | `Subject` without its leading reply and forward prefixes, however many: one of the words `Re`, `AW`, `SV`, `회신`, `답장`, `답변`, `Fw`, `Fwd`, `WG` and `전달` in any case, an optional count such as `[2]` or `(2)`, and a colon, also after a space and also the full-width `：`. A tag in brackets such as `[EXTERNAL]` is part of the name, and so is a prefix after it |
 | `reply_to` | The first id of `In-Reply-To` |
 | `sender` | `name`: the display name of `From`, else its address; `id`: the address in lower case |
 | `ts` | `Date`; else the server's `INTERNALDATE` (IMAP); else the date of the newest `Received` header. A mail with none of them is skipped with a `log` record |
