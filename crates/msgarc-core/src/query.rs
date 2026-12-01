@@ -475,8 +475,9 @@ pub struct EvalScore {
     pub ranking: Ranking,
     /// The share of the relevant items among the lines of the hits.
     pub recall_lines: f64,
-    /// The share of the relevant items among the anchors of the hits.
-    pub recall_anchors: f64,
+    /// The share of the relevant items that the hits mark as matched: their anchors and their lines
+    /// with `hit`.
+    pub recall_matched: f64,
     /// The reciprocal rank of the first hit whose lines hold a relevant item.
     pub reciprocal_rank: f64,
     pub semantic: Semantic,
@@ -515,7 +516,17 @@ impl Archive<'_> {
                 .iter()
                 .flat_map(|hit| hit.lines.iter().map(|line| line.item_id))
                 .collect();
-            let anchors: HashSet<i64> = result.hits.iter().map(|hit| hit.anchor_item_id).collect();
+            let matched: HashSet<i64> = result
+                .hits
+                .iter()
+                .flat_map(|hit| {
+                    hit.lines
+                        .iter()
+                        .filter(|line| line.hit)
+                        .map(|line| line.item_id)
+                        .chain([hit.anchor_item_id])
+                })
+                .collect();
             let first = result.hits.iter().position(|hit| {
                 hit.lines
                     .iter()
@@ -527,7 +538,7 @@ impl Archive<'_> {
             scores.push(EvalScore {
                 ranking,
                 recall_lines: share(&lines),
-                recall_anchors: share(&anchors),
+                recall_matched: share(&matched),
                 reciprocal_rank: first.map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0)),
                 semantic: result.semantic,
             });
@@ -2593,6 +2604,45 @@ mod tests {
             result.hits.len(),
             4 + 5,
             "the twelve take four windows of five, and the other chats are reached"
+        );
+    }
+
+    #[test]
+    fn the_evaluation_counts_a_relevant_item_that_a_hit_marks_as_matched() {
+        // `a` and `b` match next to each other and share one hit; `c` is only a line of it.
+        let mut f = Fixture::new();
+        f.source(
+            "chat",
+            "chat",
+            vec![
+                item("a", FAMILY, "27T09:00", "x", "회의 시간"),
+                item("b", FAMILY, "27T09:01", "x", "회의 장소"),
+                item("c", FAMILY, "27T09:02", "x", "점심"),
+            ],
+            &[],
+        );
+        let query: EvalQuery = serde_json::from_value(json!({
+            "id": "q",
+            "search": {"query": "회의"},
+            "relevant": [
+                {"source": "chat", "id": "a"},
+                {"source": "chat", "id": "b"},
+                {"source": "chat", "id": "c"}
+            ]
+        }))
+        .unwrap();
+        let a = f.archive();
+        assert_eq!(a.search(&Allow::All, &query.search).unwrap().hits.len(), 1);
+        let scores = a.evaluate(&Allow::All, &query).unwrap().unwrap();
+        let keyword = serde_json::to_value(&scores[0]).unwrap();
+        assert_eq!(keyword["ranking"], "keyword");
+        assert_eq!(
+            (
+                keyword["recall_lines"].clone(),
+                keyword["recall_matched"].clone()
+            ),
+            (json!(1.0), json!(2.0 / 3.0)),
+            "a and b matched; c is only shown"
         );
     }
 

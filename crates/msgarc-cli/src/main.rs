@@ -134,7 +134,7 @@ enum Command {
         command: EmbedCommand,
     },
     /// Score keyword, semantic and hybrid search side by side on an evaluation set: recall@10 over
-    /// the lines and the anchors of the hits, and MRR.
+    /// the lines of the hits and over the items they mark as matched, and MRR.
     Eval {
         /// JSON Lines of questions, as in eval/corpus/queries/; may be given several times.
         #[arg(long, value_name = "FILE", required = true)]
@@ -1112,7 +1112,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
     }
 }
 
-/// A table per ranking and question type: recall@10 over lines and anchors, and MRR.
+/// A table per ranking and question type: recall@10 over lines and over matched items, and MRR.
 fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
     let questions = result["questions"].as_array().cloned().unwrap_or_default();
     let mut types: Vec<String> = questions
@@ -1128,7 +1128,7 @@ fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
         "ranking",
         "questions",
         "recall@10 lines",
-        "recall@10 anchors",
+        "recall@10 matched",
         "MRR"
     );
     for kind in &types {
@@ -1154,7 +1154,7 @@ fn print_eval(result: &serde_json::Value) -> Result<(), Error> {
                 "{kind:<12} {ranking:<9} {:>9} {:>14.3} {:>16.3} {:>7.3}",
                 scores.len(),
                 mean("recall_lines"),
-                mean("recall_anchors"),
+                mean("recall_matched"),
                 mean("reciprocal_rank")
             );
         }
