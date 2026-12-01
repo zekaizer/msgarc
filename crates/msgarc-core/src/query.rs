@@ -2608,6 +2608,45 @@ mod tests {
     }
 
     #[test]
+    fn a_search_of_limit_1_shows_the_matches_next_to_its_anchor() {
+        let mut f = Fixture::new();
+        f.source(
+            "chat",
+            "chat",
+            vec![
+                item("a", FAMILY, "27T09:00", "x", "회의"),
+                item("b", FAMILY, "27T09:01", "x", "회의"),
+                item("c", FAMILY, "27T09:02", "x", "회의"),
+                item("d", WORK, "27T09:03", "x", "회의"),
+            ],
+            &[],
+        );
+        let a = f.archive();
+        let one = a
+            .search(&Allow::All, &with("회의", json!({"limit": 1})))
+            .unwrap();
+        assert_eq!((one.hits.len(), one.truncated), (1, false));
+        let matched = one.hits[0]
+            .lines
+            .iter()
+            .filter(|line| line.hit)
+            .map(|line| line.item_id);
+        assert_eq!(f.names(matched), ["a", "b", "c"]);
+
+        let all = a.search(&Allow::All, &search_args("회의")).unwrap();
+        assert_eq!(
+            f.names(all.hits.iter().map(|hit| hit.anchor_item_id)),
+            ["a", "d"],
+            "b and c fold into the hit of a"
+        );
+        for hit in &all.hits {
+            let args = json!({"item_id": hit.anchor_item_id});
+            let (context, _) = a.call(&Allow::All, Tool::Context, args).unwrap();
+            assert_eq!(context["item_id"], json!(hit.anchor_item_id));
+        }
+    }
+
+    #[test]
     fn the_evaluation_counts_a_relevant_item_that_a_hit_marks_as_matched() {
         // `a` and `b` match next to each other and share one hit; `c` is only a line of it.
         let mut f = Fixture::new();
