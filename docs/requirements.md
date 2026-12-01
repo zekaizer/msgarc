@@ -41,7 +41,7 @@ The design that implements these requirements is in [design/overview.md](design/
 
 Traceability:
 
-- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43
+- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43, R44
 - P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, R41, R42, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
@@ -123,6 +123,7 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R41 | The system SHALL keep for every item the category its source plugin states, a class of the system with a name of the plugin, or none, and SHALL replace it when the plugin states another one for that item. | Should | An item whose record carries `auto/gerrit` is stored with it; the same item sent again with another category, or with none, is stored with that. A class the system does not know fails the run. | owner | Proposed |
 | R42 | WHEN the rules by which a plugin states categories change THEN the system SHALL have the plugin state the category of every stored item of its source again, without reading the source. | Should | After the rules of a plugin's configuration change, the next ingest gives items stored before the categories of the new rules, with the source unreachable. An interrupted replay completes on a later run. | owner, R10 | Proposed |
 | R43 | The system SHALL leave items of the class `noise` out of a search unless the request names it, and SHALL restrict a search to the categories a request names, for keyword and for semantic search alike. | Should | A search for a word of a `noise` item finds it only when the request names `noise`; a request for `auto/gerrit` finds no other item, by keyword and by meaning. | owner, R7 | Proposed |
+| R44 | WHEN a line cannot show the whole text of an item THEN the system SHALL show the part that matched and SHALL let the client read the rest. | Should | A search for a word far into a long mail returns a line that holds the word and says where the line starts in the text; reading on from where the line ends reaches the end of the text without a gap or a repeat. | owner, G1 | Proposed |
 
 Notes:
 
@@ -134,6 +135,8 @@ Notes:
 - R22 interpretation (pending approval): the design commits at each `cursor` record a plugin emits. The span confirmed by a `cursor` record before the broken output is stored as a valid partial success, and only the span after it is discarded. The approved verification wording ("stored count unchanged") holds for a run with no `cursor` record.
 - R5 and R26, additional verification: in a scope where 90% of the chunks are hidden, a correct item with different wording among the visible chunks still appears in the results. Semantic results do not shrink because many chunks are hidden.
 - R12-R15 and IC3 are verified on each of the two platforms.
+- R26 and a source gone from the configuration: restrictions that the configuration attaches to a source are not stored, so a source without an entry in the configuration is hidden from every scope that is not cleared for everything. A source that is retired keeps its entry, with `enabled = false`.
+- R44: a line shows 4,000 characters of a text. The part that matched is shown for a keyword match; a line found by meaning alone shows the start of its text ([ADR 0012](adr/0012-long-texts-show-the-match-and-are-read-on-with-an-offset-of-context.md)).
 - R24 covers only reply relations between items inside a container. Chat rooms and mail threads are containers and are covered by R3, R6 and R7.
 - R41 to R43: a category says what an item is and is no boundary; who may see an item is decided by restrictions alone (R26). R42 reaches as far as the stored record does: a rule that needs a field the record does not hold applies to old items only after a full re-ingest.
 - R25 applies to the daemon and plugins that run on Windows. Path entries of a Linux daemon are POSIX paths.
