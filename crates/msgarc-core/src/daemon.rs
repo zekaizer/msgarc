@@ -18,7 +18,8 @@ use crate::control::{
     Answer, Data, ErrorBody, LastLine, NextLine, ProgressLine, Report, Request, StageName, Status,
     Via,
 };
-use crate::pipeline::{self, IngestOptions, Job, Progress, RunOptions, Stage};
+use crate::embed::{Embedder, Pace};
+use crate::pipeline::{self, IngestOptions, Job, Progress, RunOptions, Stage, run_stages};
 use crate::platform::control::{self, ListenError};
 use crate::query::{Allow, Archive, QueryError, Tool};
 use crate::scheduler::{self, Decision};
@@ -672,7 +673,14 @@ fn progress_line(progress: &Progress) -> ProgressLine {
 }
 
 /// The job runner: takes jobs from the queue until the daemon stops.
-fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, log: &Log) {
+fn run_jobs(
+    shared: &Shared,
+    store: &Store,
+    config: &Config,
+    clock: &dyn Clock,
+    log: &Log,
+    pace: &Arc<Pace>,
+) {
     loop {
         let (work, trigger, entries) = {
             let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
@@ -753,7 +761,7 @@ fn run_jobs(shared: &Shared, store: &Store, config: &Config, clock: &dyn Clock, 
             }
         };
         let result = match &work {
-            Work::Run(options) => match pipeline::run_stages(store, config, clock, options, &job) {
+            Work::Run(options) => match run_stages(store, config, clock, options, &job, pace) {
                 Ok(report) => {
                     let report = Report::from(&report);
                     log.line(&format!(
@@ -994,6 +1002,13 @@ fn serve_until_stopped(
         }
     };
 
+    // One for the daemon: the embed stage and the searches together keep to `requests_per_minute`.
+    let pace = Arc::new(Pace::new(
+        config
+            .embed
+            .as_ref()
+            .map_or(0, |settings| settings.requests_per_minute),
+    ));
     let semantic = match &config.embed {
         None => None,
         Some(settings) => {
@@ -1005,9 +1020,10 @@ fn serve_until_stopped(
                     settings.base_url
                 ));
             }
-            Some(Arc::new(SemanticService::new(
-                crate::embed::Embedder::from_config(settings)?,
-            )))
+            Some(Arc::new(SemanticService::new(Embedder::sharing(
+                settings,
+                pace.clone(),
+            )?)))
         }
     };
     let shared = Arc::new(Shared {
@@ -1026,7 +1042,7 @@ fn serve_until_stopped(
             (shared.clone(), config.clone(), clock.clone(), log.clone());
         std::thread::Builder::new()
             .name("job runner".to_string())
-            .spawn(move || run_jobs(&shared, &store, &config, clock.as_ref(), &log))
+            .spawn(move || run_jobs(&shared, &store, &config, clock.as_ref(), &log, &pace))
             .map_err(|e| Error::Io("starting the job runner".to_string(), e))?
     };
 

@@ -43,12 +43,13 @@ pub struct EmbedConfig {
     pub batch_size: usize,
     /// Requests in flight at once during the embed stage.
     pub concurrency: usize,
-    /// 0 means no limit (NFR5).
+    /// Of the embed stage and searches together; 0 means no limit (NFR5).
     pub requests_per_minute: u32,
     pub max_runtime: Option<Duration>,
     /// Per document request.
     pub timeout: Duration,
-    /// Per search; past it, search answers with keywords only.
+    /// Per search, the wait for a turn of `requests_per_minute` included; past it, search answers
+    /// with keywords only.
     pub query_timeout: Duration,
     /// The in-memory vector index is dropped after this long without a semantic search.
     pub index_idle: Duration,

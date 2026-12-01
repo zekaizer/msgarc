@@ -5,8 +5,11 @@ pub mod embed;
 pub mod index;
 pub mod ingest;
 
+use std::sync::Arc;
+
 use crate::clock::Clock;
 use crate::config::Config;
+use crate::embed::{Embedder, Pace};
 use crate::plugin::ProcessPlugin;
 use crate::store::{JobStatus, Store};
 use crate::{Error, Result};
@@ -125,13 +128,15 @@ impl Job<'_> {
 
 /// Runs the stages on `store`. A source whose ingest fails does not stop the other sources or the
 /// index stage; the failure is in the report and in `job_runs`. A cancelled job stops after the source
-/// or batch in progress and skips what is left.
+/// or batch in progress and skips what is left. The embed stage sends its requests in the slots of
+/// `pace`, which the daemon's searches share.
 pub fn run_stages(
     store: &Store,
     config: &Config,
     clock: &dyn Clock,
     options: &RunOptions,
     job: &Job<'_>,
+    pace: &Arc<Pace>,
 ) -> Result<RunReport> {
     let wants = |stage: Stage| options.stages.is_empty() || options.stages.contains(&stage);
     if let Some(name) = &options.source {
@@ -199,7 +204,7 @@ pub fn run_stages(
         && !job.cancelled()
         && let Some(settings) = &config.embed
     {
-        let outcome = crate::embed::Embedder::from_config(settings).and_then(|embedder| {
+        let outcome = Embedder::sharing(settings, pace.clone()).and_then(|embedder| {
             embed::embed(
                 store,
                 config,

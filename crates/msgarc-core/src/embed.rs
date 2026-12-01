@@ -1,13 +1,14 @@
 //! Embeddings from a served endpoint (`docs/design/embedding.md`, ADR 0003).
 //!
 //! `Endpoint` is one request to an OpenAI-compatible `POST <base_url>/embeddings`. `Embedder` adds
-//! what the host owns: the query and document prefixes, retries, L2 normalization, the dimension cut
-//! and the `model_id` that names the vector space.
+//! what the host owns: the query and document prefixes, the request rate, retries, L2 normalization,
+//! the dimension cut and the `model_id` that names the vector space.
 
 use std::path::Path;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use crate::clock::Clock;
 use crate::config::EmbedConfig;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +25,8 @@ pub enum EmbedError {
     Rejected { status: u16, message: String },
     /// The answer breaks the contract: count, dimension or values.
     Invalid(String),
+    /// A search's request was not sent: `requests_per_minute` has no slot for it within its timeout.
+    Paced,
 }
 
 impl std::fmt::Display for EmbedError {
@@ -54,6 +57,10 @@ impl std::fmt::Display for EmbedError {
                 f,
                 "the embedding endpoint answered something unusable: {why}"
             ),
+            EmbedError::Paced => write!(
+                f,
+                "requests_per_minute allows no request to the embedding endpoint within the query timeout"
+            ),
         }
     }
 }
@@ -70,6 +77,7 @@ const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 
 pub struct Embedder {
     endpoint: Box<dyn Endpoint>,
+    pace: Arc<Pace>,
     model: String,
     query_prefix: String,
     doc_prefix: String,
@@ -83,10 +91,21 @@ pub struct Embedder {
     seen_dim: OnceLock<usize>,
 }
 
+/// What the timeout of a request covers, which decides how long it may wait for its slot of
+/// `requests_per_minute`.
+enum Timeout {
+    /// The request alone, after a wait as long as the slot takes: the embed stage and measurements.
+    AfterWait(Duration),
+    /// The wait and the request together: a search. A slot past it fails the request at once.
+    WithWait(Duration),
+}
+
 impl Embedder {
+    /// Paced by `requests_per_minute` on its own.
     pub fn new(endpoint: Box<dyn Endpoint>, config: &EmbedConfig) -> Embedder {
         Embedder {
             endpoint,
+            pace: Arc::new(Pace::new(config.requests_per_minute)),
             model: config.model.clone(),
             query_prefix: config.query_prefix.clone(),
             doc_prefix: config.doc_prefix.clone(),
@@ -98,18 +117,35 @@ impl Embedder {
         }
     }
 
-    /// The HTTP client of the configuration, spaced to `requests_per_minute` when that is set.
+    /// The HTTP client of the configuration, paced on its own.
     pub fn from_config(config: &EmbedConfig) -> crate::Result<Embedder> {
-        let http: Box<dyn Endpoint> = Box::new(HttpEndpoint::new(config)?);
-        let endpoint = match config.requests_per_minute {
-            0 => http,
-            limit => Box::new(Paced {
-                inner: http,
-                pacer: std::sync::Mutex::new(Pacer::new(limit)),
-                start: std::time::Instant::now(),
-            }),
+        Ok(Embedder::new(Box::new(HttpEndpoint::new(config)?), config))
+    }
+
+    /// The HTTP client of the configuration, paced by `pace`, which the other embedders of the daemon
+    /// share.
+    pub fn sharing(config: &EmbedConfig, pace: Arc<Pace>) -> crate::Result<Embedder> {
+        Ok(Embedder {
+            pace,
+            ..Embedder::from_config(config)?
+        })
+    }
+
+    /// One request, after its slot of `requests_per_minute`.
+    fn post(&self, inputs: &[String], timeout: Timeout) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let timeout = match timeout {
+            Timeout::AfterWait(timeout) => {
+                let wait = self.pace.take(None);
+                std::thread::sleep(wait.expect("a request without a deadline gets a slot"));
+                timeout
+            }
+            Timeout::WithWait(timeout) => {
+                let wait = self.pace.take(Some(timeout)).ok_or(EmbedError::Paced)?;
+                std::thread::sleep(wait);
+                timeout - wait
+            }
         };
-        Ok(Embedder::new(endpoint, config))
+        self.endpoint.post(inputs, timeout)
     }
 
     #[cfg(test)]
@@ -126,7 +162,7 @@ impl Embedder {
             .collect();
         let mut failures = 0;
         loop {
-            match self.endpoint.post(&inputs, self.timeout) {
+            match self.post(&inputs, Timeout::AfterWait(self.timeout)) {
                 Ok(vectors) => return self.finish(vectors, inputs.len()),
                 Err(EmbedError::Unreachable(_) | EmbedError::Server { .. })
                     if failures < RETRIES =>
@@ -148,7 +184,7 @@ impl Embedder {
     /// The vector of a search query: `query_prefix` before it, one attempt within the query timeout.
     pub fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
         let input = vec![format!("{}{text}", self.query_prefix)];
-        let vectors = self.endpoint.post(&input, self.query_timeout)?;
+        let vectors = self.post(&input, Timeout::WithWait(self.query_timeout))?;
         Ok(self.finish(vectors, 1)?.remove(0))
     }
 
@@ -158,7 +194,7 @@ impl Embedder {
             .iter()
             .map(|text| format!("{}{text}", self.doc_prefix))
             .collect();
-        let vectors = self.endpoint.post(&inputs, self.query_timeout)?;
+        let vectors = self.post(&inputs, Timeout::WithWait(self.query_timeout))?;
         self.finish(vectors, inputs.len())
     }
 
@@ -168,7 +204,7 @@ impl Embedder {
         texts: &[String],
         timeout: Duration,
     ) -> Result<Vec<Vec<f32>>, EmbedError> {
-        let vectors = self.endpoint.post(texts, timeout)?;
+        let vectors = self.post(texts, Timeout::AfterWait(timeout))?;
         self.finish(vectors, texts.len())
     }
 
@@ -406,31 +442,60 @@ impl Pacer {
         }
     }
 
-    /// How long a request that wants to start at `now_ms` waits; the slot is then taken.
-    pub fn reserve(&mut self, now_ms: u64) -> u64 {
+    /// How long a request that wants to start at `now_ms` and must start before `deadline_ms` waits;
+    /// its slot is then taken. None when the next free slot is not before the deadline, which leaves
+    /// that slot free.
+    pub fn reserve(&mut self, now_ms: u64, deadline_ms: u64) -> Option<u64> {
         let start = self.next_ms.max(now_ms);
+        if start >= deadline_ms {
+            return None;
+        }
         self.next_ms = start + self.interval_ms;
-        start - now_ms
+        Some(start - now_ms)
     }
 }
 
-/// An endpoint whose requests wait for their slot of a `Pacer`.
-struct Paced {
-    inner: Box<dyn Endpoint>,
-    pacer: std::sync::Mutex<Pacer>,
-    start: std::time::Instant,
+/// The slots of `requests_per_minute` (NFR5). A daemon's embed stage and its searches share one, so
+/// that together they keep to the limit.
+pub struct Pace {
+    /// None when there is no limit.
+    pacer: Option<Mutex<Pacer>>,
+    clock: Arc<dyn Clock + Send + Sync>,
 }
 
-impl Endpoint for Paced {
-    fn post(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>, EmbedError> {
-        let now = self.start.elapsed().as_millis() as u64;
-        let wait = self
-            .pacer
+impl Pace {
+    pub fn new(per_minute: u32) -> Pace {
+        Pace {
+            pacer: (per_minute > 0).then(|| Mutex::new(Pacer::new(per_minute))),
+            clock: Arc::new(Monotonic(Instant::now())),
+        }
+    }
+
+    /// The wait for the next free slot, which is then taken. With `within`, only a slot that starts
+    /// within it is taken; None leaves every slot free.
+    fn take(&self, within: Option<Duration>) -> Option<Duration> {
+        let Some(pacer) = &self.pacer else {
+            return Some(Duration::ZERO);
+        };
+        let now = u64::try_from(self.clock.now_ms()).unwrap_or(0);
+        let deadline = within.map_or(u64::MAX, |within| {
+            now.saturating_add(u64::try_from(within.as_millis()).unwrap_or(u64::MAX))
+        });
+        pacer
             .lock()
             .expect("the pacer lock is not poisoned")
-            .reserve(now);
-        std::thread::sleep(Duration::from_millis(wait));
-        self.inner.post(inputs, timeout)
+            .reserve(now, deadline)
+            .map(Duration::from_millis)
+    }
+}
+
+/// Milliseconds since it was made, on the monotonic clock: a wall clock set back must not hold
+/// requests back.
+struct Monotonic(Instant);
+
+impl Clock for Monotonic {
+    fn now_ms(&self) -> i64 {
+        i64::try_from(self.0.elapsed().as_millis()).unwrap_or(i64::MAX)
     }
 }
 
@@ -613,9 +678,9 @@ fn says_too_large(body: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::sync::Mutex;
 
     use super::*;
+    use crate::clock::ManualClock;
 
     pub(crate) fn config(base_url: &str) -> EmbedConfig {
         EmbedConfig {
@@ -854,7 +919,9 @@ pub(crate) mod tests {
     fn nfr5_no_minute_holds_more_requests_than_the_limit() {
         let mut pacer = Pacer::new(4);
         // Twelve requests that all want to go at once, then a late one.
-        let starts: Vec<u64> = (0..12).map(|_| pacer.reserve(0)).collect();
+        let starts: Vec<u64> = (0..12)
+            .map(|_| pacer.reserve(0, u64::MAX).unwrap())
+            .collect();
         assert_eq!(&starts[..5], [0, 15_000, 30_000, 45_000, 60_000]);
         for (i, start) in starts.iter().enumerate() {
             let in_window = starts
@@ -867,16 +934,129 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(
-            pacer.reserve(1_000_000),
-            0,
+            pacer.reserve(1_000_000, u64::MAX),
+            Some(0),
             "a request after a pause does not wait"
         );
-        assert_eq!(pacer.reserve(1_000_000), 15_000);
+        assert_eq!(pacer.reserve(1_000_000, u64::MAX), Some(15_000));
         assert_eq!(
             Pacer::new(7).interval_ms,
             8_572,
             "rounded up, never too fast"
         );
+    }
+
+    #[test]
+    fn nfr5_a_request_whose_slot_is_past_its_deadline_leaves_the_slot_free() {
+        let mut pacer = Pacer::new(30);
+        assert_eq!(pacer.reserve(0, u64::MAX), Some(0));
+        assert_eq!(
+            pacer.reserve(500, 1_500),
+            None,
+            "the next slot, at 2 s, is past the deadline"
+        );
+        assert_eq!(
+            pacer.reserve(500, 2_500),
+            Some(1_500),
+            "the refused request took no slot"
+        );
+    }
+
+    /// Records each input with the time of `clock` it was sent at, and answers each with a vector.
+    struct Timed {
+        clock: Arc<ManualClock>,
+        sent: Arc<Mutex<Vec<(i64, String)>>>,
+    }
+
+    impl Endpoint for Timed {
+        fn post(&self, inputs: &[String], _: Duration) -> Result<Vec<Vec<f32>>, EmbedError> {
+            let now = self.clock.now_ms();
+            let mut sent = self.sent.lock().unwrap();
+            sent.extend(inputs.iter().map(|input| (now, input.clone())));
+            Ok(inputs.iter().map(|_| vec![1.0]).collect())
+        }
+    }
+
+    fn at_second(second: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(second).unwrap()
+    }
+
+    #[test]
+    fn nfr5_searches_share_the_limit_with_the_embed_stage_and_do_not_wait_past_their_timeout() {
+        let clock = Arc::new(ManualClock::at(at_second(0)));
+        let pace = Arc::new(Pace {
+            pacer: Some(Mutex::new(Pacer::new(2))),
+            clock: clock.clone(),
+        });
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut c = config("http://127.0.0.1:1/v1");
+        c.requests_per_minute = 2;
+        c.query_timeout = Duration::from_secs(3);
+        // As in the daemon: the embed stage and the searches each have an embedder, over one pace.
+        let embedder = || Embedder {
+            pace: pace.clone(),
+            ..Embedder::new(
+                Box::new(Timed {
+                    clock: clock.clone(),
+                    sent: sent.clone(),
+                }),
+                &c,
+            )
+        };
+        let (stage, search) = (embedder(), embedder());
+
+        stage.embed_docs(&["doc 1"]).unwrap();
+        assert_eq!(
+            search.embed_query("query 1"),
+            Err(EmbedError::Paced),
+            "its slot, 30 s away, is past its 3 s"
+        );
+        assert_eq!(
+            search.embed_docs_once(&["check"]),
+            Err(EmbedError::Paced),
+            "the model check a search waits for"
+        );
+        clock.set(at_second(30));
+        search.embed_query("query 2").unwrap();
+        clock.set(at_second(60));
+        stage.embed_docs(&["doc 2"]).unwrap();
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(
+            sent.iter()
+                .map(|(_, input)| input.as_str())
+                .collect::<Vec<_>>(),
+            ["doc 1", "query 2", "doc 2"],
+            "a refused search sends nothing and leaves its slot to the next"
+        );
+        for (at, input) in sent.iter() {
+            let in_minute = sent
+                .iter()
+                .filter(|(other, _)| *other >= *at && *other < at + 60_000)
+                .count();
+            assert!(
+                in_minute <= 2,
+                "{input}: {in_minute} in the minute after it"
+            );
+        }
+    }
+
+    #[test]
+    fn nfr5_the_embed_stage_waits_for_its_slot() {
+        // Slots 1 ms apart on a clock that stands still: the second request has to wait for its own.
+        let mut c = config("http://127.0.0.1:1/v1");
+        c.requests_per_minute = 60_000;
+        let (embedder, seen) = scripted(vec![Ok(vec![vec![1.0]]), Ok(vec![vec![1.0]])], &c);
+        let embedder = Embedder {
+            pace: Arc::new(Pace {
+                pacer: Some(Mutex::new(Pacer::new(c.requests_per_minute))),
+                clock: Arc::new(ManualClock::at(at_second(0))),
+            }),
+            ..embedder
+        };
+        embedder.embed_docs(&["a"]).unwrap();
+        embedder.embed_docs(&["b"]).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]
