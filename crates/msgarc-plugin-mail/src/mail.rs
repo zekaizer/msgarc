@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use base64::Engine;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use mail_parser::{
     AddressList, DateTime, Message, MessageParser, MessagePart, PartKind, TextList, html_to_text,
 };
@@ -450,10 +451,13 @@ fn iso_2022_kr_word(header: &[u8]) -> Option<(String, usize)> {
     if !is_iso_2022_kr(label) || encoded.iter().any(u8::is_ascii_whitespace) {
         return None;
     }
+    // mail-parser reads a word of any other charset with or without the padding of base64.
+    const BASE64: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
     let bytes = match encoding {
-        b"B" | b"b" => base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .ok()?,
+        b"B" | b"b" => BASE64.decode(encoded).ok()?,
         b"Q" | b"q" => q_decoded(encoded),
         _ => return None,
     };
@@ -1223,6 +1227,11 @@ mod tests {
         assert!(
             title(&format!("=?ISO-2022-KR?B?!!!?= {}", word(";g"))).ends_with('사'),
             "a word that is not base64 leaves the others"
+        );
+        assert_eq!(
+            title(&word("0(").replace("=?=", "?=")),
+            "감",
+            "without the padding of base64, as mail-parser reads other charsets"
         );
         let text = format!(
             "{} is the subject.",
