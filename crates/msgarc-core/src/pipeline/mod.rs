@@ -8,7 +8,7 @@ pub mod ingest;
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::plugin::ProcessPlugin;
-use crate::store::Store;
+use crate::store::{JobStatus, Store};
 use crate::{Error, Result};
 
 pub use crate::store::Stage;
@@ -157,9 +157,27 @@ pub fn run_stages(
                 report.cancelled = true;
                 return Ok(report);
             }
-            let plugin = ProcessPlugin::for_source(config, source)?.cancelled_by(job.cancel);
-            let outcome =
-                ingest::ingest_source(store, clock, &source.name, &plugin, options.ingest, job)?;
+            let outcome = match ProcessPlugin::for_source(config, source) {
+                Ok(plugin) => ingest::ingest_source(
+                    store,
+                    clock,
+                    &source.name,
+                    &plugin.cancelled_by(job.cancel),
+                    options.ingest,
+                    job,
+                )?,
+                // A plugin that cannot start fails its source's run, as one that fails while it runs.
+                Err(error) => {
+                    let known = store.source(&source.name)?.map(|row| row.id);
+                    let run = store.start_job(Stage::Ingest, known, job.trigger, clock.now_ms())?;
+                    let error = error.to_string();
+                    store.finish_job(run, JobStatus::Failed, 0, Some(&error), clock.now_ms())?;
+                    IngestReport {
+                        items: 0,
+                        error: Some(error),
+                    }
+                }
+            };
             report.ingest.push((source.name.clone(), outcome));
             // What the plugin kept again of removed items, and what an earlier removal could not
             // have deleted (ADR 0009). What fails again stays on the list.
