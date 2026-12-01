@@ -589,6 +589,8 @@ fn prefix(text: &str) -> Option<(Prefix, &str)> {
 pub fn strip_quotes(body: &str) -> String {
     let all: Vec<&str> = body.lines().collect();
     let mut lines: Vec<&str> = Vec::new();
+    // Whether the last line that is not blank starts with `>`: the next one continues that quote.
+    let mut quoting = false;
     for (at, line) in all.iter().enumerate() {
         let trimmed = line.trim();
         if QUOTE_HEADERS.contains(&trimmed.to_lowercase().as_str()) {
@@ -608,15 +610,18 @@ pub fn strip_quotes(body: &str) -> String {
             break;
         }
         if trimmed.starts_with('>') {
-            // The attribution line, such as "On ... wrote:", ends with a colon.
             while lines.last().is_some_and(|l| l.trim().is_empty()) {
                 lines.pop();
             }
-            if let Some(attribution) = lines.pop_if(|l| l.trim_end().ends_with(':')) {
+            // The attribution line, such as "On ... wrote:", ends with a colon. Only the first line
+            // of a quote has one above it.
+            if !quoting && let Some(attribution) = lines.pop_if(|l| l.trim_end().ends_with(':')) {
                 lines.pop_if(|above| folded_attribution(above, attribution));
             }
+            quoting = true;
             continue;
         }
+        quoting &= trimmed.is_empty();
         lines.push(line);
     }
     lines.join("\n").trim().to_string()
@@ -894,6 +899,27 @@ mod tests {
             ),
         ] {
             assert_eq!(mail(reply, body).text, text, "a sentence stays");
+        }
+    }
+
+    #[test]
+    fn one_attribution_goes_with_each_run_of_quoted_lines() {
+        let reply = "Subject: Re: 회의";
+        for (body, text) in [
+            (
+                "아래 내용 확인 부탁드립니다:\r\n\r\nOn Thu, Nov 26, 2026, Hong <hong@example.com> wrote:\r\n> 안건\r\n> 홍길동\r\n",
+                "아래 내용 확인 부탁드립니다:",
+            ),
+            (
+                "정리하면:\r\n\r\n의견:\r\n\r\nKim wrote:\r\n> 첫째\r\n\r\n> 둘째\r\n>\r\n> 셋째\r\n",
+                "정리하면:\n\n의견:",
+            ),
+            (
+                "Kim wrote:\r\n> 질문 1\r\n답 1\r\nLee wrote:\r\n> 질문 2\r\n답 2\r\n",
+                "답 1\n답 2",
+            ),
+        ] {
+            assert_eq!(mail(reply, body).text, text, "{body}");
         }
     }
 
