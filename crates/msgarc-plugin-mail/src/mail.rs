@@ -1182,4 +1182,91 @@ mod tests {
         let (found, _) = item(received, "INBOX", None, None).unwrap().unwrap();
         assert_eq!(found.ts, "2026-11-27T08:00:00+09:00", "the newest Received");
     }
+
+    // In ISO-2022-KR, ESC $ ) C designates KS X 1001, SO (\x0e) and SI (\x0f) shift into it and
+    // out, and between them `0(` is 감 and `;g` is 사.
+
+    #[test]
+    fn an_iso_2022_kr_body_is_read_whatever_its_shifts() {
+        let body = |bytes: &str| mail("Content-Type: text/plain; charset=ISO-2022-KR", bytes).text;
+        assert_eq!(body("\x0e0(;g"), "감사", "no designation and no SI");
+        assert_eq!(
+            body("\x0e0(\r\n0(\x0f"),
+            "감\n0(",
+            "each line starts in ASCII"
+        );
+        assert_eq!(body("\x0e0(;\x0f."), "감\u{FFFD}.", "half a character");
+    }
+
+    #[test]
+    fn iso_2022_kr_words_are_decoded_in_the_header_block_alone() {
+        use base64::Engine;
+        let word = |shifted: &str| {
+            let bytes = format!("\x1b$)C\x0e{shifted}\x0f");
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            format!("=?ISO-2022-KR?B?{encoded}?=")
+        };
+        let title = |subject: &str| mail(&format!("Subject: {subject}"), "본문").title.unwrap();
+        assert_eq!(
+            title(&format!("{} {}", word("0("), word(";g"))),
+            "감사",
+            "two words in a row are one text"
+        );
+        assert_eq!(
+            title(&format!(
+                "{} =?Iso-2022-Kr?q?=1B$)C=0E;g=0F?=",
+                word("0(").replace("ISO-2022-KR?B", "iso-2022-kr?b")
+            )),
+            "감사",
+            "in any case"
+        );
+        assert!(
+            title(&format!("=?ISO-2022-KR?B?!!!?= {}", word(";g"))).ends_with('사'),
+            "a word that is not base64 leaves the others"
+        );
+        let text = format!(
+            "{} is the subject.",
+            word("0(").replace("ISO-2022-KR?B", "iso-2022-kr?b")
+        );
+        assert_eq!(
+            mail("Subject: x\r\nContent-Type: text/plain", &text).text,
+            text,
+            "the body as it is"
+        );
+    }
+
+    #[test]
+    fn a_message_id_is_replaced_by_its_hash_only_past_a_thousand_characters() {
+        let of = |id: &str, headers: &str| {
+            let raw = format!(
+                "Message-ID: <{id}>\r\n{headers}From: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\n\r\nbody\r\n"
+            );
+            item(raw.as_bytes(), "INBOX", None, None)
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        let id = |c: &str, chars: usize| {
+            format!("{}@example.com", c.repeat(chars - "@example.com".len()))
+        };
+        for whole in [id("a", 1_000), id("가", 1_000)] {
+            let found = of(&whole, "");
+            assert_eq!((&found.id, &found.container.id), (&whole, &whole));
+            assert_eq!(found.extra.unwrap()["message_id"], whole);
+        }
+        for long in [id("a", 1_001), id("가", 1_001)] {
+            let found = of(&long, "");
+            assert!(found.id.starts_with("sha:"), "{}", found.id);
+            assert_eq!(
+                found.extra.as_ref().unwrap()["message_id"],
+                long.chars().take(1_000).collect::<String>()
+            );
+            let reply = of("r@example.com", &format!("In-Reply-To: <{long}>\r\n"));
+            assert_eq!(
+                (reply.reply_to.as_ref(), &reply.container.id),
+                (Some(&found.id), &found.id),
+                "a reply joins the thread by In-Reply-To alone"
+            );
+        }
+    }
 }
