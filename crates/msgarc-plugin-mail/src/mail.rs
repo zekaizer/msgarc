@@ -44,6 +44,31 @@ const PREFIXES: [(&str, Prefix); 10] = [
 /// Lines from which the rest of a body is an earlier mail that Outlook-style clients quote.
 const QUOTE_HEADERS: [&str; 2] = ["-----original message-----", "-----원본 메시지-----"];
 
+/// The labels of a header block with which Outlook starts the earlier mail of a reply, in lower
+/// case: a line with `from`, then within `HEADER_LINES` lines one with `sent` and one with either of
+/// `rest`.
+struct HeaderBlock {
+    from: &'static str,
+    sent: &'static str,
+    rest: [&'static str; 2],
+}
+
+const HEADER_BLOCKS: [HeaderBlock; 2] = [
+    HeaderBlock {
+        from: "from:",
+        sent: "sent:",
+        rest: ["to:", "subject:"],
+    },
+    HeaderBlock {
+        from: "보낸 사람:",
+        sent: "보낸 날짜:",
+        rest: ["받는 사람:", "제목:"],
+    },
+];
+
+/// The lines after the `from` line in which the others of a header block are looked for.
+const HEADER_LINES: usize = 5;
+
 /// What a mail holds, from its MIME text or from the properties Outlook keeps, before the rules of
 /// this module make an item of it.
 pub struct Parts {
@@ -371,12 +396,26 @@ fn prefix(text: &str) -> Option<(Prefix, &str)> {
 }
 
 /// `body` without the earlier mail it quotes: `>` lines with the attribution line before them, and
-/// everything from an Outlook-style quote header on.
+/// everything from an Outlook-style quote header or header block on.
 pub fn strip_quotes(body: &str) -> String {
+    let all: Vec<&str> = body.lines().collect();
     let mut lines: Vec<&str> = Vec::new();
-    for line in body.lines() {
+    for (at, line) in all.iter().enumerate() {
         let trimmed = line.trim();
         if QUOTE_HEADERS.contains(&trimmed.to_lowercase().as_str()) {
+            break;
+        }
+        if starts_header_block(&all[at..]) {
+            // Outlook draws a line of underscores above the block.
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            if lines
+                .last()
+                .is_some_and(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '_'))
+            {
+                lines.pop();
+            }
             break;
         }
         if trimmed.starts_with('>') {
@@ -392,6 +431,26 @@ pub fn strip_quotes(body: &str) -> String {
         lines.push(line);
     }
     lines.join("\n").trim().to_string()
+}
+
+/// Whether `lines` start with one of `HEADER_BLOCKS`.
+fn starts_header_block(lines: &[&str]) -> bool {
+    let labeled = |line: &str, label: &str| {
+        line.trim_start()
+            .get(..label.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(label))
+    };
+    let Some((first, next)) = lines.split_first() else {
+        return false;
+    };
+    let next = &next[..next.len().min(HEADER_LINES)];
+    HEADER_BLOCKS.iter().any(|block| {
+        labeled(first, block.from)
+            && next.iter().any(|line| labeled(line, block.sent))
+            && next
+                .iter()
+                .any(|line| block.rest.iter().any(|label| labeled(line, label)))
+    })
 }
 
 #[cfg(test)]
@@ -534,6 +593,29 @@ mod tests {
             let found = mail(&format!("Subject: {subject}"), body);
             assert_eq!(found.text, text, "{subject}");
         }
+    }
+
+    #[test]
+    fn the_header_block_of_an_outlook_reply_starts_the_quote() {
+        let english = "확인했습니다.\r\n\r\n________________________________\r\nFrom: Kim <kim@example.com>\r\nSent: Tuesday, December 1, 2026 10:00 AM\r\nTo: Lee <lee@example.com>\r\nSubject: 주간 보고\r\n\r\n원문입니다.\r\n";
+        let korean = "네, 알겠습니다.\r\n\r\n보낸 사람: 김철수 <kim@example.com>\r\n보낸 날짜: 2026년 12월 1일 화요일 오전 10:00\r\n받는 사람: 이영희 <lee@example.com>\r\n제목: 주간 보고\r\n\r\n원문입니다.\r\n";
+        let reply = "Subject: RE: 주간 보고";
+        assert_eq!(mail(reply, english).text, "확인했습니다.");
+        assert_eq!(mail(reply, korean).text, "네, 알겠습니다.");
+        assert!(
+            mail("Subject: FW: 주간 보고", english)
+                .text
+                .ends_with("원문입니다."),
+            "a forward keeps it"
+        );
+
+        let not_a_block =
+            "From: 기획팀\r\n자료를 공유합니다.\r\nTo: 전원\r\n\r\n잘 부탁드립니다.\r\n";
+        assert_eq!(
+            mail(reply, not_a_block).text,
+            "From: 기획팀\n자료를 공유합니다.\nTo: 전원\n\n잘 부탁드립니다.",
+            "a From: line without a time below it"
+        );
     }
 
     #[test]
