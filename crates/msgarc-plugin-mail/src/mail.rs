@@ -945,6 +945,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_blockquote_element_is_quoted_mail() {
+        let headers = "Subject: Re: 회의\r\nContent-Type: text/html; charset=utf-8";
+        for (html, text) in [
+            ("<p>네.</p><p>Kim wrote:</p><blockquote><p>안건</p>", "네."),
+            (
+                "<p>답입니다.</p></blockquote><p>추신</p>",
+                "답입니다.\n추신",
+            ),
+            (
+                "<p>답입니다.</p><p><blockquote-note>메모</blockquote-note></p><p>추신</p>",
+                "답입니다.\n메모\n추신",
+            ),
+        ] {
+            assert_eq!(mail(headers, html).text, text, "{html}");
+        }
+    }
+
+    #[test]
     fn every_text_part_of_the_body_is_read_in_order() {
         let image = "Content-Type: image/png; name=\"a.png\"\r\nContent-Disposition: inline; filename=\"a.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n";
         let text =
