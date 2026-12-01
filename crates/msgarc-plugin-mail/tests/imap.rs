@@ -500,6 +500,119 @@ fn a_connection_lost_during_a_fetch_fails_the_run() {
     assert_eq!(run.last_cursor(), Value::Null);
 }
 
+/// A mail of exactly `bytes` bytes as the server holds it, with CRLF line ends: `large` with text
+/// after its closing boundary, where MIME has none.
+fn exactly(id: &str, bytes: usize) -> String {
+    let mail = large(id, bytes / 2);
+    let held = mail.replace('\n', "\r\n").len();
+    format!("{mail}{}", "x".repeat(bytes - held))
+}
+
+#[test]
+fn mails_of_exactly_the_size_limit_are_one_fetch() {
+    const MIB: usize = 1024 * 1024;
+    let server = server();
+    server.add("INBOX", &exactly("b1@example.com", 3 * MIB));
+    server.add("INBOX", &exactly("b2@example.com", 5 * MIB));
+    server.add("INBOX", FIRST);
+    let mut config = server.config();
+    config["attachments"] = json!(false);
+    let run = plugin("fetch", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        ["b1@example.com", "b2@example.com", "t1@example.com"]
+    );
+    assert_eq!(body_fetches(&server), [vec![1, 2], vec![3]]);
+}
+
+#[test]
+fn a_mail_left_out_of_the_answer_of_sizes_is_still_read() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.add("INBOX", SECOND_REPLY);
+    server.state.lock().unwrap().mailboxes[0].sizeless = vec![2];
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        ["t1@example.com", "t2@example.com", "t3@example.com"]
+    );
+    assert!(
+        run.records.iter().all(|r| r["type"] != "log"),
+        "{:?}",
+        run.records
+    );
+}
+
+#[test]
+fn a_batch_the_server_refuses_whole_is_passed_over_and_not_asked_for_again() {
+    let server = server();
+    for raw in [FIRST, REPLY, SECOND_REPLY] {
+        let uid = server.add("INBOX", raw);
+        server.refuse("INBOX", uid, "NO");
+    }
+    let first = plugin("fetch", &server.config(), &Value::Null);
+    assert!(first.success, "{}", first.stderr);
+    assert!(first.ids().is_empty(), "{:?}", first.ids());
+    let warnings: Vec<&str> = first
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    for (warning, uid) in warnings.iter().zip(1..) {
+        assert!(warning.contains(&format!("INBOX UID {uid}")), "{warning}");
+    }
+    let cursor = first.last_cursor();
+    assert_eq!(
+        cursor["mailboxes"]["INBOX"],
+        json!({"uidvalidity": 7, "uid": 3}),
+        "the cursor passes the last of them"
+    );
+
+    let fetched = body_fetches(&server).len();
+    let next = plugin("fetch", &server.config(), &cursor);
+    assert!(next.success, "{}", next.stderr);
+    assert!(
+        next.records
+            .iter()
+            .all(|r| r["type"] == "cursor" || r["type"] == "done"),
+        "{:?}",
+        next.records
+    );
+    assert_eq!(next.last_cursor(), cursor);
+    assert_eq!(
+        body_fetches(&server).len(),
+        fetched,
+        "only --full asks again"
+    );
+}
+
+#[test]
+fn a_connection_lost_while_mails_are_asked_for_alone_fails_the_run() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.add("INBOX", SECOND_REPLY);
+    server.refuse("INBOX", 2, "NO");
+    server.refuse("INBOX", 3, "DROP");
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(!run.success);
+    assert_eq!(
+        body_fetches(&server),
+        [vec![1, 2, 3], vec![1], vec![2], vec![3]]
+    );
+    assert_eq!(
+        run.last_cursor(),
+        Value::Null,
+        "the next run asks for the batch again"
+    );
+    assert!(run.records.iter().all(|r| r["type"] != "done"));
+}
+
 #[test]
 fn the_configured_mailboxes_are_read_in_their_order() {
     let server = server();
