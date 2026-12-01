@@ -342,6 +342,8 @@ pub struct Pop3State {
     /// The connection ends at this RETR, counted over the server's life.
     pub drop_at_retr: Option<usize>,
     retrieved: usize,
+    /// A RETR of a message with one of these UIDLs gets `-ERR`.
+    pub refused: Vec<String>,
 }
 
 /// A POP3 server: `USER`, `PASS`, `STAT`, `UIDL`, `RETR`, `DELE`, `QUIT`, in plain text on loopback.
@@ -448,6 +450,9 @@ fn serve_pop3(stream: TcpStream, state: &Mutex<Pop3State>) {
                     .ok()
                     .and_then(|n| state.mails.get(n.wrapping_sub(1)))
                 {
+                    Some((uidl, _)) if state.refused.contains(uidl) => {
+                        "-ERR cannot read the message\r\n".to_string()
+                    }
                     Some((_, raw)) => {
                         let mut reply = format!("+OK {} octets\r\n", raw.len());
                         for line in raw.trim_end_matches("\r\n").split("\r\n") {

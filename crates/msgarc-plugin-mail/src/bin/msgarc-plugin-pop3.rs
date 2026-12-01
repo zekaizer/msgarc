@@ -174,12 +174,16 @@ impl Pop3 {
     }
 
     fn command(&mut self, command: &str) -> Result<String, String> {
+        self.send(command)?;
+        self.status()
+    }
+
+    fn send(&mut self, command: &str) -> Result<(), String> {
         let stream = self.stream.get_mut();
         stream
             .write_all(format!("{command}\r\n").as_bytes())
             .and_then(|()| stream.flush())
-            .map_err(|e| format!("writing to the server: {e}"))?;
-        self.status()
+            .map_err(|e| format!("writing to the server: {e}"))
     }
 
     /// The lines of a multi-line answer up to its terminating `.`, byte-stuffing undone.
@@ -218,10 +222,13 @@ impl Pop3 {
             .collect()
     }
 
-    fn retr(&mut self, number: u32) -> Result<Vec<u8>, String> {
-        self.command(&format!("RETR {number}"))
-            .map_err(|e| format!("RETR {number} failed: {e}"))?;
-        self.lines()
+    /// The message `number`; None when the server refuses it with `-ERR`.
+    fn retr(&mut self, number: u32) -> Result<Option<Vec<u8>>, String> {
+        self.send(&format!("RETR {number}"))?;
+        if !self.line()?.starts_with(b"+OK") {
+            return Ok(None);
+        }
+        self.lines().map(Some)
     }
 }
 
@@ -244,7 +251,16 @@ fn fetch(
     let new = &listing[start..];
     for batch in new.chunks(CURSOR_EVERY) {
         for (number, uidl) in batch {
-            let raw = session.retr(*number)?;
+            // The cursor passes a message the server refuses, so that it stops no later run.
+            let Some(raw) = session.retr(*number)? else {
+                log(
+                    out,
+                    "warn",
+                    &format!("the server refuses to send UIDL {uidl}; passed over"),
+                )?;
+                cursor.recent.push(uidl.clone());
+                continue;
+            };
             match mail::item(&raw, "INBOX", None, originals)? {
                 Some((mut item, cut)) => {
                     if cut {

@@ -227,6 +227,7 @@ The keys are those of the table above without `mailboxes`.
 
 - Only `USER`, `PASS`, `UIDL`, `RETR` and `QUIT` are sent; never `DELE`. Some servers act on `RETR` by the account's settings: they mark the message as downloaded, or archive or delete it. Check that setting before the first run.
 - The maildrop is one mailbox: `extra.mailbox` is `INBOX`.
+- A message the server refuses to send (`-ERR` to `RETR`) is passed over with a `log` warning that names its `UIDL` and nothing of the mail, and the cursor passes it; only `--full` asks for it again. A failure of the connection fails the run, and the next run starts from the last cursor.
 - The cursor is `{"v": 1, "recent": ["<uidl>", ...]}`: the last 50 `UIDL` values written, newest last. A run lists `UIDL`, takes the newest of them that the server still has, and reads the messages after it. When none of them is left, it reads the maildrop from the start, and the host drops what it already has. A cursor follows every 100 mails and the end of the run.
 
 ### PST
