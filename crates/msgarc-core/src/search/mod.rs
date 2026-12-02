@@ -46,107 +46,48 @@ pub(crate) fn category_sql(param: usize) -> String {
     )
 }
 
-/// The visible items that `filter` selects and the terms of `query` match, best match first.
-pub(crate) fn keyword_search(
-    store: &Store,
-    query: &str,
+/// The words of a query as the index searches them (`text::translate_query`), and the checks the
+/// index cannot make.
+pub(crate) struct Words {
+    terms: Vec<Term>,
     mode: Mode,
-    filter: &ItemFilter,
-    limit: usize,
-) -> Result<Vec<KeywordHit>> {
-    let mut hits = Vec::new();
-    if limit > 0 {
-        scan(store, query, mode, filter, true, |hit| {
-            hits.push(hit);
-            hits.len() < limit
-        })?;
-    }
-    Ok(hits)
 }
 
-/// Whether `keyword_search` finds at least one item. Reads the matches in no order, up to the first
-/// one it keeps.
-pub(crate) fn has_match(
-    store: &Store,
-    query: &str,
-    mode: Mode,
-    filter: &ItemFilter,
-) -> Result<bool> {
-    let mut found = false;
-    scan(store, query, mode, filter, false, |_| {
-        found = true;
-        false
-    })?;
-    Ok(found)
-}
-
-/// Hands the visible items that `filter` selects and the terms of `query` match to `visit` until it
-/// returns false: best match first where `ranked`, in no order and without a score otherwise.
-fn scan(
-    store: &Store,
-    query: &str,
-    mode: Mode,
-    filter: &ItemFilter,
-    ranked: bool,
-    mut visit: impl FnMut(KeywordHit) -> bool,
-) -> Result<()> {
-    let terms = translate_query(query);
-    if terms.is_empty() {
-        return Ok(());
-    }
-    let expr = match mode {
-        Mode::All => match_expr(&terms),
-        Mode::Any => or_expr(terms.iter()),
-    };
-    // Terms whose phrase is exact need no check against the text; under `any` one of them may be what
-    // matched, which only the index can tell.
-    let exact = or_expr(terms.iter().filter(|term| term.must_contain.is_empty()));
-    let (score, order) = if ranked {
-        ("bm25(items_fts, 2.0, 1.0)", "ORDER BY score, i.id")
-    } else {
-        ("0.0", "")
-    };
-    let conn = store.conn();
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT i.id, i.title, i.text, i.sender_name, {score} AS score, i.folder
-         FROM items_fts
-         JOIN items i ON i.id = items_fts.rowid
-         WHERE items_fts MATCH ?1
-           AND i.deleted_at IS NULL
-           AND (i.restriction_mask & ?2) = 0
-           AND i.source_id IN (SELECT value FROM json_each(?3))
-           AND (?4 IS NULL OR i.container_id IN (SELECT value FROM json_each(?4)))
-           AND (?5 IS NULL OR i.ts_ms >= ?5)
-           AND (?6 IS NULL OR i.ts_ms < ?6)
-           AND {}
-         {order}",
-        category_sql(7)
-    ))?;
-    let mut rows = statement.query(rusqlite::params![
-        expr,
-        filter.deny,
-        filter.sources,
-        filter.containers,
-        filter.from,
-        filter.to,
-        filter.categories
-    ])?;
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let title: Option<String> = row.get(1)?;
-        let text: String = row.get(2)?;
-        let sender: Option<String> = row.get(3)?;
-        let folder: Option<String> = row.get(5)?;
-        if !filter
-            .item()
-            .holds(conn, id, sender.as_deref(), folder.as_deref())?
-        {
-            continue;
+impl Words {
+    pub(crate) fn new(query: &str, mode: Mode) -> Words {
+        Words {
+            terms: translate_query(query),
+            mode,
         }
+    }
+
+    /// The FTS5 expression of the terms under `mode`.
+    fn expr(&self) -> String {
+        match self.mode {
+            Mode::All => match_expr(&self.terms),
+            Mode::Any => or_expr(self.terms.iter()),
+        }
+    }
+
+    /// Whether an item the index matched can still fail to hold the words: a term whose phrase is
+    /// weaker than the term has parts the text must contain.
+    fn checks_rows(&self) -> bool {
+        self.terms.iter().any(|term| !term.must_contain.is_empty())
+    }
+
+    /// Whether the item `id`, which the index matched, holds the words.
+    fn hold(&self, conn: &rusqlite::Connection, id: i64) -> Result<bool> {
+        if !self.checks_rows() {
+            return Ok(true);
+        }
+        let (title, text): (Option<String>, String) = conn
+            .prepare_cached("SELECT title, text FROM items WHERE id = ?1")?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let text = normalize(&text);
         let title = normalize(title.as_deref().unwrap_or(""));
         let in_text = |part: &String| text.contains(part.as_str()) || title.contains(part.as_str());
-        let names = if terms
+        let names = if self
+            .terms
             .iter()
             .flat_map(|term| &term.must_contain)
             .all(in_text)
@@ -162,29 +103,177 @@ fn scan(
                 .iter()
                 .all(|part| in_text(part) || names.iter().any(|name| name.contains(part.as_str())))
         };
-        let kept =
-            match mode {
-                Mode::All => terms.iter().all(holds),
-                Mode::Any => terms
+        Ok(match self.mode {
+            Mode::All => self.terms.iter().all(holds),
+            Mode::Any => {
+                self.terms
                     .iter()
                     .any(|term| !term.must_contain.is_empty() && holds(term))
-                    || (!exact.is_empty()
-                        && conn
-                            .prepare_cached(
-                                "SELECT 1 FROM items_fts WHERE items_fts MATCH ?1 AND rowid = ?2",
-                            )?
-                            .exists(rusqlite::params![exact, id])?),
-            };
-        if kept
-            && !visit(KeywordHit {
+                    || {
+                        // Terms whose phrase is exact need no check against the text; one of them may
+                        // be what matched, which only the index can tell.
+                        let exact = or_expr(
+                            self.terms
+                                .iter()
+                                .filter(|term| term.must_contain.is_empty()),
+                        );
+                        !exact.is_empty()
+                            && conn
+                                .prepare_cached(
+                                    "SELECT 1 FROM items_fts WHERE items_fts MATCH ?1 AND rowid = ?2",
+                                )?
+                                .exists(rusqlite::params![exact, id])?
+                    }
+            }
+        })
+    }
+}
+
+/// The visible items that `filter` selects and `words` match, best match first.
+pub(crate) fn keyword_search(
+    store: &Store,
+    words: &Words,
+    filter: &ItemFilter,
+    limit: usize,
+) -> Result<Vec<KeywordHit>> {
+    let mut hits = Vec::new();
+    if limit > 0 {
+        scan(store, words, filter, Walk::Ranked, None, |kept| {
+            hits.push(KeywordHit {
+                id: kept.id,
+                score: kept.score,
+            });
+            hits.len() < limit
+        })?;
+    }
+    Ok(hits)
+}
+
+/// Whether `keyword_search` finds at least one item. Reads the matches in no order, up to the first
+/// one it keeps.
+pub(crate) fn has_match(store: &Store, words: &Words, filter: &ItemFilter) -> Result<bool> {
+    let mut found = false;
+    scan(store, words, filter, Walk::Unordered, None, |_| {
+        found = true;
+        false
+    })?;
+    Ok(found)
+}
+
+/// The order in which `scan` hands over the rows it selects.
+#[derive(Debug, Clone, Copy)]
+enum Walk {
+    /// Best match first, by BM25.
+    Ranked,
+    /// In no order.
+    Unordered,
+}
+
+/// A row that met every condition of a scan.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    id: i64,
+    /// BM25 under `Walk::Ranked`, 0 otherwise; lower is better.
+    score: f64,
+}
+
+/// How a scan ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scanned {
+    /// `visit` stopped it, or no row was left.
+    Done,
+    /// It examined as many rows as its bound and more were left.
+    Bounded,
+}
+
+/// Hands the visible items that `filter` selects and `words` match to `visit` in the order of `walk`,
+/// until `visit` returns false, no row is left, or `bound` rows were examined. A row is examined when
+/// the SQL conditions let it through to the checks of `ItemMatch::holds` and `Words::hold`, so hidden
+/// and deleted items never count toward the bound (R26).
+fn scan(
+    store: &Store,
+    words: &Words,
+    filter: &ItemFilter,
+    walk: Walk,
+    bound: Option<usize>,
+    mut visit: impl FnMut(Kept) -> bool,
+) -> Result<Scanned> {
+    if words.terms.is_empty() {
+        return Ok(Scanned::Done);
+    }
+    let (sql, values) = statement(words, filter, walk);
+    let conn = store.conn();
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+    let item = filter.item();
+    let mut examined = 0;
+    while let Some(row) = rows.next()? {
+        if bound.is_some_and(|bound| examined == bound) {
+            return Ok(Scanned::Bounded);
+        }
+        examined += 1;
+        let id: i64 = row.get(0)?;
+        let sender: Option<String> = row.get(1)?;
+        let folder: Option<String> = row.get(2)?;
+        if item.holds(conn, id, sender.as_deref(), folder.as_deref())?
+            && words.hold(conn, id)?
+            && !visit(Kept {
                 id,
-                score: row.get(4)?,
+                score: row.get(3)?,
             })
         {
             break;
         }
     }
-    Ok(())
+    Ok(Scanned::Done)
+}
+
+/// The statement of a scan, with its parameters: the id, the sender name, the folder and the score
+/// of each row that the conditions SQL can check let through, in the order of `walk`.
+fn statement(
+    words: &Words,
+    filter: &ItemFilter,
+    walk: Walk,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    let mut bind = |value: rusqlite::types::Value| {
+        values.push(value);
+        values.len()
+    };
+    let mut conditions = vec![
+        format!("items_fts MATCH ?{}", bind(words.expr().into())),
+        "i.deleted_at IS NULL".to_string(),
+        format!("(i.restriction_mask & ?{}) = 0", bind(filter.deny.into())),
+        format!(
+            "i.source_id IN (SELECT value FROM json_each(?{}))",
+            bind(filter.sources.clone().into())
+        ),
+    ];
+    if let Some(containers) = &filter.containers {
+        conditions.push(format!(
+            "i.container_id IN (SELECT value FROM json_each(?{}))",
+            bind(containers.clone().into())
+        ));
+    }
+    if let Some(from) = filter.from {
+        conditions.push(format!("i.ts_ms >= ?{}", bind(from.into())));
+    }
+    if let Some(to) = filter.to {
+        conditions.push(format!("i.ts_ms < ?{}", bind(to.into())));
+    }
+    conditions.push(category_sql(bind(filter.categories.clone().into())));
+    let (score, order) = match walk {
+        Walk::Ranked => ("bm25(items_fts, 2.0, 1.0)", "ORDER BY score, i.id"),
+        Walk::Unordered => ("0.0", ""),
+    };
+    let sql = format!(
+        "SELECT i.id, i.sender_name, i.folder, {score} AS score
+         FROM items_fts JOIN items i ON i.id = items_fts.rowid
+         WHERE {}
+         {order}",
+        conditions.join(" AND ")
+    );
+    (sql, values)
 }
 
 /// The file names of the attachments of the item `id`, normalized.
@@ -333,7 +422,7 @@ mod tests {
             categories: DEFAULT_CATEGORIES.to_string(),
             addresses: false,
         };
-        keyword_search(store, query, Mode::All, &filter, limit)
+        keyword_search(store, &Words::new(query, Mode::All), &filter, limit)
     }
 
     fn text_of(store: &Store, id: i64) -> (Option<String>, String) {

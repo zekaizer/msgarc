@@ -1613,7 +1613,11 @@ impl Archive<'_> {
         let everything = ItemFilter::everything(visible);
         let mut absent = Vec::new();
         for word in words {
-            if !search::has_match(self.store, word, Mode::All, &everything)? {
+            if !search::has_match(
+                self.store,
+                &search::Words::new(word, Mode::All),
+                &everything,
+            )? {
                 absent.push(*word);
             }
         }
@@ -1659,8 +1663,7 @@ impl Archive<'_> {
             let filter = self.item_filter(visible, &changed)?;
             Ok(search::has_match(
                 self.store,
-                &changed.query,
-                changed.mode,
+                &search::Words::new(&changed.query, changed.mode),
                 &filter,
             )?)
         };
@@ -1745,7 +1748,12 @@ impl Archive<'_> {
         let found = if ranking == Ranking::Semantic {
             Vec::new()
         } else {
-            search::keyword_search(self.store, &args.query, args.mode, &filter, CANDIDATES)?
+            search::keyword_search(
+                self.store,
+                &search::Words::new(&args.query, args.mode),
+                &filter,
+                CANDIDATES,
+            )?
         };
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
         let terms = match_terms(&args.query);
