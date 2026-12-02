@@ -67,12 +67,20 @@ enum Command {
         wait: bool,
     },
     /// Search the archive: by keyword, and by meaning too when embedding is on. Separate words with
-    /// spaces; every word must match unless --any is given.
+    /// spaces; every word must match unless --any is given. Without words, list what the filters
+    /// select, newest first.
     Search {
-        query: String,
-        /// Hits to show, at most 50.
-        #[arg(long, default_value_t = 10)]
-        limit: u32,
+        query: Option<String>,
+        /// Hits to show: 10 by default and at most 50 by relevance, 50 and at most 200 in time order.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// relevance, the default with words, or oldest or newest: every match once in time order, a
+        /// page per call.
+        #[arg(long, value_enum)]
+        order: Option<SearchOrder>,
+        /// Read on from the cursor that the previous page printed.
+        #[arg(long, value_name = "CURSOR")]
+        cursor: Option<String>,
         /// Only this source; may be given several times.
         #[arg(long, value_name = "NAME")]
         source: Vec<String>,
@@ -183,6 +191,13 @@ enum Command {
     /// Return the space of removed items to the file system. Needs free space of about the size of
     /// the archive while it runs.
     Compact,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SearchOrder {
+    Relevance,
+    Oldest,
+    Newest,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -872,6 +887,8 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Search {
             query,
             limit,
+            order,
+            cursor,
             source,
             kind,
             container,
@@ -883,9 +900,16 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             to,
             any,
         } => {
-            let mut args = query::SearchArgs::new(query);
+            // A search without words sends a blank query, which lists what the filters select.
+            let mut args = query::SearchArgs::new(query.unwrap_or_default());
+            args.order = order.map(|order| match order {
+                SearchOrder::Relevance => query::Order::Relevance,
+                SearchOrder::Oldest => query::Order::Oldest,
+                SearchOrder::Newest => query::Order::Newest,
+            });
+            args.cursor = cursor;
             args.category = (!category.is_empty()).then_some(query::OneOrMany::Many(category));
-            args.limit = Some(limit);
+            args.limit = limit;
             args.source = (!source.is_empty()).then_some(query::OneOrMany::Many(source));
             args.kind = (!kind.is_empty()).then_some(query::OneOrMany::Many(kind));
             args.container_id =
@@ -1389,7 +1413,8 @@ fn ask<A: serde::Serialize, R: serde::de::DeserializeOwned>(
 }
 
 /// One line per item that matched, with its id, time, container and sender: hit by hit, the anchor
-/// first, then the other items of the hit that matched; each item once. Then a line for each list of
+/// first, then the other items of the hit that matched; each item once. Then a line for the number of
+/// matches where it is not the number of lines, for the cursor of the next page, for each list of
 /// words the answer names and for each change that would match.
 fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     let mut printed = std::collections::HashSet::new();
@@ -1410,6 +1435,16 @@ fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     }
     if result.truncated {
         out!("(more hits than fit in one answer)");
+    }
+    match result.matches {
+        Some(query::Matches::Total(count)) if count != printed.len() => {
+            out!("(matches: {count})")
+        }
+        Some(query::Matches::AtLeast(count)) => out!("(matches: at least {count})"),
+        _ => {}
+    }
+    if let Some(cursor) = &result.next_cursor {
+        out!("(more with --cursor {cursor})");
     }
     for (place, words) in [
         ("no text", &result.words_in_no_text),

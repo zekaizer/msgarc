@@ -29,9 +29,11 @@ fn search_prints_every_item_that_matched_once() {
         .msgarc(&["search", "회의", "--limit", "1"])
         .ok()
         .stdout;
+    let lines: Vec<&str> = one.lines().collect();
     assert_eq!(
-        one.lines().count(),
-        3,
-        "one hit, its anchor and the two matches after it: {one}"
+        lines.len(),
+        4,
+        "one hit, its anchor and the two matches after it, and the count: {one}"
     );
+    assert_eq!(lines[3], "(matches: 12)", "the lines show 3 of them");
 }
