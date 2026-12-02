@@ -263,7 +263,8 @@ impl Change {
 /// The changes that `would_match` tries on `args`, a request that found nothing: the single changes, in
 /// the order an answer lists them, and the combined changes, in the order they are tried. Together
 /// the combined ones search every category without a filter, under `any` where `all` was asked, so
-/// that none of them matches only when no word of the query is in a text.
+/// that none of them matches only when no word of the query is in a text. A request without a query
+/// has no combined change.
 fn changes(args: &SearchArgs) -> (Vec<Change>, Vec<Change>) {
     let filters = args.filters();
     let words = args
@@ -288,6 +289,12 @@ fn changes(args: &SearchArgs) -> (Vec<Change>, Vec<Change>) {
         without: vec![*arg],
         ..Change::default()
     }));
+    if args.query_text().is_none() {
+        // The filters are the whole of a listing, so a change that leaves out all of them lists
+        // items unrelated to it, and one that leaves none makes a request `search` refuses.
+        single.retain(|change| !change.applied_to(args).filters().is_empty());
+        return (single, Vec::new());
+    }
     let mut combined: Vec<Change> = Vec::new();
     for change in [
         Change {
@@ -314,12 +321,6 @@ fn changes(args: &SearchArgs) -> (Vec<Change>, Vec<Change>) {
             combined.push(change);
         }
     }
-    // A change that leaves neither a query nor a filter makes a request that `search` refuses.
-    let sendable = |change: &Change| {
-        args.query_text().is_some() || !change.applied_to(args).filters().is_empty()
-    };
-    single.retain(sendable);
-    combined.retain(sendable);
     (single, combined)
 }
 
@@ -6515,9 +6516,24 @@ mod tests {
             })
         );
         assert_eq!(
-            search_answer(&f, json!({"sender": "정하은씨"})).0["would_match"],
-            json!([{"category": "noise", "without": ["sender"]}]),
-            "a change that leaves neither a query nor a filter is not one a client can send"
+            search_answer(&f, json!({"sender": "정하은씨"})).0,
+            json!({
+                "semantic": "disabled",
+                "order": "newest",
+                "hits": [],
+                "matches": {"total": 0}
+            }),
+            "leaving out the sender alone is refused, and no combined change is offered"
+        );
+        assert_eq!(
+            search_answer(&f, json!({"sender": "정하은씨", "folder": "sent"})).0,
+            json!({
+                "semantic": "disabled",
+                "order": "newest",
+                "hits": [],
+                "matches": {"total": 0}
+            }),
+            "no single change matches"
         );
         assert_eq!(
             search_answer(&f, json!({"sender": "정하은", "folder": "sent"})).0["would_match"],
