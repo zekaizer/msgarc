@@ -498,7 +498,11 @@ fn cli_search_prints_what_would_match_and_where_the_words_are() {
     };
     assert_eq!(
         printed(&["홍길동 출장"]),
-        "(in no text: 홍길동)\n(in sender names: 홍길동)\n(would match with --any)\n"
+        "(in no text: 홍길동)\n(in sender names: 홍길동 in 홍길동)\n(would match with --any)\n"
+    );
+    assert_eq!(
+        printed(&["길동 김 출장"]),
+        "(in no text: 길동 김)\n(in sender names: 길동 in 홍길동; 김 in 김철수)\n(would match with --any)\n"
     );
     assert_eq!(
         printed(&["가족 출장", "--sender", "엄마"]),
