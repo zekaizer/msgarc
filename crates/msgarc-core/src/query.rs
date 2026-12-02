@@ -7101,6 +7101,50 @@ mod tests {
     }
 
     #[test]
+    fn r7_r45_a_sender_name_with_quotes_backslashes_control_characters_or_astral_characters_is_found()
+     {
+        // The id of each sender's item, the name, and a part of it that holds the character.
+        let senders = [
+            ("q1", "\"Q\" Kim", "\"Q\""),
+            ("b1", "Back\\slash", "k\\s"),
+            ("c1", "Bell\u{7}Ring", "l\u{7}R"),
+            ("n1", "Nul\u{0}Byte", "l\u{0}B"),
+            ("x1", "𠮷田 Kenji", "𠮷"),
+            ("e1", "🦊여우", "🦊"),
+        ];
+        let mut f = Fixture::new();
+        f.source(
+            "chat-main",
+            "chat",
+            senders
+                .iter()
+                .enumerate()
+                .map(|(i, (id, name, _))| {
+                    item(id, FAMILY, &format!("27T09:0{i}"), name, "회의 자료")
+                })
+                .collect(),
+            &[],
+        );
+        for (id, name, part) in senders {
+            assert_eq!(
+                listed(&[search_answer(&f, json!({"sender": part})).0]),
+                [id],
+                "{name:?}"
+            );
+            assert_eq!(
+                hit_ids(&f, &none(), json!({"query": "회의", "sender": name})),
+                [id],
+                "{name:?}"
+            );
+        }
+        let words = "\"Q\" Back\\slash Bell\u{7}Ring Nul\u{0}Byte 𠮷田 🦊여우";
+        assert_eq!(
+            search_answer(&f, json!({"query": words, "mode": "any"})).0["words_in_sender_names"],
+            json!(words.split(' ').collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
     fn r7_the_case_width_and_form_of_a_sender_do_not_change_the_answer() {
         use unicode_normalization::UnicodeNormalization;
 
@@ -7533,6 +7577,47 @@ mod hybrid_tests {
         assert!(
             found(Some("noise")),
             "only a request that names noise sees it"
+        );
+    }
+
+    #[test]
+    fn r7_a_sender_that_two_names_hold_selects_the_chunks_of_both_and_no_other() {
+        let items = [
+            plain("a", "정형외과 예약함"),
+            plain("b", "치과 다녀옴"),
+            plain("c", "검진 결과 나옴"),
+            plain("d", "저녁 뭐 먹지"),
+        ];
+        let w = world(&of(&items));
+        w.store
+            .conn()
+            .execute_batch(
+                "UPDATE items SET sender_name = '김철수' WHERE src_item_id = 'a';
+                 UPDATE items SET sender_name = '김영희' WHERE src_item_id = 'b';
+                 UPDATE items SET sender_name = '박부장' WHERE src_item_id = 'c';
+                 UPDATE items SET sender_name = '이영희' WHERE src_item_id = 'd';",
+            )
+            .unwrap();
+        // `진료` is in no text, so every hit is found by meaning.
+        let found = |args: serde_json::Value| -> Vec<String> {
+            let answer = w.call(args);
+            assert_eq!(answer["semantic"], json!("ok"), "{answer}");
+            let mut ids: Vec<String> = answer["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .inspect(|hit| assert_eq!(hit["matched"], json!(["semantic"]), "{hit}"))
+                .flat_map(|hit| hit["lines"].as_array().unwrap().clone())
+                .map(|line| line["source_item_id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(found(json!({"query": "진료"})), ["a", "b", "c", "d"]);
+        assert_eq!(found(json!({"query": "진료", "sender": "김"})), ["a", "b"]);
+        assert_eq!(
+            found(json!({"query": "진료", "sender": "영희"})),
+            ["b", "d"]
         );
     }
 
