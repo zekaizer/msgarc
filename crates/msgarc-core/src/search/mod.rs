@@ -145,10 +145,22 @@ fn scan(
         }
         let text = normalize(&text);
         let title = normalize(title.as_deref().unwrap_or(""));
+        let in_text = |part: &String| text.contains(part.as_str()) || title.contains(part.as_str());
+        let names = if terms
+            .iter()
+            .flat_map(|term| &term.must_contain)
+            .all(in_text)
+        {
+            Vec::new()
+        } else {
+            attachment_names(conn, id)?
+        };
+        // A part is held by one field: across two, the end of one and the start of the next form
+        // strings that neither holds.
         let holds = |term: &Term| {
             term.must_contain
                 .iter()
-                .all(|part| text.contains(part.as_str()) || title.contains(part.as_str()))
+                .all(|part| in_text(part) || names.iter().any(|name| name.contains(part.as_str())))
         };
         let kept =
             match mode {
@@ -173,6 +185,18 @@ fn scan(
         }
     }
     Ok(())
+}
+
+/// The file names of the attachments of the item `id`, normalized.
+fn attachment_names(conn: &rusqlite::Connection, id: i64) -> Result<Vec<String>> {
+    let names = conn
+        .prepare_cached(concat!(
+            "SELECT ",
+            crate::store::attachment_names_sql!(),
+            " FROM items i WHERE i.id = ?1"
+        ))?
+        .query_row([id], |row| crate::store::attachment_names(row, 0))?;
+    Ok(names.iter().map(|name| normalize(name)).collect())
 }
 
 /// The conditions on one item besides its source, container and time. Each part is normalized with
@@ -241,7 +265,7 @@ mod tests {
     use super::*;
     use crate::clock::Clock;
     use crate::pipeline::index::index;
-    use crate::store::{NewItem, Stage};
+    use crate::store::{NewItem, Stage, Upsert};
     use crate::text::TOKENIZER_VERSION;
 
     struct FixedClock;
@@ -600,6 +624,181 @@ mod tests {
         );
         assert_eq!(ids(&store, "점심"), [2]);
         assert_eq!(ids(&store, "엉뚱한"), Vec::<i64>::new());
+        assert_eq!(
+            store.meta("tokenizer_version").unwrap(),
+            Some(TOKENIZER_VERSION.to_string())
+        );
+    }
+
+    fn attachment(name: &str) -> msgarc_protocol::Attachment {
+        msgarc_protocol::Attachment {
+            name: name.to_string(),
+            mime: None,
+            size: None,
+            stored: None,
+            reference: None,
+            hash: None,
+            inline: false,
+            content_id: None,
+        }
+    }
+
+    /// Item 1 of the source `mail` as an ingest stores it: `text` with attachments of these names.
+    fn ingest(store: &Store, text: &str, names: &[&str]) -> Upsert {
+        let source = match store.source("mail").unwrap() {
+            Some(source) => source.id,
+            None => store.create_source("mail", "email", "fake", 0).unwrap().id,
+        };
+        let mut item = new_item(1, None, text);
+        item.attachments = names.iter().map(|name| attachment(name)).collect();
+        let tx = store.begin().unwrap();
+        let stored = tx.upsert_item(source, &item, 0, false).unwrap();
+        tx.commit().unwrap();
+        stored
+    }
+
+    /// An archive of one source holding items 1, 2, ... with these texts and attachment names, indexed.
+    fn attached(items: &[(&str, &[&str])]) -> Store {
+        let store = Store::open_in_memory().unwrap();
+        let source = store.create_source("mail", "email", "fake", 0).unwrap().id;
+        let tx = store.begin().unwrap();
+        for (i, (text, names)) in items.iter().enumerate() {
+            let mut item = new_item(i + 1, None, text);
+            item.attachments = names.iter().map(|name| attachment(name)).collect();
+            tx.upsert_item(source, &item, 0, false).unwrap();
+        }
+        tx.commit().unwrap();
+        index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
+        store
+    }
+
+    #[test]
+    fn r46_a_term_matches_in_an_attachment_name_as_in_a_text() {
+        let name = "임대차계약서_최종.pdf";
+        let store = attached(&[(name, &[]), ("첨부합니다", &[name])]);
+        for query in [
+            "계약",
+            "계약서",
+            "임대차계약서",
+            "서_최종",
+            "약서_최",
+            "최종",
+            "pdf",
+            "pd*",
+            "계*",
+            "최종.pdf",
+            name,
+        ] {
+            assert_eq!(ids(&store, query), [1, 2], "{query}");
+        }
+        for query in ["계약서류", "대차계약서류", "최종본", "pdfs"] {
+            assert_eq!(ids(&store, query), Vec::<i64>::new(), "{query}");
+        }
+    }
+
+    #[test]
+    fn r46_a_phrase_does_not_run_from_the_text_into_a_name_or_from_one_name_into_the_next() {
+        let store = attached(&[("보고서 드립니다", &["임대차계약서.pdf", "summary.xlsx"])]);
+        for query in [
+            "드립니다 임대차",
+            "임대차계약서.pdf",
+            "pdf summary",
+            "summary.xlsx",
+        ] {
+            assert_eq!(ids(&store, query), [1], "{query}");
+        }
+        for query in [
+            "드립니다.임대차",
+            "드립니다_임대차계약서",
+            "pdf.summary",
+            "pdf_summary",
+        ] {
+            assert_eq!(ids(&store, query), Vec::<i64>::new(), "{query}");
+        }
+    }
+
+    #[test]
+    fn r46_an_ingest_that_changes_only_the_attachment_names_indexes_the_item_again() {
+        let store = Store::open_in_memory().unwrap();
+        let run = || index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
+        let text = "서류 첨부합니다";
+        assert_eq!(ingest(&store, text, &["견적서.xlsx"]), Upsert::Inserted);
+        run();
+        assert_eq!(ids(&store, "견적서"), [1]);
+        store
+            .conn()
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+
+        assert_eq!(
+            ingest(&store, text, &["계약서.pdf", "견적서.xlsx"]),
+            Upsert::Reattached
+        );
+        assert_eq!(run(), 1, "a name added");
+        assert_eq!(
+            (ids(&store, "계약서"), ids(&store, "견적서")),
+            (vec![1], vec![1])
+        );
+        assert_eq!(ingest(&store, text, &["계약서.pdf"]), Upsert::Reattached);
+        assert_eq!(run(), 1, "a name removed");
+        assert_eq!(
+            (ids(&store, "계약서"), ids(&store, "견적서")),
+            (vec![1], Vec::<i64>::new())
+        );
+        let dirty: Option<i64> = store
+            .conn()
+            .query_row("SELECT dirty_from_ms FROM containers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(dirty, None, "no chunk holds a name");
+
+        let source = store.source("mail").unwrap().unwrap().id;
+        let mut item = new_item(1, None, text);
+        item.attachments = vec![msgarc_protocol::Attachment {
+            stored: Some(msgarc_protocol::Stored::Referenced),
+            reference: Some("files/계약서.pdf".to_string()),
+            ..attachment("계약서.pdf")
+        }];
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &item, 0, false).unwrap(),
+            Upsert::Reattached
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            run(),
+            0,
+            "the same names, now with an original, are as indexed"
+        );
+    }
+
+    #[test]
+    fn r46_an_archive_indexed_before_attachment_names_is_rebuilt_and_finds_them() {
+        // The version whose rows hold the title and the text alone.
+        const WITHOUT_NAMES: i64 = 1;
+        let store = attached(&[("서류 첨부합니다", &["계약서.pdf"]), ("점심 메뉴", &[])]);
+        let tx = store.begin().unwrap();
+        for (id, text) in [(1, "서류 첨부합니다"), (2, "점심 메뉴")] {
+            tx.write_fts(
+                id,
+                Some(("", crate::text::index_tokens(text).as_str())),
+                WITHOUT_NAMES,
+            )
+            .unwrap();
+        }
+        tx.set_meta("tokenizer_version", &WITHOUT_NAMES.to_string())
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(ids(&store, "계약서"), Vec::<i64>::new());
+
+        assert_eq!(
+            index(&store, &FixedClock, &crate::pipeline::Job::cli()).unwrap(),
+            2,
+            "every item is indexed again"
+        );
+        assert_eq!(
+            (ids(&store, "계약서"), ids(&store, "메뉴")),
+            (vec![1], vec![2])
+        );
         assert_eq!(
             store.meta("tokenizer_version").unwrap(),
             Some(TOKENIZER_VERSION.to_string())

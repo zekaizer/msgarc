@@ -108,7 +108,7 @@ There are five tools. Tool names and arguments do not change as source kinds are
 
 | Tool | Purpose | Requirements |
 |---|---|---|
-| `search` | Finds items by keyword and meaning, and says what would match where it finds nothing | R4, R5, R7, R44, R45 |
+| `search` | Finds items by keyword and meaning, and says what would match where it finds nothing | R4, R5, R7, R44, R45, R46 |
 | `context` | Shows what surrounds one item, or its reply relations, and reads a long text on | R6, R24, R44 |
 | `range` | Reads the items of one container in chronological order | R6 |
 | `sources` | Shows the source list and per-source aggregates | IC4 |
@@ -185,7 +185,7 @@ Ordering uses the latest visible item of each container, computed per call. `con
 - Answers are the JSON of the result types as tool result text. A tool error carries a message only: "there is no item with id N" for a missing and for a hidden id alike, whatever the `offset`, "there is no container with id N" for a missing and for a hidden container alike, in `range` and in the `container_id` of `search`, `there is no source named "X"; the sources are A, B` and `there is no source of kind "X"; the kinds are A, B` for a missing, a hidden and a removed source alike, "the query is empty: give at least one search term; to read a container without a query, call range", `from "X" is not earlier than to "Y", so the time span is empty` with the values as the request wrote them, and "the cursor is not one that this tool returned" for a foreign cursor. The sources an error lists are the visible ones, in the order of `sources`, and the kinds are theirs, each once, sorted. Where the scope sees no source, the list is replaced by "this scope has no source".
 - Items hidden in the scope do not appear in any tool either. The rules are in [Scopes and restrictions](#scopes-and-restrictions-r26).
 
-The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result. It says that a text too long for a line shows the part where the query matched. It says that `query` searches titles and texts and not the names of people or chats, which `sender` and `containers` find, that quotes, `OR` and `-word` are plain words, and what `words_in_no_text` and `would_match` hold. The tool description of `context` says that the `next_offset` of a line, passed as `offset` with that line's `item_id`, reads its text on.
+The tool description of `search` says that it searches by meaning as well when embedding is on, and what the `semantic` and `matched` fields mean. It carries three usage guidelines. Separate words with spaces. If the wording may vary, set `mode` to `any` and include the variants. Call `context` with the `anchor_item_id` of a result. It says that a text too long for a line shows the part where the query matched. It says that `query` searches titles, texts and the file names of attachments and not the names of people or chats, which `sender` and `containers` find, that quotes, `OR` and `-word` are plain words, and what `words_in_no_text` and `would_match` hold. The tool description of `context` says that the `next_offset` of a line, passed as `offset` with that line's `item_id`, reads its text on.
 
 ## Skills over MCP: not included
 
