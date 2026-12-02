@@ -1389,7 +1389,8 @@ fn ask<A: serde::Serialize, R: serde::de::DeserializeOwned>(
 }
 
 /// One line per item that matched, with its id, time, container and sender: hit by hit, the anchor
-/// first, then the other items of the hit that matched; each item once.
+/// first, then the other items of the hit that matched; each item once. Then a line for each list of
+/// words the answer names and for each change that would match.
 fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     let mut printed = std::collections::HashSet::new();
     for hit in &result.hits {
@@ -1410,7 +1411,53 @@ fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     if result.truncated {
         out!("(more hits than fit in one answer)");
     }
+    for (place, words) in [
+        ("no text", &result.words_in_no_text),
+        ("sender names", &result.words_in_sender_names),
+        ("container names", &result.words_in_container_names),
+    ] {
+        if !words.is_empty() {
+            out!("(in {place}: {})", words.join(" "));
+        }
+    }
+    for change in &result.would_match {
+        out!("(would match {})", change_flags(change));
+    }
     Ok(())
+}
+
+/// A change of `would_match` in the flags of `msgarc search`: `with --any, without --sender`.
+fn change_flags(change: &query::Change) -> String {
+    let mut with = Vec::new();
+    if change.mode == Some(msgarc_core::search::Mode::Any) {
+        with.push("--any".to_string());
+    }
+    if let Some(category) = &change.category {
+        with.push(format!("--category {category}"));
+    }
+    let without: Vec<&str> = change
+        .without
+        .iter()
+        .map(|arg| match arg {
+            query::FilterArg::Source => "--source",
+            query::FilterArg::Kind => "--kind",
+            query::FilterArg::ContainerId => "--container",
+            query::FilterArg::Sender => "--sender",
+            query::FilterArg::Recipient => "--recipient",
+            query::FilterArg::Folder => "--folder",
+            query::FilterArg::Category => "--category",
+            query::FilterArg::From => "--from",
+            query::FilterArg::To => "--to",
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if !with.is_empty() {
+        parts.push(format!("with {}", with.join(" ")));
+    }
+    if !without.is_empty() {
+        parts.push(format!("without {}", without.join(" ")));
+    }
+    parts.join(", ")
 }
 
 fn print_line(line: &query::Line, container: &str) -> Result<(), Error> {

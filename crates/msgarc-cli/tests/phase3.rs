@@ -356,15 +356,61 @@ fn cli_search_takes_the_filters_of_the_search_tool() {
         [1, 2, 4]
     );
     assert_eq!(search(&["회의", "--source", "chat-main"]), [1, 2, 4]);
-    assert_eq!(search(&["회의", "--source", "nope"]), Vec::<i64>::new());
-    assert_eq!(search(&["회의", "--kind", "email"]), Vec::<i64>::new());
+    for (flag, value, message) in [
+        (
+            "--source",
+            "nope",
+            r#"there is no source named "nope"; the sources are chat-main"#,
+        ),
+        (
+            "--kind",
+            "email",
+            r#"there is no source of kind "email"; the kinds are chat"#,
+        ),
+    ] {
+        let none = world.msgarc(&["search", "회의", flag, value]);
+        assert_eq!(none.code, Some(1), "{}", none.stderr);
+        assert_eq!(none.stderr.trim_end(), format!("error: {message}"));
+    }
     assert_eq!(search(&["회의", "--from", "2026-11-28"]), [4]);
     assert_eq!(search(&["회의", "--to", "2026-11-27"]), [1, 2]);
-    assert_eq!(search(&["출장 저녁"]), Vec::<i64>::new());
+    assert_eq!(
+        world.msgarc(&["search", "출장 저녁"]).ok().stdout,
+        "(would match with --any)\n",
+        "no item is printed"
+    );
     assert_eq!(search(&["출장 저녁", "--any"]), [3, 4]);
     let bad = world.msgarc(&["search", "회의", "--from", "yesterday"]);
     assert_eq!(bad.code, Some(2), "{}", bad.stderr);
     assert!(bad.stderr.contains("yesterday"), "{}", bad.stderr);
+}
+
+#[test]
+fn cli_search_prints_what_would_match_and_where_the_words_are() {
+    let world = rooms();
+    let printed = |args: &[&str]| {
+        let mut all = vec!["search"];
+        all.extend_from_slice(args);
+        world.msgarc(&all).ok().stdout
+    };
+    assert_eq!(
+        printed(&["홍길동 출장"]),
+        "(in no text: 홍길동)\n(in sender names: 홍길동)\n(would match with --any)\n"
+    );
+    assert_eq!(
+        printed(&["가족 출장", "--sender", "엄마"]),
+        "(in no text: 가족)\n(in container names: 가족)\n(would match with --any, without --sender)\n"
+    );
+    assert_eq!(
+        printed(&["출장", "--container", "2", "--to", "2026-11-28"]),
+        "(would match without --container)\n"
+    );
+    let beside = printed(&["출장 휴가", "--any"]);
+    assert_eq!(
+        beside.lines().skip(1).collect::<Vec<_>>(),
+        ["(in no text: 휴가)"],
+        "{beside}"
+    );
 }
 
 #[test]

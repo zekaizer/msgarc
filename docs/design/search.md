@@ -14,8 +14,31 @@
 5. Make hits from the units in the order of the ranking until there are `limit` of them. For a chunk unit, the lines are the items of the chunk; for an item unit, the lines are that item and the 2 items before and after it in the same container. Items matched by keyword are marked. `anchor_item_id` is the highest-ranked item among those matched by keyword. If no item is matched by keyword, it is the first item of the unit.
    - A unit whose anchor is already a line of an earlier hit makes no hit: its rankings join that hit's `matched`, and it does not count toward `limit`. A unit whose anchor is not shown yet makes a hit of its own, even when its lines overlap an earlier hit. So no hit grows past its window, and a conversation in which many items in a row match takes one hit per window, not every place of the limit. This holds with and without semantic search.
    - The units come from the top 100 keyword items and the top 100 chunks, so a search whose units fold into fewer than `limit` hits returns fewer.
+6. Say what the items the scope sees hold of the request (R45, [ADR 0013](../adr/0013-a-search-that-finds-nothing-says-what-would-match.md)). A word is a whitespace-separated word of the query as written that [Query translation](indexing.md#query-translation) gives a term, each once, in query order. Each lookup is the keyword search of step 2 with the conditions of step 1, read in no order up to the first item it keeps, so hidden and deleted items count for nothing (R26), and the `recipient` of a request matches addresses only where the scope shows them (R34).
+   - `words_in_no_text`: each word alone, without the filters of the request, in every category. Not looked up under `all` when a hit matched by keyword, since that hit holds every word.
+   - `words_in_sender_names`: the words of `words_in_no_text`, or every word when there is no hit, that are part of the sender name of a visible item. A first name that some text mentions is still most useful as `sender`.
+   - `words_in_container_names`: the words of `words_in_no_text` that are part of the name of a container that holds a visible item. A word that a text holds is found by `query` already, also where a mail thread is named by its subject, which is indexed as its title.
+   - Names and words are normalized and compared as the `sender` filter compares, so a word listed there works as `sender`, or as the `query` of `containers`.
+   - `would_match`, only when there is no hit: the request with one change at a time, by keyword alone. The single changes are `mode` `any` where the request asked `all` with two words or more, `category` `noise` where it named no category, and leaving out each filter argument it set, in the order `source`, `kind`, `container_id`, `sender`, `recipient`, `folder`, `category`, `from`, `to`. Every single change that matches is listed in that order. When none matches, three combined changes are tried, and the first that matches is the only entry: leaving out every filter argument; that with `mode` `any`; that with `mode` `any` and `category` `noise`. A change that equals the request or an earlier change is not tried again. The last two search every category of every visible item under `any`, so none of them matches only when no word is in a text.
 
 Weights and a reranker model are not included. If the evaluation query set (U3) shows that the fused results fall short, the weights are then opened as configuration, and if a served reranker model is available, a step that applies it to the top candidates is considered.
+
+## Cost of step 6
+
+An answer adds at most one lookup per word, 32 at most (`MAX_QUERY_WORDS`), and none under `all` when a hit matched by keyword. An answer without hits adds at most 13 more lookups, 10 single changes and 3 combined ones. Two passes over names follow: one over every visible item for its sender name, when the answer has no hit or a word is in no text, and one over every container for its first visible item, only when a word is in no text. A lookup stops at the first item it keeps, so its worst case is a request whose matches the per-row checks of `sender`, `recipient`, `folder` or a long word all refuse, or that only hidden items hold: it reads every match of its terms, as the search of that request does before it sorts them. The names are compared after normalization, which runs once per distinct sender name and once per container.
+
+Measured with 200,000 items in 20,000 containers from 300 senders, a tenth of the items hidden from the scope, with a dev build (median of 9 runs after one warm-up, file DB):
+
+| Request | Before | After |
+|---|---|---|
+| A common word, with hits | 56 ms | 54 ms |
+| Two words under `any`, one in no text, with hits | 60 ms | 247 ms |
+| Two words in no text | 0.1 ms | 198 ms |
+| Five words of which no item holds two | 1.0 ms | 100 ms |
+| A common word and a `sender` that matches no one | 103 ms | 335 ms |
+| The same with `source`, `kind`, `from` and `to` as well | 104 ms | 667 ms |
+
+The name passes take most of the time an empty answer adds: 94 ms for the distinct sender names, which reads every visible item, and 99 ms for the container names, of which 73 ms normalize 20,000 names. Each lookup that keeps a `sender` reads every match of the word, about 80 ms for a word in one item of eight. An index on `items.sender_name` would let the sender pass read one visible item per distinct name instead of every item, and a stored normalized container name would leave the container pass its 26 ms of SQL; neither is added. The table was measured while the container pass ran for every word of an answer without hits; a request whose words are all in some text no longer pays it.
 
 ## Result format
 
@@ -48,6 +71,18 @@ Weights and a reranker model are not included. If the evaluation query set (U3) 
 - `semantic` is `disabled` when embedding is off or the request sets `semantic: false`, `unavailable` when the query vector cannot be had within `query_timeout_ms`, the model is marked as changed, or the embed stage has not run yet, and `ok` otherwise.
 - A keyword item counts as the first chunk (lowest `part_no`) that holds it and has no hidden or deleted item; otherwise it is a unit of its own. The lines of a chunk unit are the chunk's items, with `hit` on the keyword matches; there is no per-chunk line limit beyond the 4,000 characters of each field and the 100,000 of the answer.
 - The response size is limited to the characters in the table under [Limits](security.md#limits). An answer that would exceed them keeps the leading hits that fit and carries `truncated: true`.
+- `words_in_no_text`, `words_in_sender_names`, `words_in_container_names` and `would_match` say what the items the scope sees hold of the request ([Procedure](#procedure), step 6). Each is absent when it is empty. `words_in_no_text` can stand beside hits, under `any` and with hits found by meaning; `would_match` stands only in an answer without hits. Whether an answer has a hit is decided before the size limit, so an answer whose hits were all cut carries `truncated` and no `would_match`. In an answer with no hit, `would_match` is absent exactly when `words_in_no_text` lists every word of the query: no item the scope sees holds any of them in its title or its text, so no change of the request finds one by keyword. The last combined change of step 6 makes this so, since it matches whenever a word is in some text. `words_in_sender_names` and `words_in_container_names` can stand beside it. Only a query with no word that [Query translation](indexing.md#query-translation) gives a term, such as one of punctuation alone, gets an answer with no hit and none of the four fields.
+- An entry of `would_match` is the arguments a client changes in its next call: `{"mode": "any"}`, `{"category": "noise"}`, `{"without": ["sender"]}`, or a combination of them, such as `{"mode": "any", "without": ["container_id", "sender"]}`. `without` names arguments to leave out; leaving out `category` searches everything but `noise`. An answer that found nothing:
+
+```json
+{
+  "semantic": "disabled",
+  "hits": [],
+  "words_in_no_text": ["Gildong"],
+  "words_in_sender_names": ["Gildong"],
+  "would_match": [{"mode": "any"}]
+}
+```
 
 ## Degraded behavior
 
