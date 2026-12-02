@@ -7,7 +7,7 @@ use crate::Result;
 
 pub mod semantic;
 pub mod vector;
-use crate::query::{ItemFilter, Matches};
+use crate::query::{ItemFilter, Matches, NO_SEQ};
 use crate::store::Store;
 use crate::text::{Term, match_expr, normalize, translate_query};
 
@@ -46,9 +46,26 @@ pub(crate) fn category_sql(param: usize) -> String {
     )
 }
 
-/// Rows a count examines at most, where a row is examined as `scan` says. A count that stops there
-/// is a lower bound.
+/// Rows a count or a page in time order examines at most, where a row is examined as `scan` says. A
+/// count that stops there is a lower bound, and a page that stops there reads on from the last row it
+/// examined.
 pub(crate) const MAX_EXAMINED: usize = 10_000;
+
+/// A time order across containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Oldest,
+    Newest,
+}
+
+/// The place of an item in time order: the order of `ItemRow::key` in a container, across containers.
+/// `seq` is `NO_SEQ` where the item has none, and `id` breaks every tie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Key {
+    pub ts_ms: i64,
+    pub seq: i64,
+    pub id: i64,
+}
 
 /// The words of a query as the index searches them (`text::translate_query`), and the checks the
 /// index cannot make.
@@ -184,8 +201,43 @@ pub(crate) fn count(
     })?;
     Ok(match scanned {
         Scanned::Done => Matches::Total(kept),
-        Scanned::Bounded => Matches::AtLeast(kept),
+        Scanned::Bounded { .. } => Matches::AtLeast(kept),
     })
+}
+
+/// A page in time order: the items it holds, and where the next page starts when more may follow.
+pub(crate) struct Page {
+    pub keys: Vec<Key>,
+    pub more: Option<Key>,
+}
+
+/// The items that `keyword_search` finds without a limit, in `direction` after `after` where given:
+/// at most `limit`, and fewer, even none, where the page examined `bound` rows first.
+pub(crate) fn page(
+    store: &Store,
+    words: &Words,
+    filter: &ItemFilter,
+    direction: Direction,
+    after: Option<Key>,
+    limit: usize,
+    bound: usize,
+) -> Result<Page> {
+    let mut keys = Vec::new();
+    let walk = Walk::Time { direction, after };
+    let scanned = scan(store, words, filter, walk, Some(bound), |kept| {
+        keys.push(kept.key);
+        keys.len() <= limit
+    })?;
+    let more = if keys.len() > limit {
+        keys.truncate(limit);
+        keys.last().copied()
+    } else {
+        match scanned {
+            Scanned::Done => None,
+            Scanned::Bounded { last } => Some(last),
+        }
+    };
+    Ok(Page { keys, more })
 }
 
 /// The order in which `scan` hands over the rows it selects.
@@ -195,12 +247,18 @@ enum Walk {
     Ranked,
     /// In no order.
     Unordered,
+    /// In time order, after `after` where given.
+    Time {
+        direction: Direction,
+        after: Option<Key>,
+    },
 }
 
 /// A row that met every condition of a scan.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
     id: i64,
+    key: Key,
     /// BM25 under `Walk::Ranked`, 0 otherwise; lower is better.
     score: f64,
 }
@@ -210,8 +268,8 @@ struct Kept {
 enum Scanned {
     /// `visit` stopped it, or no row was left.
     Done,
-    /// It examined as many rows as its bound and more were left.
-    Bounded,
+    /// It examined as many rows as its bound and more were left; `last` is the last row it examined.
+    Bounded { last: Key },
 }
 
 /// Hands the visible items that `filter` selects and `words` match to `visit` in the order of `walk`,
@@ -235,18 +293,28 @@ fn scan(
     let mut rows = statement.query(rusqlite::params_from_iter(values))?;
     let item = filter.item();
     let mut examined = 0;
+    let mut last = None;
     while let Some(row) = rows.next()? {
-        if bound.is_some_and(|bound| examined == bound) {
-            return Ok(Scanned::Bounded);
+        if let (Some(bound), Some(last)) = (bound, last)
+            && examined == bound
+        {
+            return Ok(Scanned::Bounded { last });
         }
         examined += 1;
         let id: i64 = row.get(0)?;
+        let key = Key {
+            ts_ms: row.get(4)?,
+            seq: row.get(5)?,
+            id,
+        };
+        last = Some(key);
         let sender: Option<String> = row.get(1)?;
         let folder: Option<String> = row.get(2)?;
         if item.holds(conn, id, sender.as_deref(), folder.as_deref())?
             && words.hold(conn, id)?
             && !visit(Kept {
                 id,
+                key,
                 score: row.get(3)?,
             })
         {
@@ -256,8 +324,9 @@ fn scan(
     Ok(Scanned::Done)
 }
 
-/// The statement of a scan, with its parameters: the id, the sender name, the folder and the score
-/// of each row that the conditions SQL can check let through, in the order of `walk`.
+/// The statement of a scan, with its parameters: the id, the sender name, the folder, the score and
+/// the place in time order of each row that the conditions SQL can check let through, in the order of
+/// `walk`.
 fn statement(
     words: &Words,
     filter: &ItemFilter,
@@ -293,9 +362,26 @@ fn statement(
     let (score, order) = match walk {
         Walk::Ranked => ("bm25(items_fts, 2.0, 1.0)", "ORDER BY score, i.id"),
         Walk::Unordered => ("0.0", ""),
+        Walk::Time { direction, after } => {
+            let (seek, past, order) = match direction {
+                Direction::Oldest => (">=", ">", "ORDER BY i.ts_ms, i.seq, i.id"),
+                Direction::Newest => ("<=", "<", "ORDER BY i.ts_ms DESC, i.seq DESC, i.id DESC"),
+            };
+            if let Some(after) = after {
+                let ts = bind(after.ts_ms.into());
+                let (seq, id) = (bind(after.seq.into()), bind(after.id.into()));
+                // SQLite takes a condition on the time alone as a range, so nothing before the
+                // cursor is sorted; the row value orders the ties.
+                conditions.push(format!("i.ts_ms {seek} ?{ts}"));
+                conditions.push(format!(
+                    "(i.ts_ms, coalesce(i.seq, {NO_SEQ}), i.id) {past} (?{ts}, ?{seq}, ?{id})"
+                ));
+            }
+            ("0.0", order)
+        }
     };
     let sql = format!(
-        "SELECT i.id, i.sender_name, i.folder, {score} AS score
+        "SELECT i.id, i.sender_name, i.folder, {score} AS score, i.ts_ms, coalesce(i.seq, {NO_SEQ})
          FROM items_fts JOIN items i ON i.id = items_fts.rowid
          WHERE {}
          {order}",

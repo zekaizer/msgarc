@@ -42,6 +42,18 @@ Measured with 200,000 items in 20,000 containers from 300 senders, a tenth of th
 
 The name passes take most of the time an empty answer adds: 94 ms for the distinct sender names, which reads every visible item, and 99 ms for the container names, of which 73 ms normalize 20,000 names. Each lookup that keeps a `sender` reads every match of the word, about 80 ms for a word in one item of eight. An index on `items.sender_name` would let the sender pass read one visible item per distinct name instead of every item, and a stored normalized container name would leave the container pass its 26 ms of SQL; neither is added. The table was measured while the container pass ran for every word of an answer without hits; a request whose words are all in some text no longer pays it.
 
+## Time order
+
+With `order` `oldest` or `newest`, a search lists every item that the words of the query, by keyword, and the filters select, each once, in time order across containers, a page per call (R47, [ADR 0014](../adr/0014-a-search-lists-every-match-in-time-order-and-says-how-many-there-are.md)).
+
+- The items are those the keyword search of step 2 finds without its 100 candidates: the conditions of step 1 and the per-row checks. Semantic search has no notion of every match, so a time order does not search by meaning and the answer's `semantic` is `disabled`.
+- The order is `(ts_ms, seq, id)`, the order of a container in `range` and `context`, across containers: an item without `seq` comes before one with it at the same time, and the id breaks every tie.
+- A hit is one item: its `lines` hold that item alone, with `hit: true`, it is the `anchor_item_id`, `ts_start` equals `ts_end`, and `matched` is `["keyword"]`. A text longer than a line shows the part that matched, as by relevance. `context` reads around it.
+- The answer carries `order` and, where more may follow, `next_cursor`: `so:` or `sn:` and the place of the last item the page examined. `cursor` reads on after that place, so an item ingested between two pages shows once if it comes after the place and not at all if it comes before, and no item that was there is repeated or skipped. The cursor names a place, not state of the daemon, and gives the order when `order` is absent.
+- A page stops at `limit` hits or after it has examined 10,000 rows, as a count does ([Matches](#matches)). A page that stops at the bound can hold fewer hits than `limit`, or none, and carries `next_cursor` at the last row it examined. Hidden and deleted items never reach the bound, so where a page ends depends on visible items alone (R26). A read ends at the first answer without `next_cursor`.
+- A page read with a cursor carries no `matches`. Nor does it carry `would_match`, and nor does a page that reads on: only an answer without hits, without a cursor and without `next_cursor` has found nothing.
+- With words, SQLite reads every match of the terms from the index, joins each with its item and sorts those after the cursor by time; the time of the cursor is a range condition, so the sort holds only what comes after it.
+
 ## Matches
 
 An answer carries `matches`, the number of visible items that the words of the query, by keyword, and the filters select ([ADR 0014](../adr/0014-a-search-lists-every-match-in-time-order-and-says-how-many-there-are.md)). It counts what the keyword search of step 2 would find without its 100 candidates: the conditions of step 1, the per-row checks of `sender`, `recipient`, `folder` and of short and long terms, in no order. Items found by meaning alone are not counted. `matches` is absent where the query has no word that [Query translation](indexing.md#query-translation) gives a term, as for a query of punctuation alone.
@@ -51,7 +63,7 @@ An answer carries `matches`, the number of visible items that the words of the q
 - A search by relevance whose `total` is larger than the items its hits mark shows a sample: the hits come from the 100 best keyword candidates and the 100 nearest chunks.
 - An ingest between two calls can change the count; each answer counts the archive as that call saw it.
 
-## Cost of `matches`
+## Cost of `matches` and time order
 
 Measured with 200,000 items in 20,000 containers from 300 senders, a tenth of the items hidden from the scope and one in twenty `noise`, with a dev build (median of 9 runs after one warm-up, file DB). The common word is in one visible item of eight, 21,405 items, and the sender in one of 300.
 
@@ -63,6 +75,19 @@ Measured with 200,000 items in 20,000 containers from 300 senders, a tenth of th
 | Two common words under `any` | 105 ms | 104 ms |
 
 The count adds about 16 ms where it stops at its bound. The change that let the count share the scan of the search made the search itself faster, which the table includes: 4 ms for one word, and 13 ms under `any`, where a row no longer asks the index again when every term is one the index matches exactly. The time is SQLite's: the rows come from the doclist of the index, each joined with its item. An SQL `COUNT` over the same statement, for requests without a per-row check, took 2.5 ms less and is not used. A count with a `sender` checks each row in the daemon and adds about 30 ms.
+
+Pages in time order, on the same archive; the first page carries the count:
+
+| Request | Time |
+|---|---|
+| A common word, first page, `oldest` or `newest` | 50 ms |
+| The same, `limit` 200 | 56 ms |
+| A common word, page 200 of 428 | 31 ms |
+| A common word, page 420 of 428 | 28 ms |
+| A common word in one month, first page | 52 ms |
+| A common word and a `sender`, first page (35 hits, then `next_cursor` at the bound) | 88 ms |
+
+A later page costs what reading the matches of the word from the index costs, about 28 ms for 24,000 rows with the hidden ones, whatever the cursor: the time of the cursor narrows the sort, not the read.
 
 ## Result format
 
@@ -87,6 +112,31 @@ The count adds about 16 ms where it stops at its bound. The change that let the 
 }
 ```
 
+In time order, one item per hit:
+
+```json
+{
+  "semantic": "disabled",
+  "order": "oldest",
+  "matches": {"total": 162},
+  "next_cursor": "so:1795775700000:-9223372036854775808:48213",
+  "hits": [
+    {
+      "anchor_item_id": 48213,
+      "matched": ["keyword"],
+      "source": "chat-main",
+      "kind": "chat",
+      "container": {"id": 7, "name": "Family chat"},
+      "ts_start": "2026-11-27T19:35:00+09:00",
+      "ts_end": "2026-11-27T19:35:00+09:00",
+      "lines": [
+        {"item_id": 48213, "source_item_id": "r1:8812", "ts": "2026-11-27T19:35:00+09:00", "sender": "Hong Gildong", "text": "Sharing the weekly meeting materials", "hit": true}
+      ]
+    }
+  ]
+}
+```
+
 - `anchor_item_id` is an item that can be passed as is to the `context` tool (see [Tools](mcp.md#tools)).
 - Every line carries `source_item_id`, the `id` the plugin gave the item (a mail's Message-ID). `item_id` is a row of this archive and changes when the archive is built again; `source` with `source_item_id` does not, so a citation names those. The `search` tool description says so. Lines of `context` and `range` carry the same fields.
 - A mail line carries `folder` and `recipients`, each `{role, name, address}` with `role` `to` or `cc`; `address` only in a scope with `show_addresses` (R34). A line lists at most 50 recipients and carries `truncated: true` when it had more.
@@ -96,7 +146,8 @@ The count adds about 16 ms where it stops at its bound. The change that let the 
 - `semantic` is `disabled` when embedding is off or the request sets `semantic: false`, `unavailable` when the query vector cannot be had within `query_timeout_ms`, the model is marked as changed, or the embed stage has not run yet, and `ok` otherwise.
 - A keyword item counts as the first chunk (lowest `part_no`) that holds it and has no hidden or deleted item; otherwise it is a unit of its own. The lines of a chunk unit are the chunk's items, with `hit` on the keyword matches; there is no per-chunk line limit beyond the 4,000 characters of each field and the 100,000 of the answer.
 - The response size is limited to the characters in the table under [Limits](security.md#limits). An answer that would exceed them keeps the leading hits that fit and carries `truncated: true`.
-- `matches` says how many items the words and the filters select, as `{"total": n}` or `{"at_least": n}` ([Matches](#matches)). It stands in an answer with or without hits, `{"total": 0}` in one that found nothing by keyword.
+- `matches` says how many items the words and the filters select, as `{"total": n}` or `{"at_least": n}` ([Matches](#matches)). It stands in an answer with or without hits, `{"total": 0}` in one that found nothing by keyword, and is absent on a page read with a `cursor`.
+- `order` and `next_cursor` stand in an answer in time order ([Time order](#time-order)). A search by relevance has neither.
 - `words_in_no_text`, `words_in_sender_names`, `words_in_container_names` and `would_match` say what the items the scope sees hold of the request ([Procedure](#procedure), step 6). Each is absent when it is empty. `words_in_no_text` can stand beside hits, under `any` and with hits found by meaning; `would_match` stands only in an answer without hits. Whether an answer has a hit is decided before the size limit, so an answer whose hits were all cut carries `truncated` and no `would_match`. In an answer with no hit, `would_match` is absent exactly when `words_in_no_text` lists every word of the query: no item the scope sees holds any of them in its title, its text or the name of an attachment, so no change of the request finds one by keyword. The last combined change of step 6 makes this so, since it matches whenever some visible item holds a word. `words_in_sender_names` and `words_in_container_names` can stand beside it. Only a query with no word that [Query translation](indexing.md#query-translation) gives a term, such as one of punctuation alone, gets an answer with no hit and none of the four fields.
 - An entry of `would_match` is the arguments a client changes in its next call: `{"mode": "any"}`, `{"category": "noise"}`, `{"without": ["sender"]}`, or a combination of them, such as `{"mode": "any", "without": ["container_id", "sender"]}`. `without` names arguments to leave out; leaving out `category` searches everything but `noise`. An answer that found nothing:
 

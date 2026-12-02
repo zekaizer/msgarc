@@ -41,7 +41,7 @@ The design that implements these requirements is in [design/overview.md](design/
 
 Traceability:
 
-- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43, R44, R45, R46
+- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43, R44, R45, R46, R47
 - P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, R41, R42, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
@@ -126,6 +126,7 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R44 | WHEN a line cannot show the whole text of an item THEN the system SHALL show the part that matched and SHALL let the client read the rest. | Should | A search for a word far into a long mail returns a line that holds the word and says where the line starts in the text; reading on from where the line ends reaches the end of the text without a gap or a repeat. | owner, G1 | Proposed |
 | R45 | WHEN a search finds nothing THEN the system SHALL say, from what the scope sees alone, which change of the request would find items and which words of the query no text holds. | Should | A search for words that no item holds together names `mode` `any`; a search for a sender's name names it as a word in no text and in a sender name; a word, a sender or a room that only hidden items have gives the answer of one that no item has. | owner, G1 | Proposed |
 | R46 | WHEN a search term is part of the file name of an attachment of an item THEN the system SHALL find that item as it finds one whose text holds the term. | Should | A mail whose text does not name its attachment `임대차계약서_최종.pdf` is found by `계약서`, by `pdf` and by the whole name, alone, with a word of its text and under `any`; a hidden or deleted item is not found by its attachment name; after an ingest that changes only the attachments, the new name finds the item and the old one does not. | owner, G1 | Proposed |
+| R47 | WHEN a search asks for a time order THEN the system SHALL return every item that its words and filters select, each once, oldest or newest first, a page per call, and SHALL say how many items they select. | Should | For a word with more matches than the ranking takes, the first item under `oldest` is the earliest match and under `newest` the latest; reading on with each `next_cursor` gives every match once without a gap, also with an ingest between two pages; `matches` equals the number of items such a read returns; hidden items between the matches change no page, cursor or count. | owner, G1 | Proposed |
 
 Notes:
 
