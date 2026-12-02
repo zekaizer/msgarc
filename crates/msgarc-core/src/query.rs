@@ -1809,7 +1809,15 @@ impl Archive<'_> {
         let words_in_container_names =
             self.words_in_names(&visible, &containers, &words_in_no_text)?;
         let would_match = if found_nothing {
-            self.would_match(&visible, args)?
+            let listing = match &plan {
+                Plan::Timeline {
+                    query: None,
+                    direction,
+                    ..
+                } => Some((*direction, bound)),
+                _ => None,
+            };
+            self.would_match(&visible, args, listing)?
         } else {
             Vec::new()
         };
@@ -1941,6 +1949,7 @@ impl Archive<'_> {
                 self.store,
                 Some(&search::Words::new(word, Mode::All)),
                 &everything,
+                None,
             )? {
                 absent.push(*word);
             }
@@ -1980,15 +1989,26 @@ impl Archive<'_> {
     }
 
     /// The changes of `args`, a request without hits, that give a keyword match: every single change
-    /// that does, or else the first combined change that does.
-    fn would_match(&self, visible: &Visible, args: &SearchArgs) -> QueryResult<Vec<Change>> {
+    /// that does, or else the first combined change that does. A listing passes the `page` it reads,
+    /// and a change matches only where the first page of the changed listing would hold a hit.
+    fn would_match(
+        &self,
+        visible: &Visible,
+        args: &SearchArgs,
+        page: Option<(Direction, usize)>,
+    ) -> QueryResult<Vec<Change>> {
         let matches = |change: &Change| -> QueryResult<bool> {
             let changed = change.applied_to(args);
             let filter = self.item_filter(visible, &changed)?;
             let words = changed
                 .query_text()
                 .map(|query| search::Words::new(query, changed.mode));
-            Ok(search::has_match(self.store, words.as_ref(), &filter)?)
+            Ok(search::has_match(
+                self.store,
+                words.as_ref(),
+                &filter,
+                page,
+            )?)
         };
         let (single, combined) = changes(args);
         let mut matching = Vec::new();
@@ -6353,6 +6373,27 @@ mod tests {
             within(&unseen, json!({"query": "기밀"}), 3),
             within(&seen, json!({"query": "기밀"}), 3)
         );
+    }
+
+    #[test]
+    fn r48_r26_a_listing_probes_would_match_within_the_bound_of_a_page_on_visible_items_alone() {
+        let (seen, unseen) = (interleaved(false), interleaved(true));
+        // Oldest first without from, 박부장's first item v1 is the second visible row, after v0 of
+        // 김철수 and, in the other archive, after hidden items between them.
+        let request =
+            json!({"sender": "박부장", "order": "oldest", "from": "2026-11-27T10:00:00+09:00"});
+        let nothing = json!({
+            "semantic": "disabled",
+            "order": "oldest",
+            "hits": [],
+            "matches": {"total": 0}
+        });
+        let mut found = nothing.clone();
+        found["would_match"] = json!([{"without": ["from"]}]);
+        for (bound, expected) in [(1, nothing), (2, found)] {
+            assert_eq!(within(&seen, request.clone(), bound), expected, "{bound}");
+            assert_eq!(within(&unseen, request.clone(), bound), expected, "{bound}");
+        }
     }
 
     #[test]

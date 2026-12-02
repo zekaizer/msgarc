@@ -176,10 +176,26 @@ pub(crate) fn keyword_search(
 }
 
 /// Whether `keyword_search` finds at least one item, or without words, whether `filter` selects one.
-/// Reads them in no order, up to the first one it keeps.
-pub(crate) fn has_match(store: &Store, words: Option<&Words>, filter: &ItemFilter) -> Result<bool> {
+/// Reads them in no order up to the first one it keeps, or with `page`, as the first page in that
+/// direction reads them, examining at most that many rows: a match past them counts as none.
+pub(crate) fn has_match(
+    store: &Store,
+    words: Option<&Words>,
+    filter: &ItemFilter,
+    page: Option<(Direction, usize)>,
+) -> Result<bool> {
+    let (walk, bound) = match page {
+        Some((direction, bound)) => (
+            Walk::Time {
+                direction,
+                after: None,
+            },
+            Some(bound),
+        ),
+        None => (Walk::Unordered, None),
+    };
     let mut found = false;
-    scan(store, words, filter, Walk::Unordered, None, |_| {
+    scan(store, words, filter, walk, bound, |_| {
         found = true;
         false
     })?;
