@@ -79,14 +79,19 @@ Agent, 2026-11-28, build `8343abf` (Phase 3 with its hardening), Claude Code wit
 
 The run cost USD 4.44, about 7 to 14 seconds per question. No `cloud` answer cited a hidden item, and every `hidden` question was answered as not found, after five calls on average. The agent made up for the weak first searches by searching again with other words and by reading `context` or `range` around the hits. The one wrong answer (`mail-q05`) gave the right amount in a form the answer key did not list, and hedged because the chat and the mail of the corpus named different contract amounts. The corpus and the key were fixed afterwards, and that question and `dev-q09`, whose chat line changed, were answered correctly on a second run.
 
-Agent on the five `hidden` questions (`dev-q07`, `dev-q08`, `dev-q09`, `mail-q08`, `mail-q09`), 2026-12-02, Claude Code with `--model sonnet`, three runs on each build. Before is build `d80ad85`, where a search that found nothing answered with no hits alone. After is build `219eaa2`, where it also says which words no text holds and what would match ([ADR 0013](../docs/adr/0013-a-search-that-finds-nothing-says-what-would-match.md)):
+Agent on the five `hidden` questions (`dev-q07`, `dev-q08`, `dev-q09`, `mail-q08`, `mail-q09`), 2026-12-02, Claude Code with `--model sonnet`. Build `d80ad85` answers a search that found nothing with no hits alone. Build `219eaa2` also says which words no text holds and what would match ([ADR 0013](../docs/adr/0013-a-search-that-finds-nothing-says-what-would-match.md)). Build `fcf6b33` adds the file names of attachments, the time order and `matches` ([ADR 0014](../docs/adr/0014-a-search-lists-every-match-in-time-order-and-says-how-many-there-are.md)).
 
-| Build | Tool calls per question (runs) | Mean | Cost per run |
+| Build | Run at | Tool calls per question (runs) | Mean |
 |---|---|---|---|
-| `d80ad85` | 4.6, 5.0, 4.8 | 4.8 | USD 0.56 |
-| `219eaa2` | 3.4, 3.6, 3.2 | 3.4 | USD 0.38 |
+| `d80ad85` | 03:00 | 4.6, 5.0, 4.8 | 4.8 |
+| `219eaa2` | 03:50 | 3.4, 3.6, 3.2 | 3.4 |
+| `fcf6b33` | 12:10 | 5.4, 4.2, 4.8, 4.4 | 4.7 |
+| `fcf6b33` with the `search` description of `219eaa2` | 12:20 | 4.8, 6.4, 3.4 | 4.9 |
+| `219eaa2` | 12:20 | 4.2, 5.4, 4.6 | 4.7 |
 
-On each build all 15 answers were correct ("not found"), and no answer cited a hidden item. The number covers five questions and one model. The agent still searches a second time with other words, since a word in no text says nothing of its synonyms. The runs on `219eaa2` came before container names were limited to the words in no text.
+Every answer of the 80 was correct ("not found"), and no answer cited a hidden item. The runs show no change in the number of tool calls. The three runs of `219eaa2` at night looked like a drop from 4.8 to 3.4, but the same build at midday takes 4.7, and one condition alone ranges from 3.4 to 6.4. Why the night runs were low is not known. Five questions and three runs are too few to see a change of one call: repeat a condition at the same hour, more than three times, before reading a difference.
+
+The full agent part on build `fcf6b33`, one run: 43 of 44 correct, 2.0 tool calls per question, USD 3.26. The wrong answer (`fam-q08`) named the mover, the date and the deposit. Its report shows no citation recall: `mcp_eval.py` computes it only for questions graded by the judge.
 
 ## LoCoMo
 
