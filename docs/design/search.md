@@ -72,41 +72,41 @@ An answer carries `matches`, the number of visible items that the words of the q
 
 ## Cost of `matches` and time order
 
-Measured with 200,000 items in 20,000 containers from 300 senders, a tenth of the items hidden from the scope and one in twenty `noise`, with a dev build (median of 9 runs after one warm-up, file DB). The common word is in one visible item of eight, 21,405 items, and the sender in one of 300.
+Measured with 200,000 items in 20,000 containers from 300 senders, a tenth of the items hidden from the scope and one in twenty `noise`, with a dev build (median of 9 runs after one warm-up, file DB; before and after alternated three times, and the table gives the middle of the three). The common word is in one visible item of eight, 21,405 items, and the sender in one of 300.
 
 | Request | Before | After |
 |---|---|---|
-| A common word | 55 ms | 68 ms |
-| A common word, `limit` 50 | 62 ms | 75 ms |
-| A common word and a `sender` | 104 ms | 127 ms |
-| Two common words under `any` | 105 ms | 104 ms |
+| A common word | 56 ms | 69 ms |
+| A common word, `limit` 50 | 64 ms | 76 ms |
+| A common word and a `sender` | 106 ms | 131 ms |
+| Two common words under `any` | 106 ms | 109 ms |
 
-The count adds about 16 ms where it stops at its bound. The change that let the count share the scan of the search made the search itself faster, which the table includes: 4 ms for one word, and 13 ms under `any`, where a row no longer asks the index again when every term is one the index matches exactly. The time is SQLite's: the rows come from the doclist of the index, each joined with its item. An SQL `COUNT` over the same statement, for requests without a per-row check, took 2.5 ms less and is not used. A count with a `sender` checks each row in the daemon and adds about 30 ms.
+The count adds about 13 ms to a search for a common word, where it stops at its bound, and about 25 ms where it checks the `sender` of each row in the daemon. Under `any` it adds 3 ms: the change that let the count share the scan of the search also stopped a row from asking the index again when every term is one the index matches exactly, which saved about 13 ms. The time of a count is SQLite's: the rows come from the doclist of the index, each joined with its item. An SQL `COUNT` over the same statement, for requests without a per-row check, took 2.5 ms less and is not used.
 
 Pages in time order, on the same archive; the first page carries the count:
 
 | Request | Time |
 |---|---|
-| A common word, first page, `oldest` or `newest` | 50 ms |
-| The same, `limit` 200 | 56 ms |
+| A common word, first page, `oldest` or `newest` | 49 ms |
+| The same, `limit` 200 | 55 ms |
 | A common word, page 200 of 428 | 31 ms |
 | A common word, page 420 of 428 | 28 ms |
-| A common word in one month, first page | 52 ms |
-| A common word and a `sender`, first page (35 hits, then `next_cursor` at the bound) | 88 ms |
+| A common word in one month, first page | 50 ms |
+| A common word and a `sender`, first page (35 hits, then `next_cursor` at the bound) | 87 ms |
 
 A later page costs what reading the matches of the word from the index costs, about 28 ms for 24,000 rows with the hidden ones, whatever the cursor: the time of the cursor narrows the sort, not the read.
 
-Listings without a query, on the same archive; the month holds 38,242 visible items, the sender one in 300 of them, the rare sender 16 items in all:
+Listings without a query, on the same archive; the month holds 38,242 visible items besides `noise`, the sender one in 300 of them, the rare sender 16 items in all:
 
 | Request | Time |
 |---|---|
 | A month, first page | 14 ms |
 | A month, page 100 | 3 ms |
-| A sender in a month, first page (32 hits, then `next_cursor` at the bound) | 65 ms |
-| The same, second page | 39 ms |
-| A rare sender, no time span, first page (1 hit) | 62 ms |
+| A sender in a month, first page (32 hits, then `next_cursor` at the bound) | 66 ms |
+| The same, second page | 40 ms |
+| A rare sender, no time span, first page (1 hit) | 63 ms |
 | The same, page 8 (no hit) | 36 ms |
-| A sender that matches no one, in one day | 498 ms |
+| A sender that matches no one, in one day | 512 ms |
 
 A page of a listing by sender costs its 10,000 examined rows, about 25 ms of them in the per-row check of the name. The count of a first page examines another 10,000 rows. A listing that finds nothing pays for `would_match`: leaving out `from` or `to` lets a probe check the name of every item of the archive. Before the statement kept SQLite off the index on the source, which every visible item matches, a month took 102 ms and a sender in a month 142 ms: SQLite read every item of the source and sorted them.
 
