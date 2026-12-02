@@ -124,7 +124,7 @@ There are five tools. Tool names and arguments do not change as source kinds are
 | `source` | string array | all | Source names. With several, items that belong to any one of them are found. A name that no visible source has is a tool error |
 | `kind` | string array | all | Source kinds. A kind that no visible source has is a tool error |
 | `container_id` | integer array | all | Ids returned by `containers`. An id that names no visible container is a tool error |
-| `sender` | string | none | Part of the sender name, as lines show it, whatever its case, width or Unicode form. It selects the items of every visible sender whose name holds it ([Senders](search.md#senders)). A value that is blank once normalized, or that no visible sender's name holds, is a tool error |
+| `sender` | string | none | Part of the sender name, as lines show it, whatever its case, width or Unicode form. Whitespace before and after it is dropped, so `" 서연"` selects what `"서연"` selects; whitespace inside it is kept. It selects the items of every visible sender whose name holds it ([Senders](search.md#senders)). A value that is blank once normalized, or that no visible sender's name holds, is a tool error |
 | `recipient` | string | none | Substring of the name of a mail recipient (`to` or `cc`), or of the address in a scope with `show_addresses`. Case-insensitive (R33, R34) |
 | `folder` | string | none | Substring of the mail folder, such as `sent`. Case-insensitive (R33) |
 | `category` | string array | everything but `noise` | What the items are (R43): `none` for a message between people, a class (`auto`, `noise`), or a class with a name such as `auto/gerrit`. An item of any one of them is found. Another value is a tool error |

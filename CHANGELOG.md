@@ -22,6 +22,10 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 - **Breaking**: `search` answers a `sender` that is blank once normalized, such as `""`, whitespace or a zero-width space, with a tool error that says a sender needs a part of a name, instead of selecting every item. `msgarc search --sender` exits with 2 for it.
 - `search` resolves a `sender` to the names that hold it before it searches, and selects their items in the statement. A page in time order by a sender fills whoever else wrote between her items, and `matches` with a `sender` counts that sender's items alone toward its bound of 10,000. Each search with a query or a `sender` reads the sender names of every item the scope sees once, unless its read connection kept them from an earlier search of the same scope with nothing written since.
 
+### Fixed
+
+- `search` drops whitespace before and after a `sender`. A `sender` of `" 서연"` selected only the names with a space before `서연` and left out `박서연` without a sign.
+
 ## [0.0.3] - 2026-12-02
 
 ### Added

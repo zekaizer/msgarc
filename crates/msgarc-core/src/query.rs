@@ -2132,7 +2132,7 @@ impl Archive<'_> {
         let senders = match args.sender.as_deref() {
             None => None,
             Some(sender) => {
-                let part = crate::text::normalize(sender);
+                let part = crate::text::normalize(sender.trim());
                 // A blank part is part of every name, or of every name with a space, and would
                 // select nearly everything under the name of a filter.
                 if part.trim().is_empty() {
@@ -7760,6 +7760,41 @@ mod tests {
                         "{variant}: {request}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn r7_spaces_around_a_sender_do_not_change_the_answer() {
+        let mut f = Fixture::new();
+        f.source(
+            "chat-main",
+            "chat",
+            vec![
+                item("p1", FAMILY, "27T09:00", "박서연", "회의 자료"),
+                item("p2", FAMILY, "27T09:10", "박서연", "회의 일정"),
+                item("t1", WORK, "27T09:20", "팀장 서연", "회의 준비"),
+                item("k1", WORK, "27T09:30", "김철수", "회의 끝"),
+            ],
+            &[],
+        );
+        for request in [
+            json!({}),
+            json!({"query": "회의"}),
+            json!({"query": "회의", "order": "oldest"}),
+        ] {
+            let (expected, _) = search_answer(&f, by(&request, "서연"));
+            assert_eq!(
+                expected["matches"],
+                json!({"total": 3}),
+                "박서연 and 팀장 서연: {request}"
+            );
+            for spaced in [" 서연", "서연 ", "\u{3000}서연\t"] {
+                assert_eq!(
+                    search_answer(&f, by(&request, spaced)).0,
+                    expected,
+                    "{spaced:?}: {request}"
+                );
             }
         }
     }
