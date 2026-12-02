@@ -6177,6 +6177,38 @@ mod tests {
     }
 
     #[test]
+    fn r47_an_ingest_between_two_pages_newest_first_repeats_and_skips_nothing_that_was_there() {
+        let f = bookings();
+        let request = json!({"query": "예약", "order": "newest", "limit": 50});
+        let first = within(&f, request.clone(), search::MAX_EXAMINED);
+        assert_eq!(
+            listed(std::slice::from_ref(&first)),
+            bookings_from((100..150).rev())
+        );
+        let chat = f.store.source("chat-main").unwrap().unwrap().id;
+        let tx = f.store.begin().unwrap();
+        for new in [
+            item("n1", ("r0", "방0"), "27T02:40", "박부장", "예약 나중"),
+            item("n2", ("r1", "방1"), "27T01:40", "박부장", "예약 같은 시각"),
+            item("n3", ("r2", "방2"), "27T00:10", "박부장", "예약 추가"),
+        ] {
+            tx.upsert_item(chat, &new, 0, false).unwrap();
+        }
+        tx.commit().unwrap();
+        let mut rest = request;
+        rest["cursor"] = first["next_cursor"].clone();
+        let mut read = listed(&[first]);
+        read.extend(listed(&pages(&f, rest, search::MAX_EXAMINED)));
+        let mut expected = bookings_from((0..150).rev());
+        let b010 = expected.iter().position(|id| id == "b010").unwrap();
+        expected.insert(b010, "n3".to_string());
+        assert_eq!(
+            read, expected,
+            "newer than the cursor, or at its time with a later id, is behind the read; older is read in its place"
+        );
+    }
+
+    #[test]
     fn r47_a_page_that_stops_at_its_bound_reads_on_and_the_read_still_returns_every_match_once() {
         let f = bookings();
         let request = json!({"query": "예약", "sender": "김철수", "order": "oldest", "limit": 50});
@@ -6270,6 +6302,65 @@ mod tests {
             Err(foreign.to_string()),
             "range refuses the cursor of search"
         );
+    }
+
+    #[test]
+    fn r47_a_cursor_passed_with_other_arguments_reads_on_from_its_place_under_them() {
+        let f = bookings();
+        let first = search_answer(&f, json!({"query": "예약", "order": "oldest", "limit": 50})).0;
+        let cursor = first["next_cursor"].clone();
+        assert_eq!(listed(&[first]).last().unwrap(), "b049");
+        let by_kim = bookings_from((50..150).step_by(5));
+        for (args, expected) in [
+            (json!({"query": "예약", "sender": "김철수"}), by_kim.clone()),
+            (json!({"sender": "김철수"}), by_kim),
+            (
+                json!({"query": "예약", "container_id": f.container("r0")}),
+                bookings_from((51..150).step_by(3)),
+            ),
+        ] {
+            let mut args = args;
+            args["cursor"] = cursor.clone();
+            let read = pages(&f, args.clone(), 3);
+            assert_eq!(listed(&read), expected, "{args}");
+            assert!(
+                read.iter().all(|page| page["order"] == json!("oldest")
+                    && page["matches"].is_null()
+                    && page["would_match"].is_null()),
+                "{args}"
+            );
+        }
+        assert_eq!(
+            search_answer(&f, json!({"query": "메뉴", "cursor": cursor})).0,
+            json!({"semantic": "disabled", "order": "oldest", "hits": []}),
+            "the one item that says it comes before the place"
+        );
+    }
+
+    #[test]
+    fn two_equal_requests_give_byte_equal_answers() {
+        let f = bookings();
+        let second_page = {
+            let first =
+                search_answer(&f, json!({"query": "예약", "order": "newest", "limit": 7})).0;
+            json!({"query": "예약", "limit": 7, "cursor": first["next_cursor"]})
+        };
+        for args in [
+            json!({"query": "예약"}),
+            json!({"query": "예약 점심", "mode": "any", "limit": 20}),
+            json!({"query": "예약", "order": "oldest", "limit": 7}),
+            second_page,
+            json!({"query": "예약", "sender": "김철수", "order": "newest"}),
+            json!({"sender": "김철수", "from": "2026-11-27"}),
+            json!({"query": "예약 휴가", "sender": "김철수씨"}),
+            json!({"sender": "김철수씨", "container_id": f.container("r0")}),
+        ] {
+            let call = || {
+                let (answer, count) = search_answer(&f, args.clone());
+                (answer.to_string(), count)
+            };
+            assert_eq!(call(), call(), "{args}");
+        }
     }
 
     #[test]
@@ -6763,17 +6854,28 @@ mod hybrid_tests {
     use crate::config::EmbedConfig;
 
     impl World {
-        fn search(&self, allow: &Allow, args: serde_json::Value) -> SearchResult {
-            let archive = Archive {
+        fn archive(&self) -> Archive<'_> {
+            Archive {
                 store: &self.store,
                 sources: &self.config.sources,
                 tz: KST,
                 semantic: Some(&self.source),
                 addresses: true,
-            };
-            archive
+            }
+        }
+
+        fn search(&self, allow: &Allow, args: serde_json::Value) -> SearchResult {
+            self.archive()
                 .search(allow, &serde_json::from_value(args).unwrap())
                 .unwrap()
+        }
+
+        /// The answer of the `search` tool to `args` in a scope that sees everything.
+        fn call(&self, args: serde_json::Value) -> serde_json::Value {
+            self.archive()
+                .call(&Allow::All, Tool::Search, args)
+                .unwrap()
+                .0
         }
 
         fn text(&self, id: i64) -> String {
@@ -6928,6 +7030,52 @@ mod hybrid_tests {
         let by_keyword = w.search(&Allow::All, json!({"query": "정형외과 예약"}));
         assert!(by_keyword.hits[0].matched.contains(&Matched::Keyword));
         assert_eq!(by_keyword.words_in_no_text, Vec::<String>::new());
+    }
+
+    #[test]
+    fn r47_matches_counts_keyword_matches_beside_hits_found_by_meaning_alone() {
+        let items = [
+            plain("a", "아빠 정형외과 예약 화요일 4시로 바꿨어"),
+            plain("b", "주말에 저녁 같이 먹자"),
+        ];
+        let w = world(&of(&items));
+        let answer = w.call(json!({"query": "병원 진료"}));
+        assert_eq!(answer["semantic"], json!("ok"));
+        let hits = answer["hits"].as_array().unwrap();
+        assert!(
+            !hits.is_empty() && hits.iter().all(|hit| hit["matched"] == json!(["semantic"])),
+            "{answer}"
+        );
+        assert_eq!(answer["matches"], json!({"total": 0}), "{answer}");
+    }
+
+    #[test]
+    fn r47_semantic_true_in_time_order_is_disabled_and_changes_no_hit() {
+        let items = [
+            plain("a", "아빠 정형외과 예약 화요일 4시로 바꿨어"),
+            plain("b", "주말에 저녁 같이 먹자"),
+            plain("c", "여행 숙소 예약했어"),
+        ];
+        let w = world(&of(&items));
+        assert_eq!(
+            w.call(json!({"query": "예약 병원", "mode": "any"}))["semantic"],
+            json!("ok"),
+            "embedding is on"
+        );
+        for order in ["oldest", "newest"] {
+            let asked = w.call(json!({"query": "예약", "order": order, "semantic": true}));
+            assert_eq!(asked["semantic"], json!("disabled"), "{order}");
+            assert_eq!(
+                asked["hits"].as_array().unwrap().len(),
+                2,
+                "{order}: {asked}"
+            );
+            assert_eq!(
+                asked,
+                w.call(json!({"query": "예약", "order": order})),
+                "{order}"
+            );
+        }
     }
 
     #[test]
