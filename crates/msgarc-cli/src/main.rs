@@ -1525,3 +1525,27 @@ fn print_line(line: &query::Line, container: &str) -> Result<(), Error> {
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r47_the_note_on_matches_says_at_least_where_the_count_stopped() {
+        use query::Matches::{AtLeast, Total};
+        for (matches, lines, note) in [
+            (Some(AtLeast(3)), 3, Some("(matches: at least 3)")),
+            (Some(AtLeast(10_000)), 50, Some("(matches: at least 10000)")),
+            (Some(Total(12)), 3, Some("(matches: 12)")),
+            (Some(Total(3)), 3, None),
+            (Some(Total(0)), 0, None),
+            (None, 2, None),
+        ] {
+            assert_eq!(
+                matches_note(matches, lines).as_deref(),
+                note,
+                "{matches:?} under {lines} lines"
+            );
+        }
+    }
+}
