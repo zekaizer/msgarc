@@ -2085,18 +2085,20 @@ impl Archive<'_> {
             None => None,
             Some(sender) => {
                 let part = crate::text::normalize(sender);
-                // An empty part is part of every name, so it leaves every sender in.
-                if part.is_empty() {
-                    None
-                } else {
-                    let held: Vec<String> = names.holding(&part).map(str::to_string).collect();
-                    if held.is_empty() {
-                        return Err(QueryError::NotFound(format!(
-                            "there is no sender whose name holds {sender:?}; sender matches a part of the name as the lines of hits show it"
-                        )));
-                    }
-                    Some(held)
+                // A blank part is part of every name, or of every name with a space, and would
+                // select nearly everything under the name of a filter.
+                if part.trim().is_empty() {
+                    return Err(QueryError::BadArgument(format!(
+                        "sender {sender:?} is blank; a sender needs a part of a name, as the lines of hits show it"
+                    )));
                 }
+                let held: Vec<String> = names.holding(&part).map(str::to_string).collect();
+                if held.is_empty() {
+                    return Err(QueryError::NotFound(format!(
+                        "there is no sender whose name holds {sender:?}; sender matches a part of the name as the lines of hits show it"
+                    )));
+                }
+                Some(held)
             }
         };
         Ok(ItemFilter {
@@ -7389,19 +7391,26 @@ mod tests {
     }
 
     #[test]
-    fn r7_a_sender_that_normalizes_to_nothing_selects_every_item() {
+    fn r7_a_sender_without_a_part_of_a_name_is_a_bad_argument() {
         let f = team();
-        for empty in ["", "\u{200B}"] {
-            assert_eq!(
-                search_answer(&f, json!({"sender": empty})).0,
-                search_answer(&f, json!({"category": ["none", "auto"]})).0,
-                "{empty:?}: a listing of every item but noise"
-            );
-            assert_eq!(
-                search_answer(&f, json!({"query": "회의", "sender": empty})).0,
-                search_answer(&f, json!({"query": "회의"})).0,
-                "{empty:?}"
-            );
+        for blank in ["", " ", "\u{3000}", "\u{200B}", " \u{200B} "] {
+            for request in [
+                json!({"query": "회의", "sender": blank}),
+                json!({"query": "회의", "sender": blank, "order": "oldest"}),
+                json!({"sender": blank}),
+                json!({"sender": blank, "order": "oldest", "from": "2026-11-27"}),
+            ] {
+                match f.archive().call(&none(), Tool::Search, request.clone()) {
+                    Err(QueryError::BadArgument(message)) => assert_eq!(
+                        message,
+                        format!(
+                            "sender {blank:?} is blank; a sender needs a part of a name, as the lines of hits show it"
+                        ),
+                        "{request}"
+                    ),
+                    other => panic!("{request}: {other:?}"),
+                }
+            }
         }
     }
 

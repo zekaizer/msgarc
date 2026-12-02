@@ -48,7 +48,7 @@ A `sender` names people by a part of their name, as the lines of hits show it. B
 
 - A `sender` that no name holds is a tool error: `there is no sender whose name holds "X"; sender matches a part of the name as the lines of hits show it`, with the value as the request wrote it. It lists no names. A sender whom only hidden or deleted items have gets the same error, byte for byte (R26).
 - A sender whose items are all in another source, category or time span is no error: `would_match` names the change that finds them.
-- A `sender` that normalizes to nothing, such as an empty string, is part of every name and leaves every item in. It is still a filter: alone, it lists every item outside `noise`.
+- A `sender` that is blank once normalized, such as an empty string, whitespace or a zero-width space, is a tool error: `sender "" is blank; a sender needs a part of a name, as the lines of hits show it`. It holds no part of a name, and as a part it would select every name, or every name with a space. It is refused by relevance, in time order and without a query alike.
 - The rows of other senders never reach the per-row checks, so they count neither toward the bound of a page nor toward that of a count.
 
 ## Time order

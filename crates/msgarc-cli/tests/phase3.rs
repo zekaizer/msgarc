@@ -414,6 +414,12 @@ fn cli_search_takes_the_filters_of_the_search_tool() {
         assert_eq!(none.code, Some(1), "{}", none.stderr);
         assert_eq!(none.stderr.trim_end(), format!("error: {message}"));
     }
+    let blank = world.msgarc(&["search", "회의", "--sender", ""]);
+    assert_eq!(blank.code, Some(2), "{}", blank.stderr);
+    assert_eq!(
+        blank.stderr.trim_end(),
+        r#"error: sender "" is blank; a sender needs a part of a name, as the lines of hits show it"#
+    );
     assert_eq!(search(&["회의", "--from", "2026-11-28"]), [4]);
     assert_eq!(search(&["회의", "--to", "2026-11-27"]), [1, 2]);
     assert_eq!(
