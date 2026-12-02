@@ -4,6 +4,8 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-02
+
 ### Added
 
 - `[[source]]` takes `self_names`, the sender names under which the user writes in that source ([ADR 0015](docs/adr/0015-a-source-names-the-users-own-senders-and-sources-tells-them.md)). `sources` returns them with each source a scope sees, each name that the sender name of an item the scope sees holds, and a client passes one as the `sender` of `search` to find what the user wrote. A name that only hidden or deleted items carry is left out. `msgarc status` warns for a name that no item of the source has as a sender. An empty or blank name, or a value that is not a list of strings, is refused with its line. A configuration without the key reads as before.
@@ -84,6 +86,7 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.4]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.4
 [0.0.3]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.3
 [0.0.2]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.2
 [0.0.1]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.1
