@@ -274,10 +274,9 @@ enum Scanned {
 }
 
 /// Hands the visible items that `filter` selects and `words`, where given, match to `visit` in the
-/// order of `walk`,
-/// until `visit` returns false, no row is left, or `bound` rows were examined. A row is examined when
-/// the SQL conditions let it through to the checks of `ItemMatch::holds` and `Words::hold`, so hidden
-/// and deleted items never count toward the bound (R26).
+/// order of `walk`, until `visit` returns false, no row is left, or `bound` rows were examined. A row
+/// is examined when the SQL conditions let it through to the checks of `ItemMatch::holds` and
+/// `Words::hold`, so hidden and deleted items never count toward the bound (R26).
 fn scan(
     store: &Store,
     words: Option<&Words>,
