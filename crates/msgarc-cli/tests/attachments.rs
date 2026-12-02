@@ -152,6 +152,22 @@ fn attachments_are_listed_and_found_by_item_and_file_conditions() {
 }
 
 #[test]
+fn r46_search_finds_an_item_by_a_part_of_an_attachment_name() {
+    let world = archive();
+    let found = world.msgarc(&["search", "회의록"]).ok().stdout;
+    assert!(
+        found.starts_with("2 | ") && found.contains("Park Jiyoung"),
+        "{found}"
+    );
+    assert_eq!(found.lines().count(), 1, "{found}");
+    let inline = world.msgarc(&["search", "logo"]).ok().stdout;
+    assert!(
+        inline.starts_with("1 | ") && inline.lines().count() == 1,
+        "an inline attachment is found as well: {inline}"
+    );
+}
+
+#[test]
 fn an_original_is_written_to_a_file_after_it_was_checked() {
     let world = archive();
     let out = world.dir.path().join("out");

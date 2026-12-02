@@ -23,7 +23,7 @@ const MAX_RESTRICTIONS: i64 = 63;
 
 /// The file names of the attachments of the item `i`, in their order, as a JSON array: every
 /// attachment the item arrived with, inline ones and those whose original the user removed among
-/// them. A line shows these names.
+/// them. A line shows these names, and the index holds them.
 macro_rules! attachment_names_sql {
     () => {
         "(SELECT json_group_array(name) FROM (SELECT name FROM item_attachments WHERE item_id = i.id ORDER BY pos))"
@@ -95,7 +95,7 @@ pub enum Upsert {
     Recategorized,
     /// Only the restrictions changed.
     Restricted,
-    /// Only the attachments changed. The text is as indexed.
+    /// Only the attachments changed. The item is due for re-indexing when their names did.
     Reattached,
     /// The user removed this item (ADR 0009); what the source sent was not stored.
     Removed,
@@ -182,6 +182,8 @@ pub struct PendingItem {
     pub id: i64,
     pub title: Option<String>,
     pub text: String,
+    /// The file names of its attachments, as `attachment_names_sql` gives them.
+    pub attachments: Vec<String>,
     pub deleted: bool,
 }
 
@@ -472,15 +474,18 @@ impl Store {
 
     /// Up to `limit` items whose FTS row is missing or stale, oldest id first.
     pub fn pending_fts(&self, limit: usize) -> Result<Vec<PendingItem>> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT id, title, text, deleted_at IS NOT NULL FROM items WHERE fts_version IS NULL ORDER BY id LIMIT ?1",
-        )?;
+        let mut statement = self.conn.prepare_cached(concat!(
+            "SELECT i.id, i.title, i.text, i.deleted_at IS NOT NULL, ",
+            attachment_names_sql!(),
+            " FROM items i WHERE i.fts_version IS NULL ORDER BY i.id LIMIT ?1"
+        ))?;
         let rows = statement.query_map([limit as i64], |row| {
             Ok(PendingItem {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 text: row.get(2)?,
                 deleted: row.get(3)?,
+                attachments: attachment_names(row, 4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -818,7 +823,7 @@ impl Tx<'_> {
             self.touch_container(container, item.ts_ms)?;
             Ok(Upsert::Updated)
         } else {
-            // Neither the index nor a chunk holds an attachment, so a new list leaves both alone.
+            // No chunk holds an attachment, so a new list leaves the chunks alone.
             let reattached = self.settle_attachments(source_id, id, &item.attachments)?;
             let restricted = mask != old_mask;
             let recategorized = old_category != item.category;
@@ -925,7 +930,8 @@ impl Tx<'_> {
 
     /// Stores the attachments an existing item arrived with, and returns whether they changed.
     /// An original that the user removed stays removed: its attachment is stored without `stored`
-    /// and `ref`, and a copy the plugin kept again goes back on the list to discard.
+    /// and `ref`, and a copy the plugin kept again goes back on the list to discard. An item whose
+    /// attachment names changed is due for re-indexing, since the index holds them.
     fn settle_attachments(
         &self,
         source_id: i64,
@@ -963,6 +969,15 @@ impl Tx<'_> {
         let changed = settled != stored;
         if changed {
             self.write_attachments(item, &settled)?;
+        }
+        let names = |list: &[(msgarc_protocol::Attachment, Option<Mark>)]| {
+            list.iter()
+                .map(|(attachment, _)| attachment.name.clone())
+                .collect::<Vec<_>>()
+        };
+        if names(&settled) != names(&stored) {
+            self.tx
+                .execute("UPDATE items SET fts_version = NULL WHERE id = ?1", [item])?;
         }
         for hash in kept_again {
             self.queue_discard(source_id, &hash)?;

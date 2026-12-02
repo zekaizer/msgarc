@@ -3,7 +3,7 @@
 use super::{Job, Progress};
 use crate::clock::Clock;
 use crate::store::{JobStatus, Stage, Store};
-use crate::text::{TOKENIZER_VERSION, index_tokens};
+use crate::text::{TOKENIZER_VERSION, body_tokens, index_tokens};
 use crate::{Error, Result};
 
 /// Items handled per transaction. A killed run loses at most one batch of work.
@@ -46,7 +46,7 @@ fn run(store: &Store, job: &Job<'_>, handled: &mut i64) -> Result<()> {
             let tokens = (!item.deleted).then(|| {
                 (
                     index_tokens(item.title.as_deref().unwrap_or("")),
-                    index_tokens(&item.text),
+                    body_tokens(&item.text, &item.attachments),
                 )
             });
             tx.write_fts(

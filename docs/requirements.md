@@ -41,7 +41,7 @@ The design that implements these requirements is in [design/overview.md](design/
 
 Traceability:
 
-- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43, R44, R45
+- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43, R44, R45, R46
 - P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, R41, R42, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
@@ -125,6 +125,7 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R43 | The system SHALL leave items of the class `noise` out of a search unless the request names it, and SHALL restrict a search to the categories a request names, for keyword and for semantic search alike. | Should | A search for a word of a `noise` item finds it only when the request names `noise`; a request for `auto/gerrit` finds no other item, by keyword and by meaning. | owner, R7 | Proposed |
 | R44 | WHEN a line cannot show the whole text of an item THEN the system SHALL show the part that matched and SHALL let the client read the rest. | Should | A search for a word far into a long mail returns a line that holds the word and says where the line starts in the text; reading on from where the line ends reaches the end of the text without a gap or a repeat. | owner, G1 | Proposed |
 | R45 | WHEN a search finds nothing THEN the system SHALL say, from what the scope sees alone, which change of the request would find items and which words of the query no text holds. | Should | A search for words that no item holds together names `mode` `any`; a search for a sender's name names it as a word in no text and in a sender name; a word, a sender or a room that only hidden items have gives the answer of one that no item has. | owner, G1 | Proposed |
+| R46 | WHEN a search term is part of the file name of an attachment of an item THEN the system SHALL find that item as it finds one whose text holds the term. | Should | A mail whose text does not name its attachment `임대차계약서_최종.pdf` is found by `계약서`, by `pdf` and by the whole name, alone, with a word of its text and under `any`; a hidden or deleted item is not found by its attachment name; after an ingest that changes only the attachments, the new name finds the item and the old one does not. | owner, G1 | Proposed |
 
 Notes:
 
@@ -216,7 +217,7 @@ Proposed exclusions, pending approval:
 | D7 | Run interval of ingest and keyword indexing | Owner, 2026-11-30 | By default the same scheduled time as embedding. A schedule entry may instead set an interval and name one source, so that each source is read as often as it needs (R40) |
 | D8 | Which email source | Owner, 2026-11-28 | IMAP, through the plugin `msgarc-plugin-imap` ([ADR 0004](adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md)); POP3 as a second reference, through `msgarc-plugin-pop3` ([ADR 0005](adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md)); archived Outlook mail from PST files, through `msgarc-plugin-pst` ([ADR 0006](adr/0006-pst-plugin-on-outlook-pst-with-pstsmith-fixtures.md)) |
 | D9 | Default bind address | Start of work | `127.0.0.1` |
-| D11 | Backup range for attachments | Owner, 2026-11-30 | The metadata of every attachment in the archive; the originals where the source plugin keeps them ([ADR 0008](adr/0008-plugins-keep-attachment-originals.md)). The content of an attachment is not indexed |
+| D11 | Backup range for attachments | Owner, 2026-11-30 | The metadata of every attachment in the archive; the originals where the source plugin keeps them ([ADR 0008](adr/0008-plugins-keep-attachment-originals.md)). The file name of an attachment is indexed with the text of its item (R46); its content is not indexed |
 | D12 | Plugin transfer format and language restrictions | Design | A separate executable + JSON Lines, no language restriction |
 | D13 | Whether to rely on scopes or on an isolated deployment | Owner | Single-account deployment (prevents mistakes) or isolated deployment (a boundary) |
 | D14 | Which source's bodies go to which endpoint | Owner | All to shared serving, all to local serving, or restricted by restriction (R29) |

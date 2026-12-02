@@ -457,9 +457,9 @@ pub enum Matched {
 pub struct SearchResult {
     pub semantic: Semantic,
     pub hits: Vec<SearchHit>,
-    /// The words of the query, as written, that the title and the text of no visible item hold, in
-    /// any source, container, time and category. Not looked for under `mode` `all` when a hit
-    /// matched by keyword, which holds every word.
+    /// The words of the query, as written, that the title, the text and the attachment names of no
+    /// visible item hold, in any source, container, time and category. Not looked for under `mode`
+    /// `all` when a hit matched by keyword, which holds every word.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_no_text: Vec<String>,
     /// The words that are part of the sender name of a visible item, as `sender` matches it. Looked
@@ -1603,7 +1603,8 @@ impl Archive<'_> {
         })
     }
 
-    /// The words that the title and the text of no visible item hold, in any category.
+    /// The words that the title, the text and the attachment names of no visible item hold, in any
+    /// category.
     fn words_in_no_text<'w>(
         &self,
         visible: &Visible,
@@ -4392,6 +4393,266 @@ mod tests {
         let shown = answer(true, sent_to);
         assert_eq!(shown["hits"].as_array().unwrap().len(), 1, "{shown}");
         assert_eq!(shown["would_match"], json!(null));
+    }
+
+    /// A mail by Kim with `attachments` as its plugin sends them.
+    fn attached(id: &str, at: &str, text: &str, attachments: serde_json::Value) -> NewItem {
+        let mut mail = item(id, (id, id), at, "Kim", text);
+        mail.attachments = serde_json::from_value(attachments).unwrap();
+        mail
+    }
+
+    /// m1 carries a contract and m2 a quote, by name alone; m3, by Lee, says 계약 in its text.
+    fn attachments() -> Fixture {
+        let mut f = Fixture::new();
+        f.source(
+            "mail",
+            "email",
+            vec![
+                attached(
+                    "m1",
+                    "27T09:00",
+                    "말씀하신 서류 첨부해 드립니다",
+                    json!([{"name": "임대차계약서_최종.pdf", "mime": "application/pdf"}]),
+                ),
+                attached(
+                    "m2",
+                    "27T10:00",
+                    "요청하신 자료입니다",
+                    json!([{"name": "견적서_2026.xlsx"}]),
+                ),
+                item(
+                    "m3",
+                    ("m3", "m3"),
+                    "27T11:00",
+                    "Lee",
+                    "계약 일정 확인 부탁드립니다",
+                ),
+            ],
+            &[],
+        );
+        f
+    }
+
+    /// The source item ids of the lines that the answer of `search` to `args` marks as hits, sorted.
+    fn hit_ids(f: &Fixture, allow: &Allow, args: serde_json::Value) -> Vec<String> {
+        let (answer, _) = f.archive().call(allow, Tool::Search, args).unwrap();
+        let mut ids: Vec<String> = answer["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|hit| hit["lines"].as_array().unwrap().clone())
+            .filter(|line| line["hit"] == json!(true))
+            .map(|line| line["source_item_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    #[test]
+    fn r46_a_word_of_an_attachment_name_finds_its_item() {
+        let f = attachments();
+        for (args, expected) in [
+            (json!({"query": "임대차계약서_최종.pdf"}), vec!["m1"]),
+            (json!({"query": "계약서"}), vec!["m1"]),
+            (json!({"query": "pdf"}), vec!["m1"]),
+            (json!({"query": "견적서"}), vec!["m2"]),
+            (json!({"query": "xlsx"}), vec!["m2"]),
+            (json!({"query": "계약"}), vec!["m1", "m3"]),
+            (json!({"query": "계약서 첨부"}), vec!["m1"]),
+            (json!({"query": "계약서 pdf"}), vec!["m1"]),
+            (
+                json!({"query": "계약서 견적서", "mode": "any"}),
+                vec!["m1", "m2"],
+            ),
+            (json!({"query": "계약서", "sender": "Kim"}), vec!["m1"]),
+            (json!({"query": "계약서", "sender": "Lee"}), vec![]),
+            (
+                json!({"query": "견적서", "to": "2026-11-27T09:30:00+09:00"}),
+                vec![],
+            ),
+        ] {
+            assert_eq!(hit_ids(&f, &Allow::All, args.clone()), expected, "{args}");
+        }
+        assert_eq!(
+            search_answer(&f, json!({"query": "계약서 견적서"})).0,
+            json!({"semantic": "disabled", "hits": [], "would_match": [{"mode": "any"}]}),
+            "each word is in a name, so neither is in no text"
+        );
+    }
+
+    #[test]
+    fn r46_a_line_found_by_an_attachment_name_is_a_hit_that_shows_the_name_and_its_text_from_0() {
+        let text = "말씀하신 서류 첨부해 드립니다. ".repeat(300);
+        let mut f = Fixture::new();
+        f.source(
+            "mail",
+            "email",
+            vec![attached(
+                "m1",
+                "27T09:00",
+                &text,
+                json!([{"name": "임대차계약서_최종.pdf"}]),
+            )],
+            &[],
+        );
+        let (answer, _) = f
+            .archive()
+            .call(&Allow::All, Tool::Search, json!({"query": "계약서"}))
+            .unwrap();
+        let line = &answer["hits"][0]["lines"][0];
+        assert_eq!(
+            (
+                line["source_item_id"].clone(),
+                line["hit"].clone(),
+                line["attachments"].clone(),
+                line["text_offset"].clone(),
+                line["next_offset"].clone(),
+            ),
+            (
+                json!("m1"),
+                json!(true),
+                json!(["임대차계약서_최종.pdf"]),
+                json!(null),
+                json!(MAX_TEXT_CHARS)
+            ),
+            "{answer}"
+        );
+        assert_eq!(line["text"], chars_of(&text, 0, MAX_TEXT_CHARS));
+    }
+
+    #[test]
+    fn r46_a_search_finds_an_item_by_exactly_the_names_its_line_shows() {
+        let mut f = Fixture::new();
+        let mut draft = attached(
+            "m2",
+            "27T10:00",
+            "초안 보냅니다",
+            json!([{"name": "초안메모.docx"}]),
+        );
+        let mail = f.source(
+            "mail",
+            "email",
+            vec![
+                attached(
+                    "m1",
+                    "27T09:00",
+                    "서류 첨부합니다",
+                    json!([
+                        {"name": "임대차계약서_최종.pdf"},
+                        {"name": "회사로고.png", "inline": true, "content_id": "logo@example.com"},
+                        {"name": "견적서.xlsx", "stored": "referenced", "ref": "files/견적서.xlsx"}
+                    ]),
+                ),
+                draft.clone(),
+            ],
+            &[],
+        );
+        let tx = f.store.begin().unwrap();
+        tx.remove_attachments(&[(f.id("m1"), 2)], 5, "space")
+            .unwrap();
+        draft.attachments.clear();
+        tx.upsert_item(mail, &draft, 6, false).unwrap();
+        tx.commit().unwrap();
+
+        let shown_by = |name: &str| {
+            ["m1", "m2"]
+                .into_iter()
+                .filter(|id| {
+                    let around = answer(
+                        &f,
+                        Tool::Context,
+                        json!({"item_id": f.id(id), "before": 0, "after": 0}),
+                    )
+                    .unwrap();
+                    around["items"][0]["attachments"]
+                        .as_array()
+                        .is_some_and(|names| names.contains(&json!(name)))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (name, expected) in [
+            ("임대차계약서_최종.pdf", vec!["m1"]),
+            ("회사로고.png", vec!["m1"]),
+            ("견적서.xlsx", vec!["m1"]),
+            ("초안메모.docx", vec![]),
+        ] {
+            assert_eq!(shown_by(name), expected, "the lines that show {name}");
+            assert_eq!(
+                hit_ids(&f, &Allow::All, json!({"query": name})),
+                expected,
+                "the items that {name} finds"
+            );
+        }
+    }
+
+    #[test]
+    fn r46_r26_a_name_that_only_a_hidden_item_has_reads_as_a_word_nobody_wrote() {
+        let archive_of = |hidden: bool| {
+            let mut f = Fixture::new();
+            let mut items = vec![
+                item("p1", FAMILY, "27T09:00", "홍길동", "회의 자료"),
+                item("p2", WORK, "27T09:10", "박부장", "보고서 마감"),
+            ];
+            if hidden {
+                items.push(attached(
+                    "h1",
+                    "27T08:00",
+                    "첨부합니다",
+                    json!([{"name": "인사평가표.xlsx"}]),
+                ));
+            }
+            f.source("chat-main", "chat", items, &[("h1", "corp")]);
+            f
+        };
+        let (seen, unseen) = (archive_of(false), archive_of(true));
+        for args in [
+            json!({"query": "평가표"}),
+            json!({"query": "xlsx"}),
+            json!({"query": "회의 평가표"}),
+            json!({"query": "회의 평가표", "mode": "any"}),
+        ] {
+            assert_eq!(
+                search_answer(&unseen, args.clone()).0,
+                search_answer(&seen, args.clone()).0,
+                "{args}"
+            );
+        }
+        assert_eq!(
+            search_answer(&unseen, json!({"query": "평가표"})).0,
+            json!({"semantic": "disabled", "hits": [], "words_in_no_text": ["평가표"]})
+        );
+        assert_eq!(
+            hit_ids(&unseen, &Allow::All, json!({"query": "평가표"})),
+            ["h1"],
+            "a scope that sees it"
+        );
+    }
+
+    #[test]
+    fn r46_a_deleted_or_removed_item_is_not_found_by_its_attachment_name() {
+        let f = attachments();
+        let mail = f.store.source("mail").unwrap().unwrap().id;
+        assert_eq!(
+            hit_ids(
+                &f,
+                &Allow::All,
+                json!({"query": "계약서 견적서", "mode": "any"})
+            ),
+            ["m1", "m2"]
+        );
+        let tx = f.store.begin().unwrap();
+        assert!(tx.delete_item(mail, "m1", 5).unwrap());
+        tx.remove_items(&[f.id("m2")], 5, "space").unwrap();
+        tx.commit().unwrap();
+        for word in ["계약서", "견적서"] {
+            assert_eq!(
+                search_answer(&f, json!({"query": word})).0,
+                json!({"semantic": "disabled", "hits": [], "words_in_no_text": [word]}),
+                "{word}"
+            );
+        }
     }
 
     #[test]

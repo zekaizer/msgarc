@@ -3,8 +3,13 @@
 //! Pure functions. The index stores the tokens produced here. The FTS5 table uses the `ascii` tokenizer,
 //! which splits only at ASCII separators, so the tokens reach the index unchanged.
 
-/// Changing the normalization or tokenization rules requires a new value; the index stage then rebuilds FTS.
-pub const TOKENIZER_VERSION: i64 = 1;
+/// Changing what an item's FTS row holds, or the rules that normalize and tokenize it, requires a new
+/// value; the index stage then rebuilds FTS. Version 2 added the attachment names.
+pub const TOKENIZER_VERSION: i64 = 2;
+
+/// Stands between the text and each attachment name in the `body` column. A query token holds only
+/// letters and digits, so no phrase matches across it.
+const FIELD_BREAK: char = '§';
 
 /// One whitespace-separated search term, translated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +116,17 @@ pub fn index_tokens(text: &str) -> String {
         push_tokens(&run, &mut tokens);
     }
     tokens.join(" ")
+}
+
+/// The tokens to store in the `body` column of `items_fts`: those of the text, then those of each
+/// attachment name.
+pub fn body_tokens(text: &str, names: &[String]) -> String {
+    let mut body = index_tokens(text);
+    for name in names {
+        body.extend([' ', FIELD_BREAK, ' ']);
+        body.push_str(&index_tokens(name));
+    }
+    body
 }
 
 /// Translates a search query. Terms that contain no letter, digit or CJK character are dropped.

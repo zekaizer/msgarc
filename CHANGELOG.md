@@ -7,6 +7,7 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 ### Added
 
 - A `search` answer says what the items the scope sees hold of its request ([ADR 0013](docs/adr/0013-a-search-that-finds-nothing-says-what-would-match.md)). `words_in_no_text` lists the words of the query that no text holds, also beside hits, and `words_in_sender_names` and `words_in_container_names` the words that are part of a sender's or a container's name, which `query` does not search. An answer without hits lists in `would_match` each change of the arguments that finds items by keyword, such as `{"mode": "any"}`, `{"category": "noise"}` or `{"without": ["sender"]}`, or the first combined change that does when no single one does. Hidden items count for nothing. `msgarc search` prints the same facts after its hits.
+- `search` finds an item by the file names of its attachments, the names its line shows in `attachments`. A word of `query` matches a name as it matches the title and the text, so `계약서` finds a mail with `임대차계약서_최종.pdf` attached, and a word that only a name holds is no longer listed in `words_in_no_text`. The content of an attachment stays unindexed. The keyword index is rebuilt once, on the first index stage after the update; nothing is ingested again.
 
 ### Changed
 

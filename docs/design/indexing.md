@@ -13,7 +13,7 @@
 - Each run of consecutive characters of the same class produces tokens.
   - CJK run: a run of length 1 yields that one character; a run of length 2 or more yields overlapping bigrams.
   - Word run: the whole run is one token.
-- The tokens are joined with spaces and stored in the `title` and `body` columns of `items_fts`. The FTS5 table uses the built-in `ascii` tokenizer. It splits only at ASCII characters that are not letters or digits, and treats every other character as part of a token, so FTS5 stores the tokens of this module unchanged.
+- The tokens are joined with spaces and stored in the `title` and `body` columns of `items_fts` ([What is indexed](#what-is-indexed)). The FTS5 table uses the built-in `ascii` tokenizer. It splits only at ASCII characters that are not letters or digits, and treats every other character as part of a token, so FTS5 stores the tokens of this module unchanged.
 - `unicode61` is not used, because its character table is older than the one of the host: a letter that the host treats as part of a word may be a separator for `unicode61`. FTS5 then drops the token, and a query for that word becomes an empty phrase that matches nothing. The Phase 1 property test found this with U+19B0, a letter of the New Tai Lue script.
 - A custom FTS5 tokenizer is not used: it needs FFI `unsafe`, and the database could no longer be opened without the extension, which conflicts with R9.
 
@@ -24,15 +24,24 @@
 | `USB케이블 가져와` ("Bring the USB cable") | `usb 케이 이블 가져 져와` |
 | `ㅋㅋㅋㅋ 알겠어` ("lol, got it") | `ㅋㅋ 알겠 겠어` |
 
+## What is indexed
+
+- The `title` column holds the tokens of the title. The `body` column holds the tokens of the text, then the tokens of the file name of each attachment of the item, in their order (R46).
+- The names are the ones a search line shows in `attachments`: every attachment of the item, inline ones and those whose original the user removed among them.
+- The token `§` stands before each name. A query token holds only letters, digits and CJK characters, so no phrase matches across `§`. The term `드립니다.임대차` does not find a mail whose text ends with `드립니다` and whose attachment is `임대차계약서.pdf`, and `pdf_summary` does not find a mail with the attachments `a.pdf` and `summary.xlsx`.
+- The content of an attachment is not indexed (D11).
+
 ## Query translation
 
 The input is split on whitespace into search terms. The rules below apply to each term, and the terms are combined with AND (default) or OR (`mode = any`).
 
 1. Tokenize the term the same way as for indexing and turn it into a quoted phrase. Only alphanumerics and CJK characters survive in tokens, so FTS5 syntax characters in the input are neutralized.
 2. If the last run is a CJK run of length 1, append `*` to the phrase.
-3. If the first run is a CJK run of length 1 and more runs follow, drop that token and filter the results with a substring check against the original text. FTS5 has no suffix match.
+3. If the first run is a CJK run of length 1 and more runs follow, drop that token and filter the results with a substring check against the original title, text and attachment names. FTS5 has no suffix match.
 4. A term that ends with `*` is a prefix search.
-5. For a CJK run of three or more characters, search also checks that the original text contains the run. The phrase only proves that each bigram follows the previous one, and the bigrams of two adjacent words can form the same sequence. The text `나가 가주` has the tokens `나가 가주`, which is also the phrase of the term `나가주`.
+5. For a CJK run of three or more characters, search also checks that the original title, text or attachment names contain the run. The phrase only proves that each bigram follows the previous one, and the bigrams of two adjacent words can form the same sequence. The text `나가 가주` has the tokens `나가 가주`, which is also the phrase of the term `나가주`.
+
+A substring check of rules 3 and 5 passes when the title, the text or one attachment name holds the string, after [normalization](#normalization). A string that only the end of one of them and the start of the next form together does not pass. The attachment names are read only for an item whose title and text lack a string.
 
 | Search term | FTS5 expression | Rules applied |
 |---|---|---|
@@ -67,7 +76,9 @@ The rules above were implemented with Python `sqlite3` (SQLite 3.53.1) and check
 
 ## Index stage behavior
 
-1. Process items whose `fts_version` is NULL or differs from the current version, 1,000 at a time. Delete the FTS row, insert it again, and update `fts_version`. For a deleted item, only delete the FTS row.
+1. Process items whose `fts_version` is NULL or differs from the current version, 1,000 at a time. Delete the FTS row, insert it again, and update `fts_version`. For a deleted item, only delete the FTS row. An ingest makes an item due when its title or text changes, when it is deleted or comes back, and when the names of its attachments change. Another change to its attachments, such as an original that is kept now, leaves it as indexed.
 2. If `tokenizer_version` has changed, empty `items_fts` with `delete-all`, reset `fts_version` of every item to NULL, and run step 1.
+
+`tokenizer_version` is 2 since the attachment names joined the `body` column. An archive indexed by version 1 is indexed again on the first index stage after the update. No item is ingested again.
 
 The index stage does not create chunks. Chunking belongs to the embed stage (see [Chunking](embedding.md#chunking)). Keyword search therefore works completely with embedding turned off, and even if the embed stage has never run.
