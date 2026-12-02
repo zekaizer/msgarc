@@ -244,6 +244,40 @@ fn r8_ic2_stdio_legacy_protocol_search_then_context() {
 }
 
 #[test]
+fn r49_stdio_sources_tells_the_self_names_of_the_configuration_and_sender_finds_the_users_items() {
+    let world = World::new();
+    world.configure("self_names = ['홍길동']", "");
+    let mut theirs: Value = serde_json::from_str(&item("2", "회의 시간 바꿔요")).unwrap();
+    theirs["sender"] = json!({"id": "u2", "name": "김철수"});
+    world.write(
+        "a.jsonl",
+        &[item("1", "내일 회의를 3시에 합시다"), theirs.to_string()],
+    );
+    world.msgarc(&["run"]).ok();
+    let mut mcp = McpProcess::start(&world, &[]);
+    let sources = tool_json(&mcp.send(call(1, "sources", json!({}), Some(NEW))));
+    assert_eq!(
+        sources["sources"][0]["self_names"],
+        json!(["홍길동"]),
+        "{sources}"
+    );
+    let mine = tool_json(&mcp.send(call(
+        2,
+        "search",
+        json!({"sender": sources["sources"][0]["self_names"][0]}),
+        Some(NEW),
+    )));
+    let texts: Vec<&str> = mine["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["lines"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["내일 회의를 3시에 합시다"], "{mine}");
+    assert_eq!(mcp.close(), Some(0));
+}
+
+#[test]
 fn a_missing_id_and_a_bad_argument_are_tool_errors() {
     let world = archive("");
     let mut mcp = McpProcess::start(&world, &[]);
@@ -380,6 +414,12 @@ fn cli_search_takes_the_filters_of_the_search_tool() {
         assert_eq!(none.code, Some(1), "{}", none.stderr);
         assert_eq!(none.stderr.trim_end(), format!("error: {message}"));
     }
+    let blank = world.msgarc(&["search", "회의", "--sender", ""]);
+    assert_eq!(blank.code, Some(2), "{}", blank.stderr);
+    assert_eq!(
+        blank.stderr.trim_end(),
+        r#"error: sender "" is blank; a sender needs a part of a name, as the lines of hits show it"#
+    );
     assert_eq!(search(&["회의", "--from", "2026-11-28"]), [4]);
     assert_eq!(search(&["회의", "--to", "2026-11-27"]), [1, 2]);
     assert_eq!(
@@ -458,7 +498,11 @@ fn cli_search_prints_what_would_match_and_where_the_words_are() {
     };
     assert_eq!(
         printed(&["홍길동 출장"]),
-        "(in no text: 홍길동)\n(in sender names: 홍길동)\n(would match with --any)\n"
+        "(in no text: 홍길동)\n(in sender names: 홍길동 in 홍길동)\n(would match with --any)\n"
+    );
+    assert_eq!(
+        printed(&["길동 김 출장"]),
+        "(in no text: 길동 김)\n(in sender names: 길동 in 홍길동; 김 in 김철수)\n(would match with --any)\n"
     );
     assert_eq!(
         printed(&["가족 출장", "--sender", "엄마"]),

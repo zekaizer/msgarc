@@ -647,6 +647,13 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                                 out!("warning: {warning}");
                             }
                         }
+                        for unmatched in &status.unmatched_self_names {
+                            out!(
+                                "warning: self_names of source {:?}: no item has a sender whose name holds {:?}",
+                                unmatched.source,
+                                unmatched.name
+                            );
+                        }
                         match &status.running {
                             Some(job) => {
                                 let source = job
@@ -1442,14 +1449,25 @@ fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     if let Some(cursor) = &result.next_cursor {
         out!("(more with --cursor {cursor})");
     }
-    for (place, words) in [
-        ("no text", &result.words_in_no_text),
-        ("sender names", &result.words_in_sender_names),
-        ("container names", &result.words_in_container_names),
-    ] {
-        if !words.is_empty() {
-            out!("(in {place}: {})", words.join(" "));
-        }
+    if !result.words_in_no_text.is_empty() {
+        out!("(in no text: {})", result.words_in_no_text.join(" "));
+    }
+    if !result.words_in_sender_names.is_empty() {
+        let named: Vec<String> = result
+            .words_in_sender_names
+            .iter()
+            .map(|named| {
+                let more = if named.more { " and more" } else { "" };
+                format!("{} in {}{more}", named.word, named.names.join(", "))
+            })
+            .collect();
+        out!("(in sender names: {})", named.join("; "));
+    }
+    if !result.words_in_container_names.is_empty() {
+        out!(
+            "(in container names: {})",
+            result.words_in_container_names.join(" ")
+        );
     }
     for change in &result.would_match {
         out!("(would match {})", change_flags(change));

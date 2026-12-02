@@ -16,9 +16,9 @@
 - The daemon reads the configuration once at startup. After changing the configuration, restart with `msgarc stop` and `msgarc start`.
 - A source's `name` is its identifier. If the name changes, the host treats it as a new source and ingests from the beginning. The same items are then stored twice, under the old name and the new name. Do not rename sources.
 - Setting `enabled = false` only stops ingest. Items already stored remain and are searchable, under the restrictions the source's block declares.
-- Removing a source's block from the configuration stops ingest too, and its items remain, but the restrictions of the block are gone with it: they are not stored. The items are then seen only by the CLI and by a scope with `clearances = ["*"]`. To retire a source, keep its block and set `enabled = false`; to let scopes see the items of a removed source again, put its block back with `enabled = false`.
+- Removing a source's block from the configuration stops ingest too, and its items remain, but the restrictions and the `self_names` of the block are gone with it: they are not stored. The items are then seen only by the CLI and by a scope with `clearances = ["*"]`. To retire a source, keep its block and set `enabled = false`; to let scopes see the items of a removed source again, put its block back with `enabled = false`.
 - A schedule entry's `name` is also an identifier. If the name changes, it is registered as a new entry.
-- Source restrictions and scopes in the configuration take effect as soon as the daemon restarts. No re-ingest is needed. Restrictions declared by a plugin take effect at the next ingest.
+- Source restrictions, `self_names` and scopes in the configuration take effect as soon as the daemon restarts. No re-ingest is needed. Restrictions declared by a plugin take effect at the next ingest.
 
 ## Job runner
 
@@ -82,6 +82,7 @@
 - `status` opens a read connection of its own, so it answers while a job holds the write connection. With the DB on a network path, where only one connection is possible, `status` fails while a job runs.
 - Each query runs on one of four read-only connections, off the runtime thread; a fifth waits for one to be free. Queries therefore answer while a job holds the write connection.
 - `status` shows where MCP over HTTP listens (`mcp: http://<address>/mcp`) and, when that is beyond loopback, a warning. With `[embed]`, it shows before that `embed: <model_id or not run yet>, <n> chunks without a vector`, the chunks per minute of the last run that embedded any, and `warning: semantic search is unavailable: <reason>` when it is. The last-run line of the embed stage counts chunks.
+- `status` warns `warning: self_names of source "<source>": no item has a sender whose name holds "<name>"` for each name of a source's `self_names` that the sender name of no item of that source holds, compared as `sender` compares. Every item but a deleted one counts, whatever its restrictions, and a source without items warns for each of its names. The answer carries them in `unmatched_self_names`.
 
 ## Autostart (D6)
 

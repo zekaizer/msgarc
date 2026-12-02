@@ -161,6 +161,8 @@ pub struct SourceConfig {
     pub plugin: PathBuf,
     pub args: Vec<String>,
     pub restrictions: Vec<String>,
+    /// The sender names under which the user writes in this source, as written.
+    pub self_names: Vec<String>,
     pub enabled: bool,
     /// The plugin is ended after this long without output.
     pub idle_timeout: Duration,
@@ -356,6 +358,8 @@ struct RawSource {
     args: Vec<String>,
     #[serde(default)]
     restrictions: Vec<String>,
+    #[serde(default, deserialize_with = "self_names")]
+    self_names: Vec<String>,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
     #[serde(default = "default_idle_timeout_minutes")]
@@ -369,6 +373,21 @@ struct RawSource {
 
 fn enabled_by_default() -> bool {
     true
+}
+
+/// Refused while the file is read, so that the error names the line. A name that normalizes to
+/// nothing would select every sender, as an empty `sender` does.
+fn self_names<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    if names
+        .iter()
+        .any(|name| crate::text::normalize(name).trim().is_empty())
+    {
+        return Err(serde::de::Error::custom("a name in self_names is blank"));
+    }
+    Ok(names)
 }
 
 fn default_idle_timeout_minutes() -> f64 {
@@ -482,6 +501,7 @@ impl Config {
                 plugin,
                 args: source.args,
                 restrictions: source.restrictions,
+                self_names: source.self_names,
                 enabled: source.enabled,
                 idle_timeout,
                 state_dir: source.state_dir,
@@ -862,6 +882,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|restriction| restriction.to_string())
                 .collect(),
+            self_names: vec![],
             enabled: true,
             idle_timeout: Duration::from_secs(60),
             state_dir: None,
@@ -925,6 +946,7 @@ name = 'chat-main'
 plugin = '/opt/plugins/export'
 args = ['--fast']
 restrictions = ['corp', 'hr_2']
+self_names = ['홍길동', 'Gildong HONG']
 enabled = false
 idle_timeout_minutes = 0.5
 state_dir = 'C:\\Tools\\state'
@@ -940,6 +962,7 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(source.plugin, PathBuf::from("/opt/plugins/export"));
         assert_eq!(source.args, ["--fast"]);
         assert_eq!(source.restrictions, ["corp", "hr_2"]);
+        assert_eq!(source.self_names, ["홍길동", "Gildong HONG"], "as written");
         assert!(!source.enabled);
         assert_eq!(source.idle_timeout, Duration::from_secs(30));
         assert_eq!(source.state_dir.as_deref(), Some(r"C:\Tools\state"));
@@ -960,6 +983,36 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(source.state_dir, None);
         assert_eq!(source.config, serde_json::json!({}));
         assert!(source.args.is_empty() && source.restrictions.is_empty() && source.env.is_empty());
+        assert!(source.self_names.is_empty());
+    }
+
+    #[test]
+    fn self_names_is_a_list_of_names_and_anything_else_is_refused_by_name_and_line() {
+        let text = |value: &str| {
+            format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\nself_names = {value}\n")
+        };
+        assert_eq!(
+            parse(&text("['나', 'Me']"))
+                .map(|config| config.sources[0].self_names.clone())
+                .map_err(|error| error.to_string()),
+            Ok(vec!["나".to_string(), "Me".to_string()])
+        );
+        for value in [
+            "'나'",
+            "[1]",
+            "['나', ['Me']]",
+            "{ name = '나' }",
+            "['']",
+            "['나', '']",
+            "[' ']",
+            "['\u{200B}']",
+        ] {
+            let message = config_error(&text(value));
+            assert!(
+                message.contains("self_names") && message.contains("line 6"),
+                "{value}: {message}"
+            );
+        }
     }
 
     #[test]
@@ -1037,6 +1090,7 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(config.sources.len(), 1);
         assert_eq!(config.sources[0].name, "chat-main");
         assert_eq!(config.sources[0].restrictions, ["corp"]);
+        assert_eq!(config.sources[0].self_names, ["홍길동"]);
         assert_eq!(config.sources[0].config["path"], r"\\nas\exports\chat");
         assert_eq!(config.mcp.scopes.len(), 2);
         assert_eq!(config.mcp.stdio_default_scope.as_deref(), Some("cloud"));

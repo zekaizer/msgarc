@@ -81,7 +81,7 @@ flowchart TD
 | `msgarc start` | Starts the daemon as a detached process and returns once the control channel is open | - |
 | `msgarc daemon` | Runs the daemon in the foreground. For debugging; `start` calls it internally. The systemd unit on Linux also runs this command | - |
 | `msgarc stop` | Stops the daemon (R15) | Yes |
-| `msgarc status` | The daemon's pid, the state of embedding, where MCP over HTTP listens, running and queued jobs, the last run of each stage and source, next scheduled time (R13) | Yes |
+| `msgarc status` | The daemon's pid, the state of embedding, where MCP over HTTP listens, running and queued jobs, the last run of each stage and source, next scheduled time (R13), and a warning for each name of `self_names` that no item of its source has as a sender | Yes |
 | `msgarc run [STAGE...] [--source NAME] [--full] [--reset-restrictions] [--reannotate] [--reembed] [--wait]` | Runs stages immediately (R14). STAGE is `ingest`, `index`, or `embed`; all of them if omitted. `--full` ignores the cursor and ingests from the beginning. `--reset-restrictions` replaces the restrictions a plugin attached with the declarations of this ingest. `--reannotate` has the plugins state the category of every stored item again ([Categories](plugins.md#categories)). `--reembed` deletes the vectors of the current model and rebuilds them | Yes |
 | `msgarc search [QUERY] [--order relevance\|oldest\|newest] [--cursor CURSOR] [--limit N] [--any] [--source NAME]... [--kind KIND]... [--container ID]... [--sender TEXT] [--recipient TEXT] [--folder TEXT] [--category CATEGORY]... [--from WHEN] [--to WHEN]` | CLI search with the arguments of the `search` tool, unrestricted by scope; without `QUERY` it lists what the filters select. One line per item that matched, hit by hit with the anchor of each hit first: item id, time, container, sender, text. Then `(matches: N)` where the lines show fewer, or `(matches: at least N)`, and `(more with --cursor CURSOR)` where a page in time order reads on. For evaluation and debugging | Yes |
 | `msgarc context ITEM_ID [--before N] [--after N] [--thread] [--offset N]` | The items around one item, or its reply thread, as the `context` tool returns them, in the line format of `search`. `--offset` starts the text of the item at that character, to read a long text on | Yes |
@@ -202,6 +202,7 @@ name    = "chat-main"                     # instance name, unique
 plugin  = "plugins/msgarc-plugin-jsonl.exe"
 args    = []
 restrictions  = ["corp"]                        # optional; added to the plugin's own restrictions
+self_names = ["홍길동"]                    # optional; the sender names under which you write in this source
 enabled = true
 idle_timeout_minutes = 10                 # kill the plugin after this long without output
 [source.config]                           # passed to the plugin verbatim
@@ -237,6 +238,8 @@ clearances = ["corp"]
 token_sha256 = "<hex>"
 show_addresses = true                     # answers carry mail recipients' addresses; names only when false (default)
 ```
+
+`self_names` lists the sender names under which the user writes in a source, as the source stores them. Each is a string with a character that a sender name can match; an empty or blank one is refused with its line. `sources` returns them with the source to a scope that sees it, each name that a visible item has as a sender, and a client passes one as the `sender` of `search` to find what the user wrote (R49, [ADR 0015](../adr/0015-a-source-names-the-users-own-senders-and-sources-tells-them.md)). `msgarc status` warns for a name that no item of the source has as a sender, compared as `sender` compares.
 
 The example is not exhaustive. The remaining `[embed]` keys are in [embedding.md](embedding.md#serving-only-c6-d3), the per-source `state_dir` in [plugins.md](plugins.md#execution-and-format-rules), the per-source `env` in [Plugin execution](security.md#plugin-execution), and `audit.log_queries` in [Audit log](security.md#audit-log).
 
