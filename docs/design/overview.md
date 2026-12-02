@@ -239,7 +239,7 @@ token_sha256 = "<hex>"
 show_addresses = true                     # answers carry mail recipients' addresses; names only when false (default)
 ```
 
-`self_names` lists the sender names under which the user writes in a source, as the source stores them. Each is a string with a character that a sender name can match; an empty or blank one is refused with its line. `sources` returns them with the source to a scope that sees it, and a client passes one as the `sender` of `search` to find what the user wrote (R49, [ADR 0015](../adr/0015-a-source-names-the-users-own-senders-and-sources-tells-them.md)). `msgarc status` warns for a name that no item of the source has as a sender, compared as `sender` compares.
+`self_names` lists the sender names under which the user writes in a source, as the source stores them. Each is a string with a character that a sender name can match; an empty or blank one is refused with its line. `sources` returns them with the source to a scope that sees it, each name that a visible item has as a sender, and a client passes one as the `sender` of `search` to find what the user wrote (R49, [ADR 0015](../adr/0015-a-source-names-the-users-own-senders-and-sources-tells-them.md)). `msgarc status` warns for a name that no item of the source has as a sender, compared as `sender` compares.
 
 The example is not exhaustive. The remaining `[embed]` keys are in [embedding.md](embedding.md#serving-only-c6-d3), the per-source `state_dir` in [plugins.md](plugins.md#execution-and-format-rules), the per-source `env` in [Plugin execution](security.md#plugin-execution), and `audit.log_queries` in [Audit log](security.md#audit-log).
 

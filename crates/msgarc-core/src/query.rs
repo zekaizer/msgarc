@@ -891,6 +891,31 @@ impl SenderNames {
         Ok(SenderNames(names))
     }
 
+    /// The names of the items of `sources` that the restrictions `deny` leave visible, by source id,
+    /// in one pass. A source without such an item has no entry.
+    fn read_by_source(
+        store: &Store,
+        sources: &[i64],
+        deny: i64,
+    ) -> crate::Result<std::collections::HashMap<i64, SenderNames>> {
+        let mut statement = store.conn().prepare_cached(&format!(
+            "SELECT DISTINCT i.source_id, i.sender_name FROM items i WHERE {VISIBLE}"
+        ))?;
+        let mut rows = statement.query(params![json_ids(sources.iter().copied()), deny])?;
+        let mut by_source = std::collections::HashMap::<i64, SenderNames>::new();
+        while let Some(row) = rows.next()? {
+            if let Some(name) = row.get::<_, Option<String>>(1)? {
+                let normalized = crate::text::normalize(&name);
+                by_source
+                    .entry(row.get(0)?)
+                    .or_default()
+                    .0
+                    .push((name, normalized));
+            }
+        }
+        Ok(by_source)
+    }
+
     /// The names, as stored, that hold `part` as normalized.
     fn holding<'n>(&'n self, part: &'n str) -> impl Iterator<Item = &'n str> {
         self.0
@@ -2574,11 +2599,41 @@ impl Archive<'_> {
                 ))
             })?
             .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        let configured = |source: &SourceInfo| {
+            self.sources
+                .iter()
+                .find(|configured| configured.name == source.name)
+                .map_or(&[][..], |configured| configured.self_names.as_slice())
+        };
+        let named: Vec<i64> = visible
+            .sources
+            .iter()
+            .filter(|source| !configured(source).is_empty())
+            .map(|source| source.id)
+            .collect();
+        // A name only hidden or deleted items carry would fail as `sender` in this scope (R26).
+        let names = if named.is_empty() {
+            Default::default()
+        } else {
+            SenderNames::read_by_source(self.store, &named, visible.deny)?
+        };
         let sources = visible
             .sources
             .iter()
             .map(|source| {
                 let counts = counts.get(&source.id);
+                let self_names = configured(source)
+                    .iter()
+                    .filter(|name| {
+                        names.get(&source.id).is_some_and(|names| {
+                            names
+                                .holding(&crate::text::normalize(name))
+                                .next()
+                                .is_some()
+                        })
+                    })
+                    .cloned()
+                    .collect();
                 SourceSummary {
                     name: source.name.clone(),
                     kind: source.kind.clone(),
@@ -2586,12 +2641,7 @@ impl Archive<'_> {
                     containers: counts.map_or(0, |c| c.1),
                     ts_start: counts.map(|c| self.ts(c.2)),
                     ts_end: counts.map(|c| self.ts(c.3)),
-                    self_names: self
-                        .sources
-                        .iter()
-                        .find(|configured| configured.name == source.name)
-                        .map(|configured| configured.self_names.clone())
-                        .unwrap_or_default(),
+                    self_names,
                 }
             })
             .collect();
@@ -3798,7 +3848,7 @@ mod tests {
         let mut f = archive();
         for (source, names) in [
             ("chat-main", &["홍길동"][..]),
-            ("secret", &["인사팀", "HR Team"]),
+            ("secret", &["인사팀", "인사"]),
         ] {
             let configured = f.configured.iter_mut().find(|c| c.name == source).unwrap();
             configured.self_names = names.iter().map(|name| name.to_string()).collect();
@@ -3825,12 +3875,89 @@ mod tests {
             json!({
                 "name": "secret", "kind": "chat", "items": 1, "containers": 1,
                 "ts_start": "2026-11-27T08:00:00+09:00", "ts_end": "2026-11-27T08:00:00+09:00",
-                "self_names": ["인사팀", "HR Team"]
+                "self_names": ["인사팀", "인사"]
             }),
             "as the configuration writes them"
         );
         let mine = json!({"sender": seen["sources"][0]["self_names"][0]});
         assert_eq!(listed(&[search_answer(&f, mine).0]), ["f3", "f1"]);
+    }
+
+    /// chat-main, configured with the user's names 철수, 비밀이, 지운이 and 없는이: 김철수 writes in
+    /// items every scope sees, 비밀이, with `hidden`, only in an item restricted corp, 지운이 only in a
+    /// deleted item, and 없는이 in no item. mail is configured with a name no item has.
+    fn own_names(hidden: bool) -> Fixture {
+        let mut f = Fixture::new();
+        let mut items = vec![
+            item("p1", FAMILY, "27T09:00", "김철수", "회의 자료"),
+            item("p2", WORK, "27T09:10", "박부장", "보고서 마감"),
+            item("d1", FAMILY, "27T09:20", "지운이", "지울 말"),
+        ];
+        if hidden {
+            items.push(item("h1", WORK, "27T09:05", "비밀이", "기밀 보고"));
+        }
+        let chat = f.source("chat-main", "chat", items, &[("h1", "corp")]);
+        let tx = f.store.begin().unwrap();
+        assert!(tx.delete_item(chat, "d1", 0).unwrap());
+        tx.commit().unwrap();
+        f.source(
+            "mail",
+            "email",
+            vec![item("m1", THREAD, "28T08:00", "Kim", "안건 정리")],
+            &[],
+        );
+        for (source, names) in [
+            ("chat-main", &["철수", "비밀이", "지운이", "없는이"][..]),
+            ("mail", &["Lee"]),
+        ] {
+            let configured = f.configured.iter_mut().find(|c| c.name == source).unwrap();
+            configured.self_names = names.iter().map(|name| name.to_string()).collect();
+        }
+        f
+    }
+
+    #[test]
+    fn r49_r26_sources_tells_only_the_self_names_that_a_visible_item_has_as_sender() {
+        let (seen, unseen) = (own_names(false), own_names(true));
+        let sources = |f: &Fixture, allow: &Allow| {
+            f.archive().call(allow, Tool::Sources, json!({})).unwrap().0
+        };
+        let self_names = |answer: &serde_json::Value| {
+            answer["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|source| source["self_names"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            self_names(&sources(&unseen, &none())),
+            [json!(["철수"]), json!(null)],
+            "비밀이 only in a hidden item, 지운이 only in a deleted one, 없는이 and Lee in none"
+        );
+        assert_eq!(
+            self_names(&sources(&unseen, &Allow::All)),
+            [json!(["철수", "비밀이"]), json!(null)],
+            "a scope that sees the restricted item"
+        );
+        assert_eq!(
+            sources(&unseen, &none()),
+            sources(&seen, &none()),
+            "what only hidden items hold reads as what no item holds"
+        );
+        for allow in [none(), Allow::All] {
+            let answer = sources(&unseen, &allow);
+            for name in self_names(&answer)
+                .iter()
+                .flat_map(|names| names.as_array().into_iter().flatten().cloned())
+            {
+                let (listing, count) = unseen
+                    .archive()
+                    .call(&allow, Tool::Search, json!({"sender": name}))
+                    .unwrap();
+                assert!(count > 0, "{name} as sender in {allow:?}: {listing}");
+            }
+        }
     }
 
     #[test]

@@ -28,7 +28,7 @@ A question such as "what did I say about the move" asks for the items of one sen
 Chosen option: "An optional key of `[[source]]`", because it adds no migration and no protocol change, and the client passes a name it was told as `sender`.
 
 - `[[source]]` takes `self_names`, a list of sender names under which the user writes in that source. It is optional and empty by default. A name is written as the source stores it; `sender` matches a part of it, as for any name. A name that is empty or blank once normalized is refused with its line, since as `sender` it would select every item.
-- `sources` returns `self_names` with each source that has them, in a scope that sees the source. A source without the key carries no such field.
+- `sources` returns `self_names` with each source that has them, in a scope that sees the source. It returns a name only where the sender name of an item of the source that the scope sees, and that is not deleted, holds it, compared as `sender` compares. A name that only hidden or deleted items carry would fail as `sender` in that scope, and telling it would tell the scope that hidden items exist (R26). A source without the key, or without a name left, carries no such field.
 - The daemon reads the key with the configuration, as it reads the restrictions of a source. It is not stored in the archive.
 - `msgarc status` warns for a name of `self_names` that the sender name of no item of the source holds, compared as `sender` compares.
 - The tool description of `sources` says what `self_names` is for.
@@ -40,10 +40,11 @@ Chosen option: "An optional key of `[[source]]`", because it adds no migration a
 - Bad, because the user writes their names down per source and keeps them right when a name changes.
 - Bad, because a name the user shares with another sender of the source selects that sender's items as well: a name is no identity.
 - Bad, because a source gone from the configuration has lost its names, as it has lost its restrictions.
+- Bad, because a `sources` call reads the sender names of the items of each source with `self_names`, once per call.
 
 ### Confirmation
 
-Tests: a configuration with `self_names` is read, one without it is read as before, and a value that is not a list of strings, or a blank name, is refused by name and line; `sources` shows the names with the source, and not for a source the scope does not see; the names passed as `sender` select the user's items; `status` warns for a name no item has.
+Tests: a configuration with `self_names` is read, one without it is read as before, and a value that is not a list of strings, or a blank name, is refused by name and line; `sources` shows the names with the source, and not for a source the scope does not see; a name that only hidden, only deleted or no items carry is not shown, and the same archive without the hidden items answers alike; the names passed as `sender` select the user's items; `status` warns for a name no item has.
 
 ## Pros and Cons of the Options
 
