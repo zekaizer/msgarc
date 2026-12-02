@@ -514,10 +514,9 @@ pub struct SearchResult {
     /// `all` when a hit matched by keyword, which holds every word.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_no_text: Vec<String>,
-    /// The words of the query that, normalized, are the sender name of a visible item or the start
-    /// or the end of a part of it, whether or not a text holds them, and the words of
-    /// `words_in_no_text` that such a name holds anywhere, in query order, each with the names that
-    /// it selects as `sender`.
+    /// The words of the query that the sender name of a visible item holds, as `sender` compares
+    /// them, whether or not a text holds them, in query order, each with the names that it selects
+    /// as `sender`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_sender_names: Vec<SenderWord>,
     /// The words that are part of the name of a container with a visible item, as the `query` of
@@ -537,8 +536,7 @@ pub struct SearchResult {
 pub struct SenderWord {
     pub word: String,
     /// The names, as stored, that the word selects as `sender`, at most `NAMES_PER_WORD`: first those
-    /// that the word is or that have a part it starts or ends, then the others, each group in the
-    /// order of `SenderNames`.
+    /// that the word is, then the others, each group in the order of `SenderNames`.
     pub names: Vec<String>,
     /// The word selects more names than `names` shows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -947,25 +945,22 @@ impl SenderNames {
             .filter(move |(_, normalized)| normalized.contains(part))
     }
 
-    /// The words that are a name or start or end a part of one, and the words of `in_no_text` that a
-    /// name holds anywhere, each with the names that it selects as `sender`. A word only inside
-    /// parts that a text holds, such as a common noun in a company's name, would point a client at
-    /// `sender` for an ordinary word, though `sender` still matches it.
-    fn naming_words(&self, words: &[&str], in_no_text: &[&str]) -> Vec<SenderWord> {
+    /// The words that a name holds, each with the names that it selects as `sender`.
+    fn naming_words(&self, words: &[&str]) -> Vec<SenderWord> {
         words
             .iter()
             .filter_map(|word| {
                 let normalized = crate::text::normalize(word);
-                let (naming, inside): (Vec<_>, Vec<_>) = self
+                let (whole, inside): (Vec<_>, Vec<_>) = self
                     .holding(&normalized)
-                    .partition(|(_, name)| starts_or_ends_a_part(name, &normalized));
-                if naming.is_empty() && (inside.is_empty() || !in_no_text.contains(word)) {
+                    .partition(|(_, name)| *name == normalized);
+                if whole.is_empty() && inside.is_empty() {
                     return None;
                 }
-                let more = naming.len() + inside.len() > NAMES_PER_WORD;
+                let more = whole.len() + inside.len() > NAMES_PER_WORD;
                 Some(SenderWord {
                     word: word.to_string(),
-                    names: naming
+                    names: whole
                         .into_iter()
                         .chain(inside)
                         .take(NAMES_PER_WORD)
@@ -976,22 +971,6 @@ impl SenderNames {
             })
             .collect()
     }
-}
-
-/// Whether `word` starts or ends a part of `name`, a part being a run of letters, marks and digits:
-/// whether `name` holds it where it begins at the start or after a character outside a part, or
-/// where it ends at the end or before such a character.
-fn starts_or_ends_a_part(name: &str, word: &str) -> bool {
-    let outside = |c: Option<char>| {
-        c.is_none_or(|c| !c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c))
-    };
-    name.char_indices()
-        .map(|(at, _)| at)
-        .chain([name.len()])
-        .any(|at| {
-            (outside(name[..at].chars().next_back()) && name[at..].starts_with(word))
-                || (outside(name[at..].chars().next()) && name[..at].ends_with(word))
-        })
 }
 
 /// The names of each source's `self_names` that no sender name of an item of the source holds, as
@@ -1978,7 +1957,7 @@ impl Archive<'_> {
         };
         // A name that a text holds as well is still a person, found by `sender`, while a container
         // name that a text holds, such as a mail subject, is found by `query` already.
-        let words_in_sender_names = names.naming_words(&words, &words_in_no_text);
+        let words_in_sender_names = names.naming_words(&words);
         let words_in_container_names =
             self.words_in_container_names(&visible, &words_in_no_text)?;
         let would_match = if found_nothing {
@@ -5076,34 +5055,42 @@ mod tests {
     }
 
     #[test]
-    fn r45_a_word_that_no_text_holds_names_a_sender_that_holds_it_inside_a_part() {
+    fn r45_a_word_inside_a_part_of_a_sender_name_names_that_sender_beside_a_text_that_holds_it() {
         let mut f = Fixture::new();
         f.source(
             "chat-main",
             "chat",
             vec![
-                item("m1", WORK, "27T09:00", "김민수팀장", "모양 확인 부탁해요"),
-                item("m2", WORK, "27T09:10", "김민수팀장", "모양이 바뀌었어요"),
-                item("s1", WORK, "27T09:20", "한서준2", "모양 괜찮네요"),
-                item("j1", WORK, "27T09:30", "박지성B", "모양 그대로 가죠"),
-                item("n1", WORK, "27T09:40", "이민준님", "모양 수정했습니다"),
+                item("t1", WORK, "27T09:00", "구태민과장", "도면 1차 올렸습니다"),
+                item("t2", WORK, "27T09:10", "구태민과장", "도면 수정본입니다"),
+                item(
+                    "o1",
+                    WORK,
+                    "27T09:20",
+                    "윤서연",
+                    "태민 과장님 도면 받았어요",
+                ),
+                item("s1", WORK, "27T09:30", "한서준2", "모양 괜찮네요"),
+                item("j1", WORK, "27T09:40", "박지성B", "모양 그대로 가죠"),
+                item("n1", WORK, "27T09:50", "이민준님", "모양 수정했습니다"),
             ],
             &[],
         );
+        let (answer, _) = search_answer(&f, json!({"query": "태민 도면"}));
         assert_eq!(
-            search_answer(&f, json!({"query": "민수 모양"})).0,
-            json!({
-                "semantic": "disabled",
-                "hits": [],
-                "matches": {"total": 0},
-                "words_in_no_text": ["민수"],
-                "words_in_sender_names": [{"word": "민수", "names": ["김민수팀장"]}],
-                "would_match": [{"mode": "any"}]
-            })
+            hit_ids(&f, &none(), json!({"query": "태민 도면"})),
+            ["o1"],
+            "{answer}"
+        );
+        assert_eq!(answer["words_in_no_text"], json!(null), "{answer}");
+        assert_eq!(
+            answer["words_in_sender_names"],
+            json!([{"word": "태민", "names": ["구태민과장"]}]),
+            "{answer}"
         );
         assert_eq!(
-            hit_ids(&f, &none(), json!({"query": "모양", "sender": "민수"})),
-            ["m1", "m2"]
+            hit_ids(&f, &none(), json!({"query": "도면", "sender": "태민"})),
+            ["t1", "t2"]
         );
         for (word, name, id) in [
             ("서준", "한서준2", "s1"),
@@ -5126,7 +5113,7 @@ mod tests {
     }
 
     #[test]
-    fn r45_a_word_that_a_text_holds_in_the_middle_of_a_part_of_a_sender_name_is_not_named() {
+    fn r45_a_word_that_a_text_holds_in_the_middle_of_a_part_of_a_sender_name_names_that_sender() {
         let mut f = Fixture::new();
         f.source(
             "chat-main",
@@ -5151,12 +5138,16 @@ mod tests {
             ],
             &[],
         );
+        let mover = json!({"word": "이사", "names": ["한빛이사센터"]});
         for (request, named) in [
-            (json!({"query": "이사"}), json!(null)),
-            (json!({"query": "이사", "sender": "서연"}), json!(null)),
+            (json!({"query": "이사"}), json!([mover.clone()])),
+            (
+                json!({"query": "이사", "sender": "서연"}),
+                json!([mover.clone()]),
+            ),
             (
                 json!({"query": "박서연 이사"}),
-                json!([{"word": "박서연", "names": ["박서연"]}]),
+                json!([{"word": "박서연", "names": ["박서연"]}, mover.clone()]),
             ),
             (
                 json!({"query": "서연 박 정 Minsu kim 이사 빛이 센터", "mode": "any"}),
@@ -5166,6 +5157,7 @@ mod tests {
                     {"word": "정", "names": ["정하은"]},
                     {"word": "Minsu", "names": ["Kim Minsu"]},
                     {"word": "kim", "names": ["Kim Minsu"]},
+                    mover,
                     {"word": "빛이", "names": ["한빛이사센터"]},
                     {"word": "센터", "names": ["한빛이사센터"]}
                 ]),
@@ -5233,14 +5225,58 @@ mod tests {
                 {"word": "이사", "names": ["바른이사 견적팀"]},
                 {
                     "word": "김",
-                    "names": ["김도윤", "김민수", "김서준", "김영희", "김철수"],
+                    "names": ["고김순", "김도윤", "김민수", "김서준", "김영희"],
                     "more": true
                 },
                 {"word": "김철", "names": ["김철수"]},
                 {"word": "견적팀", "names": ["바른이사 견적팀"]}
             ]),
-            "in query order; 고김순 holds 김 inside a part, and 김하늘 is the sixth by name"
+            "in query order, each by name; 김철수 and 김하늘 are the sixth and the seventh"
         );
+    }
+
+    #[test]
+    fn r45_a_query_of_32_words_that_name_senders_names_at_most_five_senders_for_each() {
+        let words: Vec<String> = ['가', '나', '다', '라']
+            .iter()
+            .flat_map(|first| {
+                ['마', '바', '사', '아', '자', '차', '카', '타']
+                    .iter()
+                    .map(move |second| format!("{first}{second}"))
+            })
+            .collect();
+        assert_eq!(words.len(), MAX_QUERY_WORDS);
+        let prefixes = ["고", "노", "도", "로", "모", "보"];
+        let mut items = Vec::new();
+        for word in &words {
+            for prefix in prefixes {
+                let at = items.len();
+                items.push(item(
+                    &format!("s{at}"),
+                    WORK,
+                    &format!("27T{:02}:{:02}", 9 + at / 60, at % 60),
+                    &format!("{prefix}{word}팀장"),
+                    &format!("회의 자료 {word}"),
+                ));
+            }
+        }
+        let mut f = Fixture::new();
+        f.source("chat-main", "chat", items, &[]);
+        let (answer, _) = search_answer(&f, json!({"query": words.join(" "), "mode": "any"}));
+        let expected: Vec<serde_json::Value> = words
+            .iter()
+            .map(|word| {
+                json!({
+                    "word": word,
+                    "names": prefixes[..5]
+                        .iter()
+                        .map(|prefix| format!("{prefix}{word}팀장"))
+                        .collect::<Vec<_>>(),
+                    "more": true
+                })
+            })
+            .collect();
+        assert_eq!(answer["words_in_sender_names"], json!(expected));
     }
 
     #[test]
@@ -5315,9 +5351,9 @@ mod tests {
     /// see: two only there, and one that has a visible item too.
     const HIDDEN_PEOPLE: [&str; 3] = ["지민 비서", "김비밀", "김지민"];
 
-    /// An item of each of `PEOPLE` and, in the source `secret`, of each of `HIDDEN_PEOPLE`, the
-    /// sources and the items stored in the order of their times or, with `reversed`, in the opposite
-    /// order.
+    /// An item of each of `PEOPLE` and, in the source `secret`, of each of `HIDDEN_PEOPLE`, whose
+    /// text holds its sender's name, the sources and the items stored in the order of their times
+    /// or, with `reversed`, in the opposite order.
     fn senders_of_every_shape(reversed: bool) -> Fixture {
         let mut f = Fixture::new();
         let in_order = |prefix: &str, names: &[&str]| {
@@ -5330,7 +5366,7 @@ mod tests {
                         WORK,
                         &format!("27T09:{i:02}"),
                         name,
-                        "회의 자료",
+                        &format!("회의 자료 {name}"),
                     )
                 })
                 .collect();
@@ -5425,7 +5461,7 @@ mod tests {
                     listed.insert(named.to_string());
                 }
             }
-            // No text holds a word of a name, so a word that a seen name holds anywhere is listed.
+            // Each text holds its sender's name, and a word is listed all the same.
             let hidden: &[&str] = if allow == Allow::All {
                 &HIDDEN_PEOPLE
             } else {
@@ -5459,26 +5495,25 @@ mod tests {
         assert_eq!(
             named(&none(), "지민 김 이사 상사 빛이"),
             json!([
-                {"word": "지민", "names": ["김지민", "지민", "지민호", "최지민(한빛상사)"]},
+                {"word": "지민", "names": ["지민", "김지민", "지민호", "최지민(한빛상사)"]},
                 {
                     "word": "김",
-                    "names": ["김도윤", "김민수", "김민수팀장", "김서윤", "김영호"],
+                    "names": ["고김순", "김도윤", "김민수", "김민수팀장", "김서윤"],
                     "more": true
                 },
                 {"word": "이사", "names": ["바른이사 견적팀", "한빛이사센터"]},
                 {"word": "상사", "names": ["최지민(한빛상사)", "한빛상사/영업팀"]},
                 {"word": "빛이", "names": ["한빛이사센터"]}
             ]),
-            "the names where the word is a name or starts or ends a part first, then those that \
-             hold it inside a part, each by name; 빛이 is in no text"
+            "the name that the word is first, then the others by name"
         );
         assert_eq!(
             named(&Allow::All, "지민 김"),
             json!([
-                {"word": "지민", "names": ["김지민", "지민", "지민 비서", "지민호", "최지민(한빛상사)"]},
+                {"word": "지민", "names": ["지민", "김지민", "지민 비서", "지민호", "최지민(한빛상사)"]},
                 {
                     "word": "김",
-                    "names": ["김도윤", "김민수", "김민수팀장", "김비밀", "김서윤"],
+                    "names": ["고김순", "김도윤", "김민수", "김민수팀장", "김비밀"],
                     "more": true
                 }
             ]),
@@ -5692,8 +5727,11 @@ mod tests {
         assert_eq!(everything["words_in_no_text"], json!(["비서"]));
         assert_eq!(
             everything["words_in_sender_names"],
-            json!([{"word": "비서", "names": ["이민수비서실장"]}]),
-            "a scope that sees the text that holds 민수"
+            json!([
+                {"word": "민수", "names": ["김민수팀장", "이민수비서실장"]},
+                {"word": "비서", "names": ["이민수비서실장"]}
+            ]),
+            "a scope that sees the hidden name, whose text holds 민수"
         );
     }
 
