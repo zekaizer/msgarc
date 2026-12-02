@@ -515,8 +515,8 @@ pub struct SearchResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_no_text: Vec<String>,
     /// The words of the query that, normalized, are the sender name of a visible item or the start
-    /// or the end of a whitespace-separated part of it, whether or not a text holds them, in query
-    /// order, each with the names it names. Each works as `sender`.
+    /// or the end of a part of it, whether or not a text holds them, in query order, each with the
+    /// names that it selects as `sender`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_sender_names: Vec<SenderWord>,
     /// The words that are part of the name of a container with a visible item, as the `query` of
@@ -535,10 +535,11 @@ pub struct SearchResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SenderWord {
     pub word: String,
-    /// The names, as stored, that the word is or that have a part it starts or ends, at most
-    /// `NAMES_PER_WORD`, in the order of the pass over the names.
+    /// The names, as stored, that the word selects as `sender`, at most `NAMES_PER_WORD`: first those
+    /// that the word is or that have a part it starts or ends, then the others, each group in the
+    /// order of `SenderNames`.
     pub names: Vec<String>,
-    /// More names than `names` shows have the word.
+    /// The word selects more names than `names` shows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
 }
@@ -876,7 +877,8 @@ impl ItemFilter {
 
 /// The sender names of the visible items that are not deleted, of every category, each once as
 /// stored and as `text::normalize` leaves it: what a `sender` resolves to, and what
-/// `words_in_sender_names` looks words up in.
+/// `words_in_sender_names` looks words up in. `read` sorts them by the normalized name, then the
+/// stored one.
 #[derive(Default)]
 struct SenderNames(Vec<(String, String)>);
 
@@ -903,6 +905,11 @@ impl SenderNames {
                 names.push((name, normalized));
             }
         }
+        // The order of `SELECT DISTINCT` follows the plan, and `words_in_sender_names` shows names
+        // in this order.
+        names.sort_by(|(stored, normalized), (other, other_normalized)| {
+            (normalized, stored).cmp(&(other_normalized, other))
+        });
         Ok(SenderNames(names))
     }
 
@@ -931,38 +938,58 @@ impl SenderNames {
         Ok(by_source)
     }
 
-    /// The names, as stored, that hold `part` as normalized.
-    fn holding<'n>(&'n self, part: &'n str) -> impl Iterator<Item = &'n str> {
+    /// The names, as stored and normalized, that hold `part` as normalized: what a `sender` of
+    /// `part` selects.
+    fn holding<'n>(&'n self, part: &'n str) -> impl Iterator<Item = &'n (String, String)> {
         self.0
             .iter()
             .filter(move |(_, normalized)| normalized.contains(part))
-            .map(|(name, _)| name.as_str())
     }
 
-    /// The words that are a name, or that start or end a whitespace-separated part of one, each with
-    /// the first of those names. A word inside a part, such as a common noun in a company's name, would point a client at `sender`
-    /// for an ordinary word, though `sender` still matches it.
+    /// The words that are a name or start or end a part of one, each with the names that it selects
+    /// as `sender`. A word only inside parts, such as a common noun in a company's name, would point
+    /// a client at `sender` for an ordinary word, though `sender` still matches it.
     fn naming_words(&self, words: &[&str]) -> Vec<SenderWord> {
         words
             .iter()
             .filter_map(|word| {
                 let normalized = crate::text::normalize(word);
-                let mut named = self.0.iter().filter_map(|(stored, name)| {
-                    let names_it = *name == normalized
-                        || name.split_whitespace().any(|part| {
-                            part.starts_with(&normalized) || part.ends_with(&normalized)
-                        });
-                    names_it.then(|| stored.clone())
-                });
-                let names: Vec<String> = named.by_ref().take(NAMES_PER_WORD).collect();
-                (!names.is_empty()).then(|| SenderWord {
+                let (naming, inside): (Vec<_>, Vec<_>) = self
+                    .holding(&normalized)
+                    .partition(|(_, name)| starts_or_ends_a_part(name, &normalized));
+                if naming.is_empty() {
+                    return None;
+                }
+                let more = naming.len() + inside.len() > NAMES_PER_WORD;
+                Some(SenderWord {
                     word: word.to_string(),
-                    names,
-                    more: named.next().is_some(),
+                    names: naming
+                        .into_iter()
+                        .chain(inside)
+                        .take(NAMES_PER_WORD)
+                        .map(|(stored, _)| stored.clone())
+                        .collect(),
+                    more,
                 })
             })
             .collect()
     }
+}
+
+/// Whether `word` starts or ends a part of `name`, a part being a run of letters, marks and digits:
+/// whether `name` holds it where it begins at the start or after a character outside a part, or
+/// where it ends at the end or before such a character.
+fn starts_or_ends_a_part(name: &str, word: &str) -> bool {
+    let outside = |c: Option<char>| {
+        c.is_none_or(|c| !c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c))
+    };
+    name.char_indices()
+        .map(|(at, _)| at)
+        .chain([name.len()])
+        .any(|at| {
+            (outside(name[..at].chars().next_back()) && name[at..].starts_with(word))
+                || (outside(name[at..].chars().next()) && name[..at].ends_with(word))
+        })
 }
 
 /// The names of each source's `self_names` that no sender name of an item of the source holds, as
@@ -2113,7 +2140,8 @@ impl Archive<'_> {
                         "sender {sender:?} is blank; a sender needs a part of a name, as the lines of hits show it"
                     )));
                 }
-                let held: Vec<String> = names.holding(&part).map(str::to_string).collect();
+                let held: Vec<String> =
+                    names.holding(&part).map(|(name, _)| name.clone()).collect();
                 if held.is_empty() {
                     return Err(QueryError::NotFound(format!(
                         "there is no sender whose name holds {sender:?}; sender matches a part of the name as the lines of hits show it"
@@ -2757,6 +2785,7 @@ mod tests {
     use crate::clock::Clock;
     use crate::pipeline::index::index;
     use crate::store::NewItem;
+    use std::collections::BTreeSet;
 
     struct FixedClock;
 
@@ -5151,14 +5180,253 @@ mod tests {
                 {"word": "이사", "names": ["바른이사 견적팀"]},
                 {
                     "word": "김",
-                    "names": ["김철수", "김영희", "김민수", "김하늘", "김도윤"],
+                    "names": ["김도윤", "김민수", "김서준", "김영희", "김철수"],
                     "more": true
                 },
                 {"word": "김철", "names": ["김철수"]},
                 {"word": "견적팀", "names": ["바른이사 견적팀"]}
             ]),
-            "in query order; 고김순 holds 김 inside a part, and 김서준 is the sixth"
+            "in query order; 고김순 holds 김 inside a part, and 김하늘 is the sixth by name"
         );
+    }
+
+    #[test]
+    fn r45_a_word_that_ends_a_part_before_a_parenthesis_names_that_sender_too() {
+        let mut f = Fixture::new();
+        f.source(
+            "chat-main",
+            "chat",
+            vec![
+                item("y1", WORK, "27T09:00", "영업팀 한지훈", "다음 주 회의 일정"),
+                item("y2", WORK, "27T09:10", "영업팀 한지훈", "회의록 공유합니다"),
+                item(
+                    "g1",
+                    WORK,
+                    "27T09:20",
+                    "윤지훈(바다물산)",
+                    "견적 보내드립니다",
+                ),
+                item(
+                    "g2",
+                    WORK,
+                    "27T09:30",
+                    "윤지훈(바다물산)",
+                    "견적 수정본입니다",
+                ),
+            ],
+            &[],
+        );
+        let (answer, _) = search_answer(&f, json!({"query": "지훈 견적"}));
+        assert_eq!(
+            answer["words_in_sender_names"],
+            json!([{"word": "지훈", "names": ["영업팀 한지훈", "윤지훈(바다물산)"]}])
+        );
+        for (sender, expected) in [
+            ("영업팀 한지훈", vec![]),
+            ("윤지훈(바다물산)", vec!["g1", "g2"]),
+            ("지훈", vec!["g1", "g2"]),
+        ] {
+            assert_eq!(
+                hit_ids(&f, &none(), json!({"query": "견적", "sender": sender})),
+                expected,
+                "{sender}"
+            );
+        }
+    }
+
+    /// Senders of mixed shapes that every scope sees, in the order of their items' times.
+    const PEOPLE: [&str; 16] = [
+        "지민",
+        "김지민",
+        "지민호",
+        "서준",
+        "박서준",
+        "한빛상사/영업팀",
+        "최지민(한빛상사)",
+        "John Q. Park",
+        "바른이사 견적팀",
+        "한빛이사센터",
+        "고김순",
+        "김하늘",
+        "김도윤",
+        "김민수",
+        "김영호",
+        "김서윤",
+    ];
+
+    /// Senders with an item in a source configured `hr`, which a scope without clearances does not
+    /// see: two only there, and one that has a visible item too.
+    const HIDDEN_PEOPLE: [&str; 3] = ["지민 비서", "김비밀", "김지민"];
+
+    /// An item of each of `PEOPLE` and, in the source `secret`, of each of `HIDDEN_PEOPLE`, the
+    /// sources and the items stored in the order of their times or, with `reversed`, in the opposite
+    /// order.
+    fn senders_of_every_shape(reversed: bool) -> Fixture {
+        let mut f = Fixture::new();
+        let in_order = |prefix: &str, names: &[&str]| {
+            let mut items: Vec<NewItem> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    item(
+                        &format!("{prefix}{i}"),
+                        WORK,
+                        &format!("27T09:{i:02}"),
+                        name,
+                        "회의 자료",
+                    )
+                })
+                .collect();
+            if reversed {
+                items.reverse();
+            }
+            items
+        };
+        let mut sources = [
+            ("chat-main", "p", &PEOPLE[..]),
+            ("secret", "h", &HIDDEN_PEOPLE),
+        ];
+        if reversed {
+            sources.reverse();
+        }
+        for (name, prefix, senders) in sources {
+            f.source(name, "chat", in_order(prefix, senders), &[]);
+        }
+        f.configure("secret", &["hr"]);
+        f
+    }
+
+    /// The distinct sender names of every page of `{"sender": word, "order": "oldest"}`.
+    fn senders_selected(archive: &Archive, allow: &Allow, word: &str) -> BTreeSet<String> {
+        let mut args = json!({"sender": word, "order": "oldest"});
+        let mut senders = BTreeSet::new();
+        for _ in 0..100 {
+            let (page, _) = archive.call(allow, Tool::Search, args.clone()).unwrap();
+            for hit in page["hits"].as_array().unwrap() {
+                senders.insert(hit["lines"][0]["sender"].as_str().unwrap().to_string());
+            }
+            if page["next_cursor"].is_null() {
+                return senders;
+            }
+            args["cursor"] = page["next_cursor"].clone();
+        }
+        panic!("the read of {word} ends");
+    }
+
+    #[test]
+    fn r45_r26_the_names_of_a_sender_word_are_the_names_that_sender_selects_with_it() {
+        let f = senders_of_every_shape(false);
+        let archive = f.archive();
+        // Every run of characters inside a part of every name, and each name without spaces whole.
+        let mut words = BTreeSet::new();
+        for name in PEOPLE.iter().chain(&HIDDEN_PEOPLE) {
+            for part in name.split(|c: char| !c.is_alphanumeric()) {
+                let chars: Vec<char> = part.chars().collect();
+                for start in 0..chars.len() {
+                    for end in start + 1..=chars.len() {
+                        words.insert(chars[start..end].iter().collect::<String>());
+                    }
+                }
+            }
+            words.extend(name.split_whitespace().map(str::to_string));
+        }
+        for allow in [Allow::All, none()] {
+            let mut listed = BTreeSet::new();
+            for word in &words {
+                let (answer, _) = archive
+                    .call(&allow, Tool::Search, json!({"query": word}))
+                    .unwrap();
+                for entry in answer["words_in_sender_names"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let named = entry["word"].as_str().unwrap();
+                    let shown: Vec<&str> = entry["names"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|name| name.as_str().unwrap())
+                        .collect();
+                    let shown_set: BTreeSet<String> =
+                        shown.iter().map(|name| name.to_string()).collect();
+                    assert_eq!(shown.len(), shown_set.len(), "{named}: {shown:?}");
+                    let selected = senders_selected(&archive, &allow, named);
+                    if entry["more"] == json!(true) {
+                        assert_eq!(shown.len(), 5, "{named} in {allow:?}");
+                        assert!(selected.len() > 5, "{named} in {allow:?}");
+                        assert!(shown_set.is_subset(&selected), "{named} in {allow:?}");
+                    } else {
+                        assert_eq!(shown_set, selected, "{named} in {allow:?}");
+                    }
+                    if allow == none() {
+                        assert!(
+                            shown.iter().all(|name| PEOPLE.contains(name)),
+                            "{named}: {shown:?}"
+                        );
+                    }
+                    listed.insert(named.to_string());
+                }
+            }
+            for word in ["지민", "김", "이사", "상사", "영업팀", "Q", "Park"] {
+                assert!(listed.contains(word), "{word} in {allow:?}: {listed:?}");
+            }
+            for word in ["빛이", "빛상", "이사센", "oh"] {
+                assert!(!listed.contains(word), "{word} in {allow:?}");
+            }
+        }
+        let named = |allow: &Allow, query: &str| {
+            archive
+                .call(allow, Tool::Search, json!({"query": query, "mode": "any"}))
+                .unwrap()
+                .0["words_in_sender_names"]
+                .clone()
+        };
+        assert_eq!(
+            named(&none(), "지민 김 이사 상사 빛이"),
+            json!([
+                {"word": "지민", "names": ["김지민", "지민", "지민호", "최지민(한빛상사)"]},
+                {
+                    "word": "김",
+                    "names": ["김도윤", "김민수", "김서윤", "김영호", "김지민"],
+                    "more": true
+                },
+                {"word": "이사", "names": ["바른이사 견적팀", "한빛이사센터"]},
+                {"word": "상사", "names": ["최지민(한빛상사)", "한빛상사/영업팀"]}
+            ]),
+            "the names where the word is a name or starts or ends a part first, then those that \
+             hold it inside a part, each by name"
+        );
+        assert_eq!(
+            named(&Allow::All, "지민 김"),
+            json!([
+                {"word": "지민", "names": ["김지민", "지민", "지민 비서", "지민호", "최지민(한빛상사)"]},
+                {
+                    "word": "김",
+                    "names": ["김도윤", "김민수", "김비밀", "김서윤", "김영호"],
+                    "more": true
+                }
+            ]),
+            "a scope that sees the hidden senders"
+        );
+    }
+
+    #[test]
+    fn r45_the_names_of_a_sender_word_do_not_depend_on_the_order_of_ingest() {
+        let (forward, backward) = (senders_of_every_shape(false), senders_of_every_shape(true));
+        let query = json!({"query": "지민 김 이사 Park", "mode": "any"});
+        for allow in [Allow::All, none()] {
+            let named = |f: &Fixture| {
+                f.archive()
+                    .call(&allow, Tool::Search, query.clone())
+                    .unwrap()
+                    .0["words_in_sender_names"]
+                    .clone()
+            };
+            let expected = named(&forward);
+            assert_eq!(expected.as_array().map(Vec::len), Some(4), "{expected}");
+            assert_eq!(named(&backward), expected, "{allow:?}");
+        }
     }
 
     #[test]
@@ -5277,7 +5545,7 @@ mod tests {
                 "matches": {"total": 0},
                 "words_in_no_text": ["기밀요원", "기밀방"],
                 "words_in_sender_names": [
-                    {"word": "기밀요원", "names": ["홍길동 기밀요원", "기밀요원"]}
+                    {"word": "기밀요원", "names": ["기밀요원", "홍길동 기밀요원"]}
                 ],
                 "words_in_container_names": ["기밀방"]
             }),
