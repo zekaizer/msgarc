@@ -513,8 +513,9 @@ pub struct SearchResult {
     /// `all` when a hit matched by keyword, which holds every word.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_no_text: Vec<String>,
-    /// The words of the query that are part of the sender name of a visible item, as `sender`
-    /// matches it, whether or not a text holds them.
+    /// The words of the query that, normalized, are the sender name of a visible item or the start
+    /// or the end of a whitespace-separated part of it, whether or not a text holds them. Each works
+    /// as `sender`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_sender_names: Vec<String>,
     /// The words that are part of the name of a container with a visible item, as the `query` of
@@ -883,11 +884,21 @@ impl SenderNames {
             .map(|(name, _)| name.as_str())
     }
 
-    /// The words that are part of a name, as `sender` matches one.
-    fn holding_words(&self, words: &[&str]) -> Vec<String> {
+    /// The words that are a name, or that start or end a whitespace-separated part of one. A word
+    /// inside a part, such as a common noun in a company's name, would point a client at `sender`
+    /// for an ordinary word, though `sender` still matches it.
+    fn naming_words(&self, words: &[&str]) -> Vec<String> {
         words
             .iter()
-            .filter(|word| self.holding(&crate::text::normalize(word)).next().is_some())
+            .filter(|word| {
+                let word = crate::text::normalize(word);
+                self.0.iter().any(|(_, name)| {
+                    *name == word
+                        || name
+                            .split_whitespace()
+                            .any(|part| part.starts_with(&word) || part.ends_with(&word))
+                })
+            })
             .map(|word| word.to_string())
             .collect()
     }
@@ -1838,7 +1849,7 @@ impl Archive<'_> {
         };
         // A name that a text holds as well is still a person, found by `sender`, while a container
         // name that a text holds, such as a mail subject, is found by `query` already.
-        let words_in_sender_names = names.holding_words(&words);
+        let words_in_sender_names = names.naming_words(&words);
         let words_in_container_names =
             self.words_in_container_names(&visible, &words_in_no_text)?;
         let would_match = if found_nothing {
@@ -4751,6 +4762,63 @@ mod tests {
             json!(null),
             "a listing has no word"
         );
+    }
+
+    #[test]
+    fn r45_a_word_in_the_middle_of_a_part_of_a_sender_name_is_not_named() {
+        let mut f = Fixture::new();
+        f.source(
+            "chat-main",
+            "chat",
+            vec![
+                item(
+                    "p1",
+                    FAMILY,
+                    "27T09:00",
+                    "박서연",
+                    "이사 날짜 잡았어요. 박서연 드림",
+                ),
+                item(
+                    "c1",
+                    WORK,
+                    "27T09:10",
+                    "한빛이사센터",
+                    "이사 견적 보내드립니다",
+                ),
+                item("k1", WORK, "27T09:20", "Kim Minsu", "이사 도와줄게"),
+                item("j1", FAMILY, "27T09:30", "정하은", "이사 축하해"),
+            ],
+            &[],
+        );
+        for (request, named) in [
+            (json!({"query": "이사"}), json!(null)),
+            (json!({"query": "이사", "sender": "서연"}), json!(null)),
+            (json!({"query": "박서연 이사"}), json!(["박서연"])),
+            (
+                json!({"query": "서연 박 정 Minsu kim 이사 빛이 센터", "mode": "any"}),
+                json!(["서연", "박", "정", "Minsu", "kim", "센터"]),
+            ),
+        ] {
+            let (answer, count) = search_answer(&f, request.clone());
+            assert!(count > 0, "{request}: {answer}");
+            assert_eq!(answer["words_in_sender_names"], named, "{request}");
+        }
+        for (sender, expected) in [
+            ("박서연", ["p1"]),
+            ("서연", ["p1"]),
+            ("박", ["p1"]),
+            ("정", ["j1"]),
+            ("Minsu", ["k1"]),
+            ("kim", ["k1"]),
+            ("센터", ["c1"]),
+            ("이사", ["c1"]),
+        ] {
+            assert_eq!(
+                hit_ids(&f, &none(), json!({"query": "이사", "sender": sender})),
+                expected,
+                "{sender}: sender matches any part of a name"
+            );
+        }
     }
 
     #[test]
