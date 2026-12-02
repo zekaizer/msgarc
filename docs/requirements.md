@@ -41,7 +41,7 @@ The design that implements these requirements is in [design/overview.md](design/
 
 Traceability:
 
-- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43, R44, R45, R46, R47, R48
+- P1 → G1 → R4, R5, R6, R7, R8, R17, R33, R43, R44, R45, R46, R47, R48, R49
 - P1 → G2 → R1, R2, R10, R11, R12, R16, R35, R36, R37, R38, R39, R40, R41, R42, NFR1
 - P2 → G3 → R26, R27, R28, R29, R34, IC5, IC6
 
@@ -128,6 +128,7 @@ Whether this set actually solves P1 depends on search quality, and the criterion
 | R46 | WHEN a search term is part of the file name of an attachment of an item THEN the system SHALL find that item as it finds one whose text holds the term. | Should | A mail whose text does not name its attachment `임대차계약서_최종.pdf` is found by `계약서`, by `pdf` and by the whole name, alone, with a word of its text and under `any`; a hidden or deleted item is not found by its attachment name; after an ingest that changes only the attachments, the new name finds the item and the old one does not. | owner, G1 | Proposed |
 | R47 | WHEN a search asks for a time order THEN the system SHALL return every item that its words and filters select, each once, oldest or newest first, a page per call, and SHALL say how many items they select. | Should | For a word with more matches than the ranking takes, the first item under `oldest` is the earliest match and under `newest` the latest; reading on with each `next_cursor` gives every match once without a gap, also with an ingest between two pages; `matches` equals the number of items such a read returns; hidden items between the matches change no page, cursor or count. | owner, G1 | Proposed |
 | R48 | WHEN a search gives filters and no term THEN the system SHALL list the items the filters select. | Should | A request with a `sender` and a time span and no query lists that sender's items of the span across containers, newest first, or oldest first on request, without deleted and `noise` items; a `sender` with no item in the time span names leaving out the span in `would_match`; a request with neither a query nor a filter is a tool error. | owner, G1 | Proposed |
+| R49 | WHERE the configuration of a source names the senders under which the user writes, the system SHALL return those names with the source to a client that sees it. | Should | `sources` returns the names of the configuration with the source in a scope that sees it, and neither the source nor its names in one that does not; a name passed as `sender` lists the user's items of the source; a configuration with a value that is not a list of names is refused by name and line; `msgarc status` warns for a name that no item of its source has as a sender. | owner, G1 | Proposed |
 
 Notes:
 

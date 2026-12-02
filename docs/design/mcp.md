@@ -111,7 +111,7 @@ There are five tools. Tool names and arguments do not change as source kinds are
 | `search` | Finds items by keyword and meaning, lists every keyword match or every item of a filter in time order, and says how many there are and what would match where it finds nothing | R4, R5, R7, R44, R45, R46, R47, R48 |
 | `context` | Shows what surrounds one item, or its reply relations, and reads a long text on | R6, R24, R44 |
 | `range` | Reads the items of one container in chronological order | R6 |
-| `sources` | Shows the source list and per-source aggregates | IC4 |
+| `sources` | Shows the source list, per-source aggregates and the user's own sender names | IC4, R49 |
 | `containers` | Finds containers and yields their `container_id` | R7 |
 
 **Arguments of `search`.**
@@ -153,7 +153,7 @@ The return value is the [Result format](search.md#result-format).
 | `limit` | integer | 50 (max 200) | Number of items returned per call |
 | `cursor` | string | none | The `next_cursor` of the previous response. Passed to continue reading |
 
-**`sources`.** No arguments. For each source it returns the name, kind, item count, container count, and the earliest and latest timestamps. The daemon computes it for each call. Measured with 200,000 items in 20,000 containers, the aggregate query took 76 ms (median of 7, SQLite 3.46.1 from Python, file DB, warm cache). `sources` is called about once per session, so no cache is kept; one that an ingest commit discards is the step if archives grow past that.
+**`sources`.** No arguments. For each source it returns the name, kind, item count, container count, and the earliest and latest timestamps. A source whose configuration sets `self_names` also carries `self_names`, the sender names under which the user writes in it, as the configuration writes them (R49, [ADR 0015](../adr/0015-a-source-names-the-users-own-senders-and-sources-tells-them.md)); a source without them carries no such field. A scope that does not see a source is not told its names. The tool description says that a name of `self_names` goes in the `sender` of `search` to find what the user wrote. The daemon computes it for each call. Measured with 200,000 items in 20,000 containers, the aggregate query took 76 ms (median of 7, SQLite 3.46.1 from Python, file DB, warm cache). `sources` is called about once per session, so no cache is kept; one that an ingest commit discards is the step if archives grow past that.
 
 **Arguments of `containers`.**
 

@@ -196,7 +196,7 @@ pub struct ErrorBody {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Data {
-    Status(Status),
+    Status(Box<Status>),
     Report {
         report: Report,
     },
@@ -235,6 +235,15 @@ pub struct Status {
     pub queued: usize,
     pub last: Vec<LastLine>,
     pub next: Vec<NextLine>,
+    /// The names of `self_names` that no item of their source has as a sender.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched_self_names: Vec<SelfNameLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfNameLine {
+    pub source: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -541,7 +550,7 @@ mod tests {
                     total: Some(2),
                 },
             },
-            Answer::ok(Data::Status(Status {
+            Answer::ok(Data::Status(Box::new(Status {
                 pid: 7,
                 http: Some(HttpLine {
                     address: "127.0.0.1:7801".to_string(),
@@ -557,7 +566,11 @@ mod tests {
                 queued: 0,
                 last: vec![],
                 next: vec![],
-            })),
+                unmatched_self_names: vec![SelfNameLine {
+                    source: "chat-main".to_string(),
+                    name: "홍길동".to_string(),
+                }],
+            }))),
         ] {
             let back: Answer = serde_json::from_str(&answer.line()).unwrap();
             assert_eq!(back, answer);

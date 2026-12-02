@@ -1346,7 +1346,7 @@ async fn serve(
         Request::Status => {
             let status = status(&shared, &config, clock.as_ref()).await;
             let reply = match status {
-                Ok(status) => Answer::ok(Data::Status(status)),
+                Ok(status) => Answer::ok(Data::Status(Box::new(status))),
                 Err(error) => Answer::error("failed", error.to_string()),
             };
             let _ = answer(&mut connection, reply).await;
@@ -1648,10 +1648,11 @@ async fn status(
                 None => None,
                 Some(_) => Some(embed_status(&store, &config, known)?),
             };
-            Ok((last, embed))
+            let unmatched = crate::query::unmatched_self_names(&store, &config.sources)?;
+            Ok((last, embed, unmatched))
         }
     };
-    let (last, embed) = tokio::task::spawn_blocking(reading).await.map_err(|e| {
+    let (last, embed, unmatched) = tokio::task::spawn_blocking(reading).await.map_err(|e| {
         Error::Io(
             "reading the last runs".to_string(),
             std::io::Error::other(e),
@@ -1689,6 +1690,10 @@ async fn status(
         queued,
         last: last.into_iter().map(LastLine::from_run).collect(),
         next,
+        unmatched_self_names: unmatched
+            .into_iter()
+            .map(|(source, name)| crate::control::SelfNameLine { source, name })
+            .collect(),
     })
 }
 
@@ -1819,6 +1824,7 @@ mod tests {
                     .join("no-such-plugin"),
                 args: vec![],
                 restrictions: vec![],
+                self_names: vec![],
                 enabled: true,
                 idle_timeout: Duration::from_secs(60),
                 state_dir: None,

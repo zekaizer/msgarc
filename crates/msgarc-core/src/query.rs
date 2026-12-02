@@ -624,6 +624,9 @@ pub struct SourceSummary {
     pub ts_start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_end: Option<String>,
+    /// The sender names under which the user writes in the source, as the configuration gives them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub self_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -873,7 +876,7 @@ pub(crate) struct KeptNames {
 }
 
 impl SenderNames {
-    fn read(store: &Store, visible: &Visible) -> QueryResult<SenderNames> {
+    fn read(store: &Store, visible: &Visible) -> crate::Result<SenderNames> {
         let mut statement = store.conn().prepare_cached(&format!(
             "SELECT DISTINCT i.sender_name FROM items i WHERE {VISIBLE}"
         ))?;
@@ -914,6 +917,45 @@ impl SenderNames {
             .map(|word| word.to_string())
             .collect()
     }
+}
+
+/// The names of each source's `self_names` that no sender name of an item of the source holds, as
+/// `sender` compares them, with the name of the source, in the order of the configuration. Every
+/// item counts but a deleted one: `status` speaks for the CLI, which sees everything.
+pub fn unmatched_self_names(
+    store: &Store,
+    configured: &[SourceConfig],
+) -> crate::Result<Vec<(String, String)>> {
+    let mut unmatched = Vec::new();
+    for source in configured
+        .iter()
+        .filter(|source| !source.self_names.is_empty())
+    {
+        let names = match store.source(&source.name)? {
+            Some(row) => SenderNames::read(
+                store,
+                &Visible {
+                    deny: 0,
+                    sources: vec![SourceInfo {
+                        id: row.id,
+                        name: row.name,
+                        kind: row.kind,
+                    }],
+                },
+            )?,
+            None => SenderNames::default(),
+        };
+        for name in &source.self_names {
+            if names
+                .holding(&crate::text::normalize(name))
+                .next()
+                .is_none()
+            {
+                unmatched.push((source.name.clone(), name.clone()));
+            }
+        }
+    }
+    Ok(unmatched)
 }
 
 struct SourceInfo {
@@ -2544,6 +2586,12 @@ impl Archive<'_> {
                     containers: counts.map_or(0, |c| c.1),
                     ts_start: counts.map(|c| self.ts(c.2)),
                     ts_end: counts.map(|c| self.ts(c.3)),
+                    self_names: self
+                        .sources
+                        .iter()
+                        .find(|configured| configured.name == source.name)
+                        .map(|configured| configured.self_names.clone())
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -3729,6 +3777,7 @@ mod tests {
                 containers: 1,
                 ts_start: Some("2026-11-28T08:00:00+09:00".to_string()),
                 ts_end: Some("2026-11-28T11:00:00+09:00".to_string()),
+                self_names: vec![],
             }
         );
         let chat = result
@@ -3742,6 +3791,46 @@ mod tests {
             "the deleted f6 is not counted"
         );
         assert_eq!(result.sources.len(), 4);
+    }
+
+    #[test]
+    fn r49_sources_tells_the_self_names_of_a_source_to_a_scope_that_sees_it() {
+        let mut f = archive();
+        for (source, names) in [
+            ("chat-main", &["홍길동"][..]),
+            ("secret", &["인사팀", "HR Team"]),
+        ] {
+            let configured = f.configured.iter_mut().find(|c| c.name == source).unwrap();
+            configured.self_names = names.iter().map(|name| name.to_string()).collect();
+        }
+        let sources = |allow: &Allow| f.archive().call(allow, Tool::Sources, json!({})).unwrap().0;
+        let seen = sources(&none());
+        assert_eq!(
+            seen,
+            json!({"sources": [
+                {
+                    "name": "chat-main", "kind": "chat", "items": 6, "containers": 2,
+                    "ts_start": "2026-11-27T09:00:00+09:00", "ts_end": "2026-11-27T09:20:00+09:00",
+                    "self_names": ["홍길동"]
+                },
+                {
+                    "name": "mail", "kind": "email", "items": 4, "containers": 1,
+                    "ts_start": "2026-11-28T08:00:00+09:00", "ts_end": "2026-11-28T11:00:00+09:00"
+                }
+            ]}),
+            "the source restricted hr is not listed, and with it not its names"
+        );
+        assert_eq!(
+            sources(&restrictions(&["hr"]))["sources"][2],
+            json!({
+                "name": "secret", "kind": "chat", "items": 1, "containers": 1,
+                "ts_start": "2026-11-27T08:00:00+09:00", "ts_end": "2026-11-27T08:00:00+09:00",
+                "self_names": ["인사팀", "HR Team"]
+            }),
+            "as the configuration writes them"
+        );
+        let mine = json!({"sender": seen["sources"][0]["self_names"][0]});
+        assert_eq!(listed(&[search_answer(&f, mine).0]), ["f3", "f1"]);
     }
 
     #[test]

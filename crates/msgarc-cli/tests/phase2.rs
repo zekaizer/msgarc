@@ -116,6 +116,36 @@ fn r13_status_shows_the_running_job_the_last_runs_and_the_next_time() {
 }
 
 #[test]
+fn r49_status_warns_for_a_self_name_that_no_item_of_its_source_has_as_sender() {
+    let world = World::new();
+    world.configure_raw(&format!(
+        "{}{}",
+        world.source(
+            "chat-main",
+            "self_names = ['길동', '홍반장', 'Gildong']",
+            ""
+        ),
+        world.source("idle", "enabled = false\nself_names = ['홍길동']", "")
+    ));
+    world.write("a.jsonl", &[item("1", "회의 자료")]);
+    world.msgarc(&["run"]).ok();
+    let status = world.msgarc(&["status"]).ok().stdout;
+    let warnings: Vec<&str> = status
+        .lines()
+        .filter(|line| line.contains("self_names"))
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            r#"warning: self_names of source "chat-main": no item has a sender whose name holds "홍반장""#,
+            r#"warning: self_names of source "chat-main": no item has a sender whose name holds "Gildong""#,
+            r#"warning: self_names of source "idle": no item has a sender whose name holds "홍길동""#,
+        ],
+        "길동 is part of the sender name 홍길동, and the disabled source has no item: {status}"
+    );
+}
+
+#[test]
 fn r14_run_returns_at_once_and_the_job_is_recorded() {
     let world = World::new();
     // An item and its cursor are two records; the plugin waits before the second item.

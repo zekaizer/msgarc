@@ -647,6 +647,13 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                                 out!("warning: {warning}");
                             }
                         }
+                        for unmatched in &status.unmatched_self_names {
+                            out!(
+                                "warning: self_names of source {:?}: no item has a sender whose name holds {:?}",
+                                unmatched.source,
+                                unmatched.name
+                            );
+                        }
                         match &status.running {
                             Some(job) => {
                                 let source = job
