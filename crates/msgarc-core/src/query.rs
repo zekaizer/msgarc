@@ -3,6 +3,7 @@
 //! and the response limits of `docs/design/security.md`, "Limits".
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use jiff::tz::TimeZone;
 use rusqlite::{OptionalExtension, params};
@@ -858,7 +859,18 @@ impl ItemFilter {
 /// The sender names of the visible items that are not deleted, of every category, each once as
 /// stored and as `text::normalize` leaves it: what a `sender` resolves to, and what
 /// `words_in_sender_names` looks words up in.
+#[derive(Default)]
 struct SenderNames(Vec<(String, String)>);
+
+/// The sender names that one pass read on a connection, with what they depend on.
+pub(crate) struct KeptNames {
+    /// `PRAGMA data_version` and `total_changes()` of the connection, read in the snapshot of the
+    /// pass: the first changes when another connection commits, the second when this one writes.
+    archive: (i64, u64),
+    /// The visible sources, as `Visible::all` gives them, and the blocked restrictions.
+    scope: (String, i64),
+    names: Arc<SenderNames>,
+}
 
 impl SenderNames {
     fn read(store: &Store, visible: &Visible) -> QueryResult<SenderNames> {
@@ -1949,17 +1961,37 @@ impl Archive<'_> {
     }
 
     /// The sender names that `args` or `words` need: those of `visible` where the request names a
-    /// sender or the query has a word to look up, and none otherwise, which then nothing reads.
+    /// sender or the query has a word to look up, and none otherwise, which then nothing reads. The
+    /// names of the last pass on the connection serve while the archive and the scope are the same.
     fn sender_names(
         &self,
         visible: &Visible,
         args: &SearchArgs,
         words: &[&str],
-    ) -> QueryResult<SenderNames> {
+    ) -> QueryResult<Arc<SenderNames>> {
         if args.sender.is_none() && words.is_empty() {
-            return Ok(SenderNames(Vec::new()));
+            return Ok(Arc::default());
         }
-        SenderNames::read(self.store, visible)
+        let conn = self.store.conn();
+        let archive = (
+            conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+            conn.total_changes(),
+        );
+        let scope = (visible.all(), visible.deny);
+        let mut kept = self.store.sender_names.borrow_mut();
+        if let Some(kept) = kept
+            .as_ref()
+            .filter(|kept| kept.archive == archive && kept.scope == scope)
+        {
+            return Ok(kept.names.clone());
+        }
+        let names = Arc::new(SenderNames::read(self.store, visible)?);
+        *kept = Some(KeptNames {
+            archive,
+            scope,
+            names: names.clone(),
+        });
+        Ok(names)
     }
 
     /// The filter that the request `args` searches with, `sender` resolved against `names`, or the
@@ -7110,6 +7142,125 @@ mod tests {
                 search_answer(&f, json!({"query": "회의"})).0,
                 "{empty:?}"
             );
+        }
+    }
+
+    /// The answer of `search` to `args` through `archive` in the scope `allow`, or its tool error.
+    fn searched_in(
+        archive: &Archive,
+        allow: &Allow,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        archive
+            .call(allow, Tool::Search, args)
+            .map(|(answer, _)| answer)
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn r7_r45_a_search_sees_the_senders_that_an_ingest_adds_and_a_delete_removes() {
+        let scenario = |writer: &Store, reader: &Store| {
+            let configured = [crate::config::tests::source("chat-main", &[])];
+            let source = writer
+                .create_source("chat-main", "chat", "fake", 0)
+                .unwrap()
+                .id;
+            let write = |items: &[NewItem], deleted: &[&str]| {
+                let tx = writer.begin().unwrap();
+                for item in items {
+                    tx.upsert_item(source, item, 0, false).unwrap();
+                }
+                for id in deleted {
+                    assert!(tx.delete_item(source, id, 0).unwrap());
+                }
+                tx.commit().unwrap();
+                index(writer, &FixedClock, &crate::pipeline::Job::cli()).unwrap();
+            };
+            let archive = Archive {
+                store: reader,
+                sources: &configured,
+                tz: KST,
+                semantic: None,
+                addresses: true,
+            };
+            let search = |args: serde_json::Value| searched_in(&archive, &none(), args);
+            let words = json!({"query": "회의 이서준", "mode": "any"});
+            let nobody = Err(r#"there is no sender whose name holds "이서준"; sender matches a part of the name as the lines of hits show it"#.to_string());
+
+            write(
+                &[item("a1", FAMILY, "27T09:00", "김철수", "회의 자료")],
+                &[],
+            );
+            assert_eq!(search(json!({"sender": "이서준"})), nobody);
+            assert_eq!(
+                search(words.clone()).unwrap()["words_in_sender_names"],
+                json!(null)
+            );
+
+            write(
+                &[item("b1", WORK, "27T10:00", "이서준", "회의 시간 바꿔요")],
+                &[],
+            );
+            assert_eq!(
+                listed(&[search(json!({"sender": "이서준"})).unwrap()]),
+                ["b1"],
+                "the sender of an item ingested since the last search"
+            );
+            assert_eq!(
+                search(words.clone()).unwrap()["words_in_sender_names"],
+                json!(["이서준"])
+            );
+
+            write(&[], &["b1"]);
+            assert_eq!(
+                search(json!({"sender": "이서준"})),
+                nobody,
+                "the sender of the deleted last item"
+            );
+            assert_eq!(search(words).unwrap()["words_in_sender_names"], json!(null));
+        };
+        let one = Store::open_in_memory().unwrap();
+        scenario(&one, &one);
+        // The daemon reads on connections beside the one that writes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let writer = Store::open(&path).unwrap();
+        scenario(&writer, &Store::open_read(&path).unwrap());
+    }
+
+    #[test]
+    fn r26_a_scope_never_gets_the_sender_names_that_a_wider_scope_read() {
+        let requests = [
+            json!({"sender": "인사팀"}),
+            json!({"sender": "협력사"}),
+            json!({"sender": "기밀요원"}),
+            json!({"query": "회의 인사팀 협력사 기밀요원", "mode": "any"}),
+        ];
+        // `hr` restricts a source by its configuration alone and leaves the mask that `none` blocks;
+        // `corp` is a stored restriction and leaves the sources that `none` sees.
+        for (fixture, wider) in [
+            (archive as fn() -> Fixture, restrictions(&["hr"])),
+            (archive, Allow::All),
+            (team, restrictions(&["corp"])),
+            (team, Allow::All),
+        ] {
+            let used = fixture();
+            let used = used.archive();
+            let fresh = fixture();
+            let fresh = fresh.archive();
+            assert_ne!(
+                searched_in(&used, &wider, requests[3].clone()),
+                searched_in(&fresh, &none(), requests[3].clone()),
+                "the wider scope sees a sender that none does not"
+            );
+            for request in &requests {
+                let _ = searched_in(&used, &wider, request.clone());
+                assert_eq!(
+                    searched_in(&used, &none(), request.clone()),
+                    searched_in(&fresh, &none(), request.clone()),
+                    "{request}"
+                );
+            }
         }
     }
 }

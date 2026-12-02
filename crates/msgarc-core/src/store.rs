@@ -40,6 +40,9 @@ pub(crate) fn attachment_names(row: &rusqlite::Row, index: usize) -> rusqlite::R
 
 pub struct Store {
     conn: Connection,
+    /// The sender names of the last search on this connection, which `query` uses again while the
+    /// archive and the scope are the same.
+    pub(crate) sender_names: std::cell::RefCell<Option<crate::query::KeptNames>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +253,10 @@ impl Store {
                 MIGRATIONS.len()
             )));
         }
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            sender_names: Default::default(),
+        })
     }
 
     #[cfg(test)]
@@ -280,7 +286,10 @@ impl Store {
             tx.pragma_update(None, "user_version", index as i64 + 1)?;
             tx.commit()?;
         }
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            sender_names: Default::default(),
+        })
     }
 
     pub(crate) fn conn(&self) -> &Connection {
