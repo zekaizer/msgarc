@@ -173,13 +173,15 @@ fn r8_ic2_stdio_new_protocol_search_then_context() {
     let search = &list["result"]["tools"][0];
     assert_eq!(
         search["inputSchema"]["required"],
-        json!(["query"]),
-        "{search}"
+        json!(null),
+        "a filter without a query lists: {search}"
     );
-    assert!(
-        search["inputSchema"]["properties"]["mode"].is_object(),
-        "{search}"
-    );
+    for argument in ["query", "mode", "order", "cursor"] {
+        assert!(
+            search["inputSchema"]["properties"][argument].is_object(),
+            "{argument}: {search}"
+        );
+    }
     assert_eq!(
         (&list["result"]["ttlMs"], &list["result"]["cacheScope"]),
         (&json!(3_600_000), &json!("private"))
@@ -330,10 +332,11 @@ fn rooms() -> World {
     world
 }
 
-/// The item ids at the start of the output lines.
+/// The item ids at the start of the output lines, without the notes in parentheses.
 fn ids(stdout: &str) -> Vec<i64> {
     let mut ids: Vec<i64> = stdout
         .lines()
+        .filter(|line| !line.starts_with('('))
         .map(|line| line.split(" | ").next().unwrap().parse().expect(line))
         .collect();
     ids.sort();
@@ -383,6 +386,61 @@ fn cli_search_takes_the_filters_of_the_search_tool() {
     let bad = world.msgarc(&["search", "회의", "--from", "yesterday"]);
     assert_eq!(bad.code, Some(2), "{}", bad.stderr);
     assert!(bad.stderr.contains("yesterday"), "{}", bad.stderr);
+}
+
+#[test]
+fn r47_r48_cli_search_reads_in_time_order_with_a_cursor_and_lists_without_words() {
+    let world = rooms();
+    let printed = |args: &[&str]| {
+        let mut all = vec!["search"];
+        all.extend_from_slice(args);
+        world.msgarc(&all).ok().stdout
+    };
+    let page = printed(&["회의", "--order", "oldest", "--limit", "1"]);
+    let lines: Vec<&str> = page.lines().collect();
+    assert_eq!(
+        (lines.len(), lines[0].split(" | ").next(), lines[1]),
+        (3, Some("1"), "(matches: 3)"),
+        "{page}"
+    );
+    let cursor = lines[2]
+        .strip_prefix("(more with --cursor ")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("{page}"));
+    let next = printed(&["회의", "--cursor", cursor, "--limit", "1"]);
+    assert!(
+        next.starts_with("2 | ")
+            && next
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("(more with --cursor "),
+        "the cursor gives the order; a later page carries no count: {next}"
+    );
+    assert_eq!(
+        printed(&["--sender", "홍길동"])
+            .lines()
+            .map(|line| line.split(" | ").next().unwrap())
+            .collect::<Vec<_>>(),
+        ["3", "1"],
+        "newest first without words; a count that the lines show is not printed"
+    );
+    assert_eq!(
+        printed(&["--sender", "홍길동", "--order", "oldest"])
+            .lines()
+            .next()
+            .unwrap()
+            .split(" | ")
+            .next(),
+        Some("1")
+    );
+    let bad = world.msgarc(&["search"]);
+    assert_eq!(bad.code, Some(2), "{}", bad.stderr);
+    assert!(
+        bad.stderr.contains("neither a query nor a filter"),
+        "{}",
+        bad.stderr
+    );
 }
 
 #[test]
