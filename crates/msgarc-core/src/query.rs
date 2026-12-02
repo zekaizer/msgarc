@@ -1364,10 +1364,12 @@ impl<'a> Plan<'a> {
         match query {
             Some(query) => check_query(query)?,
             None if args.filters().is_empty() => {
-                return Err(QueryError::BadArgument(
+                return Err(QueryError::BadArgument(if args.cursor.is_some() {
+                    "the request has neither a query nor a filter: pass a cursor with the arguments of the request that returned it"
+                } else {
                     "the request has neither a query nor a filter: give at least one search term, or a filter such as sender, container_id, category, from or to to list the items it selects"
-                        .to_string(),
-                ));
+                }
+                .to_string()));
             }
             None => {}
         }
@@ -4148,6 +4150,22 @@ mod tests {
             answer(&f, Tool::Search, json!({"order": "relevance", "sender": "홍길동"})),
             Err("order relevance ranks the words of a query: give a query, or set order to oldest or newest to list the items the filters select".to_string())
         );
+        let first = answer(
+            &f,
+            Tool::Search,
+            json!({"query": "회의", "order": "oldest", "limit": 1}),
+        )
+        .unwrap();
+        for args in [
+            json!({"cursor": first["next_cursor"]}),
+            json!({"cursor": first["next_cursor"], "order": "oldest", "limit": 5}),
+        ] {
+            assert_eq!(
+                answer(&f, Tool::Search, args.clone()),
+                Err("the request has neither a query nor a filter: pass a cursor with the arguments of the request that returned it".to_string()),
+                "{args}"
+            );
+        }
         for query in ["?!", "…", "🙂"] {
             let answer = f
                 .archive()
