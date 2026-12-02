@@ -38,7 +38,8 @@ pub struct ChunkFilter<'a> {
     /// The categories the request wants, as `search::category_sql` takes them; a chunk with an item
     /// of another one is left out.
     pub categories: &'a str,
-    /// A chunk needs an item that meets these.
+    /// A chunk needs an item by one of these senders, where given, that meets `item`.
+    pub senders: Option<&'a [String]>,
     pub item: crate::search::ItemMatch<'a>,
 }
 
@@ -190,7 +191,7 @@ impl VectorIndex {
                 if items == 0 || blocked.unwrap_or(0) > 0 {
                     continue;
                 }
-                if filter.item.is_set() {
+                if filter.senders.is_some() || filter.item.is_set() {
                     let items: Vec<(i64, Option<String>, Option<String>)> = members
                         .query_map([entry.chunk_id], |row| {
                             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -198,10 +199,10 @@ impl VectorIndex {
                         .collect::<rusqlite::Result<_>>()?;
                     let mut any = false;
                     for (id, sender, folder) in &items {
-                        if filter
-                            .item
-                            .holds(conn, *id, sender.as_deref(), folder.as_deref())?
-                        {
+                        let by = filter
+                            .senders
+                            .is_none_or(|names| sender.as_ref().is_some_and(|s| names.contains(s)));
+                        if by && filter.item.holds(conn, *id, folder.as_deref())? {
                             any = true;
                             break;
                         }
@@ -281,10 +282,8 @@ pub fn agreement(store: &Store, index: &VectorIndex, query: &[f32]) -> Result<f6
         to: None,
         deny: 0,
         categories: crate::search::EVERY_CATEGORY,
-        item: crate::search::ItemMatch {
-            sender: None,
-            ..Default::default()
-        },
+        senders: None,
+        item: Default::default(),
     };
     let mut hash_of = conn.prepare_cached("SELECT text_hash FROM chunks WHERE id = ?1")?;
     let mut found = std::collections::HashSet::new();
@@ -385,10 +384,8 @@ pub(crate) mod tests {
             to: None,
             deny: 0,
             categories: crate::search::DEFAULT_CATEGORIES,
-            item: crate::search::ItemMatch {
-                sender: None,
-                ..Default::default()
-            },
+            senders: None,
+            item: Default::default(),
         }
     }
 
@@ -518,12 +515,9 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(ids.len(), 10);
         assert!(ids.iter().all(|id| (51..=60).contains(id)), "{ids:?}");
-        let sender = crate::text::normalize("김");
+        let senders = ["김철수".to_string()];
         let only = ChunkFilter {
-            item: crate::search::ItemMatch {
-                sender: Some(&sender),
-                ..Default::default()
-            },
+            senders: Some(&senders),
             ..everything(&[1])
         };
         assert!(

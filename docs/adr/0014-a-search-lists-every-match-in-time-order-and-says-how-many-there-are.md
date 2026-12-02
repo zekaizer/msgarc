@@ -41,7 +41,7 @@ Chosen option: "`search` takes an order", because it is the argument models alre
 - Good, because the first and the last match, the number of matches, and a person's items in a time span each take one call.
 - Good, because a search by relevance now says how many items it chose from.
 - Bad, because `search` has two kinds of hit: a window by relevance, a single item in time order.
-- Bad, because a listing by `sender`, `recipient` or `folder` checks each item of the time span in the daemon, as a search does. In a large archive a page for a rare sender can come back short; an index on the sender name would bound it and is not added here.
+- Bad, because a listing by `recipient` or `folder` checks each item of the time span in the daemon, as a search does, so a page can come back short or empty. A `sender` resolves to names that the statement selects ([ADR 0013](0013-a-search-that-finds-nothing-says-what-would-match.md)), so a page by sender fills, but SQLite still reads every item of the time span to find a rare sender's items; an index on the sender name would bound that and is not added here.
 - Bad, because a count above the bound is only a lower bound. A client narrows `from` and `to` and adds the counts.
 - Bad, because "first" is the first keyword match: an earlier message that says it in other words is not found in time order.
 
