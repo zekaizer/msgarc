@@ -292,7 +292,8 @@ enum Scanned {
 /// Hands the visible items that `filter` selects and `words`, where given, match to `visit` in the
 /// order of `walk`, until `visit` returns false, no row is left, or `bound` rows were examined. A row
 /// is examined when the SQL conditions let it through to the checks of `ItemMatch::holds` and
-/// `Words::hold`, so hidden and deleted items never count toward the bound (R26).
+/// `Words::hold`, so hidden and deleted items, and the items of other senders, never count toward
+/// the bound (R26).
 fn scan(
     store: &Store,
     words: Option<&Words>,
@@ -320,19 +321,18 @@ fn scan(
         examined += 1;
         let id: i64 = row.get(0)?;
         let key = Key {
-            ts_ms: row.get(4)?,
-            seq: row.get(5)?,
+            ts_ms: row.get(3)?,
+            seq: row.get(4)?,
             id,
         };
         last = Some(key);
-        let sender: Option<String> = row.get(1)?;
-        let folder: Option<String> = row.get(2)?;
-        if item.holds(conn, id, sender.as_deref(), folder.as_deref())?
+        let folder: Option<String> = row.get(1)?;
+        if item.holds(conn, id, folder.as_deref())?
             && words.map_or(Ok(true), |words| words.hold(conn, id))?
             && !visit(Kept {
                 id,
                 key,
-                score: row.get(3)?,
+                score: row.get(2)?,
             })
         {
             break;
@@ -341,9 +341,8 @@ fn scan(
     Ok(Scanned::Done)
 }
 
-/// The statement of a scan, with its parameters: the id, the sender name, the folder, the score and
-/// the place in time order of each row that the conditions SQL can check let through, in the order of
-/// `walk`.
+/// The statement of a scan, with its parameters: the id, the folder, the score and the place in time
+/// order of each row that the conditions SQL can check let through, in the order of `walk`.
 fn statement(
     words: Option<&Words>,
     filter: &ItemFilter,
@@ -394,6 +393,16 @@ fn statement(
     if let Some(to) = filter.to {
         conditions.push(format!("i.ts_ms < ?{}", bind(to.into())));
     }
+    if let Some(senders) = &filter.senders {
+        conditions.push(format!(
+            "i.sender_name IN (SELECT value FROM json_each(?{}))",
+            bind(
+                serde_json::to_string(senders)
+                    .expect("strings serialize")
+                    .into()
+            )
+        ));
+    }
     conditions.push(category_sql(bind(filter.categories.clone().into())));
     let (score, order) = match walk {
         Walk::Ranked => ("bm25(items_fts, 2.0, 1.0)", "ORDER BY score, i.id"),
@@ -417,7 +426,7 @@ fn statement(
         }
     };
     let sql = format!(
-        "SELECT i.id, i.sender_name, i.folder, {score} AS score, i.ts_ms, coalesce(i.seq, {NO_SEQ})
+        "SELECT i.id, i.folder, {score} AS score, i.ts_ms, coalesce(i.seq, {NO_SEQ})
          FROM {from}
          WHERE {}
          {order}",
@@ -438,11 +447,10 @@ fn attachment_names(conn: &rusqlite::Connection, id: i64) -> Result<Vec<String>>
     Ok(names.iter().map(|name| normalize(name)).collect())
 }
 
-/// The conditions on one item besides its source, container and time. Each part is normalized with
+/// The conditions on one item that SQL does not check. Each part is normalized with
 /// `text::normalize` and matches a part of the field.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ItemMatch<'a> {
-    pub sender: Option<&'a str>,
     /// Part of a recipient's name, or of an address where `addresses` is set.
     pub recipient: Option<&'a str>,
     pub folder: Option<&'a str>,
@@ -452,22 +460,19 @@ pub struct ItemMatch<'a> {
 
 impl ItemMatch<'_> {
     pub fn is_set(&self) -> bool {
-        self.sender.is_some() || self.recipient.is_some() || self.folder.is_some()
+        self.recipient.is_some() || self.folder.is_some()
     }
 
-    /// Whether the item `id`, with its sender name and folder, meets every condition.
+    /// Whether the item `id`, with its folder, meets every condition.
     pub fn holds(
         &self,
         conn: &rusqlite::Connection,
         id: i64,
-        sender: Option<&str>,
         folder: Option<&str>,
     ) -> Result<bool> {
         let part_of =
             |wanted: &str, field: Option<&str>| normalize(field.unwrap_or("")).contains(wanted);
-        if self.sender.is_some_and(|wanted| !part_of(wanted, sender))
-            || self.folder.is_some_and(|wanted| !part_of(wanted, folder))
-        {
+        if self.folder.is_some_and(|wanted| !part_of(wanted, folder)) {
             return Ok(false);
         }
         let Some(wanted) = self.recipient else {
@@ -566,7 +571,7 @@ mod tests {
             containers: None,
             from: None,
             to: None,
-            sender: None,
+            senders: None,
             recipient: None,
             folder: None,
             categories: DEFAULT_CATEGORIES.to_string(),
@@ -617,7 +622,7 @@ mod tests {
             containers: containers.map(<[i64]>::to_vec),
             from: span.then_some(1),
             to: span.then_some(3),
-            sender: sender.map(str::to_string),
+            senders: sender.map(|name| vec![name.to_string()]),
             recipient: None,
             folder: None,
             categories: DEFAULT_CATEGORIES.to_string(),
@@ -630,11 +635,17 @@ mod tests {
         });
         for direction in [Direction::Oldest, Direction::Newest] {
             for (containers, span, sender, after, index) in [
-                (None, false, Some("홍"), None, "items_ts"),
+                (None, false, Some("홍길동"), None, "items_ts"),
                 (None, true, None, None, "items_ts"),
-                (None, false, Some("홍"), cursor, "items_ts"),
+                (None, false, Some("홍길동"), cursor, "items_ts"),
                 (Some(&[1][..]), false, None, None, "items_container_ts"),
-                (Some(&[1]), true, Some("홍"), cursor, "items_container_ts"),
+                (
+                    Some(&[1]),
+                    true,
+                    Some("홍길동"),
+                    cursor,
+                    "items_container_ts",
+                ),
             ] {
                 let walk = Walk::Time { direction, after };
                 let plan = listing_plan(&store, &filter(containers, span, sender), walk);

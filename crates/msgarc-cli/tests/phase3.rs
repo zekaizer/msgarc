@@ -370,6 +370,11 @@ fn cli_search_takes_the_filters_of_the_search_tool() {
             "email",
             r#"there is no source of kind "email"; the kinds are chat"#,
         ),
+        (
+            "--sender",
+            "아무개",
+            r#"there is no sender whose name holds "아무개"; sender matches a part of the name as the lines of hits show it"#,
+        ),
     ] {
         let none = world.msgarc(&["search", "회의", flag, value]);
         assert_eq!(none.code, Some(1), "{}", none.stderr);
