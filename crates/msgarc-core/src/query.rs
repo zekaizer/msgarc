@@ -457,6 +457,10 @@ pub enum Matched {
 pub struct SearchResult {
     pub semantic: Semantic,
     pub hits: Vec<SearchHit>,
+    /// How many visible items the words and the filters select, which can be more than the hits
+    /// show. Absent where the query has no word that the index searches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Matches>,
     /// The words of the query, as written, that the title, the text and the attachment names of no
     /// visible item hold, in any source, container, time and category. Not looked for under `mode`
     /// `all` when a hit matched by keyword, which holds every word.
@@ -476,6 +480,17 @@ pub struct SearchResult {
     pub would_match: Vec<Change>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+/// How many items the words and the filters of a search select: `{"total": n}`, or `{"at_least": n}`
+/// where the count stopped at its bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Matches {
+    #[serde(rename = "total")]
+    Total(usize),
+    /// Never fewer than the items the answer marks with `hit`.
+    #[serde(rename = "at_least")]
+    AtLeast(usize),
 }
 
 /// A change to a search request: the arguments a client sends next.
@@ -1222,6 +1237,28 @@ fn fit(mut result: SearchResult) -> SearchResult {
     result
 }
 
+/// The tool error of a query that `search` does not take: one without a word, or longer than a query
+/// can be.
+fn check_query(query: &str) -> QueryResult<()> {
+    if query.trim().is_empty() {
+        return Err(QueryError::BadArgument(
+            "the query is empty: give at least one search term; to read a container without a query, call range"
+                .to_string(),
+        ));
+    }
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Err(QueryError::BadArgument(format!(
+            "the query is longer than {MAX_QUERY_CHARS} characters"
+        )));
+    }
+    if query.split_whitespace().count() > MAX_QUERY_WORDS {
+        return Err(QueryError::BadArgument(format!(
+            "the query has more than {MAX_QUERY_WORDS} words"
+        )));
+    }
+    Ok(())
+}
+
 fn bad_cursor() -> QueryError {
     QueryError::BadArgument("the cursor is not one that this tool returned".to_string())
 }
@@ -1508,8 +1545,36 @@ impl Archive<'_> {
     /// The `search` tool: the hits of both rankings, and what the items the scope sees say about the
     /// words and the arguments of the request (R45).
     pub fn search(&self, allow: &Allow, args: &SearchArgs) -> QueryResult<SearchResult> {
+        self.search_within(allow, args, search::MAX_EXAMINED)
+    }
+
+    /// `search`, with a count that examines at most `bound` rows.
+    fn search_within(
+        &self,
+        allow: &Allow,
+        args: &SearchArgs,
+        bound: usize,
+    ) -> QueryResult<SearchResult> {
         let visible = self.visible(allow)?;
-        let (semantic, hits) = self.ranked(&visible, args, Ranking::Hybrid)?;
+        check_query(&args.query)?;
+        let filter = self.item_filter(&visible, args)?;
+        let searched = search::Words::new(&args.query, args.mode);
+        let (semantic, hits) = self.ranked(&visible, &filter, &searched, args, Ranking::Hybrid)?;
+        let matches = if searched.has_terms() {
+            let marked: HashSet<i64> = hits
+                .iter()
+                .flat_map(|hit| hit.lines.iter().filter(|line| line.hit))
+                .map(|line| line.item_id)
+                .collect();
+            Some(
+                match search::count(self.store, &searched, &filter, bound)? {
+                    Matches::AtLeast(counted) => Matches::AtLeast(counted.max(marked.len())),
+                    total => total,
+                },
+            )
+        } else {
+            None
+        };
         let words = query_words(&args.query);
         let keyword_hit = hits
             .iter()
@@ -1542,6 +1607,7 @@ impl Archive<'_> {
         Ok(fit(SearchResult {
             semantic,
             hits,
+            matches,
             words_in_no_text: words_in_no_text.into_iter().map(str::to_string).collect(),
             words_in_sender_names,
             words_in_container_names,
@@ -1559,10 +1625,14 @@ impl Archive<'_> {
         ranking: Ranking,
     ) -> QueryResult<SearchResult> {
         let visible = self.visible(allow)?;
-        let (semantic, hits) = self.ranked(&visible, args, ranking)?;
+        check_query(&args.query)?;
+        let filter = self.item_filter(&visible, args)?;
+        let searched = search::Words::new(&args.query, args.mode);
+        let (semantic, hits) = self.ranked(&visible, &filter, &searched, args, ranking)?;
         Ok(fit(SearchResult {
             semantic,
             hits,
+            matches: None,
             words_in_no_text: Vec::new(),
             words_in_sender_names: Vec::new(),
             words_in_container_names: Vec::new(),
@@ -1684,30 +1754,16 @@ impl Archive<'_> {
         Ok(matching)
     }
 
-    /// The hits of `args` under `ranking`, before the size limit.
+    /// The hits of `args`, whose filter is `filter` and whose words are `searched`, under `ranking`,
+    /// before the size limit.
     fn ranked(
         &self,
         visible: &Visible,
+        filter: &ItemFilter,
+        searched: &search::Words,
         args: &SearchArgs,
         ranking: Ranking,
     ) -> QueryResult<(Semantic, Vec<SearchHit>)> {
-        if args.query.trim().is_empty() {
-            return Err(QueryError::BadArgument(
-                "the query is empty: give at least one search term; to read a container without a query, call range"
-                    .to_string(),
-            ));
-        }
-        if args.query.chars().count() > MAX_QUERY_CHARS {
-            return Err(QueryError::BadArgument(format!(
-                "the query is longer than {MAX_QUERY_CHARS} characters"
-            )));
-        }
-        if args.query.split_whitespace().count() > MAX_QUERY_WORDS {
-            return Err(QueryError::BadArgument(format!(
-                "the query has more than {MAX_QUERY_WORDS} words"
-            )));
-        }
-        let filter = self.item_filter(visible, args)?;
         let limit = bounded(args.limit, 10, 1, 50);
 
         // The semantic ranking, when embedding is on and the request wants it.
@@ -1748,12 +1804,7 @@ impl Archive<'_> {
         let found = if ranking == Ranking::Semantic {
             Vec::new()
         } else {
-            search::keyword_search(
-                self.store,
-                &search::Words::new(&args.query, args.mode),
-                &filter,
-                CANDIDATES,
-            )?
+            search::keyword_search(self.store, searched, filter, CANDIDATES)?
         };
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
         let terms = match_terms(&args.query);
@@ -3876,6 +3927,7 @@ mod tests {
             let mut expected = expected;
             expected["semantic"] = json!("disabled");
             expected["hits"] = json!([]);
+            expected["matches"] = json!({"total": 0});
             let (answer, count) = search_answer(&f, args.clone());
             assert_eq!(answer, expected, "{args}");
             assert_eq!(count, 0, "{args}: the audit log counts hits");
@@ -3972,6 +4024,7 @@ mod tests {
             let mut expected = expected;
             expected["semantic"] = json!("disabled");
             expected["hits"] = json!([]);
+            expected["matches"] = json!({"total": 0});
             assert_eq!(search_answer(&f, args.clone()).0, expected, "{args}");
         }
     }
@@ -4041,6 +4094,7 @@ mod tests {
             json!({
                 "semantic": "disabled",
                 "hits": [],
+                "matches": {"total": 0},
                 "would_match": [{"without": ["category"]}]
             })
         );
@@ -4074,6 +4128,7 @@ mod tests {
                 json!({
                     "semantic": "disabled",
                     "hits": [],
+                    "matches": {"total": 0},
                     "would_match": [{"without": [without]}]
                 }),
                 "{args}"
@@ -4112,7 +4167,12 @@ mod tests {
                 json!(["휴가"]),
             ),
         ] {
-            let mut expected = json!({"semantic": "disabled", "hits": [], "truncated": true});
+            let mut expected = json!({
+                "semantic": "disabled",
+                "hits": [],
+                "matches": {"total": 1},
+                "truncated": true
+            });
             if !words_in_no_text.is_null() {
                 expected["words_in_no_text"] = words_in_no_text;
             }
@@ -4145,6 +4205,7 @@ mod tests {
                     words_in_sender_names: vec![],
                     words_in_container_names: vec![],
                     would_match: vec![],
+                    matches: None,
                     ..searched
                 },
                 "{args:?}"
@@ -4172,6 +4233,7 @@ mod tests {
             let mut expected = expected;
             expected["semantic"] = json!("disabled");
             expected["hits"] = json!([]);
+            expected["matches"] = json!({"total": 0});
             assert_eq!(search_answer(&f, args.clone()).0, expected, "{args}");
         }
     }
@@ -4207,6 +4269,7 @@ mod tests {
                 json!({
                     "semantic": "disabled",
                     "hits": [],
+                    "matches": {"total": 0},
                     "words_in_no_text": ["휴가"],
                     "would_match": [{"mode": "any"}]
                 }),
@@ -4231,6 +4294,7 @@ mod tests {
             json!({
                 "semantic": "disabled",
                 "hits": [],
+                "matches": {"total": 0},
                 "words_in_no_text": ["정하은", "팀방", "엄마", "가족방"],
                 "words_in_sender_names": ["정하은", "엄마"],
                 "words_in_container_names": ["팀방", "가족방"],
@@ -4243,6 +4307,7 @@ mod tests {
             json!({
                 "semantic": "disabled",
                 "hits": [],
+                "matches": {"total": 0},
                 "words_in_no_text": ["가족방", "엄마", "팀방", "정하은"],
                 "words_in_sender_names": ["엄마", "정하은"],
                 "words_in_container_names": ["가족방", "팀방"],
@@ -4258,7 +4323,7 @@ mod tests {
         let (all, count) = search_answer(&f, json!({"query": "연차"}));
         assert_eq!(count, 1);
         let keys: Vec<&String> = all.as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["hits", "semantic"], "{all}");
+        assert_eq!(keys, ["hits", "matches", "semantic"], "{all}");
 
         let (any, count) = search_answer(&f, json!({"query": "연차 휴가 정하은", "mode": "any"}));
         assert_eq!(count, 1);
@@ -4284,6 +4349,7 @@ mod tests {
             json!({
                 "semantic": "disabled",
                 "hits": [],
+                "matches": {"total": 0},
                 "words_in_no_text": ["환불", "퇴사자", "지난방"]
             })
         );
@@ -4347,7 +4413,12 @@ mod tests {
         for word in ["기밀", "기밀요원", "기밀방"] {
             assert_eq!(
                 search_answer(&unseen, json!({"query": word})).0,
-                json!({"semantic": "disabled", "hits": [], "words_in_no_text": [word]}),
+                json!({
+                    "semantic": "disabled",
+                    "hits": [],
+                    "matches": {"total": 0},
+                    "words_in_no_text": [word]
+                }),
             );
         }
         let (everything, _) = unseen
@@ -4363,6 +4434,7 @@ mod tests {
             json!({
                 "semantic": "disabled",
                 "hits": [],
+                "matches": {"total": 0},
                 "words_in_no_text": ["기밀요원", "기밀방"],
                 "words_in_sender_names": ["기밀요원"],
                 "words_in_container_names": ["기밀방"]
@@ -4394,6 +4466,7 @@ mod tests {
             json!({
                 "semantic": "disabled",
                 "hits": [],
+                "matches": {"total": 0},
                 "would_match": [{"without": ["recipient"]}]
             })
         );
@@ -4485,7 +4558,12 @@ mod tests {
         }
         assert_eq!(
             search_answer(&f, json!({"query": "계약서 견적서"})).0,
-            json!({"semantic": "disabled", "hits": [], "would_match": [{"mode": "any"}]}),
+            json!({
+                "semantic": "disabled",
+                "hits": [],
+                "matches": {"total": 0},
+                "would_match": [{"mode": "any"}]
+            }),
             "each word is in a name, so neither is in no text"
         );
     }
@@ -4629,7 +4707,12 @@ mod tests {
         }
         assert_eq!(
             search_answer(&unseen, json!({"query": "평가표"})).0,
-            json!({"semantic": "disabled", "hits": [], "words_in_no_text": ["평가표"]})
+            json!({
+                "semantic": "disabled",
+                "hits": [],
+                "matches": {"total": 0},
+                "words_in_no_text": ["평가표"]
+            })
         );
         assert_eq!(
             hit_ids(&unseen, &Allow::All, json!({"query": "평가표"})),
@@ -4657,7 +4740,12 @@ mod tests {
         for word in ["계약서", "견적서"] {
             assert_eq!(
                 search_answer(&f, json!({"query": word})).0,
-                json!({"semantic": "disabled", "hits": [], "words_in_no_text": [word]}),
+                json!({
+                    "semantic": "disabled",
+                    "hits": [],
+                    "matches": {"total": 0},
+                    "words_in_no_text": [word]
+                }),
                 "{word}"
             );
         }
@@ -5483,6 +5571,130 @@ mod tests {
             format!("there is no item with id {}", f.id("h")),
             "a hidden id looks missing"
         );
+    }
+
+    /// 150 items that say 예약, one a minute from 2026-11-27 00:00 KST, in the rooms r0, r1 and r2 in
+    /// turn, every fifth by 김철수 and the others by 박부장. The first and the last 25 say more
+    /// besides, so that BM25 ranks them below the 100 between. Among them in time, added after them:
+    /// an item without the word, and three with it that a request finds only where it says so: a
+    /// noise item, a deleted item and an item restricted `corp`.
+    fn bookings() -> Fixture {
+        let mut f = Fixture::new();
+        let rooms = [("r0", "방0"), ("r1", "방1"), ("r2", "방2")];
+        let mut items: Vec<NewItem> = (0..150)
+            .map(|i| {
+                let text = if (25..125).contains(&i) {
+                    "예약".to_string()
+                } else {
+                    format!("예약 {}", "다른 이야기도 했다 ".repeat(10))
+                };
+                let sender = if i % 5 == 0 { "김철수" } else { "박부장" };
+                let at = format!("27T{:02}:{:02}", i / 60, i % 60);
+                item(&format!("b{i:03}"), rooms[i % 3], &at, sender, &text)
+            })
+            .collect();
+        items.push(item("x1", rooms[0], "27T00:30", "박부장", "점심 메뉴"));
+        let mut noise = item("x2", rooms[1], "27T01:00", "Lotto", "예약 당첨");
+        noise.category = Some("noise/spam".into());
+        items.push(noise);
+        items.push(item("x3", rooms[2], "27T01:30", "박부장", "예약 취소"));
+        items.push(item("x4", rooms[0], "27T02:00", "박부장", "예약 기밀"));
+        f.source("chat-main", "chat", items, &[("x4", "corp")]);
+        let chat = f.store.source("chat-main").unwrap().unwrap().id;
+        let tx = f.store.begin().unwrap();
+        assert!(tx.delete_item(chat, "x3", 0).unwrap());
+        tx.commit().unwrap();
+        f
+    }
+
+    /// The items that the answer `answer` marks with `hit`, each once.
+    fn marked(answer: &serde_json::Value) -> usize {
+        answer["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|hit| hit["lines"].as_array().unwrap())
+            .filter(|line| line["hit"] == json!(true))
+            .map(|line| line["item_id"].as_i64().unwrap())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    /// The answer of `search` to `args` in a scope without clearances, whose count and page examine
+    /// at most `bound` rows.
+    fn within(f: &Fixture, args: serde_json::Value, bound: usize) -> serde_json::Value {
+        let args: SearchArgs = serde_json::from_value(args).unwrap();
+        let result = f.archive().search_within(&none(), &args, bound).unwrap();
+        serde_json::to_value(result).unwrap()
+    }
+
+    #[test]
+    fn r47_matches_counts_every_item_that_the_words_and_the_filters_select() {
+        let f = bookings();
+        let matches = |args| search_answer(&f, args).0["matches"].clone();
+        let (all, _) = search_answer(&f, json!({"query": "예약", "limit": 50}));
+        assert_eq!(
+            all["matches"],
+            json!({"total": 150}),
+            "past the 100 candidates of the ranking"
+        );
+        assert!(marked(&all) < 150, "{all}");
+        for (args, total) in [
+            (json!({"query": "예약", "sender": "김철수"}), 30),
+            (
+                json!({"query": "예약", "container_id": f.container("r0")}),
+                50,
+            ),
+            (
+                json!({"query": "예약", "to": "2026-11-27T01:00:00+09:00"}),
+                60,
+            ),
+            (json!({"query": "예약", "category": "noise"}), 1),
+            (json!({"query": "예약 점심", "mode": "any"}), 151),
+            (json!({"query": "예약 점심"}), 0),
+            (json!({"query": "휴가"}), 0),
+        ] {
+            assert_eq!(matches(args.clone()), json!({"total": total}), "{args}");
+        }
+        assert_eq!(
+            matches(json!({"query": "?! …"})),
+            json!(null),
+            "no word that the index searches"
+        );
+        let (everything, _) = f
+            .archive()
+            .call(&Allow::All, Tool::Search, json!({"query": "예약"}))
+            .unwrap();
+        assert_eq!(
+            everything["matches"],
+            json!({"total": 151}),
+            "a scope that sees the restricted item"
+        );
+    }
+
+    #[test]
+    fn r47_a_count_that_stops_at_its_bound_says_at_least_and_never_fewer_than_the_answer_marks() {
+        let f = bookings();
+        assert_eq!(
+            within(&f, json!({"query": "예약", "limit": 1}), 150)["matches"],
+            json!({"total": 150})
+        );
+        assert_eq!(
+            within(&f, json!({"query": "예약", "limit": 1}), 149)["matches"],
+            json!({"at_least": 149})
+        );
+        assert_eq!(
+            within(
+                &f,
+                json!({"query": "예약", "limit": 1, "sender": "김철수"}),
+                50
+            )["matches"],
+            json!({"at_least": 10}),
+            "the rows of another sender count toward the bound"
+        );
+        let wide = within(&f, json!({"query": "예약", "limit": 50}), 40);
+        assert!(marked(&wide) > 40, "{wide}");
+        assert_eq!(wide["matches"], json!({"at_least": marked(&wide)}));
     }
 }
 

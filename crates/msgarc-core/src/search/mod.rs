@@ -7,7 +7,7 @@ use crate::Result;
 
 pub mod semantic;
 pub mod vector;
-use crate::query::ItemFilter;
+use crate::query::{ItemFilter, Matches};
 use crate::store::Store;
 use crate::text::{Term, match_expr, normalize, translate_query};
 
@@ -46,6 +46,10 @@ pub(crate) fn category_sql(param: usize) -> String {
     )
 }
 
+/// Rows a count examines at most, where a row is examined as `scan` says. A count that stops there
+/// is a lower bound.
+pub(crate) const MAX_EXAMINED: usize = 10_000;
+
 /// The words of a query as the index searches them (`text::translate_query`), and the checks the
 /// index cannot make.
 pub(crate) struct Words {
@@ -59,6 +63,11 @@ impl Words {
             terms: translate_query(query),
             mode,
         }
+    }
+
+    /// Whether a word of the query gives a term that the index searches.
+    pub(crate) fn has_terms(&self) -> bool {
+        !self.terms.is_empty()
     }
 
     /// The FTS5 expression of the terms under `mode`.
@@ -160,6 +169,25 @@ pub(crate) fn has_match(store: &Store, words: &Words, filter: &ItemFilter) -> Re
     Ok(found)
 }
 
+/// How many items `keyword_search` finds without a limit: every one where the scan ends within
+/// `bound` examined rows, and otherwise those among the rows it examined.
+pub(crate) fn count(
+    store: &Store,
+    words: &Words,
+    filter: &ItemFilter,
+    bound: usize,
+) -> Result<Matches> {
+    let mut kept = 0;
+    let scanned = scan(store, words, filter, Walk::Unordered, Some(bound), |_| {
+        kept += 1;
+        true
+    })?;
+    Ok(match scanned {
+        Scanned::Done => Matches::Total(kept),
+        Scanned::Bounded => Matches::AtLeast(kept),
+    })
+}
+
 /// The order in which `scan` hands over the rows it selects.
 #[derive(Debug, Clone, Copy)]
 enum Walk {
@@ -198,7 +226,7 @@ fn scan(
     bound: Option<usize>,
     mut visit: impl FnMut(Kept) -> bool,
 ) -> Result<Scanned> {
-    if words.terms.is_empty() {
+    if !words.has_terms() {
         return Ok(Scanned::Done);
     }
     let (sql, values) = statement(words, filter, walk);

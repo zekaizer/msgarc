@@ -21,6 +21,8 @@
    - Names and words are normalized and compared as the `sender` filter compares, so a word listed there works as `sender`, or as the `query` of `containers`.
    - `would_match`, only when there is no hit: the request with one change at a time, by keyword alone. The single changes are `mode` `any` where the request asked `all` with two words or more, `category` `noise` where it named no category, and leaving out each filter argument it set, in the order `source`, `kind`, `container_id`, `sender`, `recipient`, `folder`, `category`, `from`, `to`. Every single change that matches is listed in that order. When none matches, three combined changes are tried, and the first that matches is the only entry: leaving out every filter argument; that with `mode` `any`; that with `mode` `any` and `category` `noise`. A change that equals the request or an earlier change is not tried again. The last two search every category of every visible item under `any`, so none of them matches only when no title, text or attachment name holds a word.
 
+7. Count the items the request selects (`matches`, [Matches](#matches)).
+
 Weights and a reranker model are not included. If the evaluation query set (U3) shows that the fused results fall short, the weights are then opened as configuration, and if a served reranker model is available, a step that applies it to the top candidates is considered.
 
 ## Cost of step 6
@@ -40,11 +42,34 @@ Measured with 200,000 items in 20,000 containers from 300 senders, a tenth of th
 
 The name passes take most of the time an empty answer adds: 94 ms for the distinct sender names, which reads every visible item, and 99 ms for the container names, of which 73 ms normalize 20,000 names. Each lookup that keeps a `sender` reads every match of the word, about 80 ms for a word in one item of eight. An index on `items.sender_name` would let the sender pass read one visible item per distinct name instead of every item, and a stored normalized container name would leave the container pass its 26 ms of SQL; neither is added. The table was measured while the container pass ran for every word of an answer without hits; a request whose words are all in some text no longer pays it.
 
+## Matches
+
+An answer carries `matches`, the number of visible items that the words of the query, by keyword, and the filters select ([ADR 0014](../adr/0014-a-search-lists-every-match-in-time-order-and-says-how-many-there-are.md)). It counts what the keyword search of step 2 would find without its 100 candidates: the conditions of step 1, the per-row checks of `sender`, `recipient`, `folder` and of short and long terms, in no order. Items found by meaning alone are not counted. `matches` is absent where the query has no word that [Query translation](indexing.md#query-translation) gives a term, as for a query of punctuation alone.
+
+- The count examines at most 10,000 rows (`search::MAX_EXAMINED`). A row is examined when the SQL conditions let it through to the per-row checks, so hidden and deleted items, and items of another source, container, time or category, never count toward the bound (R26). A row that the per-row checks refuse does count, so a count with `sender` stops after 10,000 items of the time span, whoever sent them.
+- A count that ends within the bound is `{"total": n}`. One that stops there is `{"at_least": n}`: the items it kept among the rows it examined, or the items the hits mark with `hit`, whichever is more. A client that needs the exact number narrows `from` and `to` and adds the counts.
+- A search by relevance whose `total` is larger than the items its hits mark shows a sample: the hits come from the 100 best keyword candidates and the 100 nearest chunks.
+- An ingest between two calls can change the count; each answer counts the archive as that call saw it.
+
+## Cost of `matches`
+
+Measured with 200,000 items in 20,000 containers from 300 senders, a tenth of the items hidden from the scope and one in twenty `noise`, with a dev build (median of 9 runs after one warm-up, file DB). The common word is in one visible item of eight, 21,405 items, and the sender in one of 300.
+
+| Request | Before | After |
+|---|---|---|
+| A common word | 55 ms | 68 ms |
+| A common word, `limit` 50 | 62 ms | 75 ms |
+| A common word and a `sender` | 104 ms | 127 ms |
+| Two common words under `any` | 105 ms | 104 ms |
+
+The count adds about 16 ms where it stops at its bound. The change that let the count share the scan of the search made the search itself faster, which the table includes: 4 ms for one word, and 13 ms under `any`, where a row no longer asks the index again when every term is one the index matches exactly. The time is SQLite's: the rows come from the doclist of the index, each joined with its item. An SQL `COUNT` over the same statement, for requests without a per-row check, took 2.5 ms less and is not used. A count with a `sender` checks each row in the daemon and adds about 30 ms.
+
 ## Result format
 
 ```json
 {
   "semantic": "ok",
+  "matches": {"total": 162},
   "hits": [
     {
       "anchor_item_id": 48213,
@@ -71,6 +96,7 @@ The name passes take most of the time an empty answer adds: 94 ms for the distin
 - `semantic` is `disabled` when embedding is off or the request sets `semantic: false`, `unavailable` when the query vector cannot be had within `query_timeout_ms`, the model is marked as changed, or the embed stage has not run yet, and `ok` otherwise.
 - A keyword item counts as the first chunk (lowest `part_no`) that holds it and has no hidden or deleted item; otherwise it is a unit of its own. The lines of a chunk unit are the chunk's items, with `hit` on the keyword matches; there is no per-chunk line limit beyond the 4,000 characters of each field and the 100,000 of the answer.
 - The response size is limited to the characters in the table under [Limits](security.md#limits). An answer that would exceed them keeps the leading hits that fit and carries `truncated: true`.
+- `matches` says how many items the words and the filters select, as `{"total": n}` or `{"at_least": n}` ([Matches](#matches)). It stands in an answer with or without hits, `{"total": 0}` in one that found nothing by keyword.
 - `words_in_no_text`, `words_in_sender_names`, `words_in_container_names` and `would_match` say what the items the scope sees hold of the request ([Procedure](#procedure), step 6). Each is absent when it is empty. `words_in_no_text` can stand beside hits, under `any` and with hits found by meaning; `would_match` stands only in an answer without hits. Whether an answer has a hit is decided before the size limit, so an answer whose hits were all cut carries `truncated` and no `would_match`. In an answer with no hit, `would_match` is absent exactly when `words_in_no_text` lists every word of the query: no item the scope sees holds any of them in its title, its text or the name of an attachment, so no change of the request finds one by keyword. The last combined change of step 6 makes this so, since it matches whenever some visible item holds a word. `words_in_sender_names` and `words_in_container_names` can stand beside it. Only a query with no word that [Query translation](indexing.md#query-translation) gives a term, such as one of punctuation alone, gets an answer with no hit and none of the four fields.
 - An entry of `would_match` is the arguments a client changes in its next call: `{"mode": "any"}`, `{"category": "noise"}`, `{"without": ["sender"]}`, or a combination of them, such as `{"mode": "any", "without": ["container_id", "sender"]}`. `without` names arguments to leave out; leaving out `category` searches everything but `noise`. An answer that found nothing:
 
@@ -78,6 +104,7 @@ The name passes take most of the time an empty answer adds: 94 ms for the distin
 {
   "semantic": "disabled",
   "hits": [],
+  "matches": {"total": 0},
   "words_in_no_text": ["Gildong"],
   "words_in_sender_names": ["Gildong"],
   "would_match": [{"mode": "any"}]
