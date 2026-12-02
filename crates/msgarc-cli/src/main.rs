@@ -1436,12 +1436,8 @@ fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     if result.truncated {
         out!("(more hits than fit in one answer)");
     }
-    match result.matches {
-        Some(query::Matches::Total(count)) if count != printed.len() => {
-            out!("(matches: {count})")
-        }
-        Some(query::Matches::AtLeast(count)) => out!("(matches: at least {count})"),
-        _ => {}
+    if let Some(note) = matches_note(result.matches, printed.len()) {
+        out!("{note}");
     }
     if let Some(cursor) = &result.next_cursor {
         out!("(more with --cursor {cursor})");
@@ -1459,6 +1455,15 @@ fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
         out!("(would match {})", change_flags(change));
     }
     Ok(())
+}
+
+/// The line for `matches` under `lines` printed lines, where it says more than the lines do.
+fn matches_note(matches: Option<query::Matches>, lines: usize) -> Option<String> {
+    match matches? {
+        query::Matches::Total(count) if count != lines => Some(format!("(matches: {count})")),
+        query::Matches::AtLeast(count) => Some(format!("(matches: at least {count})")),
+        query::Matches::Total(_) => None,
+    }
 }
 
 /// A change of `would_match` in the flags of `msgarc search`: `with --any, without --sender`.
