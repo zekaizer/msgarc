@@ -794,8 +794,8 @@ pub(crate) struct ItemFilter {
     pub deny: i64,
     /// JSON array of the ids of the visible sources the request selects.
     pub sources: String,
-    /// JSON array of container ids, or None for every container.
-    pub containers: Option<String>,
+    /// None for every container.
+    pub containers: Option<Vec<i64>>,
     pub from: Option<i64>,
     pub to: Option<i64>,
     /// Normalized with `text::normalize`, as are `recipient` and `folder`.
@@ -1921,10 +1921,7 @@ impl Archive<'_> {
         Ok(ItemFilter {
             deny: visible.deny,
             sources: visible.select(args.source.as_ref(), args.kind.as_ref())?,
-            containers: args
-                .container_id
-                .as_ref()
-                .map(|ids| json_ids(ids.to_vec().into_iter())),
+            containers: args.container_id.as_ref().map(OneOrMany::to_vec),
             from,
             to,
             sender: args.sender.as_deref().map(crate::text::normalize),

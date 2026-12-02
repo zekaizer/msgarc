@@ -372,11 +372,21 @@ fn statement(
             bind(filter.sources.clone().into())
         ),
     ]);
-    if let Some(containers) = &filter.containers {
-        conditions.push(format!(
+    match filter.containers.as_deref() {
+        // An equality lets a walk in time order follow the index on the container and the time;
+        // the items of several containers are sorted.
+        Some([container]) => {
+            conditions.push(format!("i.container_id = ?{}", bind((*container).into())));
+        }
+        Some(containers) => conditions.push(format!(
             "i.container_id IN (SELECT value FROM json_each(?{}))",
-            bind(containers.clone().into())
-        ));
+            bind(
+                serde_json::to_string(containers)
+                    .expect("integers serialize")
+                    .into()
+            )
+        )),
+        None => {}
     }
     if let Some(from) = filter.from {
         conditions.push(format!("i.ts_ms >= ?{}", bind(from.into())));
@@ -582,6 +592,65 @@ mod tests {
             .collect();
         ids.sort();
         ids
+    }
+
+    /// The details of the query plan of the statement that a listing by `filter` reads with.
+    fn listing_plan(store: &Store, filter: &ItemFilter, walk: Walk) -> Vec<String> {
+        let (sql, values) = statement(None, filter, walk);
+        let mut explained = store
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        explained
+            .query_map(rusqlite::params_from_iter(values), |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn r48_a_listing_reads_the_items_in_time_order_through_an_index_without_sorting_them() {
+        let store = indexed(&["가", "나", "다"]);
+        let filter = |containers: Option<&[i64]>, span: bool, sender: Option<&str>| ItemFilter {
+            deny: 0,
+            sources: "[1]".to_string(),
+            containers: containers.map(<[i64]>::to_vec),
+            from: span.then_some(1),
+            to: span.then_some(3),
+            sender: sender.map(str::to_string),
+            recipient: None,
+            folder: None,
+            categories: DEFAULT_CATEGORIES.to_string(),
+            addresses: false,
+        };
+        let cursor = Some(Key {
+            ts_ms: 2,
+            seq: NO_SEQ,
+            id: 2,
+        });
+        for direction in [Direction::Oldest, Direction::Newest] {
+            for (containers, span, sender, after, index) in [
+                (None, false, Some("홍"), None, "items_ts"),
+                (None, true, None, None, "items_ts"),
+                (None, false, Some("홍"), cursor, "items_ts"),
+                (Some(&[1][..]), false, None, None, "items_container_ts"),
+                (Some(&[1]), true, Some("홍"), cursor, "items_container_ts"),
+            ] {
+                let walk = Walk::Time { direction, after };
+                let plan = listing_plan(&store, &filter(containers, span, sender), walk);
+                let case = format!("{direction:?} {containers:?} {span} {after:?}: {plan:?}");
+                assert!(plan[0].contains(&format!("USING INDEX {index}")), "{case}");
+                // Only the items of one time, which the index on the time alone leaves in no order,
+                // may be sorted.
+                assert!(
+                    plan.iter()
+                        .all(|detail| !detail.starts_with("USE TEMP B-TREE")
+                            || (index == "items_ts"
+                                && detail == "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY")),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]
