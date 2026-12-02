@@ -119,6 +119,24 @@ Listings without a query, on the same archive; the month holds 38,242 visible it
 
 A page of a listing by sender costs its 10,000 examined rows, about 25 ms of them in the per-row check of the name. The count of a first page examines another 10,000 rows. A listing that finds nothing pays for `would_match`. For a sender that matches no one in one day, leaving out `from` and leaving out `to` each give a probe that checks the name of 10,000 rows, the bound of a page; before the probes of a listing had that bound, they checked the name of every item of the archive, and the request took 506 ms. On an archive of the same size where one container holds 100,000 items, a listing of that container takes 17 ms for its first page and 2 ms for page 100, and with a `sender` 65 ms; when one container was a condition on a list, SQLite sorted the items of the container after the cursor on every page, 117 ms, 103 ms and 152 ms. Two containers, one of them that one, still take 118 ms a page. Before the statement kept SQLite off the index on the source, which every visible item matches, a month took 102 ms and a sender in a month 142 ms: SQLite read every item of the source and sorted them.
 
+The tables above were measured while the daemon checked `sender` on each row.
+
+## Cost of senders
+
+The pass over the sender names ([Senders](#senders)) on the same archive, with a dev build (median of 9 runs after one warm-up; before and after alternated three times, and the table gives the middle of the three). The sender is one of 300, with 131 visible items in the month; the rare sender has 16 visible items in all.
+
+| Request | Before | After |
+|---|---|---|
+| A common word, by relevance | 68 ms | 161 ms |
+| A common word and a `sender` | 130 ms (`at_least` 35) | 142 ms (`total` 78) |
+| A sender in a month, first page | 65 ms (32 hits) | 128 ms (50 hits) |
+| The same, second page | 39 ms (36 hits) | 110 ms (50 hits) |
+| The same, every page | 4 calls, 185 ms | 3 calls, 342 ms |
+| A rare sender, no time span, every page | 18 calls, 634 ms | 1 call, 281 ms |
+| A sender that no one has, in one day | 88 ms | 94 ms, a tool error |
+
+The pass takes 93 ms alone (median of 9): it reads every visible item to find 298 distinct names. That is what a request with a word or a `sender` adds, so a search for a common word takes 2.4 times as long as before, and a listing by a sender pays it on every page: a sender who wrote much is read in fewer calls that each cost more. The rare sender's one call is the pass, the page, which walks the index on the time through every visible item (114 ms), and the count, which scans them (73 ms), each timed alone on its statement. An index on `items.sender_name`, or a table of the sender names of each source kept at ingest, would bound the pass by the number of names; neither is added.
+
 ## Result format
 
 ```json
