@@ -513,8 +513,8 @@ pub struct SearchResult {
     /// `all` when a hit matched by keyword, which holds every word.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_no_text: Vec<String>,
-    /// The words that are part of the sender name of a visible item, as `sender` matches it. Looked
-    /// for among `words_in_no_text`, and among every word when `hits` is empty.
+    /// The words of the query that are part of the sender name of a visible item, as `sender`
+    /// matches it, whether or not a text holds them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words_in_sender_names: Vec<String>,
     /// The words that are part of the name of a container with a visible item, as the `query` of
@@ -1834,14 +1834,9 @@ impl Archive<'_> {
         } else {
             self.words_in_no_text(&visible, &words)?
         };
-        // A first name that a text mentions is still most useful as `sender`, while a container name
-        // that a text holds, such as a mail subject, is found by `query` already.
-        let senders_named = if found_nothing {
-            &words
-        } else {
-            &words_in_no_text
-        };
-        let words_in_sender_names = names.holding_words(senders_named);
+        // A name that a text holds as well is still a person, found by `sender`, while a container
+        // name that a text holds, such as a mail subject, is found by `query` already.
+        let words_in_sender_names = names.holding_words(&words);
         let words_in_container_names =
             self.words_in_container_names(&visible, &words_in_no_text)?;
         let would_match = if found_nothing {
@@ -4673,7 +4668,7 @@ mod tests {
     }
 
     #[test]
-    fn r45_an_answer_with_hits_says_only_which_words_no_text_holds() {
+    fn r45_an_answer_with_hits_says_which_words_no_text_holds_and_names_no_change() {
         let f = office();
         let (all, count) = search_answer(&f, json!({"query": "연차"}));
         assert_eq!(count, 1);
@@ -4686,6 +4681,58 @@ mod tests {
         assert_eq!(any["words_in_sender_names"], json!(["정하은"]));
         assert_eq!(any["words_in_container_names"], json!(null));
         assert_eq!(any["would_match"], json!(null));
+    }
+
+    #[test]
+    fn r45_a_word_of_a_sender_name_is_named_beside_the_hits_of_a_text_that_holds_it() {
+        let mut f = Fixture::new();
+        f.source(
+            "mail",
+            "email",
+            vec![
+                item(
+                    "m1",
+                    ("m1", "m1"),
+                    "27T09:00",
+                    "정하은",
+                    "이사 날짜 정했습니다. 정하은 드림",
+                ),
+                item(
+                    "m2",
+                    ("m2", "m2"),
+                    "27T10:00",
+                    "정하은",
+                    "이사 업체 견적 보냅니다",
+                ),
+                item("m3", ("m3", "m3"), "27T11:00", "박부장", "이사 축하해요"),
+            ],
+            &[],
+        );
+        for request in [
+            json!({"query": "정하은 이사"}),
+            json!({"query": "정하은 이사", "order": "oldest"}),
+            json!({"query": "정하은 휴가", "mode": "any"}),
+            json!({"query": "드림 하은"}),
+        ] {
+            let (answer, count) = search_answer(&f, request.clone());
+            assert_eq!(count, 1, "{request}: {answer}");
+            let named = if request["query"] == "드림 하은" {
+                json!(["하은"])
+            } else {
+                json!(["정하은"])
+            };
+            assert_eq!(answer["words_in_sender_names"], named, "{request}");
+        }
+        assert_eq!(
+            hit_ids(&f, &none(), json!({"query": "이사", "sender": "정하은"})),
+            ["m1", "m2"],
+            "the name named in sender"
+        );
+        assert_eq!(
+            search_answer(&f, json!({"sender": "정하은"})).0["words_in_sender_names"],
+            json!(null),
+            "a listing has no word"
+        );
     }
 
     #[test]
