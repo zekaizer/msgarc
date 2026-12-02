@@ -164,7 +164,7 @@ pub(crate) fn keyword_search(
 ) -> Result<Vec<KeywordHit>> {
     let mut hits = Vec::new();
     if limit > 0 {
-        scan(store, words, filter, Walk::Ranked, None, |kept| {
+        scan(store, Some(words), filter, Walk::Ranked, None, |kept| {
             hits.push(KeywordHit {
                 id: kept.id,
                 score: kept.score,
@@ -175,9 +175,9 @@ pub(crate) fn keyword_search(
     Ok(hits)
 }
 
-/// Whether `keyword_search` finds at least one item. Reads the matches in no order, up to the first
-/// one it keeps.
-pub(crate) fn has_match(store: &Store, words: &Words, filter: &ItemFilter) -> Result<bool> {
+/// Whether `keyword_search` finds at least one item, or without words, whether `filter` selects one.
+/// Reads them in no order, up to the first one it keeps.
+pub(crate) fn has_match(store: &Store, words: Option<&Words>, filter: &ItemFilter) -> Result<bool> {
     let mut found = false;
     scan(store, words, filter, Walk::Unordered, None, |_| {
         found = true;
@@ -186,11 +186,11 @@ pub(crate) fn has_match(store: &Store, words: &Words, filter: &ItemFilter) -> Re
     Ok(found)
 }
 
-/// How many items `keyword_search` finds without a limit: every one where the scan ends within
-/// `bound` examined rows, and otherwise those among the rows it examined.
+/// How many items `keyword_search` finds without a limit, or without words, `filter` selects: every
+/// one where the scan ends within `bound` examined rows, and otherwise those among the rows it examined.
 pub(crate) fn count(
     store: &Store,
-    words: &Words,
+    words: Option<&Words>,
     filter: &ItemFilter,
     bound: usize,
 ) -> Result<Matches> {
@@ -211,11 +211,12 @@ pub(crate) struct Page {
     pub more: Option<Key>,
 }
 
-/// The items that `keyword_search` finds without a limit, in `direction` after `after` where given:
-/// at most `limit`, and fewer, even none, where the page examined `bound` rows first.
+/// The items that `keyword_search` finds without a limit, or without words, `filter` selects, in
+/// `direction` after `after` where given: at most `limit`, and fewer, even none, where the page
+/// examined `bound` rows first.
 pub(crate) fn page(
     store: &Store,
-    words: &Words,
+    words: Option<&Words>,
     filter: &ItemFilter,
     direction: Direction,
     after: Option<Key>,
@@ -243,7 +244,7 @@ pub(crate) fn page(
 /// The order in which `scan` hands over the rows it selects.
 #[derive(Debug, Clone, Copy)]
 enum Walk {
-    /// Best match first, by BM25.
+    /// Best match first, by BM25; with words only.
     Ranked,
     /// In no order.
     Unordered,
@@ -272,19 +273,20 @@ enum Scanned {
     Bounded { last: Key },
 }
 
-/// Hands the visible items that `filter` selects and `words` match to `visit` in the order of `walk`,
+/// Hands the visible items that `filter` selects and `words`, where given, match to `visit` in the
+/// order of `walk`,
 /// until `visit` returns false, no row is left, or `bound` rows were examined. A row is examined when
 /// the SQL conditions let it through to the checks of `ItemMatch::holds` and `Words::hold`, so hidden
 /// and deleted items never count toward the bound (R26).
 fn scan(
     store: &Store,
-    words: &Words,
+    words: Option<&Words>,
     filter: &ItemFilter,
     walk: Walk,
     bound: Option<usize>,
     mut visit: impl FnMut(Kept) -> bool,
 ) -> Result<Scanned> {
-    if !words.has_terms() {
+    if words.is_some_and(|words| !words.has_terms()) {
         return Ok(Scanned::Done);
     }
     let (sql, values) = statement(words, filter, walk);
@@ -311,7 +313,7 @@ fn scan(
         let sender: Option<String> = row.get(1)?;
         let folder: Option<String> = row.get(2)?;
         if item.holds(conn, id, sender.as_deref(), folder.as_deref())?
-            && words.hold(conn, id)?
+            && words.map_or(Ok(true), |words| words.hold(conn, id))?
             && !visit(Kept {
                 id,
                 key,
@@ -328,7 +330,7 @@ fn scan(
 /// the place in time order of each row that the conditions SQL can check let through, in the order of
 /// `walk`.
 fn statement(
-    words: &Words,
+    words: Option<&Words>,
     filter: &ItemFilter,
     walk: Walk,
 ) -> (String, Vec<rusqlite::types::Value>) {
@@ -337,15 +339,24 @@ fn statement(
         values.push(value);
         values.len()
     };
-    let mut conditions = vec![
-        format!("items_fts MATCH ?{}", bind(words.expr().into())),
+    let mut conditions = Vec::new();
+    let from = match words {
+        Some(words) => {
+            conditions.push(format!("items_fts MATCH ?{}", bind(words.expr().into())));
+            "items_fts JOIN items i ON i.id = items_fts.rowid"
+        }
+        None => "items i",
+    };
+    // The unary plus keeps SQLite from reading the items by their source, which nearly every item
+    // matches, and sorting them all: a walk in time order follows the index on the time instead.
+    conditions.extend([
         "i.deleted_at IS NULL".to_string(),
         format!("(i.restriction_mask & ?{}) = 0", bind(filter.deny.into())),
         format!(
-            "i.source_id IN (SELECT value FROM json_each(?{}))",
+            "+i.source_id IN (SELECT value FROM json_each(?{}))",
             bind(filter.sources.clone().into())
         ),
-    ];
+    ]);
     if let Some(containers) = &filter.containers {
         conditions.push(format!(
             "i.container_id IN (SELECT value FROM json_each(?{}))",
@@ -382,7 +393,7 @@ fn statement(
     };
     let sql = format!(
         "SELECT i.id, i.sender_name, i.folder, {score} AS score, i.ts_ms, coalesce(i.seq, {NO_SEQ})
-         FROM items_fts JOIN items i ON i.id = items_fts.rowid
+         FROM {from}
          WHERE {}
          {order}",
         conditions.join(" AND ")

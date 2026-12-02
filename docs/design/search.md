@@ -16,10 +16,10 @@
    - The units come from the top 100 keyword items and the top 100 chunks, so a search whose units fold into fewer than `limit` hits returns fewer.
 6. Say what the items the scope sees hold of the request (R45, [ADR 0013](../adr/0013-a-search-that-finds-nothing-says-what-would-match.md)). A word is a whitespace-separated word of the query as written that [Query translation](indexing.md#query-translation) gives a term, each once, in query order. Each lookup is the keyword search of step 2 with the conditions of step 1, read in no order up to the first item it keeps, so hidden and deleted items count for nothing (R26), and the `recipient` of a request matches addresses only where the scope shows them (R34).
    - `words_in_no_text`: each word alone, without the filters of the request, in every category. Not looked up under `all` when a hit matched by keyword, since that hit holds every word. The lookup searches the index, so a word that only an attachment name holds is not listed.
-   - `words_in_sender_names`: the words of `words_in_no_text`, or every word when there is no hit, that are part of the sender name of a visible item. A first name that some text mentions is still most useful as `sender`.
+   - `words_in_sender_names`: the words of `words_in_no_text`, or every word when the request found nothing, that are part of the sender name of a visible item. A first name that some text mentions is still most useful as `sender`.
    - `words_in_container_names`: the words of `words_in_no_text` that are part of the name of a container that holds a visible item. A word that a text holds is found by `query` already, also where a mail thread is named by its subject, which is indexed as its title.
    - Names and words are normalized and compared as the `sender` filter compares, so a word listed there works as `sender`, or as the `query` of `containers`.
-   - `would_match`, only when there is no hit: the request with one change at a time, by keyword alone. The single changes are `mode` `any` where the request asked `all` with two words or more, `category` `noise` where it named no category, and leaving out each filter argument it set, in the order `source`, `kind`, `container_id`, `sender`, `recipient`, `folder`, `category`, `from`, `to`. Every single change that matches is listed in that order. When none matches, three combined changes are tried, and the first that matches is the only entry: leaving out every filter argument; that with `mode` `any`; that with `mode` `any` and `category` `noise`. A change that equals the request or an earlier change is not tried again. The last two search every category of every visible item under `any`, so none of them matches only when no title, text or attachment name holds a word.
+   - `would_match`, only when the request found nothing: the answer has no hit, the request no `cursor` and the answer no `next_cursor`. It is the request with one change at a time, by keyword alone, or by the filters alone for a request without a query. The single changes are `mode` `any` where the request asked `all` with two words or more, `category` `noise` where it named no category, and leaving out each filter argument it set, in the order `source`, `kind`, `container_id`, `sender`, `recipient`, `folder`, `category`, `from`, `to`. Every single change that matches is listed in that order. When none matches, three combined changes are tried, and the first that matches is the only entry: leaving out every filter argument; that with `mode` `any`; that with `mode` `any` and `category` `noise`. A change that equals the request or an earlier change is not tried again, and neither is one that leaves a request without a query with no filter, which `search` refuses. The last two search every category of every visible item under `any`, so none of them matches only when no title, text or attachment name holds a word.
 
 7. Count the items the request selects (`matches`, [Matches](#matches)).
 
@@ -53,6 +53,13 @@ With `order` `oldest` or `newest`, a search lists every item that the words of t
 - A page stops at `limit` hits or after it has examined 10,000 rows, as a count does ([Matches](#matches)). A page that stops at the bound can hold fewer hits than `limit`, or none, and carries `next_cursor` at the last row it examined. Hidden and deleted items never reach the bound, so where a page ends depends on visible items alone (R26). A read ends at the first answer without `next_cursor`.
 - A page read with a cursor carries no `matches`. Nor does it carry `would_match`, and nor does a page that reads on: only an answer without hits, without a cursor and without `next_cursor` has found nothing.
 - With words, SQLite reads every match of the terms from the index, joins each with its item and sorts those after the cursor by time; the time of the cursor is a range condition, so the sort holds only what comes after it.
+
+### Without a query
+
+A request without `query`, or with whitespace only, lists the items its filters select (R48): what a sender, a recipient, a folder, a category, a container, a source or a time span holds, across containers. It is a time order, `newest` unless `order` says `oldest`, with every rule above: a page per call, `next_cursor`, `matches` and the bound. A hit has `matched` empty and its line no `hit`, since nothing was searched by word. `noise` is left out unless `category` names it, as in every search (R43), while `range` and `context` show every item. A request with neither a query nor a filter is a tool error, and so is `order` `relevance` without a query.
+
+- The listing reads the items in time order from the index on the time, from `from`, `to` or the cursor, and checks `sender`, `recipient` and `folder` on each row in the daemon, so those rows count toward the bound. A listing by a sender who wrote little reads 10,000 items of other senders per page, and many of its pages are short or empty; an index on the sender name would bound it and is not added. Narrowing `from` and `to` narrows what it reads.
+- `would_match` works as for a query, by the filters alone. A `sender` that matches no one, beside another filter, names `{"without": ["sender"]}`. Beside no other filter it names no such change, since the request it leaves is refused.
 
 ## Matches
 
@@ -88,6 +95,20 @@ Pages in time order, on the same archive; the first page carries the count:
 | A common word and a `sender`, first page (35 hits, then `next_cursor` at the bound) | 88 ms |
 
 A later page costs what reading the matches of the word from the index costs, about 28 ms for 24,000 rows with the hidden ones, whatever the cursor: the time of the cursor narrows the sort, not the read.
+
+Listings without a query, on the same archive; the month holds 38,242 visible items, the sender one in 300 of them, the rare sender 16 items in all:
+
+| Request | Time |
+|---|---|
+| A month, first page | 14 ms |
+| A month, page 100 | 3 ms |
+| A sender in a month, first page (32 hits, then `next_cursor` at the bound) | 65 ms |
+| The same, second page | 39 ms |
+| A rare sender, no time span, first page (1 hit) | 62 ms |
+| The same, page 8 (no hit) | 36 ms |
+| A sender that matches no one, in one day | 498 ms |
+
+A page of a listing by sender costs its 10,000 examined rows, about 25 ms of them in the per-row check of the name. The count of a first page examines another 10,000 rows. A listing that finds nothing pays for `would_match`: leaving out `from` or `to` lets a probe check the name of every item of the archive. Before the statement kept SQLite off the index on the source, which every visible item matches, a month took 102 ms and a sender in a month 142 ms: SQLite read every item of the source and sorted them.
 
 ## Result format
 

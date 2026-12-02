@@ -173,13 +173,15 @@ fn r8_ic2_stdio_new_protocol_search_then_context() {
     let search = &list["result"]["tools"][0];
     assert_eq!(
         search["inputSchema"]["required"],
-        json!(["query"]),
-        "{search}"
+        json!(null),
+        "a filter without a query lists: {search}"
     );
-    assert!(
-        search["inputSchema"]["properties"]["mode"].is_object(),
-        "{search}"
-    );
+    for argument in ["query", "mode", "order", "cursor"] {
+        assert!(
+            search["inputSchema"]["properties"][argument].is_object(),
+            "{argument}: {search}"
+        );
+    }
     assert_eq!(
         (&list["result"]["ttlMs"], &list["result"]["cacheScope"]),
         (&json!(3_600_000), &json!("private"))

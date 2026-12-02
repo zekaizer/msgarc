@@ -104,8 +104,10 @@ fn yes() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
-    /// Search terms separated by whitespace.
-    pub query: String,
+    /// Search terms separated by whitespace. Leave it out to list the items that the other arguments
+    /// select, newest first unless order is oldest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     /// `all`: every term must match. `any`: at least one term must match; list wording variants.
     #[serde(default)]
     pub mode: Mode,
@@ -146,9 +148,9 @@ pub struct SearchArgs {
     /// at most 200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    /// `relevance`, the default: the best matches, which can be a sample. `oldest` or `newest`: every
-    /// item that the words, by keyword alone, and the filters select, each once, in time order, a page
-    /// per call.
+    /// `relevance`, the default with a query: the best matches, which can be a sample. `oldest` or
+    /// `newest`: every item that the words, by keyword alone, and the filters select, each once, in
+    /// time order, a page per call. `newest` is the default without a query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Order>,
     /// The next_cursor of the previous answer, to read on in the same time order.
@@ -169,7 +171,7 @@ impl SearchArgs {
     /// `query` with every other argument at its default.
     pub fn new(query: impl Into<String>) -> SearchArgs {
         SearchArgs {
-            query: query.into(),
+            query: Some(query.into()),
             mode: Mode::All,
             semantic: true,
             source: None,
@@ -185,6 +187,13 @@ impl SearchArgs {
             order: None,
             cursor: None,
         }
+    }
+
+    /// `query`, where it holds more than whitespace.
+    fn query_text(&self) -> Option<&str> {
+        self.query
+            .as_deref()
+            .filter(|query| !query.trim().is_empty())
     }
 
     /// The filter arguments this request sets, in the order of `FilterArg`.
@@ -251,13 +260,16 @@ impl Change {
     }
 }
 
-/// The changes that `would_match` tries on `args`, a request without hits: the single changes, in
+/// The changes that `would_match` tries on `args`, a request that found nothing: the single changes, in
 /// the order an answer lists them, and the combined changes, in the order they are tried. Together
 /// the combined ones search every category without a filter, under `any` where `all` was asked, so
 /// that none of them matches only when no word of the query is in a text.
 fn changes(args: &SearchArgs) -> (Vec<Change>, Vec<Change>) {
     let filters = args.filters();
-    let any = (args.mode == Mode::All && query_words(&args.query).len() >= 2).then_some(Mode::Any);
+    let words = args
+        .query_text()
+        .map_or(0, |query| query_words(query).len());
+    let any = (args.mode == Mode::All && words >= 2).then_some(Mode::Any);
     let noise = || Some("noise".to_string());
     let mut single = Vec::new();
     if any.is_some() {
@@ -302,6 +314,12 @@ fn changes(args: &SearchArgs) -> (Vec<Change>, Vec<Change>) {
             combined.push(change);
         }
     }
+    // A change that leaves neither a query nor a filter makes a request that `search` refuses.
+    let sendable = |change: &Change| {
+        args.query_text().is_some() || !change.applied_to(args).filters().is_empty()
+    };
+    single.retain(sendable);
+    combined.retain(sendable);
     (single, combined)
 }
 
@@ -516,7 +534,8 @@ pub struct SearchResult {
 pub enum Matches {
     #[serde(rename = "total")]
     Total(usize),
-    /// Never fewer than the items the answer marks with `hit`.
+    /// Never fewer than the items the answer shows as selected: those its lines mark with `hit`, or in
+    /// time order its hits.
     #[serde(rename = "at_least")]
     AtLeast(usize),
 }
@@ -1279,23 +1298,42 @@ fn fit(mut result: SearchResult, page: Option<(Direction, &search::Page)>) -> Se
 
 /// How a `search` request reads the archive, parsed once from its arguments. A combination of them
 /// that means nothing is a tool error here and has no variant.
-#[derive(Debug, Clone, Copy)]
 enum Plan<'a> {
     /// The best matches of `query`: a sample, without pages.
-    Relevance { query: &'a str, limit: usize },
-    /// Every item that the words of `query` and the filters select, each once, in time order after
-    /// `after` where given, a page of `limit` at most.
+    Relevance { query: Query<'a>, limit: usize },
+    /// Every item that the words of `query`, where given, and the filters select, each once, in time
+    /// order after `after` where given, a page of `limit` at most.
     Timeline {
-        query: &'a str,
+        query: Option<Query<'a>>,
         direction: Direction,
         after: Option<Key>,
         limit: usize,
     },
 }
 
+/// The query of a request, as written and as the index searches it.
+struct Query<'a> {
+    text: &'a str,
+    words: search::Words,
+}
+
 impl<'a> Plan<'a> {
     fn of(args: &'a SearchArgs) -> QueryResult<Plan<'a>> {
-        check_query(&args.query)?;
+        let query = args.query_text();
+        match query {
+            Some(query) => check_query(query)?,
+            None if args.filters().is_empty() => {
+                return Err(QueryError::BadArgument(
+                    "the request has neither a query nor a filter: give at least one search term, or a filter such as sender, container_id, category, from or to to list the items it selects"
+                        .to_string(),
+                ));
+            }
+            None => {}
+        }
+        let query = query.map(|text| Query {
+            text,
+            words: search::Words::new(text, args.mode),
+        });
         let cursor = args.cursor.as_deref().map(Cursor::parse).transpose()?;
         let order = match (args.order, cursor) {
             (Some(order), Some(cursor)) if order != cursor.direction.into() => {
@@ -1309,28 +1347,36 @@ impl<'a> Plan<'a> {
             }
             (Some(order), _) => order,
             (None, Some(cursor)) => cursor.direction.into(),
-            (None, None) => Order::Relevance,
+            (None, None) if query.is_some() => Order::Relevance,
+            (None, None) => Order::Newest,
         };
-        let query = args.query.as_str();
-        let timeline = |direction| Plan::Timeline {
+        let direction = match order {
+            Order::Relevance => {
+                return Ok(Plan::Relevance {
+                    query: query.ok_or_else(|| {
+                        QueryError::BadArgument(
+                            "order relevance ranks the words of a query: give a query, or set order to oldest or newest to list the items the filters select"
+                                .to_string(),
+                        )
+                    })?,
+                    limit: bounded(args.limit, 10, 1, 50),
+                });
+            }
+            Order::Oldest => Direction::Oldest,
+            Order::Newest => Direction::Newest,
+        };
+        Ok(Plan::Timeline {
             query,
             direction,
             after: cursor.map(|cursor| cursor.after),
             limit: bounded(args.limit, 50, 1, 200),
-        };
-        Ok(match order {
-            Order::Relevance => Plan::Relevance {
-                query,
-                limit: bounded(args.limit, 10, 1, 50),
-            },
-            Order::Oldest => timeline(Direction::Oldest),
-            Order::Newest => timeline(Direction::Newest),
         })
     }
 
-    fn query(&self) -> &'a str {
+    fn query(&self) -> Option<&Query<'a>> {
         match self {
-            Plan::Relevance { query, .. } | Plan::Timeline { query, .. } => query,
+            Plan::Relevance { query, .. } => Some(query),
+            Plan::Timeline { query, .. } => query.as_ref(),
         }
     }
 }
@@ -1380,15 +1426,8 @@ impl Cursor {
     }
 }
 
-/// The tool error of a query that `search` does not take: one without a word, or longer than a query
-/// can be.
+/// The tool error of a query longer than a query can be.
 fn check_query(query: &str) -> QueryResult<()> {
-    if query.trim().is_empty() {
-        return Err(QueryError::BadArgument(
-            "the query is empty: give at least one search term; to read a container without a query, call range"
-                .to_string(),
-        ));
-    }
     if query.chars().count() > MAX_QUERY_CHARS {
         return Err(QueryError::BadArgument(format!(
             "the query is longer than {MAX_QUERY_CHARS} characters"
@@ -1702,11 +1741,11 @@ impl Archive<'_> {
         let visible = self.visible(allow)?;
         let filter = self.item_filter(&visible, args)?;
         let query = plan.query();
-        let searched = search::Words::new(query, args.mode);
-        let (semantic, hits, page) = match plan {
-            Plan::Relevance { limit, .. } => {
+        let searched = query.map(|query| &query.words);
+        let (semantic, hits, page) = match &plan {
+            Plan::Relevance { query, limit } => {
                 let (semantic, hits) =
-                    self.ranked(&visible, &filter, &searched, args, limit, Ranking::Hybrid)?;
+                    self.ranked(&visible, &filter, query, args, *limit, Ranking::Hybrid)?;
                 (semantic, hits, None)
             }
             Plan::Timeline {
@@ -1716,24 +1755,27 @@ impl Archive<'_> {
                 ..
             } => {
                 let page = search::page(
-                    self.store, &searched, &filter, direction, after, limit, bound,
+                    self.store, searched, &filter, *direction, *after, *limit, bound,
                 )?;
                 let hits = self.listed(&visible, &page.keys, query)?;
-                (Semantic::Disabled, hits, Some((direction, page)))
+                (Semantic::Disabled, hits, Some((*direction, page)))
             }
         };
-        let matches = if args.cursor.is_none() && searched.has_terms() {
-            let marked: HashSet<i64> = hits
-                .iter()
-                .flat_map(|hit| hit.lines.iter().filter(|line| line.hit))
-                .map(|line| line.item_id)
-                .collect();
-            Some(
-                match search::count(self.store, &searched, &filter, bound)? {
-                    Matches::AtLeast(counted) => Matches::AtLeast(counted.max(marked.len())),
-                    total => total,
-                },
-            )
+        let matches = if args.cursor.is_none() && searched.is_none_or(search::Words::has_terms) {
+            // The items the answer shows as selected: by relevance the lines marked `hit`, in time
+            // order every hit, which a listing does not mark.
+            let shown: HashSet<i64> = match page {
+                None => hits
+                    .iter()
+                    .flat_map(|hit| hit.lines.iter().filter(|line| line.hit))
+                    .map(|line| line.item_id)
+                    .collect(),
+                Some(_) => hits.iter().map(|hit| hit.anchor_item_id).collect(),
+            };
+            Some(match search::count(self.store, searched, &filter, bound)? {
+                Matches::AtLeast(counted) => Matches::AtLeast(counted.max(shown.len())),
+                total => total,
+            })
         } else {
             None
         };
@@ -1741,7 +1783,7 @@ impl Archive<'_> {
         let found_nothing = hits.is_empty()
             && args.cursor.is_none()
             && page.as_ref().is_none_or(|(_, page)| page.more.is_none());
-        let words = query_words(query);
+        let words = query.map_or_else(Vec::new, |query| query_words(query.text));
         let keyword_hit = hits
             .iter()
             .any(|hit| hit.matched.contains(&Matched::Keyword));
@@ -1788,22 +1830,33 @@ impl Archive<'_> {
         ))
     }
 
-    /// The hits of a page in time order: each item alone, as a match of the words of `query`.
-    fn listed(&self, visible: &Visible, keys: &[Key], query: &str) -> QueryResult<Vec<SearchHit>> {
-        let terms = match_terms(query);
+    /// The hits of a page in time order: each item alone, as a match of the words of `query` where
+    /// given.
+    fn listed(
+        &self,
+        visible: &Visible,
+        keys: &[Key],
+        query: Option<&Query>,
+    ) -> QueryResult<Vec<SearchHit>> {
+        let terms = query.map_or_else(Vec::new, |query| match_terms(query.text));
+        let matched = query.map_or_else(Vec::new, |_| vec![Matched::Keyword]);
         keys.iter()
             .map(|key| {
                 let row = self.item(visible, key.id)?;
                 let (source, kind) = self.source_of(visible, &row);
                 Ok(SearchHit {
                     anchor_item_id: row.id,
-                    matched: vec![Matched::Keyword],
+                    matched: matched.clone(),
                     source,
                     kind,
                     container: self.container_ref(row.container_id)?,
                     ts_start: self.ts(row.ts_ms),
                     ts_end: self.ts(row.ts_ms),
-                    lines: vec![self.line(&row, true, match_start(&row.text, &terms))?],
+                    lines: vec![self.line(
+                        &row,
+                        query.is_some(),
+                        match_start(&row.text, &terms),
+                    )?],
                 })
             })
             .collect()
@@ -1825,8 +1878,7 @@ impl Archive<'_> {
         };
         let visible = self.visible(allow)?;
         let filter = self.item_filter(&visible, args)?;
-        let searched = search::Words::new(query, args.mode);
-        let (semantic, hits) = self.ranked(&visible, &filter, &searched, args, limit, ranking)?;
+        let (semantic, hits) = self.ranked(&visible, &filter, &query, args, limit, ranking)?;
         let result = SearchResult {
             semantic,
             hits,
@@ -1886,7 +1938,7 @@ impl Archive<'_> {
         for word in words {
             if !search::has_match(
                 self.store,
-                &search::Words::new(word, Mode::All),
+                Some(&search::Words::new(word, Mode::All)),
                 &everything,
             )? {
                 absent.push(*word);
@@ -1932,11 +1984,10 @@ impl Archive<'_> {
         let matches = |change: &Change| -> QueryResult<bool> {
             let changed = change.applied_to(args);
             let filter = self.item_filter(visible, &changed)?;
-            Ok(search::has_match(
-                self.store,
-                &search::Words::new(&changed.query, changed.mode),
-                &filter,
-            )?)
+            let words = changed
+                .query_text()
+                .map(|query| search::Words::new(query, changed.mode));
+            Ok(search::has_match(self.store, words.as_ref(), &filter)?)
         };
         let (single, combined) = changes(args);
         let mut matching = Vec::new();
@@ -1955,13 +2006,13 @@ impl Archive<'_> {
         Ok(matching)
     }
 
-    /// The `limit` best hits of `args`, whose filter is `filter` and whose words are `searched`, under
-    /// `ranking`, before the size limit.
+    /// The `limit` best hits of `query` in `args`, whose filter is `filter`, under `ranking`, before the
+    /// size limit.
     fn ranked(
         &self,
         visible: &Visible,
         filter: &ItemFilter,
-        searched: &search::Words,
+        query: &Query,
         args: &SearchArgs,
         limit: usize,
         ranking: Ranking,
@@ -1973,7 +2024,7 @@ impl Archive<'_> {
             .semantic
             .filter(|_| args.semantic && ranking != Ranking::Keyword)
         {
-            match source.prepare(self.store, &args.query) {
+            match source.prepare(self.store, query.text) {
                 Ok((vector, index)) => {
                     semantic = Semantic::Ok;
                     let sources: Vec<i64> =
@@ -2004,10 +2055,10 @@ impl Archive<'_> {
         let found = if ranking == Ranking::Semantic {
             Vec::new()
         } else {
-            search::keyword_search(self.store, searched, filter, CANDIDATES)?
+            search::keyword_search(self.store, &query.words, filter, CANDIDATES)?
         };
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
-        let terms = match_terms(&args.query);
+        let terms = match_terms(query.text);
 
         // Fusion units, each with its best keyword rank and its semantic rank.
         let mut units: Vec<Unit> = Vec::new();
@@ -3984,20 +4035,28 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_query_is_a_tool_error_that_points_to_range() {
+    fn r48_a_request_with_neither_a_query_nor_a_filter_is_a_tool_error() {
         let f = archive();
-        for query in ["", " ", " \t\n　"] {
-            match f
-                .archive()
-                .call(&Allow::All, Tool::Search, json!({ "query": query }))
-            {
+        for args in [
+            json!({}),
+            json!({"query": ""}),
+            json!({"query": " \t\n　"}),
+            json!({"limit": 3, "mode": "any", "semantic": false}),
+            json!({"order": "oldest"}),
+        ] {
+            match f.archive().call(&Allow::All, Tool::Search, args.clone()) {
                 Err(QueryError::BadArgument(message)) => assert_eq!(
                     message,
-                    "the query is empty: give at least one search term; to read a container without a query, call range"
+                    "the request has neither a query nor a filter: give at least one search term, or a filter such as sender, container_id, category, from or to to list the items it selects",
+                    "{args}"
                 ),
-                other => panic!("{query:?}: expected a bad argument, got {other:?}"),
+                other => panic!("{args}: expected a bad argument, got {other:?}"),
             }
         }
+        assert_eq!(
+            answer(&f, Tool::Search, json!({"order": "relevance", "sender": "홍길동"})),
+            Err("order relevance ranks the words of a query: give a query, or set order to oldest or newest to list the items the filters select".to_string())
+        );
         for query in ["?!", "…", "🙂"] {
             let answer = f
                 .archive()
@@ -5056,6 +5115,9 @@ mod tests {
         for order in ["oldest", "newest"] {
             let listed = |limit: serde_json::Value| {
                 let mut args = json!({"query": "회의", "order": order});
+                if order == "newest" {
+                    args = json!({"category": "none"});
+                }
                 if !limit.is_null() {
                     args["limit"] = limit;
                 }
@@ -6269,12 +6331,16 @@ mod tests {
             json!({"query": "예약 기밀", "mode": "any", "order": "oldest", "limit": 3}),
             json!({"query": "예약", "sender": "김철수", "order": "oldest", "limit": 1}),
             json!({"query": "예약", "sender": "김철수", "order": "newest"}),
+            json!({"sender": "김철수", "order": "oldest", "limit": 1}),
+            json!({"sender": "김철수"}),
+            json!({"from": "2026-11-27", "limit": 4}),
+            json!({"container_id": seen.container("r0"), "order": "oldest", "limit": 2}),
         ] {
             let expected = pages(&seen, request.clone(), 3);
             assert_eq!(pages(&unseen, request.clone(), 3), expected, "{request}");
             assert_eq!(
                 listed(&expected).len(),
-                if request.get("sender").is_some() {
+                if request.get("sender").is_some() || request.get("container_id").is_some() {
                     5
                 } else {
                     10
@@ -6307,6 +6373,156 @@ mod tests {
         };
         assert_eq!(answer("kim@corp.example"), answer("nobody@corp.example"));
         assert_eq!(answer("kim@corp.example")["hits"], json!([]));
+        let listing = |recipient: &str| {
+            Archive {
+                addresses: false,
+                ..f.archive()
+            }
+            .call(
+                &none(),
+                Tool::Search,
+                json!({"recipient": recipient, "from": "2026-11-27"}),
+            )
+            .unwrap()
+            .0
+        };
+        assert_eq!(
+            listing("kim@corp.example"),
+            listing("nobody@corp.example"),
+            "a listing"
+        );
+        assert_eq!(
+            listing("nobody@corp.example"),
+            json!({
+                "semantic": "disabled",
+                "order": "newest",
+                "hits": [],
+                "matches": {"total": 0},
+                "would_match": [{"without": ["recipient"]}]
+            })
+        );
+    }
+
+    /// 정하은's items in the rooms team and family on 11-27 and one on 11-28, with others' items between
+    /// them, and of hers on 11-27 a noise item and a deleted item.
+    fn people() -> Fixture {
+        let mut f = Fixture::new();
+        let team = ("team", "팀방");
+        let mut spam = item("p7", team, "27T10:00", "정하은", "경품 당첨 안내");
+        spam.category = Some("noise/spam".into());
+        f.source(
+            "chat-main",
+            "chat",
+            vec![
+                item("p1", team, "27T09:00", "정하은", "다음 주 연차 쓰겠습니다"),
+                item("p2", FAMILY, "27T09:05", "엄마", "저녁 먹자"),
+                item("p3", FAMILY, "27T09:10", "정하은", "네 갈게요"),
+                item("p4", team, "27T09:20", "박부장", "회식 장소 정했습니다"),
+                spam,
+                item("p8", FAMILY, "27T11:00", "정하은", "지울 메시지"),
+                item("p5", team, "27T18:00", "정하은", "회식 어디예요"),
+                item("p6", team, "28T09:00", "정하은", "출근했습니다"),
+            ],
+            &[],
+        );
+        let chat = f.store.source("chat-main").unwrap().unwrap().id;
+        let tx = f.store.begin().unwrap();
+        assert!(tx.delete_item(chat, "p8", 0).unwrap());
+        tx.commit().unwrap();
+        f
+    }
+
+    #[test]
+    fn r48_a_request_without_a_query_lists_what_the_filters_select_in_time_order() {
+        let f = people();
+        let her_day = json!({"sender": "정하은", "from": "2026-11-27", "to": "2026-11-27"});
+        let (newest, count) = search_answer(&f, her_day.clone());
+        assert_eq!(count, 3);
+        assert_eq!(
+            listed(std::slice::from_ref(&newest)),
+            ["p5", "p3", "p1"],
+            "newest first by default, across rooms"
+        );
+        assert_eq!(
+            (
+                newest["order"].clone(),
+                newest["matches"].clone(),
+                newest["semantic"].clone(),
+                newest["next_cursor"].clone()
+            ),
+            (
+                json!("newest"),
+                json!({"total": 3}),
+                json!("disabled"),
+                json!(null)
+            )
+        );
+        let hit = &newest["hits"][0];
+        assert_eq!(
+            (
+                hit["matched"].clone(),
+                hit["anchor_item_id"].clone(),
+                hit["lines"][0]["hit"].clone()
+            ),
+            (json!([]), json!(f.id("p5")), json!(null)),
+            "nothing was searched by word"
+        );
+        let mut oldest = her_day;
+        oldest["order"] = json!("oldest");
+        assert_eq!(listed(&[search_answer(&f, oldest).0]), ["p1", "p3", "p5"]);
+        for (args, expected) in [
+            (json!({"sender": "정하은", "category": "noise"}), vec!["p7"]),
+            (
+                json!({"container_id": f.container("family")}),
+                vec!["p3", "p2"],
+            ),
+            (json!({"from": "2026-11-28"}), vec!["p6"]),
+            (json!({"query": " ", "sender": "엄마"}), vec!["p2"]),
+            (json!({"sender": "정하은", "limit": 2}), vec!["p6", "p5"]),
+        ] {
+            assert_eq!(
+                listed(&[search_answer(&f, args.clone()).0]),
+                expected,
+                "{args}"
+            );
+        }
+        assert_eq!(
+            within(&f, json!({"sender": "정하은"}), 2)["matches"],
+            json!({"at_least": 2}),
+            "no fewer than the hits of the page, which a listing does not mark"
+        );
+        let (first, _) = search_answer(&f, json!({"sender": "정하은", "limit": 2}));
+        let mut rest = json!({"sender": "정하은", "limit": 2});
+        rest["cursor"] = first["next_cursor"].clone();
+        assert_eq!(listed(&[search_answer(&f, rest).0]), ["p3", "p1"]);
+    }
+
+    #[test]
+    fn r48_r45_a_listing_whose_sender_matches_no_one_says_what_would_match() {
+        let f = people();
+        assert_eq!(
+            search_answer(
+                &f,
+                json!({"sender": "정하은씨", "from": "2026-11-27", "to": "2026-11-27"})
+            )
+            .0,
+            json!({
+                "semantic": "disabled",
+                "order": "newest",
+                "hits": [],
+                "matches": {"total": 0},
+                "would_match": [{"without": ["sender"]}]
+            })
+        );
+        assert_eq!(
+            search_answer(&f, json!({"sender": "정하은씨"})).0["would_match"],
+            json!([{"category": "noise", "without": ["sender"]}]),
+            "a change that leaves neither a query nor a filter is not one a client can send"
+        );
+        assert_eq!(
+            search_answer(&f, json!({"sender": "정하은", "folder": "sent"})).0["would_match"],
+            json!([{"without": ["folder"]}])
+        );
     }
 }
 

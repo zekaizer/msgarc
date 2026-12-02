@@ -325,11 +325,9 @@ impl Queries {
                             None => skipped.push(query.id.clone()),
                         }
                         if let Some(service) = &semantic
-                            && let Ok((vector, index)) = crate::query::SemanticSource::prepare(
-                                service.as_ref(),
-                                store,
-                                &query.search.query,
-                            )
+                            && let Some(text) = query.search.query.as_deref()
+                            && let Ok((vector, index)) =
+                                crate::query::SemanticSource::prepare(service.as_ref(), store, text)
                         {
                             agreements.push(
                                 crate::search::vector::agreement(store, &index, &vector)
