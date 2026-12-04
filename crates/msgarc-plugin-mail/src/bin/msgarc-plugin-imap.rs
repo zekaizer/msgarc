@@ -7,10 +7,8 @@ use std::io::Write;
 use std::time::Duration;
 
 use msgarc_plugin_mail::category::{Rule, Rules};
-use msgarc_plugin_mail::{
-    CURSOR_EVERY, Originals, Server, Stream, connect, log, mail, password, request, write,
-};
-use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record};
+use msgarc_plugin_mail::{CURSOR_EVERY, Originals, Server, Stream, connect, mail, password};
+use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record, log, request, write};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

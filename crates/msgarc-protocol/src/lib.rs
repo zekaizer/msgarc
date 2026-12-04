@@ -3,9 +3,13 @@
 //! ## This crate
 //!
 //! The types below are the lines of the protocol. `V` stands for a JSON value that only one side
-//! interprets (the cursor, the source configuration, `extra`); the crate depends on serde only.
+//! interprets (the cursor, the source configuration, `extra`). [`request`], [`write`] and [`log`]
+//! are the plugin's side of the lines; the crate depends on serde and serde_json only.
+
+use std::io::Write;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 2;
 
@@ -44,6 +48,20 @@ pub struct Request<V> {
     /// The hashes of the owned originals that `discard` deletes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hashes: Vec<String>,
+}
+
+/// The request line on stdin; another protocol number fails.
+pub fn request() -> Result<Request<Value>, String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("reading the request: {e}"))?;
+    let request: Request<Value> =
+        serde_json::from_str(&line).map_err(|e| format!("the request is not valid: {e}"))?;
+    if request.protocol != PROTOCOL_VERSION {
+        return Err(format!("protocol {} is not supported", request.protocol));
+    }
+    Ok(request)
 }
 
 /// The answer to `discard`: one line.
@@ -94,6 +112,26 @@ pub enum Record<V> {
     Cursor { value: V },
     Log { level: String, msg: String },
     Done,
+}
+
+/// Writes `value` as one line and flushes it. A failed write means the host has given up on the
+/// run, so the plugin ends.
+pub fn write(out: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
+    let line = serde_json::to_string(value).expect("records serialize");
+    writeln!(out, "{line}")
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("writing to stdout: {e}"))
+}
+
+/// Writes a `log` record as [`write`] does.
+pub fn log(out: &mut impl Write, level: &str, msg: &str) -> Result<(), String> {
+    write(
+        out,
+        &Record::<Value>::Log {
+            level: level.to_string(),
+            msg: msg.to_string(),
+        },
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use encoding_rs::Encoding;
 use msgarc_plugin_mail::category::{Rule, Rules};
-use msgarc_plugin_mail::{CURSOR_EVERY, log, mail, request, write};
-use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record};
+use msgarc_plugin_mail::{CURSOR_EVERY, mail};
+use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record, log, request, write};
 use outlook_pst::ltp::prop_context::PropertyValue;
 use outlook_pst::ltp::table_context::TableContext;
 use outlook_pst::messaging::folder::Folder;

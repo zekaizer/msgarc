@@ -53,16 +53,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| format!("reading the request: {e}"))?;
-    let request: Request<Value> =
-        serde_json::from_str(&line).map_err(|e| format!("the request is not valid: {e}"))?;
-    if request.protocol != PROTOCOL_VERSION {
-        return Err(format!("protocol {} is not supported", request.protocol));
-    }
+    let request = msgarc_protocol::request()?;
     let config = &request.config;
     // Ignored, the old key would leave the source without its restrictions.
     if !config["labels"].is_null() {
