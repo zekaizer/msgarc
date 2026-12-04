@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-const EXE: &str = env!("CARGO_BIN_EXE_msgarc-plugin-teams");
+pub const EXE: &str = env!("CARGO_BIN_EXE_msgarc-plugin-teams");
 
 /// What the plugin wrote, and how it ended.
 pub struct Run {

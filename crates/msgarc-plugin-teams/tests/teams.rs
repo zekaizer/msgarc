@@ -660,3 +660,75 @@ fn reading_a_cache_writes_nothing_into_it() {
     );
     assert!(before == after, "the same bytes and modification times");
 }
+
+/// Runs the plugin with `input` on stdin, then closed; when `output_closed`, its stdout is closed
+/// before it can write. Whether it succeeded, its stdout and its stderr.
+fn run_with(input: &[u8], output_closed: bool) -> (bool, String, String) {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(EXE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().filter(|_| !output_closed);
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input).unwrap();
+    drop(stdin);
+    let mut written = String::new();
+    if let Some(stdout) = &mut stdout {
+        stdout.read_to_string(&mut written).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.success(),
+        written,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn request(op: &str, config: Value) -> String {
+    json!({"protocol": 2, "op": op, "source": "teams", "cursor": null, "state_dir": ".", "config": config})
+        .to_string()
+}
+
+#[test]
+fn input_that_ends_before_a_request_fails_at_once() {
+    let (success, written, stderr) = run_with(b"", false);
+    assert!(!success);
+    assert_eq!(written, "");
+    assert!(stderr.contains("request"), "{stderr}");
+}
+
+#[test]
+fn a_request_without_its_line_end_is_read() {
+    let line = request("fetch", json!({"path": golden(), "account": SECOND}));
+    let (success, written, stderr) = run_with(line.as_bytes(), false);
+    assert!(success, "{stderr}");
+    assert!(written.ends_with("{\"type\":\"done\"}\n"), "{written}");
+}
+
+#[test]
+fn a_closed_output_ends_the_plugin_with_a_failure() {
+    let line = request("fetch", json!({"path": golden(), "account": FIRST})) + "\n";
+    let (success, _, stderr) = run_with(line.as_bytes(), true);
+    assert!(!success);
+    assert!(stderr.contains("writing to stdout"), "{stderr}");
+}
+
+#[test]
+fn annotate_without_items_answers_done_and_with_a_broken_one_fails() {
+    let config = json!({"path": golden(), "account": FIRST});
+    let (success, written, stderr) = run_with(
+        (request("annotate", config.clone()) + "\n").as_bytes(),
+        false,
+    );
+    assert!(success, "{stderr}");
+    assert_eq!(written, "{\"type\":\"done\"}\n");
+    let broken = request("annotate", config) + "\n{\"type\":\"item\",\n";
+    let (success, written, stderr) = run_with(broken.as_bytes(), false);
+    assert!(!success);
+    assert!(!written.contains("\"done\""), "{written}");
+    assert!(stderr.contains("stored item"), "{stderr}");
+}
