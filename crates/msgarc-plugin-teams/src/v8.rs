@@ -25,7 +25,7 @@
 //! below 14 is refused: it writes a view without flags, and below 13 strings in other places.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use serde::Deserialize;
@@ -40,6 +40,11 @@ use crate::varint;
 /// reference inside the object it refers to would otherwise recurse without end, and every level
 /// takes stack, of which the main thread of a Windows process has 1 MB.
 const MAX_DEPTH: u32 = 64;
+
+/// How many values one payload may give beyond its length in bytes. Without back references a
+/// payload holds fewer values than bytes; following them repeats their objects, and references to
+/// references repeat in powers of two.
+const EXTRA_VALUES: u64 = 1_000_000;
 
 /// The longest bigint read, in bytes of magnitude. Turning one into decimal digits takes time in the
 /// square of its length; Teams writes none.
@@ -60,12 +65,14 @@ pub(crate) fn from_slice<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result
         )));
     }
     let objects = RefCell::new(Vec::new());
+    let values = Cell::new(payload.len() as u64 + EXTRA_VALUES);
     let mut deserializer = Deserializer {
         input: payload,
         pos: 1 + length,
         objects: &objects,
         assigning: true,
         depth: 0,
+        values: &values,
     };
     let value = T::deserialize(&mut deserializer)?;
     if deserializer.peek().is_some() {
@@ -158,6 +165,9 @@ struct Deserializer<'de, 'o> {
     /// False while a back reference reads its object again: those objects have their ids already.
     assigning: bool,
     depth: u32,
+    /// How many more values may be read, back references followed included; one count for the
+    /// payload, shared with the readers of its references.
+    values: &'o Cell<u64>,
 }
 
 impl<'de> Deserializer<'de, '_> {
@@ -284,6 +294,9 @@ impl<'de> Deserializer<'de, '_> {
         if self.depth >= MAX_DEPTH {
             return Err(self.error("values nested too deep"));
         }
+        let left = self.values.get().checked_sub(1);
+        self.values
+            .set(left.ok_or_else(|| self.error("more values than its references may repeat"))?);
         let tag = self.tag()?;
         let at = self.pos - 1;
         match tag {
@@ -412,6 +425,7 @@ impl<'de> Deserializer<'de, '_> {
                     objects: self.objects,
                     assigning: false,
                     depth: self.depth + 1,
+                    values: self.values,
                 };
                 match begun {
                     // A view may follow the reference, as it may follow the buffer itself.
@@ -923,6 +937,32 @@ pub(crate) mod tests {
             .join()
             .unwrap();
         assert!(read.unwrap());
+    }
+
+    /// `[L1, ^L1]`, where `L(i)` is `{a: L(i+1), b: ^L(i+1)}` and `L(levels)` is `{}`: each level
+    /// refers twice to the next, so that following the references reads 2^levels objects.
+    fn doubling(levels: u8) -> Vec<u8> {
+        let mut value = b"A\x02".to_vec();
+        for _ in 1..levels {
+            value.extend(b"o\"\x01a");
+        }
+        value.extend(b"o{\x00");
+        for i in (1..levels).rev() {
+            // The array is object 0 and `L(i)` is object `i`.
+            value.extend([b'"', 1, b'b', b'^', i + 1, b'{', 2]);
+        }
+        value.extend(b"^\x01$\x00\x02");
+        written(15, &value)
+    }
+
+    #[test]
+    fn references_that_double_at_every_level_end_at_a_count_of_values() {
+        let few = from_slice::<Value>(&doubling(8)).unwrap();
+        assert_eq!(few[0]["b"], few[0]["a"], "a reference reads as its object");
+        let many = from_slice::<Value>(&doubling(22)).map(|_| "a value");
+        assert!(matches!(many, Err(Error::Format(_))), "{many:?}");
+        // Skipped, a reference is not followed, so the same value costs its bytes.
+        from_slice::<IgnoredAny>(&doubling(60)).unwrap();
     }
 
     #[test]
