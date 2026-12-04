@@ -21,7 +21,6 @@ use super::log::Log;
 /// Progress lines go out at most this often to a client that waits.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
-/// What waits in the queue or runs.
 /// What a job does. Every job runs on the one connection that writes the archive.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Work {
