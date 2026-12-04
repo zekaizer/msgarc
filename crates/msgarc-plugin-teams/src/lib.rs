@@ -129,10 +129,11 @@ impl Cache {
     ) -> Result<Vec<Record<Value>>, String> {
         let guard = match cursor {
             None | Some(Value::Null) => teams::Guard::default(),
-            Some(cursor) if cursor.get("v") == Some(&Value::from(1)) => {
-                serde_json::from_value(cursor.get("newer").cloned().unwrap_or_default())
-                    .map_err(|_| "the cursor does not read; run a full ingest of the source")?
-            }
+            Some(cursor) if cursor.get("v") == Some(&Value::from(1)) => match cursor.get("newer") {
+                None => teams::Guard::default(),
+                Some(newer) => serde_json::from_value(newer.clone())
+                    .map_err(|_| "the cursor does not read; run a full ingest of the source")?,
+            },
             Some(_) => {
                 return Err(
                     "the cursor is of another form; run a full ingest of the source".to_owned(),
@@ -421,6 +422,49 @@ mod tests {
         "11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     pub(super) const SECOND: &str =
         "22222222-2222-4222-8222-222222222222:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    #[test]
+    fn a_cursor_keeps_the_newest_versions_that_fit_its_bytes() {
+        let cache = Cache::read(&golden()).unwrap();
+        // Ids of one length, each with the version of its number: more than the cursor may hold.
+        let id = |n: u64| format!("19:guard@thread.v2/{n:020}");
+        let entries = 40_000u64;
+        let newer: serde_json::Map<String, Value> =
+            (1..=entries).map(|n| (id(n), json!([n, false]))).collect();
+        let records = cache
+            .fetch(Some(FIRST), Some(&json!({"v": 1, "newer": newer})))
+            .unwrap();
+        let Some(Record::Cursor { value }) = records.last() else {
+            panic!("the answer ends with its cursor")
+        };
+        let kept = value["newer"].as_object().unwrap();
+        let fits = (GUARD_BYTES / (id(1).len() + 32)) as u64;
+        assert_eq!(kept.len() as u64, fits);
+        assert!(kept.contains_key(&id(entries)) && kept.contains_key(&id(entries - fits + 1)));
+        assert!(!kept.contains_key(&id(entries - fits)));
+        let line = serde_json::to_string(&records.last().unwrap()).unwrap();
+        assert!(
+            line.len() < msgarc_protocol::MAX_LINE_BYTES / 4,
+            "{} bytes",
+            line.len()
+        );
+    }
+
+    #[test]
+    fn a_cursor_that_does_not_read_fails_the_fetch_and_names_the_way_out() {
+        let cache = Cache::read(&golden()).unwrap();
+        for cursor in [
+            json!({"v": 1, "newer": [1, 2]}),
+            json!({"v": 1, "newer": {"x": [1]}}),
+            json!({"v": 2}),
+            json!("a position"),
+        ] {
+            let error = cache.fetch(Some(FIRST), Some(&cursor)).unwrap_err();
+            assert!(error.contains("full ingest"), "{cursor}: {error}");
+        }
+        // A cursor of version 1 without `newer` is an empty guard.
+        cache.fetch(Some(FIRST), Some(&json!({"v": 1}))).unwrap();
+    }
 
     #[test]
     fn a_table_that_goes_during_a_read_is_read_again_and_nothing_is_missing() {
