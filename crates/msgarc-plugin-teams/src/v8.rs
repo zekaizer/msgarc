@@ -8,7 +8,7 @@
 //! | `T`, `F` | bool |
 //! | `I` int32 (zigzag varint), `U` uint32 (varint) | i64, u64 |
 //! | `N` double, `D` date (ms since 1970) | f64 |
-//! | `Z` bigint | string of its decimal digits |
+//! | `Z` bigint | string of its decimal digits; one of more than `MAX_BIGINT_BYTES` bytes is `Error::Shape` |
 //! | `"` one-byte (Latin-1), `c` two-byte (UTF-16LE), `S` UTF-8 | string; an unpaired surrogate becomes U+FFFD |
 //! | `o`…`{` object, `;`…`:` map, `a`…`@` sparse array | map; an integer key as its decimal text |
 //! | `A`…`$` dense array, `'`…`,` set | seq; a dense array's named properties are dropped |
@@ -39,6 +39,10 @@ use crate::varint;
 /// reference inside the object it refers to would otherwise recurse without end, and every level
 /// takes stack, of which the main thread of a Windows process has 1 MB.
 const MAX_DEPTH: u32 = 64;
+
+/// The longest bigint read, in bytes of magnitude. Turning one into decimal digits takes time in the
+/// square of its length; Teams writes none.
+const MAX_BIGINT_BYTES: u64 = 64;
 
 /// Decodes one payload, which starts with its header `FF <version>`, as `T`.
 pub(crate) fn from_slice<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result<T, Error> {
@@ -223,11 +227,21 @@ impl<'de> Deserializer<'de, '_> {
         }
     }
 
-    /// The decimal digits of a bigint: a bit field (bit 0 the sign, the rest the length in bytes),
-    /// then the magnitude, little-endian.
-    fn bigint(&mut self) -> Result<String, Error> {
+    /// A bigint: a bit field (bit 0 the sign, the rest the length in bytes), then the magnitude,
+    /// little-endian. Read, it is the string of its decimal digits, and one longer than
+    /// `MAX_BIGINT_BYTES` is `Error::Shape`; skipped (`follow` false), it is unit at any length.
+    fn bigint<V: Visitor<'de>>(&mut self, visitor: V, follow: bool) -> Result<V::Value, Error> {
         let bits = self.number()?;
-        let mut magnitude = self.take(bits >> 1)?.to_vec();
+        let magnitude = self.take(bits >> 1)?;
+        if !follow {
+            return visitor.visit_unit();
+        }
+        if magnitude.len() as u64 > MAX_BIGINT_BYTES {
+            return Err(Error::Shape(format!(
+                "a bigint of more than {MAX_BIGINT_BYTES} bytes"
+            )));
+        }
+        let mut magnitude = magnitude.to_vec();
         let mut digits = Vec::new();
         while let Some(top) = magnitude.iter().rposition(|byte| *byte != 0) {
             magnitude.truncate(top + 1);
@@ -244,7 +258,7 @@ impl<'de> Deserializer<'de, '_> {
         } else if bits & 1 == 1 {
             digits.push('-');
         }
-        Ok(digits.iter().rev().collect())
+        visitor.visit_string(digits.iter().rev().collect())
     }
 
     /// Records that the object with the next id began at `begun`, unless it has its id already.
@@ -274,7 +288,7 @@ impl<'de> Deserializer<'de, '_> {
             b'I' => visitor.visit_i64(zigzag(self.number()?)),
             b'U' => visitor.visit_u64(self.number()?),
             b'N' => visitor.visit_f64(self.double()?),
-            b'Z' => visitor.visit_string(self.bigint()?),
+            b'Z' => self.bigint(visitor, follow),
             b'"' | b'c' | b'S' => visit_text(self.string(tag)?, visitor),
             b'D' | b'n' => {
                 self.begin(Begun::Value(at));
@@ -286,7 +300,7 @@ impl<'de> Deserializer<'de, '_> {
             }
             b'z' => {
                 self.begin(Begun::Value(at));
-                visitor.visit_string(self.bigint()?)
+                self.bigint(visitor, follow)
             }
             b's' | b'R' => {
                 self.begin(Begun::Value(at));
@@ -761,6 +775,58 @@ pub(crate) mod tests {
         assert_eq!(cycle.reads, "keep");
         let kept: Kept = from_slice(&cycle.payload()).unwrap();
         assert_eq!(json!({ "keep": kept.keep }), cycle.expect);
+    }
+
+    /// A varint, as V8 writes lengths.
+    fn varint_of(mut number: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            let low = (number & 0x7f) as u8;
+            number >>= 7;
+            if number == 0 {
+                bytes.push(low);
+                return bytes;
+            }
+            bytes.push(low | 0x80);
+        }
+    }
+
+    /// A positive bigint of `length` bytes of magnitude, each 0x01.
+    fn bigint_of(length: u64) -> Vec<u8> {
+        [
+            b"Z".to_vec(),
+            varint_of(length << 1),
+            vec![1; length as usize],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_bigint_is_read_up_to_its_length_limit() {
+        // 2^64 + 1: nine bytes, 1 then seven zeros then 1, low byte first.
+        let small: Value =
+            from_slice(&written(15, b"Z\x12\x01\x00\x00\x00\x00\x00\x00\x00\x01")).unwrap();
+        assert_eq!(small, json!("18446744073709551617"));
+        from_slice::<Value>(&written(15, &bigint_of(MAX_BIGINT_BYTES))).unwrap();
+        let long = from_slice::<Value>(&written(15, &bigint_of(MAX_BIGINT_BYTES + 1)));
+        assert!(matches!(long, Err(Error::Shape(_))), "{long:?}");
+    }
+
+    #[test]
+    fn a_bigint_in_a_field_nobody_reads_is_skipped_at_any_length() {
+        #[derive(Deserialize)]
+        struct Kept {
+            keep: String,
+        }
+        // `{keep: "x", big: <a bigint of 1 MiB>}`.
+        let value = [
+            b"o\"\x04keep\"\x01x\"\x03big".to_vec(),
+            bigint_of(1 << 20),
+            b"{\x02".to_vec(),
+        ]
+        .concat();
+        let kept: Kept = from_slice(&written(15, &value)).unwrap();
+        assert_eq!(kept.keep, "x");
     }
 
     #[test]
