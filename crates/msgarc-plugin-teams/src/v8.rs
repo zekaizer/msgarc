@@ -852,6 +852,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_deepest_value_reads_within_the_stack_of_a_windows_main_thread() {
+        // A Windows main thread has 1 MB of stack; 768 KB leaves the rest to the callers.
+        let read = std::thread::Builder::new()
+            .stack_size(768 << 10)
+            .spawn(|| {
+                let deepest = [
+                    b"o\"\x01k".to_vec(),
+                    b"A\x01".repeat(MAX_DEPTH as usize - 2),
+                    b"I\x02".to_vec(),
+                    b"$\x00\x01".repeat(MAX_DEPTH as usize - 2),
+                    b"{\x01".to_vec(),
+                ]
+                .concat();
+                let payload = written(15, &deepest);
+                from_slice::<IgnoredAny>(&payload).unwrap();
+                from_slice::<Value>(&payload).unwrap();
+                from_slice::<BTreeMap<String, IgnoredAny>>(&payload).unwrap();
+            })
+            .unwrap()
+            .join();
+        assert!(read.is_ok());
+    }
+
+    #[test]
     fn the_tags_node_does_not_write_are_read_as_v8_states_them() {
         // A dense array of three with a hole: `A`, its length, 1, `-`, 3, `$`, no properties, 3.
         let holes: Vec<Option<i64>> =
