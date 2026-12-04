@@ -726,6 +726,13 @@ impl<'a> Iterator for LogReader<'a> {
                 self.pos = bytes.len();
                 return Some(Logical::Unfinished);
             }
+            // A header of type 0 and length 0 is where a writer preallocated the file and wrote
+            // nothing: LevelDB passes over the rest of the block without counting it. Inside a
+            // record of fragments it is damage, as any other header that does not check.
+            if kind == 0 && end == at + HEADER && joined.is_none() {
+                self.pos = block_end;
+                continue;
+            }
             if masked_crc(&bytes[at + 6..end])
                 != u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
             {
@@ -1216,6 +1223,85 @@ pub(crate) mod tests {
         assert!(snapshot.damage().is_empty());
         let files = snapshot.files();
         assert_eq!((files.tables, files.logs, files.unfinished), (2, 1, 0));
+    }
+
+    /// `data` as one whole record of a file in log format, which fits the rest of its block.
+    fn log_record(data: &[u8]) -> Vec<u8> {
+        let typed = [&[1u8][..], data].concat();
+        [
+            &masked_crc(&typed).to_le_bytes()[..],
+            &u16::try_from(data.len()).unwrap().to_le_bytes(),
+            &typed,
+        ]
+        .concat()
+    }
+
+    /// Appends one version edit to the MANIFEST that `CURRENT` of `dir` names.
+    fn append_edit(dir: &Path, edit: &[u8]) {
+        let current = fs::read_to_string(dir.join("CURRENT")).unwrap();
+        let manifest = dir.join(current.trim_end());
+        let mut bytes = fs::read(&manifest).unwrap();
+        bytes.extend(log_record(edit));
+        fs::write(manifest, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_table_that_a_later_edit_deletes_is_not_read() {
+        let (_dir, leveldb) = copy();
+        // Tag 6, level 0, file 5: a compaction merged the table of pass 2 away.
+        append_edit(&leveldb, &[6, 0, 5]);
+        fs::remove_file(leveldb.join(TABLE_OF_PASS_2)).unwrap();
+        let snapshot = read(&leveldb, everything, &mut || {}).unwrap();
+        assert!(snapshot.damage().is_empty(), "{:?}", snapshot.damage());
+        assert_eq!(snapshot.files().tables, 1);
+        // Pass 2 wrote the 3,000 filler records, and the deleted table held some of them.
+        assert!(snapshot.live(&[0, 8, 1, 1]).count() < 3000);
+    }
+
+    #[test]
+    fn the_log_of_the_previous_log_number_is_read_and_an_older_one_is_not() {
+        let (_dir, leveldb) = copy();
+        // A batch of one put of filler 0, with a sequence after every write of the dataset.
+        let key = filler(0.0);
+        let batch = [
+            &u64::MAX.to_le_bytes()[..],
+            &1u32.to_le_bytes(),
+            &[1, u8::try_from(key.len()).unwrap()],
+            &key,
+            &[4],
+            b"late",
+        ]
+        .concat();
+        fs::write(leveldb.join("000004.log"), log_record(&batch)).unwrap();
+        let value = |leveldb: &Path| {
+            let snapshot = read(leveldb, everything, &mut || {}).unwrap();
+            assert!(snapshot.damage().is_empty(), "{:?}", snapshot.damage());
+            snapshot.get(&key).unwrap().value.to_vec()
+        };
+        assert_ne!(
+            value(&leveldb),
+            b"late",
+            "log 4 is older than the log number"
+        );
+        // Tag 9: the previous log number, a log that a flush had not finished with.
+        append_edit(&leveldb, &[9, 4]);
+        assert_eq!(value(&leveldb), b"late");
+    }
+
+    #[test]
+    fn zeros_after_the_last_record_of_a_log_are_not_damage() {
+        let (_dir, leveldb) = copy();
+        let log = leveldb.join(LOG);
+        let whole = read(&leveldb, everything, &mut || {}).unwrap();
+        // A file system leaves zeros where a crash cut a preallocated file short. LevelDB skips a
+        // header of type 0 and length 0 to the end of its block.
+        let mut bytes = fs::read(&log).unwrap();
+        bytes.extend([0; 2 * 32768]);
+        fs::write(&log, bytes).unwrap();
+        let zeroed = read(&leveldb, everything, &mut || {}).unwrap();
+        assert!(zeroed.damage().is_empty(), "{:?}", zeroed.damage());
+        assert_eq!(zeroed.files().unfinished, 0);
+        assert_eq!(zeroed.live(&[]).count(), whole.live(&[]).count());
     }
 
     #[test]

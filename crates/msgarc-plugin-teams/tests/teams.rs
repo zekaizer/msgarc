@@ -91,7 +91,7 @@ fn describe_names_a_chat_source_that_deletes_and_annotates() {
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 2, "name": "teams", "kind": "chat", "restrictions": ["corp"], "capabilities": {"incremental": false, "deletes": true, "attachments": false, "discard": false, "annotate": true}, "annotator": "teams-1"})
+            json!({"protocol": 2, "name": "teams", "kind": "chat", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": true, "attachments": false, "discard": false, "annotate": true}, "annotator": "teams-1"})
         ]
     );
 }
@@ -153,7 +153,12 @@ fn an_account_is_fetched_as_its_live_messages_once_each() {
     assert!(log["msg"].as_str().unwrap().ends_with(": 1"), "{log}");
 
     assert_eq!(run.records.last().unwrap(), &json!({"type": "done"}));
-    assert_eq!(run.records.len(), 18 + 1 + 1 + 1);
+    // The cursor: no message of the cache has copies of two versions.
+    assert_eq!(
+        run.records[run.records.len() - 2],
+        json!({"type": "cursor", "value": {"v": 1, "newer": {}}})
+    );
+    assert_eq!(run.records.len(), 18 + 1 + 1 + 1 + 1);
 }
 
 #[test]
@@ -447,7 +452,7 @@ fn stats_count_the_cache_without_showing_any_of_it() {
          conversations Space: 1\nconversations StreamOfNotes: 1\nreply chains: 17\nmessages: 20\n\
          messages Event/Call: 1\nmessages RichText/Html: 17\nmessages Text: 1\n\
          messages ThreadActivity/AddMember: 1\ncopies merged away: 3\ndeleted: 1\n\
-         without a time: 0\nleft out as empty: 1\nsender names from a profile: 0\n\
+         without a time: 0\nleft out as empty: 1\nleft out for their ids: 0\nsender names from a profile: 0\n\
          first day: 2026-09-21\nlast day: 2026-09-29\nmonth 2026-09: 18\ndamage touching it: 0\n"
     );
     // `B`: its notes conversation and `noteB`.
@@ -455,7 +460,7 @@ fn stats_count_the_cache_without_showing_any_of_it() {
         section(&out, Some(2)),
         "databases: 2\ndisplay languages: 1\nconversations StreamOfNotes: 1\nreply chains: 1\n\
          messages: 1\nmessages RichText/Html: 1\ncopies merged away: 0\ndeleted: 0\n\
-         without a time: 0\nleft out as empty: 0\nsender names from a profile: 0\n\
+         without a time: 0\nleft out as empty: 0\nleft out for their ids: 0\nsender names from a profile: 0\n\
          first day: 2026-09-23\nlast day: 2026-09-23\nmonth 2026-09: 1\ndamage touching it: 0\n"
     );
 
@@ -659,4 +664,221 @@ fn reading_a_cache_writes_nothing_into_it() {
         "the same files"
     );
     assert!(before == after, "the same bytes and modification times");
+}
+
+/// Runs the plugin with `input` on stdin, then closed; when `output_closed`, its stdout is closed
+/// before it can write. Whether it succeeded, its stdout and its stderr.
+fn run_with(input: &[u8], output_closed: bool) -> (bool, String, String) {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(EXE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().filter(|_| !output_closed);
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input).unwrap();
+    drop(stdin);
+    let mut written = String::new();
+    if let Some(stdout) = &mut stdout {
+        stdout.read_to_string(&mut written).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.success(),
+        written,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn request(op: &str, config: Value) -> String {
+    json!({"protocol": 2, "op": op, "source": "teams", "cursor": null, "state_dir": ".", "config": config})
+        .to_string()
+}
+
+#[test]
+fn input_that_ends_before_a_request_fails_at_once() {
+    let (success, written, stderr) = run_with(b"", false);
+    assert!(!success);
+    assert_eq!(written, "");
+    assert!(stderr.contains("request"), "{stderr}");
+}
+
+#[test]
+fn a_request_without_its_line_end_is_read() {
+    let line = request("fetch", json!({"path": golden(), "account": SECOND}));
+    let (success, written, stderr) = run_with(line.as_bytes(), false);
+    assert!(success, "{stderr}");
+    assert!(written.ends_with("{\"type\":\"done\"}\n"), "{written}");
+}
+
+#[test]
+fn a_closed_output_ends_the_plugin_with_a_failure() {
+    let line = request("fetch", json!({"path": golden(), "account": FIRST})) + "\n";
+    let (success, _, stderr) = run_with(line.as_bytes(), true);
+    assert!(!success);
+    assert!(stderr.contains("writing to stdout"), "{stderr}");
+}
+
+#[test]
+fn annotate_without_items_answers_done_and_with_a_broken_one_fails() {
+    let config = json!({"path": golden(), "account": FIRST});
+    let (success, written, stderr) = run_with(
+        (request("annotate", config.clone()) + "\n").as_bytes(),
+        false,
+    );
+    assert!(success, "{stderr}");
+    assert_eq!(written, "{\"type\":\"done\"}\n");
+    let broken = request("annotate", config) + "\n{\"type\":\"item\",\n";
+    let (success, written, stderr) = run_with(broken.as_bytes(), false);
+    assert!(!success);
+    assert!(!written.contains("\"done\""), "{written}");
+    assert!(stderr.contains("stored item"), "{stderr}");
+}
+
+#[test]
+fn damage_in_the_middle_of_the_log_fails_the_fetch_of_every_account() {
+    let (_dir, leveldb) = copy();
+    // `wideInLog` was put in the third pass, so it is in the log, and Snappy does not compress a
+    // log: its characters are there as they are, in the record of a chain of `A`. A record of a log
+    // has no keys that the reader can trust, so its damage may hide a record of any account.
+    let log = leveldb.join("000006.log");
+    let mut bytes = fs::read(&log).unwrap();
+    let text = noise(40000, 0x7654321);
+    let middle = &text.as_bytes()[20000..20064];
+    let at = bytes
+        .windows(middle.len())
+        .position(|window| window == middle)
+        .expect("the text is in the log");
+    bytes[at] ^= 0x40;
+    fs::write(&log, bytes).unwrap();
+
+    for account in [FIRST, SECOND] {
+        let failed = fetch(&leveldb, account);
+        assert!(!failed.success, "{account}");
+        assert!(failed.records.is_empty(), "{:?}", failed.records);
+        assert!(
+            failed.stderr.contains("damaged log records: 1"),
+            "{}",
+            failed.stderr
+        );
+    }
+    let (ok, out, err) = stats(&leveldb);
+    assert!(ok, "{err}");
+    assert_eq!(value(&section(&out, None), "damaged log records"), "1");
+    for account in [1, 2] {
+        assert_eq!(
+            value(&section(&out, Some(account)), "damage touching it"),
+            "1"
+        );
+    }
+}
+
+#[test]
+fn a_path_written_with_a_separator_at_its_end_reads_the_blobs_beside_it() {
+    // A path copied from a file manager often ends with a separator.
+    let path = format!("{}{}", golden().display(), std::path::MAIN_SEPARATOR);
+    let run = teams("fetch", &json!({"path": path, "account": FIRST}));
+    assert!(run.success, "{}", run.stderr);
+    // `huge` of the dataset, which Chromium moved to the blob folder: 70,000 characters of noise.
+    let huge = run.item(&id(ONE_ON_ONE, "1790000000007"));
+    assert_eq!(huge["text"], noise(70000, 0x2545f491));
+}
+
+fn fetch_from(cursor: Value) -> Run {
+    let path = golden();
+    let request = json!({"protocol": 2, "op": "fetch", "source": "teams", "cursor": cursor, "state_dir": ".", "config": {"path": path, "account": FIRST}});
+    let (success, written, stderr) = run_with((request.to_string() + "\n").as_bytes(), false);
+    Run {
+        records: written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect(),
+        stderr,
+        success,
+    }
+}
+
+#[test]
+fn a_cursor_with_a_newer_version_keeps_the_message_as_the_archive_has_it() {
+    // `edited` of the dataset is at version 1790000900000 in the cache; a run before had a newer
+    // copy, which the client has since dropped.
+    let edited = id(MEETING, "1790000100003");
+    let newer = json!({"v": 1, "newer": {edited.clone(): [1790000999999u64, false]}});
+    let run = fetch_from(newer.clone());
+    assert!(run.success, "{}", run.stderr);
+    assert!(!run.ids().contains(&edited.as_str()), "{:?}", run.ids());
+    let logs: Vec<&str> = run
+        .of_type("log")
+        .iter()
+        .map(|log| log["msg"].as_str().unwrap())
+        .collect();
+    assert!(
+        logs.contains(&"messages kept as stored, since their newer copy left the cache: 1"),
+        "{logs:?}"
+    );
+    assert_eq!(run.records[run.records.len() - 2]["value"], newer);
+
+    let deleted = json!({"v": 1, "newer": {edited.clone(): [1790000999999u64, true]}});
+    let run = fetch_from(deleted);
+    assert!(
+        run.of_type("delete")
+            .iter()
+            .any(|record| record["id"] == edited.as_str())
+    );
+
+    let other = fetch_from(json!({"v": 0}));
+    assert!(!other.success);
+    assert!(other.records.is_empty());
+    assert!(other.stderr.contains("full ingest"), "{}", other.stderr);
+}
+
+#[test]
+fn a_fetch_tells_its_log_how_far_it_got_without_any_content() {
+    let run = first();
+    let steps: Vec<&str> = run.stderr.lines().collect();
+    // The request, the read of the cache with its counts, and the answer: where a run that never
+    // ends stopped is in the source's log.
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert!(steps[0].ends_with("fetch"), "{steps:?}");
+    assert!(steps[1].contains("files: 3, bytes: "), "{steps:?}");
+    assert!(
+        steps[2].ends_with(&format!("{} lines written", run.records.len())),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn a_request_the_plugin_cannot_answer_fails_with_its_reason() {
+    let config = json!({"path": golden(), "account": FIRST});
+    let other_protocol = json!({"protocol": 1, "op": "describe", "source": "teams", "cursor": null, "state_dir": ".", "config": config}).to_string();
+    let attachment = json!({"protocol": 2, "op": "attachment", "source": "teams", "cursor": null, "state_dir": ".", "config": config, "ref": "x"}).to_string();
+    let no_path = request("describe", json!({"account": FIRST}));
+    for (line, reason) in [
+        (other_protocol, "protocol 1"),
+        (attachment, "no originals"),
+        (no_path, "path"),
+        ("not json".to_string(), "request"),
+    ] {
+        let (success, written, stderr) = run_with((line + "\n").as_bytes(), false);
+        assert!(!success, "{reason}");
+        assert_eq!(written, "", "{reason}");
+        assert!(stderr.contains(reason), "{reason}: {stderr}");
+    }
+}
+
+#[test]
+fn arguments_other_than_stats_and_its_path_fail_with_the_usage() {
+    use std::process::Command;
+    for args in [&["--stats"][..], &["--stats", "a", "b"], &["--other", "a"]] {
+        let output = Command::new(EXE).args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("usage"),
+            "{args:?}"
+        );
+    }
 }

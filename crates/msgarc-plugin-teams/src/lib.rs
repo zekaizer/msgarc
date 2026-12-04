@@ -28,6 +28,9 @@ use crate::teams::{Account, CHAINS, CONVERSATIONS, PROFILES, TeamsDb, in_family}
 
 pub use crate::teams::{ANNOTATOR, category};
 
+/// The most of the guard a cursor holds, so that its line stays far from the protocol's 8 MB.
+const GUARD_BYTES: usize = 1_000_000;
+
 /// The folder is read again while a file its MANIFEST or a record names is gone, up to this many
 /// reads in all. No wait between reads: a compaction finishes within the time one read takes.
 const READS: usize = 3;
@@ -115,7 +118,28 @@ impl Cache {
     /// damage touches a store or metadata the account's messages, titles or sender names are read
     /// from: a record of the account could then be missing, older than the one the archive has, or
     /// without the deletion it has.
-    pub fn fetch(&self, account: Option<&str>) -> Result<Vec<Record<Value>>, String> {
+    ///
+    /// `cursor` is the cursor the host returned, `{"v": 1, "newer": {...}}` (`teams::Guard`), or
+    /// none. The answer ends with the cursor for the next run, which holds at most `GUARD_BYTES` of
+    /// it, the newest versions first.
+    pub fn fetch(
+        &self,
+        account: Option<&str>,
+        cursor: Option<&Value>,
+    ) -> Result<Vec<Record<Value>>, String> {
+        let guard = match cursor {
+            None | Some(Value::Null) => teams::Guard::default(),
+            Some(cursor) if cursor.get("v") == Some(&Value::from(1)) => match cursor.get("newer") {
+                None => teams::Guard::default(),
+                Some(newer) => serde_json::from_value(newer.clone())
+                    .map_err(|_| "the cursor does not read; run a full ingest of the source")?,
+            },
+            Some(_) => {
+                return Err(
+                    "the cursor is of another form; run a full ingest of the source".to_owned(),
+                );
+            }
+        };
         let sourced = self.account(account)?;
         let touching = self.touching(sourced);
         if !touching.is_empty() {
@@ -130,7 +154,7 @@ impl Cache {
                 kinds.join("; ")
             ));
         }
-        let fetched = sourced.account.fetch();
+        let fetched = sourced.account.fetch(&guard);
         let mut records: Vec<Record<Value>> = [
             (
                 "messages left out without a readable time",
@@ -141,6 +165,14 @@ impl Cache {
                 fetched.empty,
             ),
             ("texts cut at the longest an item may hold", fetched.cut),
+            (
+                "messages left out for a conversation id or message id that is empty or longer than 1,000 characters",
+                fetched.unnamed,
+            ),
+            (
+                "messages kept as stored, since their newer copy left the cache",
+                fetched.older,
+            ),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
@@ -150,6 +182,17 @@ impl Cache {
         })
         .collect();
         records.extend(fetched.records);
+        let mut newer: Vec<_> = fetched.guard.into_iter().collect();
+        newer.sort_by_key(|(_, teams::Newer(version, _))| std::cmp::Reverse(*version));
+        let mut bytes = 0;
+        newer.retain(|(id, _)| {
+            bytes += id.len() + 32;
+            bytes <= GUARD_BYTES
+        });
+        let newer: teams::Guard = newer.into_iter().collect();
+        records.push(Record::Cursor {
+            value: serde_json::json!({"v": 1, "newer": newer}),
+        });
         Ok(records)
     }
 
@@ -375,9 +418,53 @@ mod tests {
     use crate::teams::ReplyChain;
 
     // `A` and `B` of `tests/golden/dataset.js`.
-    const FIRST: &str = "11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    const SECOND: &str =
+    pub(super) const FIRST: &str =
+        "11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    pub(super) const SECOND: &str =
         "22222222-2222-4222-8222-222222222222:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    #[test]
+    fn a_cursor_keeps_the_newest_versions_that_fit_its_bytes() {
+        let cache = Cache::read(&golden()).unwrap();
+        // Ids of one length, each with the version of its number: more than the cursor may hold.
+        let id = |n: u64| format!("19:guard@thread.v2/{n:020}");
+        let entries = 40_000u64;
+        let newer: serde_json::Map<String, Value> =
+            (1..=entries).map(|n| (id(n), json!([n, false]))).collect();
+        let records = cache
+            .fetch(Some(FIRST), Some(&json!({"v": 1, "newer": newer})))
+            .unwrap();
+        let Some(Record::Cursor { value }) = records.last() else {
+            panic!("the answer ends with its cursor")
+        };
+        let kept = value["newer"].as_object().unwrap();
+        let fits = (GUARD_BYTES / (id(1).len() + 32)) as u64;
+        assert_eq!(kept.len() as u64, fits);
+        assert!(kept.contains_key(&id(entries)) && kept.contains_key(&id(entries - fits + 1)));
+        assert!(!kept.contains_key(&id(entries - fits)));
+        let line = serde_json::to_string(&records.last().unwrap()).unwrap();
+        assert!(
+            line.len() < msgarc_protocol::MAX_LINE_BYTES / 4,
+            "{} bytes",
+            line.len()
+        );
+    }
+
+    #[test]
+    fn a_cursor_that_does_not_read_fails_the_fetch_and_names_the_way_out() {
+        let cache = Cache::read(&golden()).unwrap();
+        for cursor in [
+            json!({"v": 1, "newer": [1, 2]}),
+            json!({"v": 1, "newer": {"x": [1]}}),
+            json!({"v": 2}),
+            json!("a position"),
+        ] {
+            let error = cache.fetch(Some(FIRST), Some(&cursor)).unwrap_err();
+            assert!(error.contains("full ingest"), "{cursor}: {error}");
+        }
+        // A cursor of version 1 without `newer` is an empty guard.
+        cache.fetch(Some(FIRST), Some(&json!({"v": 1}))).unwrap();
+    }
 
     #[test]
     fn a_table_that_goes_during_a_read_is_read_again_and_nothing_is_missing() {
@@ -402,8 +489,8 @@ mod tests {
         let undisturbed = Cache::read(&golden()).unwrap();
         for account in [FIRST, SECOND] {
             assert_eq!(
-                cache.fetch(Some(account)).unwrap(),
-                undisturbed.fetch(Some(account)).unwrap()
+                cache.fetch(Some(account), None).unwrap(),
+                undisturbed.fetch(Some(account), None).unwrap()
             );
         }
     }
@@ -435,9 +522,12 @@ mod tests {
             let snapshot = holding("idb_cmp1", &entries);
             let cache = Cache::decode(&snapshot, &golden().with_extension("blob"), 1).unwrap();
 
-            let error = cache.fetch(Some(SECOND)).unwrap_err();
+            let error = cache.fetch(Some(SECOND), None).unwrap_err();
             assert!(error.contains(&format!("{kind}: 1")), "{error}");
-            assert_eq!(cache.fetch(Some(FIRST)).unwrap().len(), 18 + 1 + 1);
+            assert_eq!(
+                cache.fetch(Some(FIRST), None).unwrap().len(),
+                18 + 1 + 1 + 1
+            );
             let stats = cache.stats().to_string();
             assert!(stats.contains(&format!("\n{kind}: 1\n")), "{stats}");
             let touched: Vec<&str> = stats
@@ -465,7 +555,88 @@ mod tests {
         let chain: ReplyChain = v8::from_slice(&vector.payload()).unwrap();
         let mut account = Account::default();
         account.offer_chain(1, chain);
-        let records = serde_json::to_value(account.fetch().records).unwrap();
+        let records =
+            serde_json::to_value(account.fetch(&teams::Guard::default()).records).unwrap();
         assert_eq!(instants(records), instants(vector.expect));
+    }
+}
+
+#[cfg(test)]
+mod mutations {
+    use std::fs;
+    use std::panic;
+    use std::path::Path;
+
+    use super::Cache;
+    use crate::leveldb::tests::copy;
+
+    /// Offsets of `file` worth breaking: every byte of a short file; of a table, its footer and
+    /// the end of the index before it; of a log and a blob, the start, where the headers are. A run
+    /// over every byte of the first 600 and the last 600 of each file found no panic.
+    fn offsets(name: &str, len: usize) -> Vec<usize> {
+        if len <= 512 {
+            (0..len).collect()
+        } else if name.ends_with(".ldb") {
+            (len - 80..len).collect()
+        } else {
+            (0..40).collect()
+        }
+    }
+
+    /// Reads, fetches both accounts and counts a cache; a panic anywhere is the failure.
+    fn read_all(leveldb: &Path) -> Result<(), String> {
+        panic::catch_unwind(|| {
+            if let Ok(cache) = Cache::read(leveldb) {
+                let _ = cache.stats().to_string();
+                for account in [None, Some(super::tests::FIRST), Some(super::tests::SECOND)] {
+                    let _ = cache.fetch(account, None);
+                }
+            }
+        })
+        .map_err(|cause| {
+            cause
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn no_byte_of_the_cache_turned_to_another_makes_the_read_panic() {
+        let (_dir, leveldb) = copy();
+        let blob = leveldb
+            .parent()
+            .unwrap()
+            .join("file__0.indexeddb.blob/5/00/2");
+        let mut files: Vec<_> = fs::read_dir(&leveldb)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.push(blob);
+        files.sort();
+        let mut panics = Vec::new();
+        let mut tried = 0;
+        for file in &files {
+            let original = fs::read(file).unwrap();
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            for offset in offsets(&name, original.len()) {
+                let mut broken = original.clone();
+                broken[offset] ^= 0xff;
+                fs::write(file, &broken).unwrap();
+                tried += 1;
+                if let Err(message) = read_all(&leveldb) {
+                    panics.push(format!("{name} at {offset}: {message}"));
+                }
+            }
+            fs::write(file, &original).unwrap();
+        }
+        assert!(tried > 300, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
     }
 }

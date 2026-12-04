@@ -8,7 +8,7 @@
 //! | `T`, `F` | bool |
 //! | `I` int32 (zigzag varint), `U` uint32 (varint) | i64, u64 |
 //! | `N` double, `D` date (ms since 1970) | f64 |
-//! | `Z` bigint | string of its decimal digits |
+//! | `Z` bigint | string of its decimal digits; one of more than `MAX_BIGINT_BYTES` bytes is `Error::Shape` |
 //! | `"` one-byte (Latin-1), `c` two-byte (UTF-16LE), `S` UTF-8 | string; an unpaired surrogate becomes U+FFFD |
 //! | `o`…`{` object, `;`…`:` map, `a`…`@` sparse array | map; an integer key as its decimal text |
 //! | `A`…`$` dense array, `'`…`,` set | seq; a dense array's named properties are dropped |
@@ -25,12 +25,13 @@
 //! below 14 is refused: it writes a view without flags, and below 13 strings in other places.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use serde::Deserialize;
 use serde::de::{
-    self, DeserializeSeed, Expected, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor,
+    self, DeserializeSeed, Expected, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess,
+    Unexpected, Visitor,
 };
 
 use crate::varint;
@@ -39,6 +40,15 @@ use crate::varint;
 /// reference inside the object it refers to would otherwise recurse without end, and every level
 /// takes stack, of which the main thread of a Windows process has 1 MB.
 const MAX_DEPTH: u32 = 64;
+
+/// How many values one payload may give beyond its length in bytes. Without back references a
+/// payload holds fewer values than bytes; following them repeats their objects, and references to
+/// references repeat in powers of two.
+const EXTRA_VALUES: u64 = 1_000_000;
+
+/// The longest bigint read, in bytes of magnitude. Turning one into decimal digits takes time in the
+/// square of its length; Teams writes none.
+const MAX_BIGINT_BYTES: u64 = 64;
 
 /// Decodes one payload, which starts with its header `FF <version>`, as `T`.
 pub(crate) fn from_slice<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result<T, Error> {
@@ -55,12 +65,14 @@ pub(crate) fn from_slice<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result
         )));
     }
     let objects = RefCell::new(Vec::new());
+    let values = Cell::new(payload.len() as u64 + EXTRA_VALUES);
     let mut deserializer = Deserializer {
         input: payload,
         pos: 1 + length,
         objects: &objects,
         assigning: true,
         depth: 0,
+        values: &values,
     };
     let value = T::deserialize(&mut deserializer)?;
     if deserializer.peek().is_some() {
@@ -153,6 +165,9 @@ struct Deserializer<'de, 'o> {
     /// False while a back reference reads its object again: those objects have their ids already.
     assigning: bool,
     depth: u32,
+    /// How many more values may be read, back references followed included; one count for the
+    /// payload, shared with the readers of its references.
+    values: &'o Cell<u64>,
 }
 
 impl<'de> Deserializer<'de, '_> {
@@ -160,12 +175,20 @@ impl<'de> Deserializer<'de, '_> {
         Error::Format(format!("{what}, at byte {}", self.pos))
     }
 
-    /// The next tag after any padding, left where it is; None at the end of the input.
+    /// The next tag after any padding and any `?` with its count, which V8 writes before a value
+    /// and which tell nothing of it, left where it is; None at the end of the input. A `?` whose
+    /// count does not end is left as the tag.
     fn peek(&mut self) -> Option<u8> {
-        while self.input.get(self.pos) == Some(&0) {
-            self.pos += 1;
+        loop {
+            while self.input.get(self.pos) == Some(&0) {
+                self.pos += 1;
+            }
+            if self.input.get(self.pos) != Some(&b'?') {
+                return self.input.get(self.pos).copied();
+            }
+            let (_, length) = varint(&self.input[self.pos + 1..])?;
+            self.pos += 1 + length;
         }
-        self.input.get(self.pos).copied()
     }
 
     /// The next tag after any padding.
@@ -223,11 +246,21 @@ impl<'de> Deserializer<'de, '_> {
         }
     }
 
-    /// The decimal digits of a bigint: a bit field (bit 0 the sign, the rest the length in bytes),
-    /// then the magnitude, little-endian.
-    fn bigint(&mut self) -> Result<String, Error> {
+    /// A bigint: a bit field (bit 0 the sign, the rest the length in bytes), then the magnitude,
+    /// little-endian. Read, it is the string of its decimal digits, and one longer than
+    /// `MAX_BIGINT_BYTES` is `Error::Shape`; skipped (`follow` false), it is unit at any length.
+    fn bigint<V: Visitor<'de>>(&mut self, visitor: V, follow: bool) -> Result<V::Value, Error> {
         let bits = self.number()?;
-        let mut magnitude = self.take(bits >> 1)?.to_vec();
+        let magnitude = self.take(bits >> 1)?;
+        if !follow {
+            return visitor.visit_unit();
+        }
+        if magnitude.len() as u64 > MAX_BIGINT_BYTES {
+            return Err(Error::Shape(format!(
+                "a bigint of more than {MAX_BIGINT_BYTES} bytes"
+            )));
+        }
+        let mut magnitude = magnitude.to_vec();
         let mut digits = Vec::new();
         while let Some(top) = magnitude.iter().rposition(|byte| *byte != 0) {
             magnitude.truncate(top + 1);
@@ -244,7 +277,7 @@ impl<'de> Deserializer<'de, '_> {
         } else if bits & 1 == 1 {
             digits.push('-');
         }
-        Ok(digits.iter().rev().collect())
+        visitor.visit_string(digits.iter().rev().collect())
     }
 
     /// Records that the object with the next id began at `begun`, unless it has its id already.
@@ -261,20 +294,19 @@ impl<'de> Deserializer<'de, '_> {
         if self.depth >= MAX_DEPTH {
             return Err(self.error("values nested too deep"));
         }
+        let left = self.values.get().checked_sub(1);
+        self.values
+            .set(left.ok_or_else(|| self.error("more values than its references may repeat"))?);
         let tag = self.tag()?;
         let at = self.pos - 1;
         match tag {
-            b'?' => {
-                self.number()?;
-                self.value(visitor, follow)
-            }
             b'_' | b'-' | b'0' => visitor.visit_unit(),
             b'T' => visitor.visit_bool(true),
             b'F' => visitor.visit_bool(false),
             b'I' => visitor.visit_i64(zigzag(self.number()?)),
             b'U' => visitor.visit_u64(self.number()?),
             b'N' => visitor.visit_f64(self.double()?),
-            b'Z' => visitor.visit_string(self.bigint()?),
+            b'Z' => self.bigint(visitor, follow),
             b'"' | b'c' | b'S' => visit_text(self.string(tag)?, visitor),
             b'D' | b'n' => {
                 self.begin(Begun::Value(at));
@@ -286,7 +318,7 @@ impl<'de> Deserializer<'de, '_> {
             }
             b'z' => {
                 self.begin(Begun::Value(at));
-                visitor.visit_string(self.bigint()?)
+                self.bigint(visitor, follow)
             }
             b's' | b'R' => {
                 self.begin(Begun::Value(at));
@@ -393,6 +425,7 @@ impl<'de> Deserializer<'de, '_> {
                     objects: self.objects,
                     assigning: false,
                     depth: self.depth + 1,
+                    values: self.values,
                 };
                 match begun {
                     // A view may follow the reference, as it may follow the buffer itself.
@@ -480,9 +513,26 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de, '_> {
         visitor.visit_newtype_struct(self)
     }
 
+    /// A string is the name of a unit variant; anything else reads as it is.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        match self.peek() {
+            Some(tag @ (b'"' | b'c' | b'S')) => {
+                self.pos += 1;
+                let name = self.string(tag)?.into_owned();
+                visitor.visit_enum(name.into_deserializer())
+            }
+            _ => self.value(visitor, true),
+        }
+    }
+
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
-        unit_struct seq tuple tuple_struct map struct enum identifier
+        unit_struct seq tuple tuple_struct map struct identifier
     }
 }
 
@@ -582,9 +632,22 @@ impl<'de> de::Deserializer<'de> for Key<'_, 'de, '_> {
         visitor.visit_newtype_struct(self)
     }
 
+    /// A string is the name of a unit variant; anything else reads as a key.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        match self.0.peek() {
+            Some(b'"' | b'c' | b'S') => self.0.deserialize_enum(name, variants, visitor),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
-        unit unit_struct seq tuple tuple_struct map struct enum identifier
+        unit unit_struct seq tuple tuple_struct map struct identifier
     }
 }
 
@@ -763,6 +826,58 @@ pub(crate) mod tests {
         assert_eq!(json!({ "keep": kept.keep }), cycle.expect);
     }
 
+    /// A varint, as V8 writes lengths.
+    fn varint_of(mut number: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            let low = (number & 0x7f) as u8;
+            number >>= 7;
+            if number == 0 {
+                bytes.push(low);
+                return bytes;
+            }
+            bytes.push(low | 0x80);
+        }
+    }
+
+    /// A positive bigint of `length` bytes of magnitude, each 0x01.
+    fn bigint_of(length: u64) -> Vec<u8> {
+        [
+            b"Z".to_vec(),
+            varint_of(length << 1),
+            vec![1; length as usize],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_bigint_is_read_up_to_its_length_limit() {
+        // 2^64 + 1: nine bytes, 1 then seven zeros then 1, low byte first.
+        let small: Value =
+            from_slice(&written(15, b"Z\x12\x01\x00\x00\x00\x00\x00\x00\x00\x01")).unwrap();
+        assert_eq!(small, json!("18446744073709551617"));
+        from_slice::<Value>(&written(15, &bigint_of(MAX_BIGINT_BYTES))).unwrap();
+        let long = from_slice::<Value>(&written(15, &bigint_of(MAX_BIGINT_BYTES + 1)));
+        assert!(matches!(long, Err(Error::Shape(_))), "{long:?}");
+    }
+
+    #[test]
+    fn a_bigint_in_a_field_nobody_reads_is_skipped_at_any_length() {
+        #[derive(Deserialize)]
+        struct Kept {
+            keep: String,
+        }
+        // `{keep: "x", big: <a bigint of 1 MiB>}`.
+        let value = [
+            b"o\"\x04keep\"\x01x\"\x03big".to_vec(),
+            bigint_of(1 << 20),
+            b"{\x02".to_vec(),
+        ]
+        .concat();
+        let kept: Kept = from_slice(&written(15, &value)).unwrap();
+        assert_eq!(kept.keep, "x");
+    }
+
     #[test]
     fn a_reference_into_its_own_object_ends_at_the_depth_limit() {
         let read = from_slice::<Value>(&vector("cycle").payload());
@@ -783,6 +898,78 @@ pub(crate) mod tests {
         from_slice::<IgnoredAny>(&nested(MAX_DEPTH as usize - 1)).unwrap();
         let read = from_slice::<IgnoredAny>(&nested(MAX_DEPTH as usize));
         assert!(matches!(read, Err(Error::Format(_))), "{read:?}");
+    }
+
+    #[test]
+    fn the_deepest_value_reads_within_the_stack_of_a_windows_main_thread() {
+        // A Windows main thread has 1 MB of stack; 768 KB leaves the rest to the callers.
+        let read = std::thread::Builder::new()
+            .stack_size(768 << 10)
+            .spawn(|| {
+                let deepest = [
+                    b"o\"\x01k".to_vec(),
+                    b"A\x01".repeat(MAX_DEPTH as usize - 2),
+                    b"I\x02".to_vec(),
+                    b"$\x00\x01".repeat(MAX_DEPTH as usize - 2),
+                    b"{\x01".to_vec(),
+                ]
+                .concat();
+                let payload = written(15, &deepest);
+                from_slice::<IgnoredAny>(&payload).unwrap();
+                from_slice::<Value>(&payload).unwrap();
+                from_slice::<BTreeMap<String, IgnoredAny>>(&payload).unwrap();
+            })
+            .unwrap()
+            .join();
+        assert!(read.is_ok());
+    }
+
+    #[test]
+    fn any_number_of_verify_counts_before_a_value_reads_in_little_stack() {
+        // `?` and its count stand before a value that follows; 20,000 of them are 40 KB.
+        let read = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(|| {
+                let counted = [b"?\x01".repeat(20_000), b"T".to_vec()].concat();
+                from_slice::<bool>(&written(15, &counted))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(read.unwrap());
+    }
+
+    /// `[L1, ^L1]`, where `L(i)` is `{a: L(i+1), b: ^L(i+1)}` and `L(levels)` is `{}`: each level
+    /// refers twice to the next, so that following the references reads 2^levels objects.
+    fn doubling(levels: u8) -> Vec<u8> {
+        let mut value = b"A\x02".to_vec();
+        for _ in 1..levels {
+            value.extend(b"o\"\x01a");
+        }
+        value.extend(b"o{\x00");
+        for i in (1..levels).rev() {
+            // The array is object 0 and `L(i)` is object `i`.
+            value.extend([b'"', 1, b'b', b'^', i + 1, b'{', 2]);
+        }
+        value.extend(b"^\x01$\x00\x02");
+        written(15, &value)
+    }
+
+    #[test]
+    fn references_that_double_at_every_level_end_at_a_count_of_values() {
+        let few = from_slice::<Value>(&doubling(8)).unwrap();
+        assert_eq!(few[0]["b"], few[0]["a"], "a reference reads as its object");
+        let many = from_slice::<Value>(&doubling(22)).map(|_| "a value");
+        assert!(matches!(many, Err(Error::Format(_))), "{many:?}");
+        // Skipped, a reference is not followed, so the same value costs its bytes.
+        from_slice::<IgnoredAny>(&doubling(60)).unwrap();
+    }
+
+    #[test]
+    fn a_one_byte_string_is_latin_1() {
+        // `"`: one byte a character, 0xE9 is é. The vectors of Node hold ASCII ones only.
+        let latin: String = from_slice(&written(15, b"\"\x04caf\xe9")).unwrap();
+        assert_eq!(latin, "café");
     }
 
     #[test]
@@ -850,6 +1037,29 @@ pub(crate) mod tests {
         let sparse: BTreeMap<Index, Label> = from_slice(&vector("sparse array").payload()).unwrap();
         let entry = |index: &str, label: &str| (Index(index.to_owned()), Label(label.to_owned()));
         assert_eq!(sparse, BTreeMap::from([entry("2", "y"), entry("5", "x")]));
+    }
+
+    #[test]
+    fn an_enum_reads_its_unit_variants_from_strings() {
+        #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+        enum Kind {
+            Chat,
+            Meeting,
+        }
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Typed {
+            kind: Kind,
+        }
+        let kind: Kind = from_slice(&written(15, b"\"\x07Meeting")).unwrap();
+        assert_eq!(kind, Kind::Meeting);
+        // `{kind: "Chat"}`, and the key of a map read as an enum.
+        let typed: Typed = from_slice(&written(15, b"o\"\x04kind\"\x04Chat{\x01")).unwrap();
+        assert_eq!(typed, Typed { kind: Kind::Chat });
+        let keyed: BTreeMap<Kind, i64> =
+            from_slice(&written(15, b"o\"\x04ChatI\x02{\x01")).unwrap();
+        assert_eq!(keyed, BTreeMap::from([(Kind::Chat, 1)]));
+        let other = from_slice::<Kind>(&written(15, b"\"\x05Space"));
+        assert!(matches!(other, Err(Error::Shape(_))), "{other:?}");
     }
 
     #[test]
