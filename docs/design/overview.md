@@ -249,9 +249,9 @@ A key or table that msgarc does not know, at the top level as in any table, make
 
 The repository is a Cargo workspace with five crates under `crates/`. The dependency direction is `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`. `msgarc-plugin-mail`, with the binaries `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`, and `msgarc-plugin-teams`, with the binary `msgarc-plugin-teams`, depend on `msgarc-protocol` only.
 
-- `msgarc-protocol` (lib): the plugin protocol v2 record types and their serialization rules. It depends on `serde` only. It is used by the host's `plugin` module and by plugins written in Rust.
+- `msgarc-protocol` (lib): the plugin protocol v2 record types and their serialization rules, and the plugin's side of the lines: reading the request, writing one flushed line. It depends on `serde` and `serde_json` only. It is used by the host's `plugin` module and by plugins written in Rust.
 - `msgarc-core` (lib): every module in the table below. It returns typed errors and knows nothing about exit codes or argument parsing. Running the daemon and running the stdio MCP bridge are library functions that the CLI calls.
-- `msgarc-cli`: two binaries. `msgarc` parses arguments (`clap`), maps each subcommand to one core call, converts errors to the exit codes 0/1/2/3, and formats output for people. `msgarc-plugin-jsonl` is the reference and test plugin; it uses only `msgarc-protocol` types. It lives in this package so that integration tests can find it through `CARGO_BIN_EXE_msgarc-plugin-jsonl`, which Cargo provides only for binaries of the same package.
+- `msgarc-cli`: two binaries. `msgarc` parses arguments (`clap`), maps each subcommand to one core call, converts errors to the exit codes 0/1/2/3, and formats output for people. `msgarc-plugin-jsonl` is the reference and test plugin; of our crates it uses only `msgarc-protocol`. It lives in this package so that integration tests can find it through `CARGO_BIN_EXE_msgarc-plugin-jsonl`, which Cargo provides only for binaries of the same package.
 
 Tests that need a real plugin process live in `crates/msgarc-cli/tests/`, those of the mail plugins in `crates/msgarc-plugin-mail/tests/`, and those of the Teams plugin in `crates/msgarc-plugin-teams/tests/`. `msgarc-core` tests inject fakes through traits and spawn no process.
 

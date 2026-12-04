@@ -1,6 +1,6 @@
 //! What the mail plugins `msgarc-plugin-imap` and `msgarc-plugin-pop3` share (ADR 0005): the
-//! mapping of a mail to an item, the connection to the server, and the request and record lines of
-//! protocol v2. `docs/design/plugins.md`, "Mail plugins", describes their configuration.
+//! mapping of a mail to an item, the connection to the server, and the originals of attachments.
+//! `docs/design/plugins.md`, "Mail plugins", describes their configuration.
 
 pub mod category;
 pub mod mail;
@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use msgarc_protocol::{Annotation, Discarded, Missing, PROTOCOL_VERSION, Part, Record, Request};
-use serde::Serialize;
+use msgarc_protocol::{Annotation, Discarded, Missing, Part, Record, write};
 use serde_json::Value;
 
 /// A cursor follows at most this many mails.
@@ -174,20 +173,6 @@ pub fn annotate(rules: &category::Rules, out: &mut impl Write) -> Result<(), Str
     write(out, &Annotation::Done)
 }
 
-/// The request line on stdin.
-pub fn request() -> Result<Request<Value>, String> {
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("reading the request: {e}"))?;
-    let request: Request<Value> =
-        serde_json::from_str(&line).map_err(|e| format!("the request is not valid: {e}"))?;
-    if request.protocol != PROTOCOL_VERSION {
-        return Err(format!("protocol {} is not supported", request.protocol));
-    }
-    Ok(request)
-}
-
 /// The password from the variable `password_env`, which the source's `env` list must name. Both
 /// the password and `user` go into a command line, so neither may hold a line break.
 pub fn password(user: &str, password_env: &str) -> Result<String, String> {
@@ -202,24 +187,6 @@ pub fn password(user: &str, password_env: &str) -> Result<String, String> {
         return Err(format!("the password in {password_env} holds a line break"));
     }
     Ok(password)
-}
-
-/// Writes one line; a failed write ends the plugin, since the host has given up on the run.
-pub fn write(out: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
-    let line = serde_json::to_string(value).expect("records serialize");
-    writeln!(out, "{line}")
-        .and_then(|()| out.flush())
-        .map_err(|e| format!("writing to stdout: {e}"))
-}
-
-pub fn log(out: &mut impl Write, level: &str, msg: &str) -> Result<(), String> {
-    write(
-        out,
-        &Record::<Value>::Log {
-            level: level.to_string(),
-            msg: msg.to_string(),
-        },
-    )
 }
 
 /// A connection to `server`: TLS from the first byte, or plain text to a loopback host only. Reads

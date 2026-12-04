@@ -6,8 +6,10 @@ use std::io::Write;
 use std::path::Path;
 
 use msgarc_plugin_teams::{ANNOTATOR, Cache, category};
-use msgarc_protocol::{Annotation, Capabilities, Describe, Op, PROTOCOL_VERSION, Record, Request};
-use serde::{Deserialize, Serialize};
+use msgarc_protocol::{
+    Annotation, Capabilities, Describe, Op, PROTOCOL_VERSION, Record, request, write,
+};
+use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Deserialize)]
@@ -109,27 +111,4 @@ fn annotate(out: &mut impl Write) -> Result<(), String> {
         )?;
     }
     write(out, &Annotation::Done)
-}
-
-/// The request line on stdin; another protocol number fails.
-fn request() -> Result<Request<Value>, String> {
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("reading the request: {e}"))?;
-    let request: Request<Value> =
-        serde_json::from_str(&line).map_err(|e| format!("the request is not valid: {e}"))?;
-    if request.protocol != PROTOCOL_VERSION {
-        return Err(format!("protocol {} is not supported", request.protocol));
-    }
-    Ok(request)
-}
-
-/// Writes one line and flushes it; a failed write ends the plugin, since the host has given up on
-/// the run.
-fn write(out: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
-    let line = serde_json::to_string(value).expect("records serialize");
-    writeln!(out, "{line}")
-        .and_then(|()| out.flush())
-        .map_err(|e| format!("writing to stdout: {e}"))
 }
