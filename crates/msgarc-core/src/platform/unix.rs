@@ -369,6 +369,22 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
     is_link.then(|| std::fs::canonicalize(path).ok()).flatten()
 }
 
+pub async fn stop_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(mut terminate), Ok(mut interrupt)) => {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        }
+        _ => std::future::pending().await,
+    }
+}
+
 pub fn restrict_new_files() {
     // SAFETY: umask cannot fail.
     unsafe {

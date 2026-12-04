@@ -345,6 +345,12 @@ pub fn link_target(_path: &Path) -> Option<PathBuf> {
     None
 }
 
+pub async fn stop_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 pub fn restrict_new_files() {}
 
 #[cfg(test)]

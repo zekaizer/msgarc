@@ -231,6 +231,12 @@ pub fn restrict_new_files() {
     imp::restrict_new_files()
 }
 
+/// Resolves when the process is asked to stop: SIGTERM or SIGINT on Unix, Ctrl+C on Windows. Never
+/// resolves where the process cannot listen for them.
+pub async fn stop_signal() {
+    imp::stop_signal().await
+}
+
 /// Whether a process cannot be started with this folder as its working directory because of its length.
 pub fn working_dir_too_long(path: &Path) -> bool {
     imp::working_dir_too_long(path)
