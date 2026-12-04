@@ -834,3 +834,18 @@ fn a_cursor_with_a_newer_version_keeps_the_message_as_the_archive_has_it() {
     assert!(other.records.is_empty());
     assert!(other.stderr.contains("full ingest"), "{}", other.stderr);
 }
+
+#[test]
+fn a_fetch_tells_its_log_how_far_it_got_without_any_content() {
+    let run = first();
+    let steps: Vec<&str> = run.stderr.lines().collect();
+    // The request, the read of the cache with its counts, and the answer: where a run that never
+    // ends stopped is in the source's log.
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert!(steps[0].ends_with("fetch"), "{steps:?}");
+    assert!(steps[1].contains("files: 3, bytes: "), "{steps:?}");
+    assert!(
+        steps[2].ends_with(&format!("{} lines written", run.records.len())),
+        "{steps:?}"
+    );
+}

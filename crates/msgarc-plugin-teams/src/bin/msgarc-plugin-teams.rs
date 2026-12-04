@@ -65,13 +65,22 @@ fn serve() -> Result<(), String> {
             },
         ),
         Op::Fetch => {
+            // Each step goes to stderr, which the host appends to the source's log, so that a run
+            // that does not end shows where it stopped. Counts only.
+            eprintln!("msgarc-plugin-teams: fetch");
             // The whole cache is read and checked before the first line: a run that fails writes
             // nothing.
             let cache = Cache::read(Path::new(&config.path))?;
-            for record in cache.fetch(config.account.as_deref(), request.cursor.as_ref())? {
-                write(&mut out, &record)?;
+            let stats = cache.stats().to_string();
+            let read: Vec<&str> = stats.lines().take(4).collect();
+            eprintln!("msgarc-plugin-teams: read {}", read.join(", "));
+            let records = cache.fetch(config.account.as_deref(), request.cursor.as_ref())?;
+            for record in &records {
+                write(&mut out, record)?;
             }
-            write(&mut out, &Record::<Value>::Done)
+            write(&mut out, &Record::<Value>::Done)?;
+            eprintln!("msgarc-plugin-teams: {} lines written", records.len() + 1);
+            Ok(())
         }
         Op::Annotate => annotate(&mut out),
         Op::Attachment | Op::Discard => {
