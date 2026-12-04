@@ -4,6 +4,8 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-04
+
 ### Added
 
 - `msgarc search`, `msgarc context` and `msgarc status` take `--json`. `search` and `context` then print the answer of the tool of that name, unrestricted by scope, as one line of JSON instead of lines for people, and `status` prints its state as one JSON object. An error still goes to standard error with its exit code, and standard output stays empty.
@@ -90,6 +92,7 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.5]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.5
 [0.0.4]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.4
 [0.0.3]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.3
 [0.0.2]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.2
