@@ -726,6 +726,13 @@ impl<'a> Iterator for LogReader<'a> {
                 self.pos = bytes.len();
                 return Some(Logical::Unfinished);
             }
+            // A header of type 0 and length 0 is where a writer preallocated the file and wrote
+            // nothing: LevelDB passes over the rest of the block without counting it. Inside a
+            // record of fragments it is damage, as any other header that does not check.
+            if kind == 0 && end == at + HEADER && joined.is_none() {
+                self.pos = block_end;
+                continue;
+            }
             if masked_crc(&bytes[at + 6..end])
                 != u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
             {
@@ -1279,6 +1286,22 @@ pub(crate) mod tests {
         // Tag 9: the previous log number, a log that a flush had not finished with.
         append_edit(&leveldb, &[9, 4]);
         assert_eq!(value(&leveldb), b"late");
+    }
+
+    #[test]
+    fn zeros_after_the_last_record_of_a_log_are_not_damage() {
+        let (_dir, leveldb) = copy();
+        let log = leveldb.join(LOG);
+        let whole = read(&leveldb, everything, &mut || {}).unwrap();
+        // A file system leaves zeros where a crash cut a preallocated file short. LevelDB skips a
+        // header of type 0 and length 0 to the end of its block.
+        let mut bytes = fs::read(&log).unwrap();
+        bytes.extend([0; 2 * 32768]);
+        fs::write(&log, bytes).unwrap();
+        let zeroed = read(&leveldb, everything, &mut || {}).unwrap();
+        assert!(zeroed.damage().is_empty(), "{:?}", zeroed.damage());
+        assert_eq!(zeroed.files().unfinished, 0);
+        assert_eq!(zeroed.live(&[]).count(), whole.live(&[]).count());
     }
 
     #[test]
