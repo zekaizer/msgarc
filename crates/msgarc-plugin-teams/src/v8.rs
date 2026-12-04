@@ -30,7 +30,8 @@ use std::fmt;
 
 use serde::Deserialize;
 use serde::de::{
-    self, DeserializeSeed, Expected, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor,
+    self, DeserializeSeed, Expected, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess,
+    Unexpected, Visitor,
 };
 
 use crate::varint;
@@ -494,9 +495,26 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de, '_> {
         visitor.visit_newtype_struct(self)
     }
 
+    /// A string is the name of a unit variant; anything else reads as it is.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        match self.peek() {
+            Some(tag @ (b'"' | b'c' | b'S')) => {
+                self.pos += 1;
+                let name = self.string(tag)?.into_owned();
+                visitor.visit_enum(name.into_deserializer())
+            }
+            _ => self.value(visitor, true),
+        }
+    }
+
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
-        unit_struct seq tuple tuple_struct map struct enum identifier
+        unit_struct seq tuple tuple_struct map struct identifier
     }
 }
 
@@ -596,9 +614,22 @@ impl<'de> de::Deserializer<'de> for Key<'_, 'de, '_> {
         visitor.visit_newtype_struct(self)
     }
 
+    /// A string is the name of a unit variant; anything else reads as a key.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        match self.0.peek() {
+            Some(b'"' | b'c' | b'S') => self.0.deserialize_enum(name, variants, visitor),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
-        unit unit_struct seq tuple tuple_struct map struct enum identifier
+        unit unit_struct seq tuple tuple_struct map struct identifier
     }
 }
 
@@ -940,6 +971,29 @@ pub(crate) mod tests {
         let sparse: BTreeMap<Index, Label> = from_slice(&vector("sparse array").payload()).unwrap();
         let entry = |index: &str, label: &str| (Index(index.to_owned()), Label(label.to_owned()));
         assert_eq!(sparse, BTreeMap::from([entry("2", "y"), entry("5", "x")]));
+    }
+
+    #[test]
+    fn an_enum_reads_its_unit_variants_from_strings() {
+        #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+        enum Kind {
+            Chat,
+            Meeting,
+        }
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Typed {
+            kind: Kind,
+        }
+        let kind: Kind = from_slice(&written(15, b"\"\x07Meeting")).unwrap();
+        assert_eq!(kind, Kind::Meeting);
+        // `{kind: "Chat"}`, and the key of a map read as an enum.
+        let typed: Typed = from_slice(&written(15, b"o\"\x04kind\"\x04Chat{\x01")).unwrap();
+        assert_eq!(typed, Typed { kind: Kind::Chat });
+        let keyed: BTreeMap<Kind, i64> =
+            from_slice(&written(15, b"o\"\x04ChatI\x02{\x01")).unwrap();
+        assert_eq!(keyed, BTreeMap::from([(Kind::Chat, 1)]));
+        let other = from_slice::<Kind>(&written(15, b"\"\x05Space"));
+        assert!(matches!(other, Err(Error::Shape(_))), "{other:?}");
     }
 
     #[test]
