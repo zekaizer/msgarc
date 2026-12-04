@@ -1,0 +1,21 @@
+[package]
+name = "msgarc-plugin-teams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Masked CRC32C of LevelDB log records and table blocks.
+crc32c = "0.6.9"
+# The host parses `ts` with jiff; a time it would refuse is not written.
+jiff.workspace = true
+msgarc-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Snappy of LevelDB table blocks and of the IndexedDB values Blink compresses (`FF 11 02`).
+snap = "1.1.2"
+
+[dev-dependencies]
+tempfile.workspace = true

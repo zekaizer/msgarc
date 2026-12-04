@@ -1,0 +1,471 @@
+//! The Teams source plugin: reads the IndexedDB cache that the Teams desktop client (WebView2, 2023
+//! and later) keeps on disk, and turns the messages of one account into records of protocol v2.
+//!
+//! The cache folder is read in place and only read: no LevelDB engine, no `LOCK`, no copy. Each
+//! format has one private module: `leveldb` (MANIFEST, tables, write-ahead logs), `idb` (IndexedDB
+//! keys and metadata, Blink's value envelope, blob files), `v8` (the V8 ValueSerializer as a serde
+//! `Deserializer`) and `html` (message bodies). `teams` holds the Teams schema, the merge of an
+//! account's copies and the mapping to records. This file owns the read as a whole: it calls the
+//! formats, hands what they decode to `teams`, and scopes what they could not read. `idb` reads a
+//! `leveldb::Snapshot`; no other module calls another.
+
+mod html;
+mod idb;
+mod leveldb;
+mod teams;
+mod v8;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use msgarc_protocol::Record;
+use serde_json::Value;
+
+use crate::idb::{Scope, StoreId, Unreadable};
+use crate::leveldb::Section;
+use crate::teams::{Account, CHAINS, CONVERSATIONS, PROFILES, TeamsDb, in_family};
+
+pub use crate::teams::{ANNOTATOR, category};
+
+/// The folder is read again while a file its MANIFEST or a record names is gone, up to this many
+/// reads in all. No wait between reads: a compaction finishes within the time one read takes.
+const READS: usize = 3;
+
+/// What one read of a cache folder found.
+///
+/// Every record came from one MANIFEST version of the folder and the logs after it, and `damage`
+/// names every section of the folder that the read could not see.
+pub struct Cache {
+    /// By `<tenantId>:<userObjectId>` in lower case.
+    accounts: BTreeMap<String, Sourced>,
+    damage: Vec<Damage>,
+    files: leveldb::Files,
+    /// 1, or more when the writer moved on during a read.
+    reads: usize,
+}
+
+/// An account and where it was read from.
+#[derive(Default)]
+struct Sourced {
+    account: Account,
+    /// Global metadata, the metadata of each of the account's databases, and every store read.
+    /// Damage that touches one of them fails `fetch` for the account.
+    stores: Vec<StoreId>,
+}
+
+/// How a record of a store of the family is decoded and merged into its account, from its sequence
+/// and its V8 payload.
+type Offer = fn(&mut Account, u64, &[u8]) -> Result<(), v8::Error>;
+
+/// The stores read, each family with what its records are.
+const FAMILIES: [((&str, &str), Offer); 3] = [
+    (CHAINS, |account, sequence, payload| {
+        account.offer_chain(sequence, v8::from_slice(payload)?);
+        Ok(())
+    }),
+    (CONVERSATIONS, |account, sequence, payload| {
+        account.offer_conversation(sequence, v8::from_slice(payload)?);
+        Ok(())
+    }),
+    (PROFILES, |account, sequence, payload| {
+        account.offer_profile(sequence, v8::from_slice(payload)?);
+        Ok(())
+    }),
+];
+
+impl Cache {
+    /// Reads the cache folder `leveldb`, the `….indexeddb.leveldb` folder as the user wrote it, and
+    /// the blob folder beside it, `….indexeddb.blob`.
+    ///
+    /// A file that is gone during a read starts the read again, up to `READS` reads in all; after
+    /// the last, what is still gone is damage like any other. Fails only when the folder cannot be
+    /// read as an IndexedDB at all: no `CURRENT`, a MANIFEST that does not parse, another comparator
+    /// than IndexedDB's, an I/O error other than a missing file. Damage does not fail it: it is in
+    /// the result, scoped to the object stores whose records it may hide.
+    pub fn read(leveldb: &Path) -> Result<Cache, String> {
+        Cache::read_pinning(leveldb, &mut || {})
+    }
+
+    /// As `read`, with `pinning` run in every read of the folder where `leveldb::read` runs it.
+    fn read_pinning(leveldb: &Path, pinning: &mut dyn FnMut()) -> Result<Cache, String> {
+        let blobs = leveldb.with_extension("blob");
+        let mut reads = 1;
+        loop {
+            let snapshot = leveldb::read(leveldb, idb::kept, pinning)?;
+            let cache = Cache::decode(&snapshot, &blobs, reads)?;
+            let whole = cache
+                .damage
+                .iter()
+                .all(|damage| damage.kind != Kind::Missing);
+            if whole || reads == READS {
+                return Ok(cache);
+            }
+            reads += 1;
+        }
+    }
+
+    /// The answer to `fetch` for one account, without `done`: a `log` record for each kind of
+    /// message left out or cut, with its count, then per message an `item`, or a `delete` when
+    /// Teams marked it deleted, in the order of conversation id and message id.
+    ///
+    /// `account` may be absent when the cache holds exactly one; it is compared without regard to
+    /// ASCII case. Fails, so that the host stores nothing of the run, when the account is not in the
+    /// cache, when the cache holds several and none is named (the error lists their keys), and when
+    /// damage touches a store or metadata the account's messages, titles or sender names are read
+    /// from: a record of the account could then be missing, older than the one the archive has, or
+    /// without the deletion it has.
+    pub fn fetch(&self, account: Option<&str>) -> Result<Vec<Record<Value>>, String> {
+        let sourced = self.account(account)?;
+        let touching = self.touching(sourced);
+        if !touching.is_empty() {
+            let kinds: Vec<String> = by_kind(&touching)
+                .into_iter()
+                .filter_map(|(name, count, first)| {
+                    Some(format!("{name}: {count} (the first: {})", first?))
+                })
+                .collect();
+            return Err(format!(
+                "the cache is damaged where the account is read from, and nothing is written, since a part of it could bring back what was edited or deleted: {}",
+                kinds.join("; ")
+            ));
+        }
+        let fetched = sourced.account.fetch();
+        let mut records: Vec<Record<Value>> = [
+            (
+                "messages left out without a readable time",
+                fetched.without_time,
+            ),
+            (
+                "messages left out without text or attachment",
+                fetched.empty,
+            ),
+            ("texts cut at the longest an item may hold", fetched.cut),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(what, count)| Record::Log {
+            level: "warn".to_owned(),
+            msg: format!("{what}: {count}"),
+        })
+        .collect();
+        records.extend(fetched.records);
+        Ok(records)
+    }
+
+    /// The counts that `--stats` prints, one `key: value` per line: files and bytes read, reads,
+    /// unfinished log records, damage by kind, each kind that has any followed by the reason of its
+    /// first; then for each account, as `account 1`, `account 2` in the order of their keys, the
+    /// lines of `Account::stats` and the damage that touches it. Never a name, an id, a title or a
+    /// text.
+    pub fn stats(&self) -> impl fmt::Display + '_ {
+        Stats(self)
+    }
+
+    /// Decodes one snapshot into accounts and scoped damage.
+    fn decode(snapshot: &leveldb::Snapshot, blobs: &Path, reads: usize) -> Result<Cache, String> {
+        let idb = idb::Idb::open(snapshot, blobs)?;
+        let mut damage: Vec<Damage> = snapshot
+            .damage()
+            .iter()
+            .map(|damage| Damage {
+                kind: match damage.section {
+                    Section::Table => Kind::Table,
+                    Section::Block => Kind::Block,
+                    Section::Log => Kind::Log,
+                    Section::Missing => Kind::Missing,
+                },
+                scope: Scope::of(damage.keys.as_ref()),
+                reason: format!("{}: {}", damage.place, damage.reason),
+            })
+            .collect();
+        let mut accounts = BTreeMap::<String, Sourced>::new();
+        for database in idb.databases() {
+            let Some(db) = TeamsDb::parse(&database.name) else {
+                continue;
+            };
+            let family = FAMILIES
+                .iter()
+                .find(|((manager, _), _)| *manager == db.manager);
+            let Some(((_, family), offer)) = family else {
+                continue;
+            };
+            let sourced = accounts.entry(db.account.to_ascii_lowercase()).or_default();
+            sourced.account.database(&db);
+            sourced
+                .stores
+                .extend([StoreId::GLOBAL, StoreId::metadata(database.id)]);
+            for store in &database.stores {
+                if !in_family(&store.name, family) {
+                    continue;
+                }
+                sourced.stores.push(store.id);
+                for stored in idb.records(store.id) {
+                    let (kind, reason) = match stored.payload {
+                        Ok(payload) => {
+                            match offer(&mut sourced.account, stored.sequence, &payload) {
+                                Ok(()) => continue,
+                                Err(error @ v8::Error::Format(_)) => {
+                                    (Kind::Value, error.to_string())
+                                }
+                                Err(error @ v8::Error::Shape(_)) => {
+                                    (Kind::Shape, error.to_string())
+                                }
+                            }
+                        }
+                        Err(Unreadable::Envelope(reason)) => (Kind::Value, reason),
+                        Err(Unreadable::Blob(reason)) => (Kind::Blob, reason),
+                        Err(Unreadable::Gone(file)) => (
+                            Kind::Missing,
+                            format!("{file}: a record names the file, and it is gone"),
+                        ),
+                    };
+                    damage.push(Damage {
+                        kind,
+                        scope: Scope::Store(store.id),
+                        reason,
+                    });
+                }
+            }
+        }
+        damage.extend(idb.damaged.into_iter().map(|(scope, reason)| Damage {
+            kind: Kind::Metadata,
+            scope,
+            reason,
+        }));
+        Ok(Cache {
+            accounts,
+            damage,
+            files: snapshot.files(),
+            reads,
+        })
+    }
+
+    /// The account `key` names, or the only one.
+    fn account(&self, key: Option<&str>) -> Result<&Sourced, String> {
+        let keys = || {
+            let keys: Vec<&str> = self.accounts.keys().map(String::as_str).collect();
+            keys.join(", ")
+        };
+        let mut all = self.accounts.values();
+        match (key, all.next(), all.next()) {
+            (_, None, _) => Err("the cache holds no Teams account".to_owned()),
+            (Some(key), ..) => self
+                .accounts
+                .get(&key.to_ascii_lowercase())
+                .ok_or_else(|| format!("the cache holds no account {key}; it holds {}", keys())),
+            (None, Some(only), None) => Ok(only),
+            (None, ..) => Err(format!(
+                "the cache holds {} accounts, and a source reads one: set account to one of {}",
+                self.accounts.len(),
+                keys()
+            )),
+        }
+    }
+
+    /// The damage that may hide a record or a name of the account.
+    fn touching(&self, sourced: &Sourced) -> Vec<&Damage> {
+        self.damage
+            .iter()
+            .filter(|damage| damage.scope.touches(&sourced.stores))
+            .collect()
+    }
+}
+
+/// A section the read could not see, and the stores whose records it may hide.
+struct Damage {
+    kind: Kind,
+    scope: Scope,
+    /// What went wrong, with nothing of the cache's content: file names, offsets, tags, schema terms.
+    reason: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A table whose footer or index does not read, or whose size is not the MANIFEST's.
+    Table,
+    /// A data block with a bad checksum, an unknown compression, or entries that do not parse.
+    Block,
+    /// A log record that does not read, with a whole record after it; its keys are unknown.
+    Log,
+    /// A table, log or blob file that was gone in the last read.
+    Missing,
+    /// A database name or an object store name that does not decode.
+    Metadata,
+    /// A value whose envelope or V8 payload does not decode.
+    Value,
+    /// A value moved to a blob file that its blob entry list does not name, or of another size.
+    Blob,
+    /// A value that decodes but is not shaped as the Teams schema says.
+    Shape,
+}
+
+impl Kind {
+    /// The kinds of damage as `--stats` and the `fetch` error name them, in the order they list
+    /// them.
+    const NAMES: [(Kind, &str); 8] = [
+        (Kind::Table, "damaged tables"),
+        (Kind::Block, "damaged blocks"),
+        (Kind::Log, "damaged log records"),
+        (Kind::Missing, "missing files"),
+        (Kind::Metadata, "undecodable metadata"),
+        (Kind::Value, "undecodable values"),
+        (Kind::Blob, "damaged blob references"),
+        (Kind::Shape, "records of another shape"),
+    ];
+}
+
+/// Per kind, in the order of `Kind::NAMES`: its name, how many of `damage` are of it, and the reason
+/// of the first of them.
+fn by_kind<'a>(damage: &[&'a Damage]) -> [(&'static str, usize, Option<&'a str>); 8] {
+    Kind::NAMES.map(|(kind, name)| {
+        let mut of_kind = damage.iter().filter(|damage| damage.kind == kind);
+        let first = of_kind.next().map(|damage| damage.reason.as_str());
+        (name, usize::from(first.is_some()) + of_kind.count(), first)
+    })
+}
+
+struct Stats<'a>(&'a Cache);
+
+impl fmt::Display for Stats<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cache = self.0;
+        writeln!(f, "files: {}", cache.files.tables + cache.files.logs)?;
+        writeln!(f, "bytes: {}", cache.files.bytes)?;
+        writeln!(f, "reads: {}", cache.reads)?;
+        writeln!(f, "unfinished log records: {}", cache.files.unfinished)?;
+        let all: Vec<&Damage> = cache.damage.iter().collect();
+        for (name, count, first) in by_kind(&all) {
+            writeln!(f, "{name}: {count}")?;
+            if let Some(first) = first {
+                writeln!(f, "{name}, the first: {first}")?;
+            }
+        }
+        writeln!(f, "accounts: {}", cache.accounts.len())?;
+        for (number, sourced) in (1..).zip(cache.accounts.values()) {
+            writeln!(f, "account {number}:")?;
+            write!(f, "{}", sourced.account.stats())?;
+            writeln!(f, "damage touching it: {}", cache.touching(sourced).len())?;
+        }
+        Ok(())
+    }
+}
+
+/// An unsigned LEB128 number as LevelDB, IndexedDB and V8 write it: seven bits per byte, low bits
+/// first. The number and the bytes it took; None when the bytes end first or it runs past 10 bytes.
+pub(crate) fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let mut number = 0;
+    for (i, byte) in bytes.iter().take(10).enumerate() {
+        number |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Some((number, i + 1));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::leveldb::tests::{copy, golden, holding};
+    use crate::teams::ReplyChain;
+
+    // `A` and `B` of `tests/golden/dataset.js`.
+    const FIRST: &str = "11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const SECOND: &str =
+        "22222222-2222-4222-8222-222222222222:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    #[test]
+    fn a_table_that_goes_during_a_read_is_read_again_and_nothing_is_missing() {
+        let (_dir, leveldb) = copy();
+        let table = leveldb.join("000007.ldb");
+        let aside = leveldb.join("aside");
+        let mut pinnings = 0;
+        let cache = Cache::read_pinning(&leveldb, &mut || {
+            pinnings += 1;
+            match pinnings {
+                1 => fs::rename(&table, &aside).unwrap(),
+                2 => fs::rename(&aside, &table).unwrap(),
+                _ => {}
+            }
+        })
+        .unwrap();
+        let stats = cache.stats().to_string();
+        assert!(
+            stats.contains("\nreads: 2\n") && stats.contains("\nmissing files: 0\n"),
+            "{stats}"
+        );
+        let undisturbed = Cache::read(&golden()).unwrap();
+        for account in [FIRST, SECOND] {
+            assert_eq!(
+                cache.fetch(Some(account)).unwrap(),
+                undisturbed.fetch(Some(account)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_that_does_not_decode_fails_its_account_and_no_other() {
+        let whole = leveldb::read(&golden(), idb::kept, &mut || {}).unwrap();
+        // A value of IndexedDB version 0 in Blink's envelope of version 20, which has no trailer.
+        let enveloped = |v8: &[u8]| [&[0, 0xFF, 20][..], v8].concat();
+        for (value, kind) in [
+            // A string where a reply chain is an object.
+            (
+                enveloped(&[0xFF, 15, b'"', 2, b'h', b'i']),
+                "records of another shape",
+            ),
+            // A host object, which the V8 reader refuses.
+            (enveloped(&[0xFF, 15, b'\\']), "undecodable values"),
+            (vec![0, 0], "undecodable values"),
+        ] {
+            // The record of `noteB`: the one chain of the second account.
+            let note = "Note in the second tenant".as_bytes();
+            let entries: Vec<(&[u8], &[u8])> = whole
+                .live(&[])
+                .map(|entry| {
+                    let of_note = entry.value.windows(note.len()).any(|bytes| bytes == note);
+                    (entry.key, if of_note { &value[..] } else { entry.value })
+                })
+                .collect();
+            let snapshot = holding("idb_cmp1", &entries);
+            let cache = Cache::decode(&snapshot, &golden().with_extension("blob"), 1).unwrap();
+
+            let error = cache.fetch(Some(SECOND)).unwrap_err();
+            assert!(error.contains(&format!("{kind}: 1")), "{error}");
+            assert_eq!(cache.fetch(Some(FIRST)).unwrap().len(), 18 + 1 + 1);
+            let stats = cache.stats().to_string();
+            assert!(stats.contains(&format!("\n{kind}: 1\n")), "{stats}");
+            let touched: Vec<&str> = stats
+                .lines()
+                .filter(|line| line.starts_with("damage touching it"))
+                .collect();
+            assert_eq!(touched, ["damage touching it: 0", "damage touching it: 1"]);
+        }
+    }
+
+    /// Times as instants: the same time has more than one text.
+    fn instants(mut records: Value) -> Value {
+        for record in records.as_array_mut().unwrap() {
+            if let Some(ts) = record.get_mut("ts") {
+                let at: jiff::Timestamp = ts.as_str().unwrap().parse().unwrap();
+                *ts = json!(at.as_millisecond());
+            }
+        }
+        records
+    }
+
+    #[test]
+    fn a_reply_chain_decodes_from_v8_in_the_forms_teams_writes_a_field() {
+        let vector = v8::tests::vector("reply chain in other forms");
+        let chain: ReplyChain = v8::from_slice(&vector.payload()).unwrap();
+        let mut account = Account::default();
+        account.offer_chain(1, chain);
+        let records = serde_json::to_value(account.fetch().records).unwrap();
+        assert_eq!(instants(records), instants(vector.expect));
+    }
+}
