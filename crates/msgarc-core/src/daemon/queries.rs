@@ -1,0 +1,526 @@
+//! The query operations the daemon answers for the CLI and MCP: scopes, the pool of read connections
+//! and the audit lines of queries.
+
+use std::sync::{Arc, Mutex};
+
+use crate::clock::Clock;
+use crate::config::Config;
+use crate::control::{ErrorBody, Via};
+use crate::query::{Allow, Archive, QueryError, Tool};
+use crate::search::semantic::SemanticService;
+use crate::store::Store;
+use crate::{Error, Result};
+
+use super::log::Log;
+
+/// The read connections of the query operations. Each query takes one; at most `READERS` run at once
+/// and the others wait.
+struct Readers {
+    db: std::path::PathBuf,
+    idle: Mutex<Vec<Store>>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+const READERS: usize = 4;
+
+impl Readers {
+    fn new(db: std::path::PathBuf) -> Readers {
+        Readers {
+            db,
+            idle: Mutex::new(Vec::new()),
+            permits: Arc::new(tokio::sync::Semaphore::new(READERS)),
+        }
+    }
+
+    /// Runs `work` on a read connection, off the runtime thread.
+    async fn with<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> Result<T> {
+        // The permit moves into the work: a caller that stops waiting does not free it early.
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("never closed");
+        let readers = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let pooled = readers
+                .idle
+                .lock()
+                .expect("the reader lock is not poisoned")
+                .pop();
+            let store = match pooled {
+                Some(store) => store,
+                None => Store::open_read(&readers.db)?,
+            };
+            let out = work(&store);
+            readers
+                .idle
+                .lock()
+                .expect("the reader lock is not poisoned")
+                .push(store);
+            Ok(out)
+        })
+        .await
+        .map_err(|e| Error::Io("running a query".to_string(), std::io::Error::other(e)))?
+    }
+}
+
+/// Refused requests logged per minute at most; a flood of them must not fill the disk.
+const REFUSALS_PER_MINUTE: u32 = 60;
+
+/// Decides which refused requests get an audit line.
+#[derive(Default)]
+struct Throttle {
+    window_start: i64,
+    logged: u32,
+    suppressed: u64,
+}
+
+impl Throttle {
+    /// None when the refusal at `now_ms` is not logged; otherwise how many refusals of the previous
+    /// window were not logged.
+    fn admit(&mut self, now_ms: i64) -> Option<u64> {
+        let elapsed = now_ms - self.window_start;
+        if !(0..60_000).contains(&elapsed) {
+            let dropped = std::mem::take(&mut self.suppressed);
+            *self = Throttle {
+                window_start: now_ms,
+                logged: 1,
+                suppressed: 0,
+            };
+            return Some(dropped);
+        }
+        if self.logged < REFUSALS_PER_MINUTE {
+            self.logged += 1;
+            Some(0)
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+}
+
+/// Answers the query operations for every access path.
+pub(super) struct Queries {
+    config: Arc<Config>,
+    readers: Arc<Readers>,
+    log: Arc<Log>,
+    /// `audit.log` (R27): one line per query and per refused HTTP request, without item bodies.
+    pub(super) audit: Arc<Log>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    refusals: Mutex<Throttle>,
+    semantic: Option<Arc<SemanticService>>,
+}
+
+impl Queries {
+    pub(super) fn new(
+        config: Arc<Config>,
+        log: Arc<Log>,
+        audit: Arc<Log>,
+        clock: Arc<dyn Clock + Send + Sync>,
+        semantic: Option<Arc<SemanticService>>,
+    ) -> Queries {
+        Queries {
+            readers: Arc::new(Readers::new(config.db.clone())),
+            config,
+            log,
+            audit,
+            clock,
+            refusals: Mutex::new(Throttle::default()),
+            semantic,
+        }
+    }
+
+    /// The scope a request gets: its own when it names one, everything for the CLI, and the default
+    /// scope of stdio MCP, which allows no restriction when the configuration names none.
+    fn resolve(
+        &self,
+        via: Via,
+        scope: Option<&str>,
+    ) -> std::result::Result<(String, Allow, bool), ErrorBody> {
+        let named = |name: &str| {
+            self.config
+                .mcp
+                .scopes
+                .iter()
+                .find(|scope| scope.name == name)
+                .map(|scope| (scope.name.clone(), Allow::of(scope), scope.show_addresses))
+                .ok_or_else(|| ErrorBody {
+                    code: "unknown_scope".to_string(),
+                    message: format!("there is no scope named {name:?} in the configuration"),
+                })
+        };
+        match (scope, via) {
+            (Some(name), _) => named(name),
+            (None, Via::Cli) => Ok(("(unrestricted)".to_string(), Allow::All, true)),
+            (None, _) => match &self.config.mcp.stdio_default_scope {
+                Some(name) => named(name),
+                None => Ok((
+                    "(default)".to_string(),
+                    Allow::Restrictions(Vec::new()),
+                    false,
+                )),
+            },
+        }
+    }
+
+    pub(super) async fn answer(
+        &self,
+        via: Via,
+        scope: Option<&str>,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        // The query text is personal data; it is logged only when the configuration asks.
+        let query = match (&args, tool) {
+            (serde_json::Value::Object(args), Tool::Search) if self.config.audit.log_queries => {
+                args.get("query").map(|query| format!(" query={query}"))
+            }
+            _ => None,
+        }
+        .unwrap_or_default();
+        let audit = |name: &str, outcome: &str| {
+            self.audit.line(&format!(
+                "via={} scope={name} tool={} {outcome}{query}",
+                via.as_str(),
+                tool.as_str()
+            ));
+        };
+        let (name, allow, addresses) = match self.resolve(via, scope) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // A name that no scope has may hold any character; quoted, it stays on its line.
+                audit(
+                    &scope.map_or("?".to_string(), |name| format!("{name:?}")),
+                    &format!("error={}", error.code),
+                );
+                return Err(error);
+            }
+        };
+        let sources = self.config.clone();
+        let semantic = self.semantic.clone();
+        let outcome = self
+            .readers
+            .with(move |store| {
+                let archive = Archive {
+                    store,
+                    sources: &sources.sources,
+                    tz: jiff::tz::TimeZone::system(),
+                    semantic: semantic
+                        .as_deref()
+                        .map(|s| s as &dyn crate::query::SemanticSource),
+                    addresses,
+                };
+                archive.call(&allow, tool, args)
+            })
+            .await;
+        let error = |code: &str, message: String| ErrorBody {
+            code: code.to_string(),
+            message,
+        };
+        let result = match outcome {
+            Ok(Ok((result, count))) => {
+                audit(&name, &format!("results={count}"));
+                return Ok(result);
+            }
+            Ok(Err(QueryError::BadArgument(message))) => error("bad_argument", message),
+            Ok(Err(QueryError::NotFound(message))) => error("not_found", message),
+            Ok(Err(failure @ QueryError::Archive(_))) => {
+                if let QueryError::Archive(detail) = &failure {
+                    self.log
+                        .line(&format!("query {} failed: {detail}", tool.as_str()));
+                }
+                error("failed", failure.to_string())
+            }
+            Err(detail) => {
+                self.log
+                    .line(&format!("query {} failed: {detail}", tool.as_str()));
+                error("failed", QueryError::Archive(detail).to_string())
+            }
+        };
+        audit(&name, &format!("error={}", result.code));
+        Err(result)
+    }
+}
+
+impl Queries {
+    /// The three rankings on every question of `list`, in its scope, and the index's agreement with an
+    /// exact scan on the questions' query vectors.
+    pub(super) async fn evaluate(
+        &self,
+        list: Vec<crate::query::EvalQuery>,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        let mut scoped = Vec::new();
+        for query in list {
+            let (_, allow, _) = self.resolve(Via::Cli, query.scope.as_deref())?;
+            scoped.push((query, allow));
+        }
+        let config = self.config.clone();
+        let semantic = self.semantic.clone();
+        let count = scoped.len();
+        let outcome = self
+            .readers
+            .with(
+                move |store| -> std::result::Result<serde_json::Value, String> {
+                    let archive = Archive {
+                        store,
+                        sources: &config.sources,
+                        tz: jiff::tz::TimeZone::system(),
+                        semantic: semantic
+                            .as_deref()
+                            .map(|s| s as &dyn crate::query::SemanticSource),
+                        // An evaluation scores rankings and returns no line.
+                        addresses: false,
+                    };
+                    let mut questions = Vec::new();
+                    let mut skipped = Vec::new();
+                    let mut agreements = Vec::new();
+                    for (query, allow) in &scoped {
+                        match archive.evaluate(allow, query).map_err(|e| e.to_string())? {
+                            Some(scores) => questions.push(serde_json::json!({
+                                "id": query.id, "type": query.kind, "scores": scores,
+                            })),
+                            None => skipped.push(query.id.clone()),
+                        }
+                        if let Some(service) = &semantic
+                            && let Some(text) = query.search.query.as_deref()
+                            && let Ok((vector, index)) =
+                                crate::query::SemanticSource::prepare(service.as_ref(), store, text)
+                        {
+                            agreements.push(
+                                crate::search::vector::agreement(store, &index, &vector)
+                                    .map_err(|e| e.to_string())?,
+                            );
+                        }
+                    }
+                    let agreement = (!agreements.is_empty())
+                        .then(|| agreements.iter().sum::<f64>() / agreements.len() as f64);
+                    Ok(serde_json::json!({
+                        "questions": questions,
+                        "skipped": skipped,
+                        "index": {"queries": agreements.len(), "agreement": agreement},
+                    }))
+                },
+            )
+            .await;
+        let failed = |message: String| ErrorBody {
+            code: "failed".to_string(),
+            message,
+        };
+        match outcome {
+            Ok(Ok(result)) => {
+                self.audit.line(&format!(
+                    "via=cli scope=(per question) tool=eval results={count}"
+                ));
+                Ok(result)
+            }
+            Ok(Err(message)) => Err(failed(message)),
+            Err(error) => Err(failed(error.to_string())),
+        }
+    }
+}
+
+impl Queries {
+    /// Answers the attachment commands of the CLI. Reading an original starts its plugin, off the
+    /// runtime thread and outside the job queue: it writes nothing to the archive.
+    pub(super) async fn attachments(
+        &self,
+        command: crate::control::AttachmentCommand,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        use crate::attachment::{self, AttachmentError};
+        use crate::control::AttachmentCommand;
+
+        let tool = command.tool();
+        let config = self.config.clone();
+        let blocking = |error: tokio::task::JoinError| {
+            AttachmentError::Failed(Error::Io(
+                "reading an original".to_string(),
+                std::io::Error::other(error),
+            ))
+        };
+        let tz = jiff::tz::TimeZone::system();
+        let outcome: attachment::Result<(serde_json::Value, usize)> = async {
+            match command {
+                AttachmentCommand::Find {
+                    selector,
+                    filter,
+                    limit,
+                } => {
+                    let rows = self
+                        .readers
+                        .with(move |store| {
+                            attachment::find(store, &tz, &selector, &filter, limit as usize)
+                        })
+                        .await??;
+                    Ok((serde_json::json!({"attachments": rows}), rows.len()))
+                }
+                AttachmentCommand::Get { item, pos, dir } => {
+                    let dir = std::path::PathBuf::from(dir);
+                    if !dir.is_absolute() {
+                        return Err(AttachmentError::BadArgument(
+                            "the folder to write to must be an absolute path".to_string(),
+                        ));
+                    }
+                    let original = self
+                        .readers
+                        .with(move |store| attachment::original(store, item, pos))
+                        .await??;
+                    let (path, size) = tokio::task::spawn_blocking(move || {
+                        let plugin = attachment::plugin_of(&config, &original.source)?;
+                        attachment::export(&plugin, &original, &dir)
+                    })
+                    .await
+                    .map_err(blocking)??;
+                    Ok((serde_json::json!({"path": path, "size": size}), 1))
+                }
+                AttachmentCommand::Check { selector } => {
+                    let list = self
+                        .readers
+                        .with(move |store| attachment::originals(store, &tz, &selector))
+                        .await??;
+                    let report = tokio::task::spawn_blocking(move || {
+                        attachment::check(&list, &|source| attachment::plugin_of(&config, source))
+                    })
+                    .await
+                    .map_err(blocking)?;
+                    let ok = report.ok;
+                    Ok((
+                        serde_json::to_value(report).expect("a report serializes"),
+                        ok,
+                    ))
+                }
+            }
+        }
+        .await;
+        let audit = |outcome: &str| {
+            self.audit.line(&format!(
+                "via=cli scope=(unrestricted) tool={tool} {outcome}"
+            ));
+        };
+        match outcome {
+            Ok((result, count)) => {
+                audit(&format!("results={count}"));
+                Ok(result)
+            }
+            Err(error) => {
+                if let AttachmentError::Failed(detail) = &error {
+                    self.log.line(&format!("{tool} failed: {detail}"));
+                }
+                audit(&format!("error={}", error.code()));
+                Err(ErrorBody {
+                    code: error.code().to_string(),
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+}
+
+impl Queries {
+    /// The attachments of the selected items by group (ADR 0009).
+    pub(super) async fn usage(
+        &self,
+        selector: crate::attachment::Selector,
+        by: crate::prune::By,
+        limit: u32,
+    ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        let outcome = self
+            .readers
+            .with(move |store| {
+                crate::prune::usage(
+                    store,
+                    &jiff::tz::TimeZone::system(),
+                    &selector,
+                    by,
+                    limit as usize,
+                )
+            })
+            .await
+            .map_err(crate::attachment::AttachmentError::Failed)
+            .and_then(|usage| usage);
+        let audit = |outcome: &str| {
+            self.audit.line(&format!(
+                "via=cli scope=(unrestricted) tool=usage {outcome}"
+            ));
+        };
+        match outcome {
+            Ok(usage) => {
+                audit(&format!("results={}", usage.rows.len()));
+                Ok(serde_json::to_value(usage).expect("usage serializes"))
+            }
+            Err(error) => {
+                if let crate::attachment::AttachmentError::Failed(detail) = &error {
+                    self.log.line(&format!("usage failed: {detail}"));
+                }
+                audit(&format!("error={}", error.code()));
+                Err(ErrorBody {
+                    code: error.code().to_string(),
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+}
+
+impl crate::mcp::Backend for Queries {
+    fn call(
+        &self,
+        caller: crate::mcp::Caller,
+        tool: Tool,
+        args: serde_json::Value,
+    ) -> crate::mcp::BoxFuture<'_, std::result::Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            self.answer(caller.via, caller.scope.as_deref(), tool, args)
+                .await
+                .map_err(|error| error.message)
+        })
+    }
+
+    fn refused(&self, reason: &str, peer: std::net::SocketAddr) {
+        let admitted = self
+            .refusals
+            .lock()
+            .expect("the throttle lock is not poisoned")
+            .admit(self.clock.now_ms());
+        let Some(dropped) = admitted else { return };
+        let dropped = if dropped > 0 {
+            format!(" unlogged_before={dropped}")
+        } else {
+            String::new()
+        };
+        self.audit.line(&format!(
+            "via=http refused=\"{reason}\" peer={peer}{dropped}"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_are_logged_up_to_a_limit_per_minute_and_the_rest_are_counted() {
+        let mut throttle = Throttle::default();
+        let start = 1_000_000;
+        for n in 0..REFUSALS_PER_MINUTE {
+            assert_eq!(throttle.admit(start + i64::from(n)), Some(0), "{n}");
+        }
+        assert_eq!(throttle.admit(start + 100), None);
+        assert_eq!(throttle.admit(start + 59_999), None);
+        assert_eq!(
+            throttle.admit(start + 60_000),
+            Some(2),
+            "the next window reports what was dropped"
+        );
+        assert_eq!(throttle.admit(start + 60_001), Some(0));
+        assert_eq!(
+            throttle.admit(start - 5_000),
+            Some(0),
+            "a clock set back starts a new window"
+        );
+    }
+}
