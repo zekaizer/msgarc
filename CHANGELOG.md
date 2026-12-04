@@ -4,6 +4,18 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- `msgarc-plugin-teams` answers `describe` with `incremental: true` and ends `fetch` with a cursor. The cursor marks no position, and every run still reads the whole cache: it remembers the version written of each message whose copies in the cache disagreed. When the client drops the newer copy and keeps an older one, such as the copy of a display language it no longer shows, a later run writes the deletion again or leaves the edited text as stored, instead of bringing the message back or undoing the edit. `--full` starts without it.
+- `msgarc-plugin-teams` writes three lines to stderr in a fetch, which the host appends to the source's log: the request, the read of the cache with its counts, and the lines written. A run that does not end shows where it stopped.
+
+### Fixed
+
+- `msgarc-plugin-teams` passes over the zeros that a crash leaves at the end of a preallocated log, as LevelDB does, instead of failing the fetch of every account.
+- `msgarc-plugin-teams` keeps every item within the host's limits: names and titles are cut at 1,000 characters, file names at 255 and files at 1,000, so that a line stays under 8 MB; a message whose conversation id or message id is empty or longer than 1,000 characters is left out and counted, in the log and in `--stats` as `left out for their ids`, instead of failing the run.
+- `msgarc-plugin-teams` reads values that would have held it for hours or ended it: a bigint in a field it does not read, at any length; references that double at every level, now a format error past the length of the value plus 1,000,000 values; thousands of V8 verify counts before a value, which overflowed the stack. A bigint it reads and that is longer than 64 bytes is a shape error.
+- `msgarc-plugin-teams` reads a field of a derived enum from a string. No field of the current schema is one.
+
 ## [0.0.6] - 2026-12-04
 
 ### Added

@@ -416,7 +416,7 @@ A key that is not in the table fails the run.
 | records of another shape | A value that decodes but is not shaped as the Teams schema says, such as a field the mapping needs with another type |
 
 - A damaged table or block can hold the stores its keys span, and fails the accounts of those stores only. A damaged log record can hold any key and fails every account. A value of another account that does not decode does not fail this source.
-- A record that the end of a log cuts short is not damage. Teams had not finished writing it, so it was never committed, and the plugin does not read it. `--stats` counts it as an unfinished log record. A MANIFEST whose last edit the end of the file cuts short gives the version before that edit.
+- A record that the end of a log cuts short is not damage. Teams had not finished writing it, so it was never committed, and the plugin does not read it. `--stats` counts it as an unfinished log record. Zeros where a crash cut a preallocated log short are not damage either: as in LevelDB, a header of type 0 and length 0 ends its block. A MANIFEST whose last edit the end of the file cuts short gives the version before that edit.
 - A table, log or blob file that is gone when the plugin opens it means that Teams moved on during the read. The plugin reads the folder again, up to 3 reads in all, and only a file still gone after the third is damage.
 - A folder that is not an IndexedDB fails the run whatever the account: no `CURRENT`, a MANIFEST that does not parse, another comparator than IndexedDB's, or an I/O error other than a missing file.
 
