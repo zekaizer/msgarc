@@ -849,3 +849,36 @@ fn a_fetch_tells_its_log_how_far_it_got_without_any_content() {
         "{steps:?}"
     );
 }
+
+#[test]
+fn a_request_the_plugin_cannot_answer_fails_with_its_reason() {
+    let config = json!({"path": golden(), "account": FIRST});
+    let other_protocol = json!({"protocol": 1, "op": "describe", "source": "teams", "cursor": null, "state_dir": ".", "config": config}).to_string();
+    let attachment = json!({"protocol": 2, "op": "attachment", "source": "teams", "cursor": null, "state_dir": ".", "config": config, "ref": "x"}).to_string();
+    let no_path = request("describe", json!({"account": FIRST}));
+    for (line, reason) in [
+        (other_protocol, "protocol 1"),
+        (attachment, "no originals"),
+        (no_path, "path"),
+        ("not json".to_string(), "request"),
+    ] {
+        let (success, written, stderr) = run_with((line + "\n").as_bytes(), false);
+        assert!(!success, "{reason}");
+        assert_eq!(written, "", "{reason}");
+        assert!(stderr.contains(reason), "{reason}: {stderr}");
+    }
+}
+
+#[test]
+fn arguments_other_than_stats_and_its_path_fail_with_the_usage() {
+    use std::process::Command;
+    for args in [&["--stats"][..], &["--stats", "a", "b"], &["--other", "a"]] {
+        let output = Command::new(EXE).args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("usage"),
+            "{args:?}"
+        );
+    }
+}
