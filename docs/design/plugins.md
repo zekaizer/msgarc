@@ -371,15 +371,15 @@ A key that is not in the table fails the run.
 
 | Item field | From the message |
 |---|---|
-| `id` | `<conversationId>/<messageId>`. The message id is the message's `id`, as text or as a number, else its key in the `messageMap` of its reply chain |
+| `id` | `<conversationId>/<messageId>`. The message id is the message's `id`, as text or as a number, else its key in the `messageMap` of its reply chain. A message whose conversation id or message id is empty or longer than 1,000 characters is left out with a `log` record: an id is never cut, so that a message keeps its id |
 | `container.id` | The `conversationId` of the reply chain |
-| `container.name` | The conversation's `threadProperties.topic`; else `chatTitle.shortTitle`, unless `hasUnknownUserInShortTitle` marks it as naming an unknown member; else `chatTitle.longTitle`. None when all are blank or the cache holds no record of the conversation |
+| `container.name` | The conversation's `threadProperties.topic`; else `chatTitle.shortTitle`, unless `hasUnknownUserInShortTitle` marks it as naming an unknown member; else `chatTitle.longTitle`. None when all are blank or the cache holds no record of the conversation. Cut at 1,000 characters |
 | `reply_to` | For a message that does not start its reply chain, the message that does, `<conversationId>/<replyChainId>`, so a reply in a channel points at its post. For a message that starts its chain, the message its body quotes, `<conversationId>/<itemid of the quote>`, when it quotes one |
-| `sender` | `id` is `creator`, an MRI such as `8:orgid:…`. `name` is `imDisplayName`, else `fromDisplayNameInToken`, else the `displayName` of the creator's profile, else `creator`. A blank value counts as absent |
+| `sender` | `id` is `creator`, an MRI such as `8:orgid:…`. `name` is `imDisplayName`, else `fromDisplayNameInToken`, else the `displayName` of the creator's profile, else `creator`. A blank value counts as absent. `name` is cut at 1,000 characters and `id` at 1,000 |
 | `ts` | `originalArrivalTime`, else `properties.composetime`, each as ISO 8601 text or as milliseconds since 1970, a number or a string of digits. Written in UTC. A message with neither time readable is left out |
-| `title` | `properties.subject`, when not blank |
-| `text` | `content` as written when `messageType` is `Text`, else the text of its HTML (below). `contentType` does not tell the two apart, since it is `text` on HTML messages too. Cut at 1,000,000 characters |
-| `attachments` | The name of each file in `properties.files`, an array or the JSON text of one: its `fileName`, else its `title`. No type, size or original |
+| `title` | `properties.subject`, when not blank, cut at 1,000 characters |
+| `text` | `content` as written when `messageType` is `Text`, else the text of its HTML (below). `contentType` does not tell the two apart, since it is `text` on HTML messages too. Cut at 1,000,000 characters, with a `log` record. With the other fields bounded, the item's line stays under 8 MB |
+| `attachments` | The name of each file in `properties.files`, an array or the JSON text of one: its `fileName`, else its `title`, cut at 255 characters; at most 1,000 files. No type, size or original |
 | `category` | `noise/system` for a system message (below), none otherwise |
 | `extra` | `message_type`, Teams' `messageType` |
 
@@ -430,9 +430,9 @@ A key that is not in the table fails the run.
 `msgarc-plugin-teams --stats PATH` reads the cache folder `PATH` as `fetch` does and prints counts only, one `name: value` per line, never a name, an id, a title or a text. It prints, in this order:
 
 - for the folder: the files and bytes read, the reads it took, the unfinished log records, and the count of each kind of damage in the table above, with the file and the reason of the first;
-- `accounts`, then for each account, as `account 1`, `account 2` in the order of their keys: its databases and display languages, conversations by type, reply chains, messages, messages by type, copies merged away, messages deleted, without a time and left out as empty, sender names taken from a profile, the first and the last day, items by month, and the damage that touches it.
+- `accounts`, then for each account, as `account 1`, `account 2` in the order of their keys: its databases and display languages, conversations by type, reply chains, messages, messages by type, copies merged away, messages deleted, without a time, left out as empty and left out for their ids, sender names taken from a profile, the first and the last day, items by month, and the damage that touches it.
 
-Conversation and message types are Teams' own constants, such as `Chat` and `RichText/Html`. `messages` is the sum of `deleted`, `without a time`, `left out as empty` and the months, and the days and months are those of the items, in UTC. Damage is counted and does not fail the command; only a folder that is not an IndexedDB does. Run it on the real cache before the first ingest, and compare its counts with those of another reader.
+Conversation and message types are Teams' own constants, such as `Chat` and `RichText/Html`. `messages` is the sum of `deleted`, `without a time`, `left out as empty`, `left out for their ids` and the months, and the days and months are those of the items, in UTC. Damage is counted and does not fail the command; only a folder that is not an IndexedDB does. Run it on the real cache before the first ingest, and compare its counts with those of another reader.
 
 ## Remote execution (SSH)
 

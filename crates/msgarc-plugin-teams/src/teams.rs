@@ -22,6 +22,16 @@ pub const ANNOTATOR: &str = "teams-1";
 /// A `text` is cut at this many characters, so that no item line reaches the protocol's 8 MB.
 const TEXT_CHARS: usize = 1_000_000;
 
+/// Limits of the other fields of an item, so that its line stays under the protocol's 8,388,608
+/// bytes with every character escaped in JSON as six bytes: the text 6,000,000, the attachments
+/// about 1,550,000, the names and ids together under 50,000.
+const MAX_NAME_CHARS: usize = 1_000;
+const MAX_ATTACHMENTS: usize = 1_000;
+const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
+/// A conversation id or message id longer than this names no message: ids are stored as they
+/// are, never cut, so that a message keeps its id.
+const MAX_ID_CHARS: usize = 1_000;
+
 /// The stores read, as (manager of the database, store). A store is read when its name is the
 /// family's or a numbered copy of it such as `replychains-2`.
 pub(crate) const CHAINS: (&str, &str) = ("replychain-manager", "replychains");
@@ -136,6 +146,7 @@ impl Account {
                 Mapped::Deleted => fetched.records.push(Record::Delete { id: key.id() }),
                 Mapped::NoTime => fetched.without_time += 1,
                 Mapped::Empty => fetched.empty += 1,
+                Mapped::Unnamed => fetched.unnamed += 1,
             }
         }
         fetched
@@ -143,10 +154,11 @@ impl Account {
 
     /// The account's lines of `--stats`, one `key: value` per line: databases, display languages,
     /// conversations by type, reply chains, messages and messages by type, copies merged away,
-    /// deleted, without a time, left out as empty, sender names from a profile, the first and the
-    /// last day, and items by month.
+    /// deleted, without a time, left out as empty, left out for their ids, sender names from a
+    /// profile, the first and the last day, and items by month.
     ///
-    /// `messages` is the sum of `deleted`, `without a time`, `left out as empty` and the months:
+    /// `messages` is the sum of `deleted`, `without a time`, `left out as empty`, `left out for their
+    /// ids` and the months:
     /// days and months are those, in UTC, of the items `fetch` writes. Every count is derived from
     /// the merged data but `copies merged away`, which counts what the merge dropped. Never a name,
     /// an id, a title or a text: message and conversation types are Teams' own constants.
@@ -164,6 +176,9 @@ impl Account {
     /// `ts` is `originalArrivalTime`, else `properties.composetime`. `extra` is
     /// `{"message_type": …}`, and `category` comes from it.
     fn record(&self, key: &MessageKey, posted: &Posted) -> Mapped {
+        if !names(&key.conversation) || !names(&key.message) {
+            return Mapped::Unnamed;
+        }
         let message = &posted.message;
         let properties = &message.properties;
         if [&properties.deletetime, &properties.hard_delete_time]
@@ -190,8 +205,9 @@ impl Account {
             .0
             .iter()
             .filter_map(|file| present(&file.file_name).or(present(&file.title)))
+            .take(MAX_ATTACHMENTS)
             .map(|name| Attachment {
-                name: name.to_string(),
+                name: first(name, MAX_ATTACHMENT_NAME_CHARS),
                 ..Attachment::default()
             })
             .collect();
@@ -213,7 +229,8 @@ impl Account {
             quoted
         } else {
             Some(posted.chain.clone())
-        };
+        }
+        .filter(|message| names(message));
         let mut item = Item {
             id: key.id(),
             container: Container {
@@ -222,20 +239,20 @@ impl Account {
                     .conversations
                     .map
                     .get(&key.conversation)
-                    .and_then(|(_, conversation)| Account::title(conversation)),
+                    .and_then(|(_, conversation)| Account::title(conversation))
+                    .map(|name| first(&name, MAX_NAME_CHARS)),
             },
             sender: Sender {
-                id: creator.map(str::to_string),
-                name: written
-                    .or(profile)
-                    .or(creator)
-                    .unwrap_or_default()
-                    .to_string(),
+                id: creator.map(|mri| first(mri, MAX_ID_CHARS)),
+                name: first(
+                    written.or(profile).or(creator).unwrap_or_default(),
+                    MAX_NAME_CHARS,
+                ),
             },
             ts: sent.to_string(),
             seq: None,
             text,
-            title: present(&properties.subject).map(str::to_string),
+            title: present(&properties.subject).map(|subject| first(subject, MAX_NAME_CHARS)),
             reply_to: replied.map(|message| format!("{}/{message}", key.conversation)),
             attachments,
             recipients: Vec::new(),
@@ -243,7 +260,7 @@ impl Account {
             extra: message
                 .message_type
                 .as_ref()
-                .map(|kind| json!({"message_type": kind})),
+                .map(|kind| json!({"message_type": first(kind, MAX_NAME_CHARS)})),
             restrictions: Vec::new(),
             category: None,
         };
@@ -280,9 +297,13 @@ pub(crate) struct Fetched {
     pub(crate) empty: u64,
     /// Items whose text was cut at `TEXT_CHARS`.
     pub(crate) cut: u64,
+    /// Messages left out because their conversation id or message id is empty or longer than
+    /// `MAX_ID_CHARS`.
+    pub(crate) unnamed: u64,
 }
 
-/// What a message is to the archive. `Deleted` is decided first, then `NoTime`, then `Empty`.
+/// What a message is to the archive. `Unnamed` is decided first, then `Deleted`, `NoTime` and
+/// `Empty`.
 enum Mapped {
     Item {
         item: Box<Item<Value>>,
@@ -297,6 +318,18 @@ enum Mapped {
     NoTime,
     /// No text and no attachment, whatever its type.
     Empty,
+    /// Its conversation id or its message id is empty or longer than `MAX_ID_CHARS`.
+    Unnamed,
+}
+
+/// Whether `id` can name a conversation or a message: not empty, at most `MAX_ID_CHARS`.
+fn names(id: &str) -> bool {
+    !id.is_empty() && id.chars().count() <= MAX_ID_CHARS
+}
+
+/// The first `n` characters of `text`.
+fn first(text: &str, n: usize) -> String {
+    text.chars().take(n).collect()
 }
 
 /// Per key, the value with the greatest stamp, and how many copies lost to it.
@@ -564,7 +597,8 @@ impl fmt::Display for Stats<'_> {
         let mut chains = BTreeSet::new();
         let mut days = BTreeSet::new();
         let mut months = BTreeMap::<_, u64>::new();
-        let (mut deleted, mut without_time, mut empty, mut named_by_profile) = (0, 0, 0, 0);
+        let (mut deleted, mut without_time, mut empty, mut unnamed, mut named_by_profile) =
+            (0, 0, 0, 0, 0);
         for (key, (_, posted)) in &account.messages.map {
             chains.insert((&key.conversation, &posted.chain));
             match account.record(key, posted) {
@@ -581,6 +615,7 @@ impl fmt::Display for Stats<'_> {
                 Mapped::Deleted => deleted += 1,
                 Mapped::NoTime => without_time += 1,
                 Mapped::Empty => empty += 1,
+                Mapped::Unnamed => unnamed += 1,
             }
         }
         writeln!(f, "reply chains: {}", chains.len())?;
@@ -593,6 +628,7 @@ impl fmt::Display for Stats<'_> {
         writeln!(f, "deleted: {deleted}")?;
         writeln!(f, "without a time: {without_time}")?;
         writeln!(f, "left out as empty: {empty}")?;
+        writeln!(f, "left out for their ids: {unnamed}")?;
         writeln!(f, "sender names from a profile: {named_by_profile}")?;
         if let (Some(first), Some(last)) = (days.first(), days.last()) {
             writeln!(f, "first day: {first}")?;
@@ -1211,6 +1247,84 @@ mod tests {
     }
 
     #[test]
+    fn every_item_fits_its_line_whatever_its_fields_hold() {
+        let mut account = posted(message(
+            "1001",
+            json!({
+                "messageType": "Text",
+                // Each escapes to six bytes in JSON.
+                "content": "\u{1}".repeat(TEXT_CHARS),
+                "imDisplayName": "\u{1}".repeat(2 * MAX_NAME_CHARS),
+                "creator": "\u{1}".repeat(2 * MAX_ID_CHARS),
+                "properties": {
+                    "subject": "\u{1}".repeat(2 * MAX_NAME_CHARS),
+                    "files": vec![json!({"fileName": "\u{1}".repeat(1_000)}); 3 * MAX_ATTACHMENTS],
+                },
+            }),
+        ));
+        account.offer_conversation(
+            1,
+            conversation(json!({"id": MEETING, "threadProperties": {"topic": "\u{1}".repeat(2 * MAX_NAME_CHARS)}})),
+        );
+        let item = only_item(&account);
+        let line = serde_json::to_string(&Record::Item(Box::new(item.clone()))).unwrap();
+        assert!(
+            line.len() < msgarc_protocol::MAX_LINE_BYTES,
+            "{} bytes",
+            line.len()
+        );
+        assert_eq!(item.text.chars().count(), TEXT_CHARS);
+        let chars = |text: &str| text.chars().count();
+        assert_eq!(chars(&item.sender.name), MAX_NAME_CHARS);
+        assert_eq!(chars(item.sender.id.as_deref().unwrap()), MAX_ID_CHARS);
+        assert_eq!(chars(item.title.as_deref().unwrap()), MAX_NAME_CHARS);
+        assert_eq!(
+            chars(item.container.name.as_deref().unwrap()),
+            MAX_NAME_CHARS
+        );
+        assert_eq!(item.attachments.len(), MAX_ATTACHMENTS);
+        assert!(
+            item.attachments
+                .iter()
+                .all(|file| chars(&file.name) == MAX_ATTACHMENT_NAME_CHARS)
+        );
+    }
+
+    #[test]
+    fn a_message_whose_ids_cannot_name_it_is_left_out_and_counted() {
+        let long = "1".repeat(MAX_ID_CHARS + 1);
+        let fetched = account(vec![
+            (1, chain("", "1001", &[message("1001", json!({}))])),
+            (
+                2,
+                chain(
+                    &format!("19:{long}@thread.v2"),
+                    "1002",
+                    &[message("1002", json!({}))],
+                ),
+            ),
+            (3, chain(MEETING, &long, &[message(&long, json!({}))])),
+        ])
+        .fetch();
+        assert!(fetched.records.is_empty(), "{:?}", fetched.records);
+        assert_eq!(fetched.unnamed, 3);
+        let fits = "1".repeat(MAX_ID_CHARS);
+        let kept = items(&account(vec![(
+            1,
+            chain(MEETING, &fits, &[message(&fits, json!({}))]),
+        )]));
+        assert_eq!(kept.len(), 1);
+        // A quote whose id could not name a message points nowhere.
+        let quoting = only_item(&posted(message(
+            "1003",
+            json!({"content": format!(
+                "<blockquote itemtype=\"http://schema.skype.com/Reply\" itemid=\"{long}\">x</blockquote><p>y</p>"
+            )}),
+        )));
+        assert_eq!(quoting.reply_to, None);
+    }
+
+    #[test]
     fn a_text_over_the_limit_is_cut_and_counted() {
         let text_of = |chars: usize| {
             let account = posted(message(
@@ -1698,6 +1812,7 @@ mod tests {
              deleted: 1\n\
              without a time: 1\n\
              left out as empty: 1\n\
+             left out for their ids: 0\n\
              sender names from a profile: 1\n\
              first day: 2026-09-21\n\
              last day: 2026-10-31\n\
@@ -1718,6 +1833,7 @@ mod tests {
              deleted: 0\n\
              without a time: 0\n\
              left out as empty: 0\n\
+             left out for their ids: 0\n\
              sender names from a profile: 0\n"
         );
     }

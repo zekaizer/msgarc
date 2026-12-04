@@ -447,7 +447,7 @@ fn stats_count_the_cache_without_showing_any_of_it() {
          conversations Space: 1\nconversations StreamOfNotes: 1\nreply chains: 17\nmessages: 20\n\
          messages Event/Call: 1\nmessages RichText/Html: 17\nmessages Text: 1\n\
          messages ThreadActivity/AddMember: 1\ncopies merged away: 3\ndeleted: 1\n\
-         without a time: 0\nleft out as empty: 1\nsender names from a profile: 0\n\
+         without a time: 0\nleft out as empty: 1\nleft out for their ids: 0\nsender names from a profile: 0\n\
          first day: 2026-09-21\nlast day: 2026-09-29\nmonth 2026-09: 18\ndamage touching it: 0\n"
     );
     // `B`: its notes conversation and `noteB`.
@@ -455,7 +455,7 @@ fn stats_count_the_cache_without_showing_any_of_it() {
         section(&out, Some(2)),
         "databases: 2\ndisplay languages: 1\nconversations StreamOfNotes: 1\nreply chains: 1\n\
          messages: 1\nmessages RichText/Html: 1\ncopies merged away: 0\ndeleted: 0\n\
-         without a time: 0\nleft out as empty: 0\nsender names from a profile: 0\n\
+         without a time: 0\nleft out as empty: 0\nleft out for their ids: 0\nsender names from a profile: 0\n\
          first day: 2026-09-23\nlast day: 2026-09-23\nmonth 2026-09: 1\ndamage touching it: 0\n"
     );
 

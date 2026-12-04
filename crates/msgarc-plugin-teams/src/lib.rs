@@ -141,6 +141,10 @@ impl Cache {
                 fetched.empty,
             ),
             ("texts cut at the longest an item may hold", fetched.cut),
+            (
+                "messages left out for a conversation id or message id that is empty or longer than 1,000 characters",
+                fetched.unnamed,
+            ),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
