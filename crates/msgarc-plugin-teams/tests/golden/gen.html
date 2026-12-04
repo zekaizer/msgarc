@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><title>running</title><script src="dataset.js"></script><script>
+const storesOf = name => name.includes(':replychain-manager:') ? ['replychains', 'replychains-2']
+  : name.includes(':conversation-manager:') ? ['conversations'] : name.startsWith('filler') ? ['filler'] : ['profiles'];
+const open = name => new Promise((resolve, reject) => {
+  const request = indexedDB.open(name, 1);
+  request.onupgradeneeded = () => { for (const s of storesOf(name)) request.result.createObjectStore(s, { keyPath: STORES[s] }); };
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
+});
+const run = (database, store, op, arg) => new Promise((resolve, reject) => {
+  const tx = database.transaction(store, 'readwrite');
+  tx.objectStore(store)[op](arg);
+  tx.oncomplete = resolve;
+  tx.onerror = () => reject(tx.error);
+});
+(async () => {
+  const pass = Number(new URLSearchParams(location.search).get('pass'));
+  const opened = {};
+  for (const step of PASSES[pass - 1]) {
+    opened[step.database] ??= await open(step.database);
+    await run(opened[step.database], step.store, step.op, step.op === 'put' ? step.value : step.key);
+  }
+  for (const database of Object.values(opened)) database.close();
+  document.title = 'done ' + PASSES[pass - 1].length;
+})().catch(error => { document.title = 'failed ' + error; });
+</script>

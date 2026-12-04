@@ -79,7 +79,7 @@ jobs:
         # musl targets link as static-pie; `file` says "static-pie linked" and `ldd` says
         # "statically linked". Any `=>` in the ldd output means a shared library got in.
         run: |
-          for name in msgarc msgarc-plugin-jsonl msgarc-plugin-imap msgarc-plugin-pop3 msgarc-plugin-pst; do
+          for name in msgarc msgarc-plugin-jsonl msgarc-plugin-imap msgarc-plugin-pop3 msgarc-plugin-pst msgarc-plugin-teams; do
             bin="target/$TARGET/release/$name"
             file "$bin"
             file "$bin" | grep -Eq 'static(-pie)? linked'
@@ -97,7 +97,7 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/msgarc" "target/$TARGET/release/msgarc-plugin-jsonl" \
             "target/$TARGET/release/msgarc-plugin-imap" "target/$TARGET/release/msgarc-plugin-pop3" \
-            "target/$TARGET/release/msgarc-plugin-pst" \
+            "target/$TARGET/release/msgarc-plugin-pst" "target/$TARGET/release/msgarc-plugin-teams" \
             README.md LICENSE crates/msgarc-protocol/PROTOCOL.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
@@ -145,7 +145,7 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe" | Select-Object -Last 1
           if (-not $dumpbin) { Write-Error "dumpbin.exe not found under $vs"; exit 1 }
-          foreach ($exe in "msgarc.exe", "msgarc-plugin-jsonl.exe", "msgarc-plugin-imap.exe", "msgarc-plugin-pop3.exe", "msgarc-plugin-pst.exe") {
+          foreach ($exe in "msgarc.exe", "msgarc-plugin-jsonl.exe", "msgarc-plugin-imap.exe", "msgarc-plugin-pop3.exe", "msgarc-plugin-pst.exe", "msgarc-plugin-teams.exe") {
             $imports = & $dumpbin.FullName /dependents "$bin/$exe"
             if ($LASTEXITCODE -ne 0) { Write-Error "dumpbin failed on $exe"; exit 1 }
             if ($imports -match 'VCRUNTIME|MSVCP') { Write-Error "$exe needs the Visual C++ runtime"; exit 1 }
@@ -156,7 +156,7 @@ jobs:
         run: |
           $name = "msgarc-$env:TARGET"
           New-Item -ItemType Directory -Force "dist/$name" | Out-Null
-          Copy-Item "target/$env:TARGET/release/msgarc.exe", "target/$env:TARGET/release/msgarc-plugin-jsonl.exe", "target/$env:TARGET/release/msgarc-plugin-imap.exe", "target/$env:TARGET/release/msgarc-plugin-pop3.exe", "target/$env:TARGET/release/msgarc-plugin-pst.exe", README.md, LICENSE, crates/msgarc-protocol/PROTOCOL.md "dist/$name/"
+          Copy-Item "target/$env:TARGET/release/msgarc.exe", "target/$env:TARGET/release/msgarc-plugin-jsonl.exe", "target/$env:TARGET/release/msgarc-plugin-imap.exe", "target/$env:TARGET/release/msgarc-plugin-pop3.exe", "target/$env:TARGET/release/msgarc-plugin-pst.exe", "target/$env:TARGET/release/msgarc-plugin-teams.exe", README.md, LICENSE, crates/msgarc-protocol/PROTOCOL.md "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash -Algorithm SHA256 "dist/$name.zip").Hash.ToLower()
           Set-Content -NoNewline -Path "dist/$name.zip.sha256" -Value "$hash  $name.zip`n"

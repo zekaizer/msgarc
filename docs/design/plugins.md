@@ -69,7 +69,7 @@ Items committed at `done` are outside the cursor, so they arrive again in the ne
 - Receiving everything again without a cursor did not change the count.
 - With input that uses synthetic ids, when the cursor split a batch of items with the same timestamp, one of the identical messages disappeared. Only 3 of 4 items were stored. With the cursor placed on the batch boundary, all 4 were stored.
 
-**Long-running plugins.** A source that has no export and must be watched continuously needs a plugin that does not end. The commit rules are based on the `cursor` record, so the same record stream can be used as is. It is enough to add `watch` to `op`. This is decided when the messenger is chosen (D1).
+**Long-running plugins.** A source that has no export and must be watched continuously needs a plugin that does not end. The commit rules are based on the `cursor` record, so the same record stream can be used as is. It is enough to add `watch` to `op`. The first messenger plugin does not need it: `msgarc-plugin-teams` reads the client's cache on every run (D1, [Teams plugin](#teams-plugin)).
 
 ## Host processing rules
 
@@ -157,6 +157,7 @@ The host stores what an attachment is: its name, type and size, whether it is sh
 | `msgarc-plugin-imap`, `msgarc-plugin-pop3` | `owned` | `<state_dir>/attachments/<first two hex digits>/<hash>`, one file per content, written when the mail is read. The `ref` is the hash. A copy whose length is not that of the attachment is damaged and is written again |
 | `msgarc-plugin-jsonl` | as the input line says | A `referenced` attachment has a `ref` that is the path of a file below `path`, with `/` between its parts |
 | `msgarc-plugin-pst` | none | Not kept yet: the attachment is described only |
+| `msgarc-plugin-teams` | none | Not kept: the attachment is described by its name only ([Teams plugin](#teams-plugin)) |
 
 - When the user asks for an original, the host first calls `describe`, and sends `attachment` only to a plugin that declares the capability `attachments`. It uses the source's entry in the configuration, also when the source is disabled; a source that left the configuration has no plugin, and its originals cannot be read.
 - The host hashes the bytes as they arrive and compares the size and, where the item has one, the hash. What differs is reported as changed and is not handed out.
@@ -335,6 +336,103 @@ folder   = "Junk"
 - `describe` answers an `annotator` made of the version of the built-in rules and a hash of the configured ones. Another text makes the host replay the stored mail of the source.
 - A PST archive holds the headers only of mail that came from the internet. A mail without them gets a category from `sender`, `subject` and `folder` rules alone.
 - The signs are those of the standards and of the systems named; they have not been checked against a real mailbox.
+
+## Teams plugin
+
+`msgarc-plugin-teams` reads Microsoft Teams messages from the cache that the Teams desktop client (WebView2, 2023 and later) keeps on the PC it runs on (D1, R50, [ADR 0016](../adr/0016-teams-plugin-reads-the-desktop-cache-with-a-parser-of-its-own.md)). The cache is an IndexedDB, kept as LevelDB files whose records hold V8-serialized values. The plugin reads the three formats with readers of its own and needs neither a network nor an account permission. It is the binary of the crate `msgarc-plugin-teams` and is released next to `msgarc`. It answers `describe` with `kind: "chat"`, `incremental: false`, `deletes: true` and `annotate: true`.
+
+```toml
+[[source]]
+name   = "teams"
+plugin = "msgarc-plugin-teams"
+
+[source.config]
+path    = 'C:\Users\me\AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\WV2Profile_tfw\IndexedDB\https_teams.microsoft.com_0.indexeddb.leveldb'
+account = "11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+restrictions = ["corp"]
+```
+
+The folder is `%LOCALAPPDATA%\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\WV2Profile_tfw\IndexedDB\https_teams.microsoft.com_0.indexeddb.leveldb`. The host passes `[source.config]` to the plugin unchanged and expands no variable in it, so write the path out.
+
+| `[source.config]` key | Default | Meaning |
+|---|---|---|
+| `path` | required | The `….indexeddb.leveldb` folder of the cache, used as written. The blob folder beside it, `….indexeddb.blob`, is read as well |
+| `account` | the only account of the cache | The account the source reads, as `<tenantId>:<userObjectId>`, compared without regard to case. Required when the cache holds more than one account |
+| `restrictions` | `[]` | The restrictions that `describe` answers |
+
+A key that is not in the table fails the run.
+
+- The plugin reads `CURRENT`, the MANIFEST it names, the tables and write-ahead logs of that version, and the blob files, as plain files. It starts no LevelDB engine, opens no `LOCK`, makes no copy, and writes nothing into the cache, the blob folder or its state folder, so Teams may be running while it reads. It opens every file of the version before it reads any of them. Files that the version does not name are never read, such as a table that a compaction is still writing or one that a compaction made obsolete.
+- One source reads one account. A cache can hold several, each under its own `<tenantId>:<userObjectId>`. Read each with a source of its own, with the same `path` and its own `account`. Without `account`, a cache of one account is read and a cache of several fails the run. That error, and the error for an `account` that the cache does not hold, list the keys of every account in the cache. Both are in the source's log, `<data folder>/logs/plugin-<source name>.log`. `--stats` counts the accounts and prints no key.
+- `id` is `<conversationId>/<messageId>`. A message id is the time the message arrived, in milliseconds, and is unique within its conversation only. A conversation id, such as `19:…@thread.v2` or `48:notes`, holds `:` and `@` but never `/`. Two accounts can hold the same id, such as one in the notes conversation `48:notes`, and the source of each stores its own item.
+- Every run reads the whole cache and writes every message of the account. There is no cursor. The host commits the items at `done` and changes only those that are new or changed.
+
+### The mapping of a message to an item
+
+| Item field | From the message |
+|---|---|
+| `id` | `<conversationId>/<messageId>`. The message id is the message's `id`, as text or as a number, else its key in the `messageMap` of its reply chain |
+| `container.id` | The `conversationId` of the reply chain |
+| `container.name` | The conversation's `threadProperties.topic`; else `chatTitle.shortTitle`, unless `hasUnknownUserInShortTitle` marks it as naming an unknown member; else `chatTitle.longTitle`. None when all are blank or the cache holds no record of the conversation |
+| `reply_to` | For a message that does not start its reply chain, the message that does, `<conversationId>/<replyChainId>`, so a reply in a channel points at its post. For a message that starts its chain, the message its body quotes, `<conversationId>/<itemid of the quote>`, when it quotes one |
+| `sender` | `id` is `creator`, an MRI such as `8:orgid:…`. `name` is `imDisplayName`, else `fromDisplayNameInToken`, else the `displayName` of the creator's profile, else `creator`. A blank value counts as absent |
+| `ts` | `originalArrivalTime`, else `properties.composetime`, each as ISO 8601 text or as milliseconds since 1970, a number or a string of digits. Written in UTC. A message with neither time readable is left out |
+| `title` | `properties.subject`, when not blank |
+| `text` | `content` as written when `messageType` is `Text`, else the text of its HTML (below). `contentType` does not tell the two apart, since it is `text` on HTML messages too. Cut at 1,000,000 characters |
+| `attachments` | The name of each file in `properties.files`, an array or the JSON text of one: its `fileName`, else its `title`. No type, size or original |
+| `category` | `noise/system` for a system message (below), none otherwise |
+| `extra` | `message_type`, Teams' `messageType` |
+
+`recipients`, `folder` and `seq` are not written.
+
+- The text of an HTML body is what a reader sees. `br` breaks a line. Paragraphs, `div`, list items, table rows, headings, lists, tables, blockquotes, `pre` and Teams' `codeblock` start and end one, and a run of blank lines becomes one blank line. Whitespace collapses to one space as a browser shows it, except inside `pre` and `codeblock`. A table cell is set off from the cell before it by a space.
+- An emoji, an `img` whose `itemtype` is `http://schema.skype.com/Emoji` or an `emoji` element, is its `alt` text, and any other image is nothing. A mention and a link are their text. Comments, `script` and `style` are nothing. Character references are decoded after the tags are found, so `&lt;b&gt;` stays text.
+- A quoted reply, a `blockquote` whose `itemtype` is `http://schema.skype.com/Reply`, is left out with everything it holds. The quoted message is an item of its own when the cache holds it, and `reply_to` names it. A quote that does not end takes the rest of the body. Any other `blockquote` stays.
+- A system message is one whose type starts with `Event/`, `ThreadActivity/` or `RichText/Media_`, such as a member added to a conversation. It is what Teams writes about a conversation rather than what a person writes in it, and it gets the category `noise/system`. The plugin answers `annotate` by the same rule from the stored item alone. Its `annotator` is `teams-1`.
+- A message that has neither text nor an attachment is left out, whatever its type, such as a call event whose content is elements alone. The run writes one `log` warning with a count for each of the following that occurred: messages left out without text or attachment, messages left out without a readable time, and texts cut.
+
+### Copies, edits and deletions
+
+- The cache can hold one message more than once: in the databases of each display language the client used, and in numbered copies of a store, such as `replychains-2`. The plugin writes each message once. The copy with the highest `version`, the stamp that Teams raises when a message is edited or deleted, wins. Among copies with the same `version`, or without a readable one, the copy written to the cache last wins. An older copy that a later write holds therefore does not undo an edit or a deletion. For a conversation and a profile, the record written last wins. `--stats` counts the copies merged away.
+- An edited message arrives with its last text and replaces the stored item ([Edits (D2)](#host-processing-rules)). The archive keeps no earlier text.
+- A message whose `properties.deletetime` or `properties.hardDeleteTime` is set and is not `0` becomes a `delete` record, and the host marks the stored item deleted ([Deletes (D2)](#host-processing-rules)).
+- A message that the client dropped from its cache, alone or with its reply chain, is not read. The plugin writes nothing for it, and the archive keeps it, as it keeps any item that a run no longer sees ([Deletion](#incremental-ingest-and-state-r1-r2-r10)).
+
+### Damage
+
+`fetch` reads and checks the whole cache before it writes the first line. When a part of the cache that the read could not see can hold a record of the source's account, the plugin writes nothing and fails the run, and the host keeps what it stored before. Such a part could hold the newer copy of a message or the mark of its deletion, so the plugin writes no part of an account. The error names each kind of damage with its count and the file and reason of the first, and nothing of the content.
+
+| Kind, as `--stats` names it | What it is |
+|---|---|
+| damaged tables | A table whose footer or index does not read, or whose size is not the one the MANIFEST records |
+| damaged blocks | A data block with a bad checksum, an unknown compression, or entries that do not parse |
+| damaged log records | A log record that does not read although the file holds all of its bytes |
+| missing files | A table, log or blob file of the version that is still gone after the third read |
+| undecodable metadata | A database name or an object store name that does not decode |
+| undecodable values | A value whose envelope or V8 payload does not decode |
+| damaged blob references | A value moved to a blob file that its blob entry list does not name, or a blob file of another size |
+| records of another shape | A value that decodes but is not shaped as the Teams schema says, such as a field the mapping needs with another type |
+
+- A damaged table or block can hold the stores its keys span, and fails the accounts of those stores only. A damaged log record can hold any key and fails every account. A value of another account that does not decode does not fail this source.
+- A record that the end of a log cuts short is not damage. Teams had not finished writing it, so it was never committed, and the plugin does not read it. `--stats` counts it as an unfinished log record. A MANIFEST whose last edit the end of the file cuts short gives the version before that edit.
+- A table, log or blob file that is gone when the plugin opens it means that Teams moved on during the read. The plugin reads the folder again, up to 3 reads in all, and only a file still gone after the third is damage.
+- A folder that is not an IndexedDB fails the run whatever the account: no `CURRENT`, a MANIFEST that does not parse, another comparator than IndexedDB's, or an I/O error other than a missing file.
+
+### Limits
+
+- The cache holds what the client synced on that PC, not the account's whole history. What the client never loaded is not there. How long the client keeps a message is not known, and a message it drops before a run is never read.
+- Attachments are described by name only, with no type, no size and no original. The plugin declares neither `attachments` nor `discard`.
+- The Teams schema has no contract. The fields the plugin reads come from third-party readers and one paper, not from Microsoft, and the committed test cache was written from the same description. A field the mapping needs that changes its type is damage and fails the fetch. A field that is renamed leaves messages out as empty or without a time, which the `log` warnings and `--stats` count. A store that is renamed is not read, and its messages are missing from the run.
+- Whether the real client moves large values into blob files, and whether it writes numbered stores such as `replychains-2`, is not known. The plugin reads both as Chromium writes them.
+
+### Counts without content
+
+`msgarc-plugin-teams --stats PATH` reads the cache folder `PATH` as `fetch` does and prints counts only, one `name: value` per line, never a name, an id, a title or a text. It prints, in this order:
+
+- for the folder: the files and bytes read, the reads it took, the unfinished log records, and the count of each kind of damage in the table above, with the file and the reason of the first;
+- `accounts`, then for each account, as `account 1`, `account 2` in the order of their keys: its databases and display languages, conversations by type, reply chains, messages, messages by type, copies merged away, messages deleted, without a time and left out as empty, sender names taken from a profile, the first and the last day, items by month, and the damage that touches it.
+
+Conversation and message types are Teams' own constants, such as `Chat` and `RichText/Html`. `messages` is the sum of `deleted`, `without a time`, `left out as empty` and the months, and the days and months are those of the items, in UTC. Damage is counted and does not fail the command; only a folder that is not an IndexedDB does. Run it on the real cache before the first ingest, and compare its counts with those of another reader.
 
 ## Remote execution (SSH)
 

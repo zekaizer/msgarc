@@ -21,3 +21,6 @@ CLAUDE.local.md
 .env*
 *.pem
 *.key
+
+# The synthetic Teams cache of the plugin's tests holds a LevelDB write-ahead log.
+!crates/msgarc-plugin-teams/tests/golden/cache/**/*.log
