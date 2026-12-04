@@ -375,8 +375,9 @@ mod tests {
     use crate::teams::ReplyChain;
 
     // `A` and `B` of `tests/golden/dataset.js`.
-    const FIRST: &str = "11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    const SECOND: &str =
+    pub(super) const FIRST: &str =
+        "11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    pub(super) const SECOND: &str =
         "22222222-2222-4222-8222-222222222222:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
     #[test]
@@ -467,5 +468,85 @@ mod tests {
         account.offer_chain(1, chain);
         let records = serde_json::to_value(account.fetch().records).unwrap();
         assert_eq!(instants(records), instants(vector.expect));
+    }
+}
+
+#[cfg(test)]
+mod mutations {
+    use std::fs;
+    use std::panic;
+    use std::path::Path;
+
+    use super::Cache;
+    use crate::leveldb::tests::copy;
+
+    /// Offsets of `file` worth breaking: every byte of a short file; of a table, its footer and
+    /// the end of the index before it; of a log and a blob, the start, where the headers are. A run
+    /// over every byte of the first 600 and the last 600 of each file found no panic.
+    fn offsets(name: &str, len: usize) -> Vec<usize> {
+        if len <= 512 {
+            (0..len).collect()
+        } else if name.ends_with(".ldb") {
+            (len - 80..len).collect()
+        } else {
+            (0..40).collect()
+        }
+    }
+
+    /// Reads, fetches both accounts and counts a cache; a panic anywhere is the failure.
+    fn read_all(leveldb: &Path) -> Result<(), String> {
+        panic::catch_unwind(|| {
+            if let Ok(cache) = Cache::read(leveldb) {
+                let _ = cache.stats().to_string();
+                for account in [None, Some(super::tests::FIRST), Some(super::tests::SECOND)] {
+                    let _ = cache.fetch(account);
+                }
+            }
+        })
+        .map_err(|cause| {
+            cause
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn no_byte_of_the_cache_turned_to_another_makes_the_read_panic() {
+        let (_dir, leveldb) = copy();
+        let blob = leveldb
+            .parent()
+            .unwrap()
+            .join("file__0.indexeddb.blob/5/00/2");
+        let mut files: Vec<_> = fs::read_dir(&leveldb)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.push(blob);
+        files.sort();
+        let mut panics = Vec::new();
+        let mut tried = 0;
+        for file in &files {
+            let original = fs::read(file).unwrap();
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            for offset in offsets(&name, original.len()) {
+                let mut broken = original.clone();
+                broken[offset] ^= 0xff;
+                fs::write(file, &broken).unwrap();
+                tried += 1;
+                if let Err(message) = read_all(&leveldb) {
+                    panics.push(format!("{name} at {offset}: {message}"));
+                }
+            }
+            fs::write(file, &original).unwrap();
+        }
+        assert!(tried > 300, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
     }
 }
