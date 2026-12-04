@@ -1,0 +1,146 @@
+//! The subcommands that check or extend the configuration in this process, without the daemon: HTTP
+//! tokens, the source plugins and the embedding endpoint.
+
+use std::io::Write;
+use std::process::ExitCode;
+
+use msgarc_core::Error;
+use msgarc_core::plugin::{Plugin, ProcessPlugin};
+
+use crate::args::{EmbedCommand, PluginCommand, TokenCommand};
+use crate::load_config;
+
+pub(crate) fn token(command: TokenCommand) -> Result<ExitCode, Error> {
+    let TokenCommand::New { scope } = command;
+    if !msgarc_core::config::is_restriction_name(&scope) {
+        eprintln!(
+            "error: {scope:?} is not a scope name (at most 32 lowercase letters, digits, - and _)"
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let (token, hash) = msgarc_core::mcp::new_token()?;
+    out!("token: {token}");
+    out!("");
+    out!("Put this line in the [[mcp.scope]] named {scope:?} of the configuration:");
+    out!("token_sha256 = \"{hash}\"");
+    out!("");
+    out!("The token is shown only now. MCP clients send it as the header");
+    out!("Authorization: Bearer <token>");
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn embed(command: EmbedCommand) -> Result<ExitCode, Error> {
+    let EmbedCommand::Check = command;
+    let config = load_config()?;
+    let Some(settings) = &config.embed else {
+        eprintln!("error: embedding is off; add [embed] to the configuration");
+        return Ok(ExitCode::FAILURE);
+    };
+    let embedder = msgarc_core::embed::Embedder::from_config(settings)?;
+    out!(
+        "endpoint: {}/embeddings, model {}",
+        settings.base_url,
+        settings.model
+    );
+    let found = match msgarc_core::embed::check(
+        &embedder,
+        msgarc_core::pipeline::embed::PROBE_UPPER,
+        config.chunk.max_chars,
+        settings.batch_size,
+        settings.timeout,
+    ) {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let needed = config.chunk.max_chars
+        + msgarc_core::pipeline::embed::HEADER_ALLOWANCE
+        + settings.doc_prefix.chars().count();
+    out!("model_id: {}", found.model_id);
+    out!("dimension: {}", found.dim);
+    out!("input read to its end: {} characters", found.input_chars);
+    out!(
+        "batch limit: {}{}",
+        found.batch_limit,
+        if found.batch_limit == msgarc_core::embed::MAX_PROBE_BATCH {
+            " or more"
+        } else {
+            ""
+        }
+    );
+    out!(
+        "throughput: {:.1} chunks of {} characters per second, {} per batch",
+        found.chunks_per_second,
+        config.chunk.max_chars,
+        settings.batch_size
+    );
+    out!(
+        "reproducibility: cosine {:.4} between a text alone and in a batch",
+        found.reproducibility
+    );
+    if needed > found.input_chars {
+        out!(
+            "problem: chunk.max_chars {} and {} header characters need {needed}; lower chunk.max_chars",
+            config.chunk.max_chars,
+            msgarc_core::pipeline::embed::HEADER_ALLOWANCE
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    if found.reproducibility < msgarc_core::pipeline::embed::SAME_MODEL {
+        out!("problem: the endpoint is less reproducible than the model change check assumes");
+        return Ok(ExitCode::FAILURE);
+    }
+    out!("ok: chunks of {needed} characters with their header fit");
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn plugin(command: PluginCommand) -> Result<ExitCode, Error> {
+    match command {
+        PluginCommand::List => {
+            let config = load_config()?;
+            for source in &config.sources {
+                let state = if source.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                out!(
+                    "{}\t{state}\t{} {}",
+                    source.name,
+                    source.plugin.display(),
+                    source.args.join(" ")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        PluginCommand::Protocol => {
+            write!(
+                std::io::stdout().lock(),
+                "{}",
+                msgarc_protocol::SPECIFICATION
+            )
+            .map_err(|e| Error::Io("writing to standard output".to_string(), e))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        PluginCommand::Check { name } => {
+            let config = load_config()?;
+            let source = config
+                .sources
+                .iter()
+                .find(|source| source.name == name)
+                .ok_or_else(|| Error::Config(format!("there is no source named {name:?}")))?;
+            let describe = ProcessPlugin::for_source(&config, source)?.describe()?;
+            out!("plugin {} (protocol {})", describe.name, describe.protocol);
+            out!("kind {}", describe.kind);
+            out!("restrictions {}", describe.restrictions.join(" "));
+            out!(
+                "incremental {} deletes {}",
+                describe.capabilities.incremental,
+                describe.capabilities.deletes
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
