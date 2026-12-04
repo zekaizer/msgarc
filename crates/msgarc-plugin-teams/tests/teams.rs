@@ -770,3 +770,14 @@ fn damage_in_the_middle_of_the_log_fails_the_fetch_of_every_account() {
         );
     }
 }
+
+#[test]
+fn a_path_written_with_a_separator_at_its_end_reads_the_blobs_beside_it() {
+    // A path copied from a file manager often ends with a separator.
+    let path = format!("{}{}", golden().display(), std::path::MAIN_SEPARATOR);
+    let run = teams("fetch", &json!({"path": path, "account": FIRST}));
+    assert!(run.success, "{}", run.stderr);
+    // `huge` of the dataset, which Chromium moved to the blob folder: 70,000 characters of noise.
+    let huge = run.item(&id(ONE_ON_ONE, "1790000000007"));
+    assert_eq!(huge["text"], noise(70000, 0x2545f491));
+}
