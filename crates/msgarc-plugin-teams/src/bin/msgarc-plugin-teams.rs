@@ -55,7 +55,7 @@ fn serve() -> Result<(), String> {
                 kind: "chat".to_string(),
                 restrictions: config.restrictions,
                 capabilities: Capabilities {
-                    incremental: false,
+                    incremental: true,
                     deletes: true,
                     attachments: false,
                     discard: false,
@@ -68,7 +68,7 @@ fn serve() -> Result<(), String> {
             // The whole cache is read and checked before the first line: a run that fails writes
             // nothing.
             let cache = Cache::read(Path::new(&config.path))?;
-            for record in cache.fetch(config.account.as_deref())? {
+            for record in cache.fetch(config.account.as_deref(), request.cursor.as_ref())? {
                 write(&mut out, &record)?;
             }
             write(&mut out, &Record::<Value>::Done)

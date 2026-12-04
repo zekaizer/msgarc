@@ -91,7 +91,7 @@ fn describe_names_a_chat_source_that_deletes_and_annotates() {
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 2, "name": "teams", "kind": "chat", "restrictions": ["corp"], "capabilities": {"incremental": false, "deletes": true, "attachments": false, "discard": false, "annotate": true}, "annotator": "teams-1"})
+            json!({"protocol": 2, "name": "teams", "kind": "chat", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": true, "attachments": false, "discard": false, "annotate": true}, "annotator": "teams-1"})
         ]
     );
 }
@@ -153,7 +153,12 @@ fn an_account_is_fetched_as_its_live_messages_once_each() {
     assert!(log["msg"].as_str().unwrap().ends_with(": 1"), "{log}");
 
     assert_eq!(run.records.last().unwrap(), &json!({"type": "done"}));
-    assert_eq!(run.records.len(), 18 + 1 + 1 + 1);
+    // The cursor: no message of the cache has copies of two versions.
+    assert_eq!(
+        run.records[run.records.len() - 2],
+        json!({"type": "cursor", "value": {"v": 1, "newer": {}}})
+    );
+    assert_eq!(run.records.len(), 18 + 1 + 1 + 1 + 1);
 }
 
 #[test]
@@ -780,4 +785,52 @@ fn a_path_written_with_a_separator_at_its_end_reads_the_blobs_beside_it() {
     // `huge` of the dataset, which Chromium moved to the blob folder: 70,000 characters of noise.
     let huge = run.item(&id(ONE_ON_ONE, "1790000000007"));
     assert_eq!(huge["text"], noise(70000, 0x2545f491));
+}
+
+fn fetch_from(cursor: Value) -> Run {
+    let path = golden();
+    let request = json!({"protocol": 2, "op": "fetch", "source": "teams", "cursor": cursor, "state_dir": ".", "config": {"path": path, "account": FIRST}});
+    let (success, written, stderr) = run_with((request.to_string() + "\n").as_bytes(), false);
+    Run {
+        records: written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect(),
+        stderr,
+        success,
+    }
+}
+
+#[test]
+fn a_cursor_with_a_newer_version_keeps_the_message_as_the_archive_has_it() {
+    // `edited` of the dataset is at version 1790000900000 in the cache; a run before had a newer
+    // copy, which the client has since dropped.
+    let edited = id(MEETING, "1790000100003");
+    let newer = json!({"v": 1, "newer": {edited.clone(): [1790000999999u64, false]}});
+    let run = fetch_from(newer.clone());
+    assert!(run.success, "{}", run.stderr);
+    assert!(!run.ids().contains(&edited.as_str()), "{:?}", run.ids());
+    let logs: Vec<&str> = run
+        .of_type("log")
+        .iter()
+        .map(|log| log["msg"].as_str().unwrap())
+        .collect();
+    assert!(
+        logs.contains(&"messages kept as stored, since their newer copy left the cache: 1"),
+        "{logs:?}"
+    );
+    assert_eq!(run.records[run.records.len() - 2]["value"], newer);
+
+    let deleted = json!({"v": 1, "newer": {edited.clone(): [1790000999999u64, true]}});
+    let run = fetch_from(deleted);
+    assert!(
+        run.of_type("delete")
+            .iter()
+            .any(|record| record["id"] == edited.as_str())
+    );
+
+    let other = fetch_from(json!({"v": 0}));
+    assert!(!other.success);
+    assert!(other.records.is_empty());
+    assert!(other.stderr.contains("full ingest"), "{}", other.stderr);
 }

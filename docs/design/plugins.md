@@ -339,7 +339,7 @@ folder   = "Junk"
 
 ## Teams plugin
 
-`msgarc-plugin-teams` reads Microsoft Teams messages from the cache that the Teams desktop client (WebView2, 2023 and later) keeps on the PC it runs on (D1, R50, [ADR 0016](../adr/0016-teams-plugin-reads-the-desktop-cache-with-a-parser-of-its-own.md)). The cache is an IndexedDB, kept as LevelDB files whose records hold V8-serialized values. The plugin reads the three formats with readers of its own and needs neither a network nor an account permission. It is the binary of the crate `msgarc-plugin-teams` and is released next to `msgarc`. It answers `describe` with `kind: "chat"`, `incremental: false`, `deletes: true` and `annotate: true`.
+`msgarc-plugin-teams` reads Microsoft Teams messages from the cache that the Teams desktop client (WebView2, 2023 and later) keeps on the PC it runs on (D1, R50, [ADR 0016](../adr/0016-teams-plugin-reads-the-desktop-cache-with-a-parser-of-its-own.md)). The cache is an IndexedDB, kept as LevelDB files whose records hold V8-serialized values. The plugin reads the three formats with readers of its own and needs neither a network nor an account permission. It is the binary of the crate `msgarc-plugin-teams` and is released next to `msgarc`. It answers `describe` with `kind: "chat"`, `incremental: true`, `deletes: true` and `annotate: true`.
 
 ```toml
 [[source]]
@@ -365,7 +365,7 @@ A key that is not in the table fails the run.
 - The plugin reads `CURRENT`, the MANIFEST it names, the tables and write-ahead logs of that version, and the blob files, as plain files. It starts no LevelDB engine, opens no `LOCK`, makes no copy, and writes nothing into the cache, the blob folder or its state folder, so Teams may be running while it reads. It opens every file of the version before it reads any of them. Files that the version does not name are never read, such as a table that a compaction is still writing or one that a compaction made obsolete.
 - One source reads one account. A cache can hold several, each under its own `<tenantId>:<userObjectId>`. Read each with a source of its own, with the same `path` and its own `account`. Without `account`, a cache of one account is read and a cache of several fails the run. That error, and the error for an `account` that the cache does not hold, list the keys of every account in the cache. Both are in the source's log, `<data folder>/logs/plugin-<source name>.log`. `--stats` counts the accounts and prints no key.
 - `id` is `<conversationId>/<messageId>`. A message id is the time the message arrived, in milliseconds, and is unique within its conversation only. A conversation id, such as `19:…@thread.v2` or `48:notes`, holds `:` and `@` but never `/`. Two accounts can hold the same id, such as one in the notes conversation `48:notes`, and the source of each stores its own item.
-- Every run reads the whole cache and writes every message of the account. There is no cursor. The host commits the items at `done` and changes only those that are new or changed.
+- Every run reads the whole cache and writes every message of the account. The cursor does not say where a run stops: it remembers the messages whose copies disagreed (below). The host commits the items with it at the end and changes only those that are new or changed.
 
 ### The mapping of a message to an item
 
@@ -397,6 +397,7 @@ A key that is not in the table fails the run.
 - An edited message arrives with its last text and replaces the stored item ([Edits (D2)](#host-processing-rules)). The archive keeps no earlier text.
 - A message whose `properties.deletetime` or `properties.hardDeleteTime` is set and is not `0` becomes a `delete` record, and the host marks the stored item deleted ([Deletes (D2)](#host-processing-rules)).
 - A message that the client dropped from its cache, alone or with its reply chain, is not read. The plugin writes nothing for it, and the archive keeps it, as it keeps any item that a run no longer sees ([Deletion](#incremental-ingest-and-state-r1-r2-r10)).
+- The client can drop the newer copy of a message and keep an older one, such as the copy in the database of a display language it no longer shows. The cursor, `{"v": 1, "newer": {"<id>": [<version>, <deleted>]}}`, holds the `version` written of each message whose copies had different versions, and whether it was a deletion. A later run that finds only a lower `version` writes the deletion again, or for an edit writes nothing and counts it in a `log` record, so that the archive keeps the last text. The cursor holds at most 1,000,000 bytes of these, the highest versions first. `msgarc run ingest --source NAME --full` starts without the cursor.
 
 ### Damage
 

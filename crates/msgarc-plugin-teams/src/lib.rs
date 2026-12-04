@@ -28,6 +28,9 @@ use crate::teams::{Account, CHAINS, CONVERSATIONS, PROFILES, TeamsDb, in_family}
 
 pub use crate::teams::{ANNOTATOR, category};
 
+/// The most of the guard a cursor holds, so that its line stays far from the protocol's 8 MB.
+const GUARD_BYTES: usize = 1_000_000;
+
 /// The folder is read again while a file its MANIFEST or a record names is gone, up to this many
 /// reads in all. No wait between reads: a compaction finishes within the time one read takes.
 const READS: usize = 3;
@@ -115,7 +118,27 @@ impl Cache {
     /// damage touches a store or metadata the account's messages, titles or sender names are read
     /// from: a record of the account could then be missing, older than the one the archive has, or
     /// without the deletion it has.
-    pub fn fetch(&self, account: Option<&str>) -> Result<Vec<Record<Value>>, String> {
+    ///
+    /// `cursor` is the cursor the host returned, `{"v": 1, "newer": {...}}` (`teams::Guard`), or
+    /// none. The answer ends with the cursor for the next run, which holds at most `GUARD_BYTES` of
+    /// it, the newest versions first.
+    pub fn fetch(
+        &self,
+        account: Option<&str>,
+        cursor: Option<&Value>,
+    ) -> Result<Vec<Record<Value>>, String> {
+        let guard = match cursor {
+            None | Some(Value::Null) => teams::Guard::default(),
+            Some(cursor) if cursor.get("v") == Some(&Value::from(1)) => {
+                serde_json::from_value(cursor.get("newer").cloned().unwrap_or_default())
+                    .map_err(|_| "the cursor does not read; run a full ingest of the source")?
+            }
+            Some(_) => {
+                return Err(
+                    "the cursor is of another form; run a full ingest of the source".to_owned(),
+                );
+            }
+        };
         let sourced = self.account(account)?;
         let touching = self.touching(sourced);
         if !touching.is_empty() {
@@ -130,7 +153,7 @@ impl Cache {
                 kinds.join("; ")
             ));
         }
-        let fetched = sourced.account.fetch();
+        let fetched = sourced.account.fetch(&guard);
         let mut records: Vec<Record<Value>> = [
             (
                 "messages left out without a readable time",
@@ -145,6 +168,10 @@ impl Cache {
                 "messages left out for a conversation id or message id that is empty or longer than 1,000 characters",
                 fetched.unnamed,
             ),
+            (
+                "messages kept as stored, since their newer copy left the cache",
+                fetched.older,
+            ),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
@@ -154,6 +181,17 @@ impl Cache {
         })
         .collect();
         records.extend(fetched.records);
+        let mut newer: Vec<_> = fetched.guard.into_iter().collect();
+        newer.sort_by_key(|(_, teams::Newer(version, _))| std::cmp::Reverse(*version));
+        let mut bytes = 0;
+        newer.retain(|(id, _)| {
+            bytes += id.len() + 32;
+            bytes <= GUARD_BYTES
+        });
+        let newer: teams::Guard = newer.into_iter().collect();
+        records.push(Record::Cursor {
+            value: serde_json::json!({"v": 1, "newer": newer}),
+        });
         Ok(records)
     }
 
@@ -407,8 +445,8 @@ mod tests {
         let undisturbed = Cache::read(&golden()).unwrap();
         for account in [FIRST, SECOND] {
             assert_eq!(
-                cache.fetch(Some(account)).unwrap(),
-                undisturbed.fetch(Some(account)).unwrap()
+                cache.fetch(Some(account), None).unwrap(),
+                undisturbed.fetch(Some(account), None).unwrap()
             );
         }
     }
@@ -440,9 +478,12 @@ mod tests {
             let snapshot = holding("idb_cmp1", &entries);
             let cache = Cache::decode(&snapshot, &golden().with_extension("blob"), 1).unwrap();
 
-            let error = cache.fetch(Some(SECOND)).unwrap_err();
+            let error = cache.fetch(Some(SECOND), None).unwrap_err();
             assert!(error.contains(&format!("{kind}: 1")), "{error}");
-            assert_eq!(cache.fetch(Some(FIRST)).unwrap().len(), 18 + 1 + 1);
+            assert_eq!(
+                cache.fetch(Some(FIRST), None).unwrap().len(),
+                18 + 1 + 1 + 1
+            );
             let stats = cache.stats().to_string();
             assert!(stats.contains(&format!("\n{kind}: 1\n")), "{stats}");
             let touched: Vec<&str> = stats
@@ -470,7 +511,8 @@ mod tests {
         let chain: ReplyChain = v8::from_slice(&vector.payload()).unwrap();
         let mut account = Account::default();
         account.offer_chain(1, chain);
-        let records = serde_json::to_value(account.fetch().records).unwrap();
+        let records =
+            serde_json::to_value(account.fetch(&teams::Guard::default()).records).unwrap();
         assert_eq!(instants(records), instants(vector.expect));
     }
 }
@@ -503,7 +545,7 @@ mod mutations {
             if let Ok(cache) = Cache::read(leveldb) {
                 let _ = cache.stats().to_string();
                 for account in [None, Some(super::tests::FIRST), Some(super::tests::SECOND)] {
-                    let _ = cache.fetch(account);
+                    let _ = cache.fetch(account, None);
                 }
             }
         })

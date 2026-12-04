@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use jiff::tz::Offset;
 use msgarc_protocol::{Attachment, Container, Item, Record, Sender};
 use serde::de::{self, IgnoredAny};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::html;
@@ -87,6 +87,9 @@ pub(crate) struct Account {
     databases: BTreeSet<(String, String)>,
     /// Stamped (`version`, sequence).
     messages: Newest<MessageKey, (u64, u64), Posted>,
+    /// The messages of which two copies have another `version`: the older copy may be all that is
+    /// left once the client drops the newer one.
+    disputed: BTreeSet<MessageKey>,
     conversations: Newest<String, u64, Conversation>,
     /// Display names by MRI.
     profiles: Newest<String, u64, String>,
@@ -113,8 +116,16 @@ impl Account {
                 chain: chain.reply_chain_id.clone(),
                 message,
             };
-            self.messages
-                .offer(key, (posted.message.version.0, sequence), posted);
+            let version = posted.message.version.0;
+            if let Some(((held, _), _)) = self.messages.map.get(&key)
+                && *held != version
+            {
+                self.disputed.insert(MessageKey {
+                    conversation: key.conversation.clone(),
+                    message: key.message.clone(),
+                });
+            }
+            self.messages.offer(key, (version, sequence), posted);
         }
     }
 
@@ -135,10 +146,34 @@ impl Account {
 
     /// Every message of the account as the archive takes it, in the order of conversation id and
     /// message id.
-    pub(crate) fn fetch(&self) -> Fetched {
-        let mut fetched = Fetched::default();
-        for (key, (_, posted)) in &self.messages.map {
-            match self.record(key, posted) {
+    ///
+    /// A message whose `version` in the cache is lower than the one `guard` holds is not written
+    /// from the cache: a deletion is written again, and an edit is left as the archive has it and
+    /// counted. The guard for the next run adds the version written of each message whose copies
+    /// disagree, and keeps what `guard` holds.
+    pub(crate) fn fetch(&self, guard: &Guard) -> Fetched {
+        let mut fetched = Fetched {
+            guard: guard.clone(),
+            ..Fetched::default()
+        };
+        for (key, ((version, _), posted)) in &self.messages.map {
+            let id = key.id();
+            if let Some(&Newer(newer, deleted)) = guard.get(&id)
+                && newer > *version
+            {
+                if deleted {
+                    fetched.records.push(Record::Delete { id });
+                } else {
+                    fetched.older += 1;
+                }
+                continue;
+            }
+            let mapped = self.record(key, posted);
+            if *version > 0 && self.disputed.contains(key) && !matches!(mapped, Mapped::Unnamed) {
+                let deleted = matches!(mapped, Mapped::Deleted);
+                fetched.guard.insert(id, Newer(*version, deleted));
+            }
+            match mapped {
                 Mapped::Item { item, cut, .. } => {
                     fetched.records.push(Record::Item(item));
                     fetched.cut += u64::from(cut);
@@ -286,6 +321,15 @@ impl Account {
     }
 }
 
+/// What earlier runs wrote of the messages whose copies disagreed, by item id: the message that a
+/// later run finds only in an older copy, since the newer one left the cache, is not written again
+/// from that copy.
+pub(crate) type Guard = BTreeMap<String, Newer>;
+
+/// The `version` that was written of a message, and whether it was a deletion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Newer(pub(crate) u64, pub(crate) bool);
+
 /// The answer of an account to `fetch`.
 #[derive(Default)]
 pub(crate) struct Fetched {
@@ -300,6 +344,10 @@ pub(crate) struct Fetched {
     /// Messages left out because their conversation id or message id is empty or longer than
     /// `MAX_ID_CHARS`.
     pub(crate) unnamed: u64,
+    /// Messages left out because the guard holds a newer version of them than the cache does.
+    pub(crate) older: u64,
+    /// The guard for the next run.
+    pub(crate) guard: Guard,
 }
 
 /// What a message is to the archive. `Unnamed` is decided first, then `Deleted`, `NoTime` and
@@ -739,7 +787,7 @@ mod tests {
 
     fn items(account: &Account) -> Vec<Item<Value>> {
         account
-            .fetch()
+            .fetch(&Guard::default())
             .records
             .into_iter()
             .map(|record| match record {
@@ -928,7 +976,7 @@ mod tests {
                 )],
             ),
         );
-        let fetched = account.fetch();
+        let fetched = account.fetch(&Guard::default());
         assert_eq!(fetched.without_time, 2);
         assert_eq!((fetched.empty, fetched.cut), (0, 0));
         assert_eq!(only_item(&account).id, format!("{MEETING}/1001"));
@@ -1047,7 +1095,7 @@ mod tests {
                 "1790000100004",
                 json!({"content": "", "originalArrivalTime": null, "properties": properties}),
             ))
-            .fetch();
+            .fetch(&Guard::default());
             assert_eq!(
                 fetched.records,
                 [Record::Delete {
@@ -1098,7 +1146,7 @@ mod tests {
             (4, chain(MEETING, "1004", &[absent])),
             (5, chain(MEETING, "1005", &[file_only])),
         ]);
-        let fetched = account.fetch();
+        let fetched = account.fetch(&Guard::default());
         assert_eq!(fetched.empty, 4);
         assert_eq!(fetched.without_time, 0);
         let item = only_item(&account);
@@ -1305,7 +1353,7 @@ mod tests {
             ),
             (3, chain(MEETING, &long, &[message(&long, json!({}))])),
         ])
-        .fetch();
+        .fetch(&Guard::default());
         assert!(fetched.records.is_empty(), "{:?}", fetched.records);
         assert_eq!(fetched.unnamed, 3);
         let fits = "1".repeat(MAX_ID_CHARS);
@@ -1333,7 +1381,7 @@ mod tests {
             ));
             (
                 only_item(&account).text.chars().count(),
-                account.fetch().cut,
+                account.fetch(&Guard::default()).cut,
             )
         };
         assert_eq!(text_of(TEXT_CHARS), (TEXT_CHARS, 0));
@@ -1392,7 +1440,12 @@ mod tests {
             json!({"conversationId": MEETING, "replyChainId": "1002", "messageMap": null}),
         ] {
             let chain: ReplyChain = serde_json::from_value(empty).unwrap();
-            assert!(account(vec![(1, chain)]).fetch().records.is_empty());
+            assert!(
+                account(vec![(1, chain)])
+                    .fetch(&Guard::default())
+                    .records
+                    .is_empty()
+            );
         }
     }
 
@@ -1446,7 +1499,7 @@ mod tests {
             (4, chain(CHANNEL, "2002", &[in_channel("2002", json!({}))])),
         ]);
         let ids: Vec<String> = account
-            .fetch()
+            .fetch(&Guard::default())
             .records
             .into_iter()
             .map(|record| match record {
@@ -1479,7 +1532,7 @@ mod tests {
                     })
                     .collect(),
             )
-            .fetch()
+            .fetch(&Guard::default())
             .records
         };
         [read(&mut copies.iter()), read(&mut copies.iter().rev())]
@@ -1526,6 +1579,95 @@ mod tests {
         for records in merged(&[(5, edited), (9, draft)]) {
             assert_eq!(texts(&records), ["The final version is ready"]);
         }
+    }
+
+    #[test]
+    fn an_edit_whose_copy_left_the_cache_is_not_undone_by_an_older_copy() {
+        let draft = message(
+            "1790000100003",
+            json!({"content": "<p>The draft is ready</p>"}),
+        );
+        let edited = message(
+            "1790000100003",
+            json!({
+                "version": "1790000900000", "content": "<p>The final version is ready</p>",
+                "properties": {"composetime": SENT, "edittime": "1790000900000"},
+            }),
+        );
+        let both = account(vec![
+            (
+                5,
+                chain(MEETING, "1790000100003", std::slice::from_ref(&draft)),
+            ),
+            (9, chain(MEETING, "1790000100003", &[edited])),
+        ])
+        .fetch(&Guard::default());
+        assert_eq!(texts(&both.records), ["The final version is ready"]);
+        let id = format!("{MEETING}/1790000100003");
+        assert_eq!(both.guard, Guard::from([(id, Newer(1790000900000, false))]));
+        // The client dropped the copy of the set it shows; the other set keeps the draft.
+        let later =
+            account(vec![(12, chain(MEETING, "1790000100003", &[draft]))]).fetch(&both.guard);
+        assert!(later.records.is_empty(), "{:?}", later.records);
+        assert_eq!(later.older, 1);
+        assert_eq!(later.guard, both.guard);
+    }
+
+    #[test]
+    fn a_deletion_whose_copy_left_the_cache_is_written_again() {
+        let posted = message(
+            "1790000100004",
+            json!({"content": "<p>Wrong window, sorry</p>"}),
+        );
+        let deleted = message(
+            "1790000100004",
+            json!({"version": "1790000910000", "content": "", "properties": {"composetime": SENT, "deletetime": "1790000910000"}}),
+        );
+        let both = account(vec![
+            (
+                5,
+                chain(MEETING, "1790000100004", std::slice::from_ref(&posted)),
+            ),
+            (9, chain(MEETING, "1790000100004", &[deleted])),
+        ])
+        .fetch(&Guard::default());
+        let id = format!("{MEETING}/1790000100004");
+        assert_eq!(both.records, [Record::Delete { id: id.clone() }]);
+        assert_eq!(
+            both.guard,
+            Guard::from([(id.clone(), Newer(1790000910000, true))])
+        );
+        let later =
+            account(vec![(12, chain(MEETING, "1790000100004", &[posted]))]).fetch(&both.guard);
+        assert_eq!(later.records, [Record::Delete { id }]);
+        assert_eq!(later.older, 0);
+    }
+
+    #[test]
+    fn copies_that_agree_and_a_newer_copy_than_the_guard_are_written_as_they_are() {
+        let note = message("1790000100005", json!({"content": "<p>Noted</p>"}));
+        let agreeing = account(vec![
+            (
+                5,
+                chain(MEETING, "1790000100005", std::slice::from_ref(&note)),
+            ),
+            (
+                9,
+                chain(MEETING, "1790000100005", std::slice::from_ref(&note)),
+            ),
+        ])
+        .fetch(&Guard::default());
+        assert_eq!(texts(&agreeing.records), ["Noted"]);
+        assert!(agreeing.guard.is_empty(), "{:?}", agreeing.guard);
+        // A guard of a version the cache has passed does not hold the message back.
+        let id = format!("{MEETING}/1790000100005");
+        let stale = Guard::from([(id, Newer(1, true))]);
+        let passed = account(vec![(5, chain(MEETING, "1790000100005", &[note]))]).fetch(&stale);
+        assert_eq!(texts(&passed.records), ["Noted"]);
+        assert_eq!(
+            passed.guard, stale,
+            "what earlier runs wrote stays until the cache disputes it"
+        );
     }
 
     #[test]
@@ -1628,7 +1770,7 @@ mod tests {
         let korean = chain(MEETING, "1790000200001", &[post.clone(), reply]);
         let numbered = chain(MEETING, "1790000200001", &[post, only_in_copy]);
         let account = account(vec![(3, english), (7, korean), (8, numbered)]);
-        let fetched = account.fetch();
+        let fetched = account.fetch(&Guard::default());
         assert_eq!(
             texts(&fetched.records),
             [
