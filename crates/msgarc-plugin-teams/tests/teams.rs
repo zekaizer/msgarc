@@ -732,3 +732,41 @@ fn annotate_without_items_answers_done_and_with_a_broken_one_fails() {
     assert!(!written.contains("\"done\""), "{written}");
     assert!(stderr.contains("stored item"), "{stderr}");
 }
+
+#[test]
+fn damage_in_the_middle_of_the_log_fails_the_fetch_of_every_account() {
+    let (_dir, leveldb) = copy();
+    // `wideInLog` was put in the third pass, so it is in the log, and Snappy does not compress a
+    // log: its characters are there as they are, in the record of a chain of `A`. A record of a log
+    // has no keys that the reader can trust, so its damage may hide a record of any account.
+    let log = leveldb.join("000006.log");
+    let mut bytes = fs::read(&log).unwrap();
+    let text = noise(40000, 0x7654321);
+    let middle = &text.as_bytes()[20000..20064];
+    let at = bytes
+        .windows(middle.len())
+        .position(|window| window == middle)
+        .expect("the text is in the log");
+    bytes[at] ^= 0x40;
+    fs::write(&log, bytes).unwrap();
+
+    for account in [FIRST, SECOND] {
+        let failed = fetch(&leveldb, account);
+        assert!(!failed.success, "{account}");
+        assert!(failed.records.is_empty(), "{:?}", failed.records);
+        assert!(
+            failed.stderr.contains("damaged log records: 1"),
+            "{}",
+            failed.stderr
+        );
+    }
+    let (ok, out, err) = stats(&leveldb);
+    assert!(ok, "{err}");
+    assert_eq!(value(&section(&out, None), "damaged log records"), "1");
+    for account in [1, 2] {
+        assert_eq!(
+            value(&section(&out, Some(account)), "damage touching it"),
+            "1"
+        );
+    }
+}
