@@ -219,8 +219,12 @@ WHERE i.deleted_at IS NULL;
 ## Querying with the sqlite3 CLI (R9, IC1)
 
 - SQLite 3.43 or later is required (`contentless_delete`). A lower CLI version cannot open `items_fts`; the other tables and `v_items` open (measured with 3.40.1, [Phase 0](phase0-results.md)).
-- The view `v_items` is provided for human reading.
-- Open the DB with `-readonly`. Editing `items` directly makes it diverge from the derived indexes.
+- The view `v_items` is provided for human reading: `id`, `source`, `kind`, `container`, `sender`, `ts_local`, `title`, `text` and `category` of every item that is not deleted. Its `id` is the `item_id` of the tools.
+- Open the DB, `<data folder>/archive.db`, with `-readonly`. Editing `items` directly makes it diverge from the derived indexes. A read works while the daemon runs, except where the DB is on a network path, which the daemon locks for itself ([Connections and concurrency](#connections-and-concurrency)).
+- With `-json`, `sqlite3` prints the rows as a JSON array, for a script.
+- A direct read applies no scope: it sees every item, as the CLI does ([Scopes](mcp.md#scopes-and-restrictions-r26)).
+- `msgarc compact` fails while another program reads the DB.
+- The tools count the items a search selects and read a long text 4,000 characters per call. Counts by group, a whole text in one read and the fields that no tool returns, such as the header block a mail plugin keeps in `extra`, are read here.
 
 ```sql
 -- recent items in one container
@@ -233,4 +237,28 @@ WHERE container = '가족방' ORDER BY ts_local DESC LIMIT 20;
 SELECT i.ts_local, i.sender, i.text
 FROM items_fts f JOIN v_items i ON i.id = f.rowid
 WHERE items_fts MATCH '"주간 간회 회의"';
+
+-- items per sender, most first
+SELECT sender, count(*) AS items FROM v_items
+GROUP BY sender ORDER BY items DESC LIMIT 20;
+
+-- items per month of one source
+SELECT strftime('%Y-%m', ts_local) AS month, count(*) AS items FROM v_items
+WHERE source = 'chat-main' GROUP BY month ORDER BY month;
+
+-- the whole text of one item, by the item_id of a line
+SELECT text FROM v_items WHERE id = 48213;
+
+-- how many texts are longer than a line of an answer shows, and the longest;
+-- length counts characters as the tools do
+SELECT count(*) AS items, max(length(text)) AS longest FROM v_items
+WHERE length(text) > 4000;
+
+-- the item a citation names by source and source_item_id
+SELECT i.id FROM items i JOIN sources s ON s.id = i.source_id
+WHERE s.name = 'work-mail' AND i.src_item_id = 't1@example.com'
+  AND i.deleted_at IS NULL;
+
+-- the headers of a mail, as its plugin stored them
+SELECT json_extract(extra, '$.headers') FROM items WHERE id = 48213;
 ```

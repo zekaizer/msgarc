@@ -295,6 +295,7 @@ msgarc autostart enable
 
 - **Semantic search.** With an OpenAI-compatible embedding endpoint, `search` also finds messages that say the same thing in other words. Add `[embed]` and the `embed` stage, and check the endpoint with `msgarc embed check`. See [Embedding](design/embedding.md).
 - **Attachments and disk space.** The mail plugins keep the originals of attachments in the data folder. `msgarc attachment find` lists them and `msgarc attachment get` writes one to a file. When the disk runs short, `msgarc usage --by sender` shows who takes the space, and `msgarc prune` removes unwanted mail or only its attachments, for good; try it with `--dry-run` first.
+- **Counts and whole texts.** The archive is one SQLite file that the stock `sqlite3` reads while the daemon runs: items per sender or per month, the whole text of a long mail, its headers. The queries are in [Querying with the sqlite3 CLI](design/storage.md#querying-with-the-sqlite3-cli-r9-ic1).
 - **The full configuration.** The main keys are in [Configuration file](design/overview.md#configuration-file), with links to the rest, and every subcommand in [Subcommands](design/overview.md#subcommands).
 - **Your own source.** Any program that speaks the [plugin protocol](../crates/msgarc-protocol/PROTOCOL.md) on stdin and stdout can be a source.
 
