@@ -15,7 +15,7 @@
 msgarc keeps a continuous backup of your mail and messenger conversations on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
 
 > [!NOTE]
-> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`), serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log, and with `[embed]` adds semantic search through an embedding endpoint. `msgarc-plugin-imap` and `msgarc-plugin-pop3` read a mail account over IMAP or POP3, and `msgarc-plugin-pst` imports archived Outlook mail from PST files; a messenger plugin comes later.
+> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`), serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log, and with `[embed]` adds semantic search through an embedding endpoint. `msgarc-plugin-imap` and `msgarc-plugin-pop3` read a mail account over IMAP or POP3, `msgarc-plugin-pst` imports archived Outlook mail from PST files, and `msgarc-plugin-teams` reads Microsoft Teams messages from the cache of the Teams desktop client.
 
 ## Why
 
@@ -27,7 +27,7 @@ msgarc keeps a continuous backup of your mail and messenger conversations on you
 
 ```mermaid
 flowchart LR
-    SRC["Mail (IMAP)<br>messenger exports"] --> PLG["Source plugins"]
+    SRC["Mail (IMAP)<br>Teams cache<br>messenger exports"] --> PLG["Source plugins"]
     PLG -->|JSON Lines| DAEMON
     subgraph DAEMON["msgarc daemon"]
         direction TB
@@ -70,7 +70,7 @@ flowchart LR
 | 2 | Daemon, control channel, scheduler, `start` / `stop` / `status` / `run`, autostart |
 | 3 | MCP over HTTP and stdio, keyword search and context tools, authentication, scopes and restrictions, audit log |
 | 4 | Chunking, embedding endpoint client, vector index, hybrid search, evaluation harness |
-| 5 | The first real source plugins: mail over IMAP and POP3, and Outlook PST archives. A messenger plugin follows |
+| 5 | The first real source plugins: mail over IMAP and POP3, Outlook PST archives, and Microsoft Teams from the cache of its desktop client |
 
 Phases 0 to 4 are done ([Phase 0 results](docs/design/phase0-results.md)). Phases 1 to 3 give a usable tool without embedding. Phase 4 is optional on top of that.
 
@@ -84,7 +84,7 @@ Phases 0 to 4 are done ([Phase 0 results](docs/design/phase0-results.md)). Phase
 
 ## Development
 
-A Cargo workspace with four crates: `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`, and `msgarc-plugin-mail`, the mail plugins, on `msgarc-protocol` alone.
+A Cargo workspace with five crates: `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`, and two plugin crates on `msgarc-protocol` alone, `msgarc-plugin-mail` for the mail plugins and `msgarc-plugin-teams` for the Teams plugin.
 
 ```bash
 cargo build
