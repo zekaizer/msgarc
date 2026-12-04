@@ -4,6 +4,10 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `msgarc search`, `msgarc context` and `msgarc status` take `--json`. `search` and `context` then print the answer of the tool of that name, unrestricted by scope, as one line of JSON instead of lines for people, and `status` prints its state as one JSON object. An error still goes to standard error with its exit code, and standard output stays empty.
+
 ## [0.0.4] - 2026-12-02
 
 ### Added

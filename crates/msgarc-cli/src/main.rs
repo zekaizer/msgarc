@@ -42,7 +42,11 @@ enum Command {
     /// Stop the daemon. A job in progress stops at its last commit.
     Stop,
     /// Show the running job, the last runs and the next scheduled times.
-    Status,
+    Status {
+        /// Print JSON instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// Ask the daemon to run stages now. All stages when none is named.
     Run {
         #[arg(value_enum)]
@@ -112,6 +116,9 @@ enum Command {
         /// Match items that hold any of the words instead of all of them.
         #[arg(long)]
         any: bool,
+        /// Print the answer of the search tool as JSON instead of lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Show the items around one item of its container, or its reply thread.
     Context {
@@ -128,6 +135,9 @@ enum Command {
         /// Start the text of the item at this character, to read a long text on.
         #[arg(long, value_name = "N")]
         offset: Option<u32>,
+        /// Print the answer of the context tool as JSON instead of lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Serve MCP on standard input and output, for an MCP client that starts it. Tool calls go to the
     /// daemon.
@@ -618,10 +628,17 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             out!("daemon stopped");
             Ok(ExitCode::SUCCESS)
         }
-        Command::Status => {
+        Command::Status { json } => {
             let mut failed = false;
             let code = call(&Request::Status, &mut |answer| {
                 match answer {
+                    Answer::Ok {
+                        data: Data::Status(status),
+                        ..
+                    } if json => out!(
+                        "{}",
+                        serde_json::to_string(&status).expect("a status serializes")
+                    ),
                     Answer::Ok {
                         data: Data::Status(status),
                         ..
@@ -906,6 +923,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             from,
             to,
             any,
+            json,
         } => {
             // A search without words sends a blank query, which lists what the filters select.
             let mut args = query::SearchArgs::new(query.unwrap_or_default());
@@ -929,6 +947,9 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             if any {
                 args.mode = msgarc_core::search::Mode::Any;
             }
+            if json {
+                return ask(query::Tool::Search, &args, print_json);
+            }
             ask(query::Tool::Search, &args, |result: query::SearchResult| {
                 print_hits(&result)
             })
@@ -939,6 +960,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
             after,
             thread,
             offset,
+            json,
         } => {
             let args = query::ContextArgs {
                 item_id,
@@ -947,6 +969,9 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 thread,
                 offset,
             };
+            if json {
+                return ask(query::Tool::Context, &args, print_json);
+            }
             ask(
                 query::Tool::Context,
                 &args,
@@ -1417,6 +1442,12 @@ fn ask<A: serde::Serialize, R: serde::de::DeserializeOwned>(
         Ok(())
     })?;
     Ok(sent.unwrap_or(code))
+}
+
+/// The answer of a tool as the daemon gave it, on one line.
+fn print_json(result: serde_json::Value) -> Result<(), Error> {
+    out!("{result}");
+    Ok(())
 }
 
 /// One line per item that matched, with its id, time, container and sender: hit by hit, the anchor
