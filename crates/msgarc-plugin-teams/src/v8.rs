@@ -165,12 +165,20 @@ impl<'de> Deserializer<'de, '_> {
         Error::Format(format!("{what}, at byte {}", self.pos))
     }
 
-    /// The next tag after any padding, left where it is; None at the end of the input.
+    /// The next tag after any padding and any `?` with its count, which V8 writes before a value
+    /// and which tell nothing of it, left where it is; None at the end of the input. A `?` whose
+    /// count does not end is left as the tag.
     fn peek(&mut self) -> Option<u8> {
-        while self.input.get(self.pos) == Some(&0) {
-            self.pos += 1;
+        loop {
+            while self.input.get(self.pos) == Some(&0) {
+                self.pos += 1;
+            }
+            if self.input.get(self.pos) != Some(&b'?') {
+                return self.input.get(self.pos).copied();
+            }
+            let (_, length) = varint(&self.input[self.pos + 1..])?;
+            self.pos += 1 + length;
         }
-        self.input.get(self.pos).copied()
     }
 
     /// The next tag after any padding.
@@ -279,10 +287,6 @@ impl<'de> Deserializer<'de, '_> {
         let tag = self.tag()?;
         let at = self.pos - 1;
         match tag {
-            b'?' => {
-                self.number()?;
-                self.value(visitor, follow)
-            }
             b'_' | b'-' | b'0' => visitor.visit_unit(),
             b'T' => visitor.visit_bool(true),
             b'F' => visitor.visit_bool(false),
@@ -904,6 +908,21 @@ pub(crate) mod tests {
             .unwrap()
             .join();
         assert!(read.is_ok());
+    }
+
+    #[test]
+    fn any_number_of_verify_counts_before_a_value_reads_in_little_stack() {
+        // `?` and its count stand before a value that follows; 20,000 of them are 40 KB.
+        let read = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(|| {
+                let counted = [b"?\x01".repeat(20_000), b"T".to_vec()].concat();
+                from_slice::<bool>(&written(15, &counted))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(read.unwrap());
     }
 
     #[test]
