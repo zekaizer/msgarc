@@ -4,6 +4,12 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-04
+
+### Added
+
+- `msgarc-plugin-teams`, a fifth plugin in the release archives, reads Microsoft Teams messages from the cache that the Teams desktop client (2023 and later) keeps on the PC ([ADR 0016](docs/adr/0016-teams-plugin-reads-the-desktop-cache-with-a-parser-of-its-own.md)). It needs no network, no API permission and no other tool, and Teams may be running: it reads the cache as files, takes no lock and writes nothing into it. A source reads one account of the cache, named by `account` as `<tenantId>:<userObjectId>`; without `account`, a cache of several accounts fails the run with their keys in the source's log. Every run reads the whole cache: an edited message arrives with its last text, a message the cache marks deleted is marked deleted, a message the client dropped from its cache stays in the archive, and call events and other system messages get the category `noise/system`. Damage that can hide a message of the account fails its run, so that an older text never replaces a newer one. `msgarc-plugin-teams --stats PATH` prints counts only, with no name, id or text, to judge a cache before the first ingest. The cache holds what the client synced on that PC, not the account's whole history. The keys are in [Teams plugin](docs/design/plugins.md#teams-plugin).
+
 ## [0.0.5] - 2026-12-04
 
 ### Added
