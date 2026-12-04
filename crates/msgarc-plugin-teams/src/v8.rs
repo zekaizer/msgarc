@@ -966,6 +966,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_one_byte_string_is_latin_1() {
+        // `"`: one byte a character, 0xE9 is é. The vectors of Node hold ASCII ones only.
+        let latin: String = from_slice(&written(15, b"\"\x04caf\xe9")).unwrap();
+        assert_eq!(latin, "café");
+    }
+
+    #[test]
     fn the_tags_node_does_not_write_are_read_as_v8_states_them() {
         // A dense array of three with a hole: `A`, its length, 1, `-`, 3, `$`, no properties, 3.
         let holes: Vec<Option<i64>> =
