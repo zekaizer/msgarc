@@ -774,6 +774,37 @@ fn an_answer_that_is_not_tls_through_a_proxy_does_not_blame_base_url() {
 }
 
 #[test]
+fn an_https_proxy_that_answers_with_plain_http_is_named() {
+    // A proxy that speaks plain HTTP, written with an https address.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!(
+        "https://ada-example:s3cr3t@{}",
+        listener.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = [0; 5];
+        stream.read_exact(&mut head).unwrap();
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        stream.read_exact(&mut hello).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let run = fetch_through(&proxy);
+    server.join().unwrap();
+    assert!(!run.success);
+    assert!(
+        run.stderr.trim_end().ends_with(
+            "; the proxy did not answer with TLS: is the proxy's address an http address?"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+}
+
+#[test]
 fn a_socks_proxy_in_the_environment_fails_the_run() {
     let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO"});
     for scheme in ["socks4", "socks4a", "socks5", "socks5h"] {

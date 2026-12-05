@@ -31,17 +31,25 @@ pub(crate) struct Http {
 /// How the requests travel, for the message of one that got no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Route {
+    /// Whether `base_url` is an https address.
     tls: bool,
-    /// Through the proxy that the environment names.
-    proxied: bool,
+    via: Via,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Direct,
+    /// The proxy that the environment names, with an `http://` address.
+    Proxy,
+    /// That proxy with an `https://` address: the connection to it is TLS.
+    TlsProxy,
 }
 
 impl Route {
     fn way(self) -> &'static str {
-        if self.proxied {
-            ", through the proxy that the environment names"
-        } else {
-            ", without a proxy"
+        match self.via {
+            Via::Direct => ", without a proxy",
+            Via::Proxy | Via::TlsProxy => ", through the proxy that the environment names",
         }
     }
 
@@ -62,7 +70,11 @@ impl Route {
         }
         Ok(Route {
             tls: base.is_tls(),
-            proxied: proxy.is_some(),
+            via: match proxy.map(ureq::Proxy::protocol) {
+                None => Via::Direct,
+                Some(ureq::ProxyProtocol::Https) => Via::TlsProxy,
+                Some(_) => Via::Proxy,
+            },
         })
     }
 }
@@ -338,16 +350,21 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         _ => shown(&error.to_string()),
     };
     match error {
-        // What rustls says of a first record that is no TLS: a server that speaks plain HTTP.
+        // What rustls says of a first record that is no TLS: a peer that speaks plain HTTP. The
+        // first TLS of a request through an `https://` proxy is the proxy's own.
         ureq::Error::Io(ref io)
-            if route.tls
+            if (route.tls || route.via == Via::TlsProxy)
                 && io.kind() == ErrorKind::InvalidData
                 && text.contains("InvalidContentType") =>
         {
-            let who = if route.proxied {
-                "the peer behind the proxy that the environment names did not answer with TLS"
-            } else {
-                "the server did not answer with TLS: is base_url an http address?"
+            let who = match route.via {
+                Via::TlsProxy => {
+                    "the proxy did not answer with TLS: is the proxy's address an http address?"
+                }
+                Via::Proxy => {
+                    "the peer behind the proxy that the environment names did not answer with TLS"
+                }
+                Via::Direct => "the server did not answer with TLS: is base_url an http address?",
             };
             Failure::Fatal(format!("{what}: {text}; {who}"))
         }
@@ -954,11 +971,11 @@ mod tests {
 
     const DIRECT: Route = Route {
         tls: false,
-        proxied: false,
+        via: Via::Direct,
     };
     const THROUGH: Route = Route {
         tls: true,
-        proxied: true,
+        via: Via::Proxy,
     };
 
     #[test]
@@ -973,11 +990,15 @@ mod tests {
         ];
         for failure in failures {
             let shown = failure().to_string();
-            for (proxied, says) in [
-                (true, ", through the proxy that the environment names"),
-                (false, ", without a proxy"),
+            for (via, says) in [
+                (Via::Proxy, ", through the proxy that the environment names"),
+                (
+                    Via::TlsProxy,
+                    ", through the proxy that the environment names",
+                ),
+                (Via::Direct, ", without a proxy"),
             ] {
-                let route = Route { tls: true, proxied };
+                let route = Route { tls: true, via };
                 let failure = transport(failure(), PATH, route);
                 assert_eq!(
                     failure,
@@ -1009,11 +1030,11 @@ mod tests {
             .unwrap();
         let through = Route {
             tls: true,
-            proxied: true,
+            via: Via::Proxy,
         };
         let direct = Route {
             tls: true,
-            proxied: false,
+            via: Via::Direct,
         };
         let jira = base("https://jira.example.com/jira");
         assert_eq!(Route::of(&jira, Some(&proxy)), Ok(through));
@@ -1023,9 +1044,20 @@ mod tests {
             Route::of(&base("http://other.example.com"), Some(&excepted)),
             Ok(Route {
                 tls: false,
-                proxied: true
+                via: Via::Proxy
             })
         );
+        let over_tls = ureq::Proxy::new("https://proxy.example.com:3129").unwrap();
+        for (url, tls) in [
+            ("https://jira.example.com/jira", true),
+            ("http://jira.example.com", false),
+        ] {
+            let via = Via::TlsProxy;
+            assert_eq!(
+                Route::of(&base(url), Some(&over_tls)),
+                Ok(Route { tls, via })
+            );
+        }
     }
 
     #[test]
@@ -1059,7 +1091,7 @@ mod tests {
             Route::of(&jira, Some(&excepted)),
             Ok(Route {
                 tls: true,
-                proxied: false
+                via: Via::Direct
             })
         );
     }
@@ -1116,6 +1148,16 @@ mod tests {
             ),
             "{failure:?}"
         );
+        // The first TLS of a request through an `https://` proxy is the proxy's own.
+        for tls in [true, false] {
+            let via = Via::TlsProxy;
+            assert_eq!(
+                transport(garbled(), PATH, Route { tls, via }),
+                Failure::Fatal(format!(
+                    "{PATH}: io: received corrupt message of type InvalidContentType; the proxy did not answer with TLS: is the proxy's address an http address?"
+                ))
+            );
+        }
     }
 
     #[test]
