@@ -36,7 +36,7 @@ Chosen option: "REST v2 search paged by `updated` with an offset read of one sec
 
 ### Consequences
 
-- Good, because no edit during a run, no bulk edit and no lag of Jira's index shorter than 5 minutes loses an issue for good: the next run reads again the last 5 minutes before its cursor. The exceptions are a clock more than 5 minutes ahead, of the server or of a proxy that writes `Date`, and an index that lags an edit by more than 5 minutes.
+- Good, because no edit during a run, no bulk edit and no lag of Jira's index shorter than the configured index lag, 15 minutes by default, loses an issue for good: the next run reads again that long before its cursor. The exceptions are a clock ahead by more than the index lag, of the server or of a proxy that writes `Date`, and an index that lags an edit by more than it.
 - Good, because the plugin needs no administrator: a personal access token, or none on a public server, is enough.
 - Bad, because the issues of each page's last second are read twice. The host stores them once.
 - Bad, because the host replaces a stored item only when its title, text, recipients or folder change: `extra`, `sender` and `ts` keep the values of the first ingest.

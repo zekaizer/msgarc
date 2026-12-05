@@ -1,12 +1,15 @@
 //! `[source.config]`, parsed once. Every later stage takes these types and does not check again.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 
 const DEFAULT_PAGE_SIZE: u32 = 100;
 const MAX_PAGE_SIZE: u32 = 1000;
+const DEFAULT_INDEX_LAG_SECONDS: u32 = 900;
+const MAX_INDEX_LAG_SECONDS: u32 = 86_400;
 /// The changelog fields kept as change items when `fields` is absent.
 const DEFAULT_FIELDS: [&str; 10] = [
     "status",
@@ -30,6 +33,8 @@ pub struct Config {
     pub(crate) ca_file: Option<PathBuf>,
     pub(crate) kept: Kept,
     pub(crate) page_size: u32,
+    /// How far Jira's search index may be behind an edit.
+    pub(crate) index_lag: Duration,
     pub(crate) restrictions: Vec<String>,
 }
 
@@ -43,12 +48,18 @@ struct Raw {
     fields: Option<Vec<String>>,
     #[serde(default = "default_page_size")]
     page_size: u32,
+    #[serde(default = "default_index_lag_seconds")]
+    index_lag_seconds: u32,
     #[serde(default)]
     restrictions: Vec<String>,
 }
 
 fn default_page_size() -> u32 {
     DEFAULT_PAGE_SIZE
+}
+
+fn default_index_lag_seconds() -> u32 {
+    DEFAULT_INDEX_LAG_SECONDS
 }
 
 impl Config {
@@ -65,6 +76,12 @@ impl Config {
             return Err(format!(
                 "page_size must be 1 to {MAX_PAGE_SIZE}, not {}",
                 raw.page_size
+            ));
+        }
+        if raw.index_lag_seconds > MAX_INDEX_LAG_SECONDS {
+            return Err(format!(
+                "index_lag_seconds must be at most {MAX_INDEX_LAG_SECONDS}, not {}",
+                raw.index_lag_seconds
             ));
         }
         if let Some(name) = &raw.token_env {
@@ -85,6 +102,7 @@ impl Config {
             ca_file: raw.ca_file.map(PathBuf::from),
             kept: Kept::parse(raw.fields)?,
             page_size: raw.page_size,
+            index_lag: Duration::from_secs(u64::from(raw.index_lag_seconds)),
             restrictions: raw.restrictions,
         })
     }
@@ -401,6 +419,19 @@ mod tests {
         refused(json!({"page_size": 1001}));
         assert_eq!(config(json!({"page_size": 1})).unwrap().page_size, 1);
         assert_eq!(config(json!({"page_size": 1000})).unwrap().page_size, 1000);
+    }
+
+    #[test]
+    fn the_index_lag_is_fifteen_minutes_unless_set_and_at_most_a_day() {
+        let lag = |extra| config(extra).unwrap().index_lag;
+        assert_eq!(lag(json!({})), Duration::from_secs(900));
+        assert_eq!(lag(json!({"index_lag_seconds": 0})), Duration::ZERO);
+        assert_eq!(
+            lag(json!({"index_lag_seconds": 86_400})),
+            Duration::from_secs(86_400)
+        );
+        let error = config(json!({"index_lag_seconds": 86_401})).unwrap_err();
+        assert!(error.contains("index_lag_seconds"), "{error}");
     }
 
     #[test]

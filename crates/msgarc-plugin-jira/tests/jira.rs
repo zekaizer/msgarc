@@ -263,7 +263,7 @@ fn a_bad_configuration_or_cursor_fails_before_any_request() {
 }
 
 #[test]
-fn the_next_run_reads_from_five_minutes_before_its_cursor_and_an_edit_keeps_its_id() {
+fn the_next_run_reads_from_the_index_lag_before_its_cursor_and_an_edit_keeps_its_id() {
     let jira = FakeJira::start();
     jira.add(moved_issue());
     let config = jira.config(json!({}));
@@ -281,7 +281,7 @@ fn the_next_run_reads_from_five_minutes_before_its_cursor_and_an_edit_keeps_its_
         searches[1].jql(),
         format!(
             "(project = DEMO) AND updated >= {} AND updated < {NOW}{ORDER}",
-            NOW - 300_000
+            NOW - 900_000
         )
     );
     assert_eq!(second.item("c:20001")["text"], "Reproduced on 10.3 too");
@@ -290,6 +290,20 @@ fn the_next_run_reads_from_five_minutes_before_its_cursor_and_an_edit_keeps_its_
         first.item("i:10001")["text"]
     );
     assert_eq!(second.cursors(), [NOW]);
+
+    let before = searches.len();
+    let third = fetch(
+        &jira.config(json!({"index_lag_seconds": 60})),
+        &first.last_cursor(),
+    );
+    assert!(third.success, "{}", third.stderr);
+    assert_eq!(
+        jira.searches()[before].jql(),
+        format!(
+            "(project = DEMO) AND updated >= {} AND updated < {NOW}{ORDER}",
+            NOW - 60_000
+        )
+    );
 }
 
 #[test]

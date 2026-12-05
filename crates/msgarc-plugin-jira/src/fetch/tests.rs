@@ -41,11 +41,19 @@ fn page(total: u32, issues: &[(u64, i64)]) -> Page {
     }
 }
 
+/// The end of the run in the transition tests, with an index lag of 5 minutes.
+const H: Horizon = Horizon {
+    until: Ms(U),
+    lag: LAG,
+};
+const LAG: Duration = Duration::from_secs(300);
+
 fn config(page_size: u32) -> Config {
     Config::parse(json!({
         "base_url": "https://jira.example.com",
         "jql": "project = DEMO",
         "page_size": page_size,
+        "index_lag_seconds": LAG.as_secs(),
     }))
     .unwrap()
 }
@@ -97,11 +105,43 @@ fn done(frontier: Option<i64>) -> Plan {
 // --- The plan, one transition at a time ---
 
 #[test]
-fn a_run_starts_five_minutes_before_its_cursor() {
-    assert_eq!(Plan::start(Resume::Fresh), climb(None));
-    assert_eq!(Plan::start(Resume::Foreign), climb(None));
-    assert_eq!(Plan::start(Resume::At(Ms(T))), climb(Some(T - 300_000)));
-    assert_eq!(Plan::start(Resume::At(Ms(299_000))), climb(None));
+fn a_run_starts_the_index_lag_before_its_cursor() {
+    assert_eq!(Plan::start(Resume::Fresh, LAG), climb(None));
+    assert_eq!(Plan::start(Resume::Foreign, LAG), climb(None));
+    assert_eq!(
+        Plan::start(Resume::At(Ms(T)), LAG),
+        climb(Some(T - 300_000))
+    );
+    assert_eq!(Plan::start(Resume::At(Ms(299_000)), LAG), climb(None));
+    let quarter = Duration::from_secs(900);
+    assert_eq!(
+        Plan::start(Resume::At(Ms(T)), quarter),
+        climb(Some(T - 900_000))
+    );
+    assert_eq!(
+        Plan::start(Resume::At(Ms(T)), Duration::ZERO),
+        climb(Some(T))
+    );
+}
+
+#[test]
+fn an_issue_edited_within_the_index_lag_of_the_end_does_not_move_the_frontier() {
+    let quarter = Horizon {
+        until: Ms(U),
+        lag: Duration::from_secs(900),
+    };
+    let advance = climb(Some(T))
+        .advance(
+            page(9, &[(1, T), (2, T + 1000), (3, U - 300_001)]),
+            quarter,
+            50,
+        )
+        .unwrap();
+    assert_eq!(advance.next, climb(Some(T + 1000)));
+    let advance = climb(Some(T))
+        .advance(page(9, &[(1, T), (2, U - 900_001)]), quarter, 50)
+        .unwrap();
+    assert_eq!(advance.next, climb(Some(U - 900_001)));
 }
 
 #[test]
@@ -167,17 +207,17 @@ fn a_second_is_not_read_past_the_ten_thousandth_issue() {
 
 #[test]
 fn an_empty_search_ends_the_run_at_until() {
-    let advance = climb(Some(T)).advance(page(0, &[]), Ms(U), 50).unwrap();
+    let advance = climb(Some(T)).advance(page(0, &[]), H, 50).unwrap();
     assert!(advance.emit.is_empty());
     assert_eq!(advance.next, done(Some(U)));
     assert_eq!(advance.next.frontier(), Some(Ms(U)));
-    assert!(climb(Some(T)).advance(page(3, &[]), Ms(U), 50).is_err());
+    assert!(climb(Some(T)).advance(page(3, &[]), H, 50).is_err());
 }
 
 #[test]
 fn the_last_page_ends_the_run_at_until() {
     let advance = climb(None)
-        .advance(page(2, &[(1, T), (2, T + 5000)]), Ms(U), 50)
+        .advance(page(2, &[(1, T), (2, T + 5000)]), H, 50)
         .unwrap();
     assert_eq!(ids(&advance.emit), [1, 2]);
     assert_eq!(advance.next, done(Some(U)));
@@ -186,7 +226,7 @@ fn the_last_page_ends_the_run_at_until() {
 #[test]
 fn a_full_page_climbs_to_its_last_issue() {
     let advance = climb(Some(T))
-        .advance(page(9, &[(1, T), (2, T + 1000), (3, T + 7000)]), Ms(U), 50)
+        .advance(page(9, &[(1, T), (2, T + 1000), (3, T + 7000)]), H, 50)
         .unwrap();
     assert_eq!(ids(&advance.emit), [1, 2, 3]);
     assert_eq!(advance.next, climb(Some(T + 7000)));
@@ -196,7 +236,7 @@ fn a_full_page_climbs_to_its_last_issue() {
 #[test]
 fn a_full_page_of_one_second_turns_to_reading_that_second_by_offset() {
     let advance = climb(Some(T - 5000))
-        .advance(page(9, &[(1, T), (2, T), (3, T)]), Ms(U), 50)
+        .advance(page(9, &[(1, T), (2, T), (3, T)]), H, 50)
         .unwrap();
     assert!(advance.emit.is_empty());
     assert_eq!(advance.next, sweep(T, 0, None, 0));
@@ -210,18 +250,18 @@ fn an_issue_updated_less_than_five_minutes_before_until_is_written_but_moves_not
     // during the run, or just before it while the index had not caught up.
     for edited in [U + 4000, U, U - 2000, U - 299_000] {
         let advance = climb(Some(T))
-            .advance(page(9, &[(1, T), (2, T + 1000), (3, edited)]), Ms(U), 50)
+            .advance(page(9, &[(1, T), (2, T + 1000), (3, edited)]), H, 50)
             .unwrap();
         assert_eq!(ids(&advance.emit), [1, 2, 3]);
         assert_eq!(advance.next, climb(Some(T + 1000)));
     }
     let advance = climb(Some(T))
-        .advance(page(9, &[(1, T), (2, U - 300_001)]), Ms(U), 50)
+        .advance(page(9, &[(1, T), (2, U - 300_001)]), H, 50)
         .unwrap();
     assert_eq!(advance.next, climb(Some(U - 300_001)));
 
     let advance = climb(Some(T))
-        .advance(page(9, &[(1, T), (2, U), (3, T)]), Ms(U), 50)
+        .advance(page(9, &[(1, T), (2, U), (3, T)]), H, 50)
         .unwrap();
     assert!(advance.emit.is_empty());
     assert_eq!(advance.next, sweep(T, 0, None, 0));
@@ -232,7 +272,7 @@ fn a_returned_time_before_from_moves_nothing() {
     // Issue 2 sorts after `from` by its index but answers with an earlier database time, as
     // after a restore without a reindex.
     let advance = climb(Some(T + 3000))
-        .advance(page(9, &[(1, T + 3000), (2, T + 1000)]), Ms(U), 50)
+        .advance(page(9, &[(1, T + 3000), (2, T + 1000)]), H, 50)
         .unwrap();
     assert_eq!(advance.next, sweep(T + 3000, 0, None, 0));
     assert_eq!(ids(&advance.emit), [2]);
@@ -240,7 +280,7 @@ fn a_returned_time_before_from_moves_nothing() {
     let advance = climb(Some(T + 3000))
         .advance(
             page(9, &[(1, T + 3000), (2, T + 1000), (3, T + 6000)]),
-            Ms(U),
+            H,
             50,
         )
         .unwrap();
@@ -248,7 +288,7 @@ fn a_returned_time_before_from_moves_nothing() {
     assert_eq!(advance.next, climb(Some(T + 6000)));
 
     let advance = climb(Some(T + 3500))
-        .advance(page(9, &[(1, T + 1000), (2, T + 2000)]), Ms(U), 50)
+        .advance(page(9, &[(1, T + 1000), (2, T + 2000)]), H, 50)
         .unwrap();
     assert_eq!(advance.next, sweep(T + 3000, 0, None, 0));
 }
@@ -256,7 +296,7 @@ fn a_returned_time_before_from_moves_nothing() {
 #[test]
 fn a_full_page_of_issues_updated_during_the_run_ends_it_where_it_was() {
     let advance = climb(Some(T))
-        .advance(page(9, &[(1, U), (2, U + 1000)]), Ms(U), 50)
+        .advance(page(9, &[(1, U), (2, U + 1000)]), H, 50)
         .unwrap();
     assert_eq!(ids(&advance.emit), [1, 2]);
     assert_eq!(advance.next, done(Some(T)));
@@ -266,7 +306,7 @@ fn a_full_page_of_issues_updated_during_the_run_ends_it_where_it_was() {
 #[test]
 fn a_second_is_read_page_by_page_and_then_the_climb_goes_on() {
     let advance = sweep(T, 0, None, 0)
-        .advance(page(5, &[(1, T), (2, T)]), Ms(U), 50)
+        .advance(page(5, &[(1, T), (2, T)]), H, 50)
         .unwrap();
     assert_eq!(ids(&advance.emit), [1, 2]);
     assert_eq!(
@@ -276,7 +316,7 @@ fn a_second_is_read_page_by_page_and_then_the_climb_goes_on() {
     assert_eq!(advance.next.frontier(), Some(Ms(T)));
 
     let advance = sweep(T, 2, Some((5, &[1, 2])), 1)
-        .advance(page(5, &[(3, T), (4, T + 999), (5, T + 999)]), Ms(U), 50)
+        .advance(page(5, &[(3, T), (4, T + 999), (5, T + 999)]), H, 50)
         .unwrap();
     assert_eq!(ids(&advance.emit), [3, 4, 5]);
     assert_eq!(advance.next, climb(Some(T + 1000)));
@@ -287,7 +327,7 @@ fn a_window_without_a_usable_time_makes_the_next_one_twice_as_wide() {
     // Issues 1 and 2 answer with times before the search: their place in the index is unknown.
     let stray = page(9, &[(1, T - 9000), (2, T - 8000)]);
     let advance = widened(climb(Some(T + 2500)), 4000, false)
-        .advance(stray.clone(), Ms(U), 50)
+        .advance(stray.clone(), H, 50)
         .unwrap();
     assert_eq!(ids(&advance.emit), [1, 2]);
     assert_eq!(
@@ -303,7 +343,7 @@ fn a_window_without_a_usable_time_makes_the_next_one_twice_as_wide() {
     // A wide window ends 5 minutes before `until`; with no room left the sweep reads a second.
     for (from, width) in [(U - 302_000, 2000), (U - 300_000, 1000), (U - 9000, 1000)] {
         let advance = widened(climb(Some(from)), 8000, false)
-            .advance(stray.clone(), Ms(U), 50)
+            .advance(stray.clone(), H, 50)
             .unwrap();
         assert_eq!(
             advance.next,
@@ -317,7 +357,10 @@ fn a_window_without_a_usable_time_makes_the_next_one_twice_as_wide() {
         let advance = wide(width)
             .advance(
                 page(2, &[(1, T - 9000), (2, T - 8000)]),
-                Ms(U + 86_400_000 * 2),
+                Horizon {
+                    until: Ms(U + 86_400_000 * 2),
+                    lag: LAG,
+                },
                 50,
             )
             .unwrap();
@@ -328,10 +371,10 @@ fn a_window_without_a_usable_time_makes_the_next_one_twice_as_wide() {
             "{width}"
         );
     }
-    let advance = wide(1000).advance(page(0, &[]), Ms(U), 50).unwrap();
+    let advance = wide(1000).advance(page(0, &[]), H, 50).unwrap();
     assert_eq!(advance.next, widened(climb(Some(T + 1000)), 2000, false));
     let advance = widened(sweep(T, 2, Some((3, &[1, 2])), 0), 1000, true)
-        .advance(page(3, &[(3, T - 9000)]), Ms(U), 50)
+        .advance(page(3, &[(3, T - 9000)]), H, 50)
         .unwrap();
     assert_eq!(
         advance.next,
@@ -348,7 +391,7 @@ fn a_usable_time_in_a_wide_window_climbs_on_from_it() {
                 9,
                 &[(1, T - 9000), (2, T + 3000), (3, T + 5000), (4, T + 8000)],
             ),
-            Ms(U),
+            H,
             50,
         )
         .unwrap();
@@ -357,7 +400,7 @@ fn a_usable_time_in_a_wide_window_climbs_on_from_it() {
     assert_eq!(advance.next.frontier(), Some(Ms(T + 5000)));
     // Not settled: it moves nothing.
     let advance = widened(sweep(T, 0, None, 0), 8000, false)
-        .advance(page(9, &[(1, T - 9000), (2, U - 1000)]), Ms(U), 50)
+        .advance(page(9, &[(1, T - 9000), (2, U - 1000)]), H, 50)
         .unwrap();
     assert_eq!(
         advance.next,
@@ -373,7 +416,7 @@ fn a_second_that_changes_while_read_is_read_again() {
         ("id repeated", page(5, &[(2, T), (3, T)])),
     ] {
         let advance = sweep(T, 2, Some((5, &[1, 2])), 0)
-            .advance(page, Ms(U), 50)
+            .advance(page, H, 50)
             .unwrap();
         assert!(advance.emit.is_empty(), "{why}");
         assert_eq!(advance.next, restarted, "{why}");
@@ -387,7 +430,7 @@ fn an_issue_whose_returned_time_lies_outside_the_second_belongs_to_it() {
     // The index put it in the second; only its database time lies elsewhere.
     for outside in [T - 1, T + 1000, U - 300_001, U - 1000, U + 1] {
         let advance = sweep(T, 2, Some((5, &[1, 2])), 0)
-            .advance(page(5, &[(3, outside), (4, T)]), Ms(U), 50)
+            .advance(page(5, &[(3, outside), (4, T)]), H, 50)
             .unwrap();
         assert_eq!(ids(&advance.emit), [3, 4], "{outside}");
         assert_eq!(
@@ -401,12 +444,12 @@ fn an_issue_whose_returned_time_lies_outside_the_second_belongs_to_it() {
 #[test]
 fn a_second_that_keeps_changing_or_a_short_count_fails() {
     let error = sweep(T, 2, Some((5, &[1, 2])), MAX_RESTARTS)
-        .advance(page(4, &[(3, T)]), Ms(U), 50)
+        .advance(page(4, &[(3, T)]), H, 50)
         .unwrap_err();
     assert!(error.contains("4 times"), "{error}");
     assert!(
         sweep(T, 2, Some((5, &[1, 2])), 0)
-            .advance(page(5, &[]), Ms(U), 50)
+            .advance(page(5, &[]), H, 50)
             .is_err()
     );
 }

@@ -13,9 +13,6 @@ use crate::config::{Config, Jql};
 use crate::item;
 use crate::jira::{CommentPage, Issue, IssueId, Ms, Page, ServerInfo};
 
-/// A run starts this long before its cursor, to read again what Jira's index had not caught up
-/// with when the previous run ended.
-const OVERLAP: Duration = Duration::from_secs(300);
 const SECOND_MS: i64 = 1000;
 /// The widest window a sweep reads: one that follows sweeps that found no usable time doubles.
 const MAX_WIDTH_MS: i64 = 86_400_000;
@@ -215,11 +212,26 @@ pub(crate) struct Advance {
     pub wait: Duration,
 }
 
+/// Where a run ends, and how far Jira's index may be behind an edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Horizon {
+    pub until: Ms,
+    pub lag: Duration,
+}
+
+impl Horizon {
+    /// An issue last edited before this time is in the index by that edit.
+    fn settled_before(self) -> i64 {
+        self.until.0 - self.lag.as_millis() as i64
+    }
+}
+
 impl Plan {
-    pub(crate) fn start(resume: Resume) -> Plan {
+    /// A run starts `lag` before its cursor, to read what the index had not caught up with.
+    pub(crate) fn start(resume: Resume, lag: Duration) -> Plan {
         let from = match resume {
             Resume::At(cursor) => {
-                Some(Ms(cursor.0 - OVERLAP.as_millis() as i64)).filter(|from| from.0 > 0)
+                Some(Ms(cursor.0 - lag.as_millis() as i64)).filter(|from| from.0 > 0)
             }
             Resume::Fresh | Resume::Foreign => None,
         };
@@ -268,13 +280,13 @@ impl Plan {
     pub(crate) fn advance(
         self,
         page: Page,
-        until: Ms,
+        horizon: Horizon,
         max_results: u32,
     ) -> Result<Advance, String> {
         match self {
             Plan::Done { .. } => Err("a finished plan asks for no page".to_string()),
-            Plan::Climb { from, width } => climb(from, width, page, until),
-            Plan::Sweep(sweep) => sweep.advance(page, until, max_results),
+            Plan::Climb { from, width } => climb(from, width, page, horizon),
+            Plan::Sweep(sweep) => sweep.advance(page, horizon, max_results),
         }
     }
 }
@@ -282,12 +294,13 @@ impl Plan {
 /// Whether an issue's time may move the frontier. Jira filters and sorts by its index but answers
 /// with the time in its database, so an issue whose index entry lags its last edit sorts by its
 /// old time. That is an issue edited during the run, at or after `until`, or shortly before it;
-/// the design takes the index to catch up within `OVERLAP`.
-fn settled(issue: &Issue, until: Ms) -> bool {
-    issue.updated.ms.0 < until.0 - OVERLAP.as_millis() as i64
+/// the configuration says how long the index takes to catch up.
+fn settled(issue: &Issue, horizon: Horizon) -> bool {
+    issue.updated.ms.0 < horizon.settled_before()
 }
 
-fn climb(from: Option<Ms>, width: i64, page: Page, until: Ms) -> Result<Advance, String> {
+fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<Advance, String> {
+    let until = horizon.until;
     let got = page.issues.len() as u32;
     if got == 0 {
         return if page.total == 0 {
@@ -322,7 +335,7 @@ fn climb(from: Option<Ms>, width: i64, page: Page, until: Ms) -> Result<Advance,
     let (usable, stray): (Vec<&Issue>, Vec<&Issue>) = page
         .issues
         .iter()
-        .filter(|issue| settled(issue, until))
+        .filter(|issue| settled(issue, horizon))
         .partition(|issue| from.is_none_or(|from| issue.updated.ms >= from));
     if usable.is_empty() && stray.is_empty() {
         return Ok(Advance {
@@ -367,7 +380,7 @@ fn climb(from: Option<Ms>, width: i64, page: Page, until: Ms) -> Result<Advance,
                 .expect("a time before `from` implies a `from`");
             // A wide window ends where issues are settled, so that one whose index catches up
             // while the window is read leaves it and changes its count.
-            let room = until.0 - OVERLAP.as_millis() as i64 - at.0;
+            let room = horizon.settled_before() - at.0;
             (
                 at,
                 width.min(room).max(SECOND_MS),
@@ -400,8 +413,13 @@ impl Sweep {
         Ms((self.at.0 + self.width).min(until.0))
     }
 
-    fn advance(mut self, page: Page, until: Ms, max_results: u32) -> Result<Advance, String> {
-        let end = self.end(until);
+    fn advance(
+        mut self,
+        page: Page,
+        horizon: Horizon,
+        max_results: u32,
+    ) -> Result<Advance, String> {
+        let end = self.end(horizon.until);
         // The window moved under the offset: its count changed or an id came twice. An issue
         // whose returned time lies outside the window is in it by its index time.
         let moved = self.seen.as_ref().is_some_and(|seen| {
@@ -442,7 +460,7 @@ impl Sweep {
         let usable = page
             .issues
             .iter()
-            .filter(|issue| settled(issue, until) && (self.at..end).contains(&issue.updated.ms))
+            .filter(|issue| settled(issue, horizon) && (self.at..end).contains(&issue.updated.ms))
             .map(|issue| issue.updated.ms)
             .max();
         let reached = self.start_at + got;
@@ -520,8 +538,12 @@ pub(crate) fn run<S: Source, W: Write>(
         Resume::At(since) => Some(since),
         Resume::Fresh | Resume::Foreign => None,
     };
-    let mut plan = Plan::start(resume);
-    while let Some(query) = plan.query(&config.jql, config.page_size, info.until)? {
+    let horizon = Horizon {
+        until: info.until,
+        lag: config.index_lag,
+    };
+    let mut plan = Plan::start(resume, config.index_lag);
+    while let Some(query) = plan.query(&config.jql, config.page_size, horizon.until)? {
         let page = call(out, sleeper, "GET /rest/api/2/search", || {
             source.search(&query)
         })?;
@@ -530,7 +552,7 @@ pub(crate) fn run<S: Source, W: Write>(
             next,
             note,
             wait,
-        } = plan.advance(page, info.until, config.page_size)?;
+        } = plan.advance(page, horizon, config.page_size)?;
         if let Some(note) = note {
             out.log("info", note)?;
         }
