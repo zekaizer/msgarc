@@ -361,12 +361,19 @@ fn climb(from: Option<Ms>, width: i64, page: Page, until: Ms) -> Result<Advance,
             SECOND_MS,
             "more issues than one page share one second; reading that second by offset",
         ),
-        None => (
-            from.map(|from| Ms(from.0 - from.0.rem_euclid(SECOND_MS)))
-                .expect("a time before `from` implies a `from`"),
-            width,
-            "a full page held only issues that answer with a time before the search; reading the window after it by offset",
-        ),
+        None => {
+            let at = from
+                .map(|from| Ms(from.0 - from.0.rem_euclid(SECOND_MS)))
+                .expect("a time before `from` implies a `from`");
+            // A wide window ends where issues are settled, so that one whose index catches up
+            // while the window is read leaves it and changes its count.
+            let room = until.0 - OVERLAP.as_millis() as i64 - at.0;
+            (
+                at,
+                width.min(room).max(SECOND_MS),
+                "a full page held only issues that answer with a time before the search; reading the window after it by offset",
+            )
+        }
     };
     let stray: BTreeSet<IssueId> = stray.iter().map(|issue| issue.id).collect();
     Ok(Advance {

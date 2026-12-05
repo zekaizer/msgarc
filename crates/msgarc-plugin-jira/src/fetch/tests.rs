@@ -300,6 +300,17 @@ fn a_window_without_a_usable_time_makes_the_next_one_twice_as_wide() {
         (query.from, query.until),
         (Some(Ms(T + 2000)), Ms(T + 6000))
     );
+    // A wide window ends 5 minutes before `until`; with no room left the sweep reads a second.
+    for (from, width) in [(U - 302_000, 2000), (U - 300_000, 1000), (U - 9000, 1000)] {
+        let advance = widened(climb(Some(from)), 8000, false)
+            .advance(stray.clone(), Ms(U), 50)
+            .unwrap();
+        assert_eq!(
+            advance.next,
+            widened(sweep(from, 0, None, 0), width, false),
+            "{from}"
+        );
+    }
 
     let wide = |width: i64| widened(sweep(T, 0, None, 0), width, false);
     for (width, next) in [(1000, 2000), (4000, 8000), (64_000_000, 86_400_000)] {
@@ -1387,6 +1398,51 @@ fn a_wide_window_of_more_than_ten_thousand_strays_is_narrowed_instead_of_paged_p
         host.missing(&model)
     );
     assert!(model.searches.len() < 400, "{}", model.searches.len());
+}
+
+#[test]
+fn an_issue_whose_index_catches_up_while_a_wide_window_is_read_shifts_no_other_out() {
+    // From 1,000 s before `until`, pages of two strays at 0, 1, 3, ..., 255 s widen the windows
+    // to 512 s from 511 s. Issue 20 sorts at 511 s by an index that lags its edit 60 s before
+    // `until`, and catches up after the first page of that window: issue 21 then moves onto
+    // the page already read.
+    let from = U - 1_000_000;
+    let mut entries: Vec<Entry> = (0..9)
+        .flat_map(|k| [2 * k + 1, 2 * k + 2].map(|id| (id, from + ((1 << k) - 1) * 1000)))
+        .chain([(19, from + 511_000), (20, from + 511_000)])
+        .map(|(id, at)| Entry {
+            db: from - 3_600_000,
+            ..Entry::new(id, at)
+        })
+        .collect();
+    entries[19].db = U - 60_000;
+    entries[19].version = 1;
+    entries[19].heals_at = Some(U + 600_000);
+    entries.extend([
+        Entry::new(21, from + 600_000),
+        Entry::new(22, from + 650_000),
+        Entry::new(23, from + 680_000),
+    ]);
+    let mut model = Model::new(entries);
+    model.before = Some(Box::new(move |call, entries, _| {
+        let lagging = &mut entries[19];
+        if call.from == Some(from + 511_000) && call.start_at == 2 && lagging.heals_at.is_some() {
+            lagging.idx = lagging.db;
+            lagging.heals_at = None;
+        }
+    }));
+    let config = config(2);
+    let mut host = Host {
+        cursor: Some(json!({"v": 1, "scope": config.scope(), "since": from + 300_000})),
+        ..Host::default()
+    };
+    let run = host.fetch(&mut model, &config, None);
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
 }
 
 #[test]
