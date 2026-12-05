@@ -179,13 +179,20 @@ impl Http {
         &self,
         path: &str,
         query: &[(&str, String)],
+        issues: Option<u32>,
     ) -> Result<(String, Option<String>), Failure> {
-        let answer = self.send(path, query)?;
+        let answer = self.send(path, query, issues)?;
         answer.judge(&self.auth)?;
         Ok((answer.body, answer.date))
     }
 
-    fn send(&self, path: &str, query: &[(&str, String)]) -> Result<Answer, Failure> {
+    /// `issues` is how many issues a search asks for at most, None for another request.
+    fn send(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        issues: Option<u32>,
+    ) -> Result<Answer, Failure> {
         let what = format!("GET {path}");
         let mut request = self
             .agent
@@ -214,7 +221,12 @@ impl Http {
             // The page of a gateway may be in another encoding: its status decides, not its text.
             .lossy_utf8(!(200..300).contains(&status))
             .read_to_string()
-            .map_err(|e| transport(e, &what, self.route))?;
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(limit) => {
+                    Failure::Fatal(too_large(&what, limit, issues))
+                }
+                e => transport(e, &what, self.route),
+            })?;
         Ok(Answer {
             what,
             status,
@@ -241,7 +253,7 @@ impl Answer {
 
 impl Source for Http {
     fn server_info(&mut self) -> Result<ServerInfo, Failure> {
-        let (body, date) = self.get("/rest/api/2/serverInfo", &[])?;
+        let (body, date) = self.get("/rest/api/2/serverInfo", &[], None)?;
         parse_server_info(&body, date.as_deref()).map_err(Failure::Fatal)
     }
 
@@ -255,6 +267,7 @@ impl Source for Http {
                 ("maxResults", query.max_results.to_string()),
                 ("startAt", query.start_at.to_string()),
             ],
+            Some(query.max_results),
         )?;
         parse_search(&body).map_err(Failure::Fatal)
     }
@@ -268,6 +281,7 @@ impl Source for Http {
                 ("startAt", start_at.to_string()),
                 ("maxResults", COMMENT_PAGE.to_string()),
             ],
+            None,
         )?;
         if matches!(answer.status, 403 | 404) {
             return Ok(None);
@@ -279,11 +293,28 @@ impl Source for Http {
     }
 }
 
+/// The message of an answer over the limit. A search of several issues can ask for fewer. A
+/// search of one cannot, and no cursor passes that issue.
+fn too_large(what: &str, limit: u64, issues: Option<u32>) -> String {
+    let mib = limit >> 20;
+    match issues {
+        Some(1) => format!(
+            "{what}: the answer for one issue is larger than {mib} MiB; the source cannot pass that issue until jql excludes it, and a changed jql starts the source from the beginning"
+        ),
+        Some(_) => format!("{what}: the answer is larger than {mib} MiB; lower page_size"),
+        None => format!("{what}: the answer is larger than {mib} MiB"),
+    }
+}
+
 /// A request that got no status: a lookup, a connection or an answer that broke may pass, a
 /// certificate or a body that is not UTF-8 does not.
 fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
     use std::io::ErrorKind;
-    let text = shown(&error.to_string());
+    let text = match error {
+        // The only timeout the agent sets; ureq calls it `timeout: global`.
+        ureq::Error::Timeout(_) => format!("no answer within {} s", REQUEST_TIMEOUT.as_secs()),
+        _ => shown(&error.to_string()),
+    };
     match error {
         // What rustls says of a first record that is no TLS: a server that speaks plain HTTP.
         ureq::Error::Io(ref io)
@@ -326,10 +357,6 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         | ureq::Error::Io(_)
         | ureq::Error::Protocol(_)
         | ureq::Error::BodyStalled => Failure::Transient(format!("{what}: {text}")),
-        ureq::Error::BodyExceedsLimit(limit) => Failure::Fatal(format!(
-            "{what}: the answer is larger than {} MiB; lower page_size",
-            limit >> 20
-        )),
         ureq::Error::ConnectProxyFailed(ref reason) => {
             // ureq gives the proxy's answer to `CONNECT` as this text only.
             let status = reason
@@ -411,6 +438,9 @@ pub(crate) fn judge(
             jira_message(body)
         )),
         400 => fatal(format!("400{}", jira_message(body))),
+        414 | 431 => fatal(format!(
+            "{status}: the request is longer than the server accepts; jql is the part of it that grows"
+        )),
         429 => Err(Failure::Throttled(hints.retry_after)),
         503 if hints.retry_after.is_some() => Err(Failure::Throttled(hints.retry_after)),
         500..=599 => Err(Failure::Transient(format!(
@@ -580,6 +610,14 @@ mod tests {
                 "{status}"
             );
         }
+        for status in [414, 431] {
+            assert_eq!(
+                fatal(judge(status, &Hints::default(), "", &bearer(), PATH)),
+                format!(
+                    "{PATH}: {status}: the request is longer than the server accepts; jql is the part of it that grows"
+                )
+            );
+        }
         assert!(fatal(judge(418, &Hints::default(), "", &bearer(), PATH)).contains("418"));
     }
 
@@ -731,9 +769,23 @@ mod tests {
         assert!(error.contains("missing.crt"), "{error}");
     }
 
-    /// A server on a loopback port that reads one request, writes `raw` and closes. The
-    /// search the test sends, and how it failed.
-    fn search_answered_with(raw: Vec<u8>, max_body: u64) -> Result<Page, Failure> {
+    fn search_of(config: &Config, max_results: u32) -> Query<'_> {
+        Query {
+            jql: &config.jql,
+            from: None,
+            until: crate::jira::Ms(1),
+            start_at: 0,
+            max_results,
+        }
+    }
+
+    /// A server on a loopback port that reads one request, writes `raw` and closes. What `ask`
+    /// got from it through a client that takes bodies up to `max_body`.
+    fn answered_with<T>(
+        raw: Vec<u8>,
+        max_body: u64,
+        ask: impl FnOnce(&mut Http, &Config) -> T,
+    ) -> T {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -748,16 +800,15 @@ mod tests {
         let config = config(json!({"base_url": format!("http://{address}")}));
         let mut http = Http::connect(&config, |_| None).unwrap();
         http.max_body = max_body;
-        let query = Query {
-            jql: &config.jql,
-            from: None,
-            until: crate::jira::Ms(1),
-            start_at: 0,
-            max_results: 100,
-        };
-        let result = http.search(&query);
+        let result = ask(&mut http, &config);
         server.join().unwrap();
         result
+    }
+
+    fn search_answered_with(raw: Vec<u8>, max_body: u64) -> Result<Page, Failure> {
+        answered_with(raw, max_body, |http, config| {
+            http.search(&search_of(config, 100))
+        })
     }
 
     fn json_answer(head: &str, body: &[u8]) -> Vec<u8> {
@@ -770,16 +821,48 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_over_the_limit_fails_and_names_page_size() {
-        let body = format!(
-            "{{\"total\":0,\"issues\":[],\"pad\":\"{}\"}}",
-            "x".repeat(4096)
-        );
-        let head = format!("Content-Length: {}\r\n", body.len());
-        match search_answered_with(json_answer(&head, body.as_bytes()), 1024) {
-            Err(Failure::Fatal(message)) => assert!(message.contains("page_size"), "{message}"),
+    fn an_answer_over_the_limit_says_what_its_request_can_do() {
+        const LIMIT: u64 = 1 << 20;
+        let over = || {
+            let body = format!(
+                "{{\"total\":0,\"issues\":[],\"pad\":\"{}\"}}",
+                "x".repeat(LIMIT as usize)
+            );
+            json_answer(
+                &format!("Content-Length: {}\r\n", body.len()),
+                body.as_bytes(),
+            )
+        };
+        let fatal = |failure: Option<Failure>| match failure {
+            Some(Failure::Fatal(message)) => message,
             other => panic!("{other:?}"),
+        };
+        let search = |issues: u32| {
+            fatal(
+                answered_with(over(), LIMIT, |http, config| {
+                    http.search(&search_of(config, issues))
+                })
+                .err(),
+            )
+        };
+        for issues in [2, 100, 1000] {
+            assert_eq!(
+                search(issues),
+                "GET /rest/api/2/search: the answer is larger than 1 MiB; lower page_size"
+            );
         }
+        assert_eq!(
+            search(1),
+            "GET /rest/api/2/search: the answer for one issue is larger than 1 MiB; the source cannot pass that issue until jql excludes it, and a changed jql starts the source from the beginning"
+        );
+        assert_eq!(
+            fatal(answered_with(over(), LIMIT, |http, _| http.server_info()).err()),
+            "GET /rest/api/2/serverInfo: the answer is larger than 1 MiB"
+        );
+        assert_eq!(
+            fatal(answered_with(over(), LIMIT, |http, _| http.comments(IssueId(7), 0)).err()),
+            "GET /rest/api/2/issue/7/comment: the answer is larger than 1 MiB"
+        );
     }
 
     #[test]
@@ -938,14 +1021,7 @@ mod tests {
         });
         let config = config(json!({"base_url": format!("https://{address}")}));
         let mut http = Http::connect(&config, |_| None).unwrap();
-        let query = Query {
-            jql: &config.jql,
-            from: None,
-            until: crate::jira::Ms(1),
-            start_at: 0,
-            max_results: 100,
-        };
-        let result = http.search(&query);
+        let result = http.search(&search_of(&config, 100));
         server.join().unwrap();
         match result {
             Err(Failure::Fatal(message)) => assert!(
@@ -1051,15 +1127,17 @@ mod tests {
     #[test]
     fn a_search_that_times_out_names_page_size() {
         let timeout = || ureq::Error::Timeout(ureq::Timeout::Global);
-        let failure = transport(timeout(), PATH, DIRECT);
-        assert!(
-            matches!(&failure, Failure::Transient(m) if m.contains("lower page_size")),
-            "{failure:?}"
+        assert_eq!(
+            transport(timeout(), PATH, DIRECT),
+            Failure::Transient(format!(
+                "{PATH}: no answer within 120 s; if this keeps happening, lower page_size"
+            ))
         );
-        let failure = transport(timeout(), "GET /rest/api/2/issue/1/comment", DIRECT);
-        assert!(
-            matches!(&failure, Failure::Transient(m) if !m.contains("page_size")),
-            "{failure:?}"
+        assert_eq!(
+            transport(timeout(), "GET /rest/api/2/issue/1/comment", DIRECT),
+            Failure::Transient(
+                "GET /rest/api/2/issue/1/comment: no answer within 120 s".to_string()
+            )
         );
     }
 
