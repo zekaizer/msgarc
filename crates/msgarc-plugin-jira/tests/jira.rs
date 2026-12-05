@@ -620,6 +620,26 @@ fn a_run_ends_at_jiras_server_time_rather_than_the_date_of_the_answer() {
 }
 
 #[test]
+fn jira_cloud_fails_before_any_search() {
+    for deployment in ["Cloud", "cloud", "CLOUD"] {
+        let jira = FakeJira::start();
+        jira.add(issue(1, T));
+        let info = json!({"version": "1001.0.0-SNAPSHOT", "deploymentType": deployment});
+        jira.reply("/rest/api/2/serverInfo", 200, "", &info.to_string());
+        let run = fetch(&jira.config(json!({})), &Value::Null);
+        assert!(!run.success, "{deployment}");
+        assert!(
+            run.stderr
+                .contains("Jira Cloud is not supported; this plugin reads Jira Data Center"),
+            "{deployment}: {}",
+            run.stderr
+        );
+        assert!(jira.searches().is_empty(), "{deployment}");
+        assert!(run.ids().is_empty() && run.cursors().is_empty());
+    }
+}
+
+#[test]
 fn a_server_answer_without_date_fails() {
     let jira = FakeJira::start();
     jira.set(|state| state.date = false);

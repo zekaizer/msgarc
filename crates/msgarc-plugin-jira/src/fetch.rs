@@ -581,6 +581,10 @@ pub(crate) fn run<S: Source, W: Write>(
             shown(&info.deployment)
         ),
     )?;
+    // Cloud answers the same paths with another search, text format and user ids.
+    if info.deployment.eq_ignore_ascii_case("cloud") {
+        return Err("Jira Cloud is not supported; this plugin reads Jira Data Center".to_string());
+    }
     if resume == Resume::Foreign {
         out.log(
             "info",
