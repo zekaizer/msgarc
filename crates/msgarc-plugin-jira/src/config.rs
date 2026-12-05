@@ -38,28 +38,91 @@ pub struct Config {
     pub(crate) restrictions: Vec<String>,
 }
 
+/// The keys of `[source.config]`, each with whatever value it has: `Config::check` reads a value
+/// by its key's own rule, so that a wrong one is named. An unknown key fails here.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    base_url: String,
-    jql: String,
-    token_env: Option<String>,
-    ca_file: Option<String>,
-    fields: Option<Vec<String>>,
-    #[serde(default = "default_page_size")]
-    page_size: u32,
-    #[serde(default = "default_index_lag_seconds")]
-    index_lag_seconds: u32,
-    #[serde(default)]
-    restrictions: Vec<String>,
+    base_url: Option<Value>,
+    jql: Option<Value>,
+    token_env: Option<Value>,
+    ca_file: Option<Value>,
+    fields: Option<Value>,
+    page_size: Option<Value>,
+    index_lag_seconds: Option<Value>,
+    restrictions: Option<Value>,
 }
 
-fn default_page_size() -> u32 {
-    DEFAULT_PAGE_SIZE
+/// A key's name and its value, None when the key is absent.
+type Key = (&'static str, Option<Value>);
+
+/// The name of a member of `Raw` comes from the member, so the two cannot differ.
+macro_rules! key {
+    ($raw:ident.$name:ident) => {
+        (stringify!($name), $raw.$name)
+    };
 }
 
-fn default_index_lag_seconds() -> u32 {
-    DEFAULT_INDEX_LAG_SECONDS
+fn text((name, value): Key) -> Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(other) => Err(format!("{name} must be text, not {}", shown(&other))),
+    }
+}
+
+fn required(key: Key) -> Result<String, String> {
+    let name = key.0;
+    text(key)?.ok_or_else(|| format!("{name} is missing"))
+}
+
+fn whole(
+    (name, value): Key,
+    range: std::ops::RangeInclusive<u32>,
+    default: u32,
+) -> Result<u32, String> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    value
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|number| range.contains(number))
+        .ok_or_else(|| {
+            format!(
+                "{name} must be a whole number from {} to {}, not {}",
+                range.start(),
+                range.end(),
+                shown(&value)
+            )
+        })
+}
+
+fn names((name, value): Key) -> Result<Option<Vec<String>>, String> {
+    let wrong = |shown: String| format!("{name} must be a list of names, not {shown}");
+    match value {
+        None => Ok(None),
+        Some(Value::Array(list)) => list
+            .into_iter()
+            .map(|item| match item {
+                Value::String(name) => Ok(name),
+                other => Err(wrong(format!("a list that holds {}", shown(&other)))),
+            })
+            .collect::<Result<_, _>>()
+            .map(Some),
+        Some(other) => Err(wrong(shown(&other))),
+    }
+}
+
+/// A value of the wrong type as a message shows it: a number or a boolean, the start of a text,
+/// or the kind of anything larger.
+fn shown(value: &Value) -> String {
+    match value {
+        Value::Array(_) => "a list".to_string(),
+        Value::Object(_) => "a table".to_string(),
+        Value::String(text) => format!("{:?}", text.chars().take(40).collect::<String>()),
+        other => other.to_string(),
+    }
 }
 
 impl Config {
@@ -71,20 +134,15 @@ impl Config {
     }
 
     fn check(raw: Raw) -> Result<Config, String> {
-        let base_url = BaseUrl::parse(&raw.base_url)?;
-        if !(1..=MAX_PAGE_SIZE).contains(&raw.page_size) {
-            return Err(format!(
-                "page_size must be 1 to {MAX_PAGE_SIZE}, not {}",
-                raw.page_size
-            ));
-        }
-        if raw.index_lag_seconds > MAX_INDEX_LAG_SECONDS {
-            return Err(format!(
-                "index_lag_seconds must be at most {MAX_INDEX_LAG_SECONDS}, not {}",
-                raw.index_lag_seconds
-            ));
-        }
-        if let Some(name) = &raw.token_env {
+        let base_url = BaseUrl::parse(&required(key!(raw.base_url))?)?;
+        let page_size = whole(key!(raw.page_size), 1..=MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE)?;
+        let index_lag_seconds = whole(
+            key!(raw.index_lag_seconds),
+            0..=MAX_INDEX_LAG_SECONDS,
+            DEFAULT_INDEX_LAG_SECONDS,
+        )?;
+        let token_env = text(key!(raw.token_env))?;
+        if let Some(name) = &token_env {
             if name.trim().is_empty() {
                 return Err("token_env is blank".to_string());
             }
@@ -97,13 +155,13 @@ impl Config {
         }
         Ok(Config {
             base_url,
-            jql: Jql::parse(&raw.jql)?,
-            token_env: raw.token_env,
-            ca_file: raw.ca_file.map(PathBuf::from),
-            kept: Kept::parse(raw.fields)?,
-            page_size: raw.page_size,
-            index_lag: Duration::from_secs(u64::from(raw.index_lag_seconds)),
-            restrictions: raw.restrictions,
+            jql: Jql::parse(&required(key!(raw.jql))?)?,
+            token_env,
+            ca_file: text(key!(raw.ca_file))?.map(PathBuf::from),
+            kept: Kept::parse(names(key!(raw.fields))?)?,
+            page_size,
+            index_lag: Duration::from_secs(u64::from(index_lag_seconds)),
+            restrictions: names(key!(raw.restrictions))?.unwrap_or_default(),
         })
     }
 
@@ -357,9 +415,88 @@ mod tests {
             error.starts_with("[source.config] is not valid: "),
             "{error}"
         );
-        assert!(error.contains("overlap_seconds"), "{error}");
+        assert!(
+            error.contains("unknown field `overlap_seconds`, expected one of `base_url`"),
+            "{error}"
+        );
         assert!(Config::parse(json!({"jql": "project = DEMO"})).is_err());
         assert!(Config::parse(json!({"base_url": "https://jira.example.com"})).is_err());
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_names_its_key_and_what_the_key_takes() {
+        let lag = "index_lag_seconds must be a whole number from 0 to 86400";
+        let page = "page_size must be a whole number from 1 to 1000";
+        for (extra, message) in [
+            (json!({"index_lag_seconds": 1.5}), format!("{lag}, not 1.5")),
+            (json!({"index_lag_seconds": -1}), format!("{lag}, not -1")),
+            (
+                json!({"index_lag_seconds": "900"}),
+                format!("{lag}, not \"900\""),
+            ),
+            (
+                json!({"index_lag_seconds": 86_401}),
+                format!("{lag}, not 86401"),
+            ),
+            (
+                json!({"index_lag_seconds": 5_000_000_000_u64}),
+                format!("{lag}, not 5000000000"),
+            ),
+            (json!({"page_size": 0}), format!("{page}, not 0")),
+            (json!({"page_size": 1001}), format!("{page}, not 1001")),
+            (
+                json!({"page_size": "many"}),
+                format!("{page}, not \"many\""),
+            ),
+            (json!({"page_size": [5]}), format!("{page}, not a list")),
+            (
+                json!({"fields": "status"}),
+                "fields must be a list of names, not \"status\"".to_string(),
+            ),
+            (
+                json!({"fields": ["status", 5]}),
+                "fields must be a list of names, not a list that holds 5".to_string(),
+            ),
+            (
+                json!({"restrictions": "corp"}),
+                "restrictions must be a list of names, not \"corp\"".to_string(),
+            ),
+            (
+                json!({"restrictions": [["corp"]]}),
+                "restrictions must be a list of names, not a list that holds a list".to_string(),
+            ),
+            (
+                json!({"token_env": 5}),
+                "token_env must be text, not 5".to_string(),
+            ),
+            (
+                json!({"ca_file": true}),
+                "ca_file must be text, not true".to_string(),
+            ),
+            (
+                json!({"base_url": ["https://jira.example.com"]}),
+                "base_url must be text, not a list".to_string(),
+            ),
+            (
+                json!({"jql": {"project": "DEMO"}}),
+                "jql must be text, not a table".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                refused(extra),
+                format!("[source.config] is not valid: {message}")
+            );
+        }
+        let long = refused(json!({"page_size": "x".repeat(5_000)}));
+        assert!(long.len() < 200, "{long}");
+        assert_eq!(
+            Config::parse(json!({"jql": "project = DEMO"})).unwrap_err(),
+            "[source.config] is not valid: base_url is missing"
+        );
+        assert_eq!(
+            Config::parse(json!({"base_url": "https://jira.example.com"})).unwrap_err(),
+            "[source.config] is not valid: jql is missing"
+        );
     }
 
     #[test]
