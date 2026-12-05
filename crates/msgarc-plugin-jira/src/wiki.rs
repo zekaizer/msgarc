@@ -86,6 +86,7 @@ fn segments(chars: &[char]) -> Vec<Segment> {
 /// The text up to the next `{name}` from `from`, and the index after that macro.
 fn closing(chars: &[char], from: usize, name: &str) -> Option<(String, usize)> {
     (from..chars.len()).find_map(|j| {
+        look(true);
         let (found, used) = macro_at(&chars[j..])?;
         (found == name).then(|| (chars[from..j].iter().collect(), j + used))
     })
@@ -97,7 +98,7 @@ fn macro_at(s: &[char]) -> Option<(&'static str, usize)> {
     if s.first() != Some(&'{') {
         return None;
     }
-    let end = s.iter().take(300).position(|c| *c == '}')?;
+    let end = s.iter().take(300).position(|c| look(*c == '}'))?;
     let inner: String = s[1..end].iter().collect();
     let name = inner.split(':').next().unwrap_or_default();
     MACROS
@@ -639,6 +640,10 @@ mod tests {
             "{{".repeat(20_000),
             "!".repeat(50_000),
             format!("|{}", "[".repeat(50_000)),
+            "{".repeat(20_000),
+            format!("{{code}}{}", "{".repeat(20_000)),
+            format!("|{}", "{".repeat(20_000)),
+            "{code}".repeat(4_000),
         ] {
             LOOKED.with(|looked| looked.set(0));
             plain(&run);
