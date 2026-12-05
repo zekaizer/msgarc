@@ -4,22 +4,27 @@
 ///
 /// Total and pure: every input gives an output, the same input the same output, with no lookup.
 /// Markup it does not know, or an opener without its closer, stays as written. The content of
-/// `{code}` and `{noformat}` stays as written.
+/// `{code}` and `{noformat}` stays as written but for the line breaks right after the opener and
+/// right before the closer, on lines of its own after the block's title.
 pub(crate) fn plain(wiki: &str) -> String {
     let text = wiki.replace("\r\n", "\n").replace('\r', "\n");
     let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    for (verbatim, segment) in segments(&chars) {
-        if verbatim {
-            out.push('\n');
-            out.push_str(segment.trim_matches('\n'));
-            out.push('\n');
-        } else {
-            let lines: Vec<String> = segment.split('\n').map(line).collect();
-            out.push_str(&lines.join("\n"));
+    let mut parts: Vec<String> = vec![];
+    for segment in segments(&chars) {
+        match segment {
+            Segment::Prose(text) => {
+                let lines: Vec<String> = text.split('\n').map(line).collect();
+                parts.push(squeeze(&lines.join("\n")));
+            }
+            Segment::Verbatim { title, body } => {
+                parts.extend(title);
+                let body = body.strip_prefix('\n').unwrap_or(&body);
+                parts.push(body.strip_suffix('\n').unwrap_or(body).to_string());
+            }
         }
     }
-    squeeze(&out)
+    parts.retain(|part| !part.is_empty());
+    parts.join("\n")
 }
 
 /// How far an inline closer, a link or an image may lie from its opener: bounds the work per
@@ -32,9 +37,18 @@ const MACROS: [&str; 9] = [
 /// The characters that `\` makes literal.
 const ESCAPABLE: &str = "*_+-^~?{}[]|!#";
 
-/// `{code}` and `{noformat}` blocks, verbatim (true), and the prose around them. An opener
-/// without its closer is prose.
-fn segments(chars: &[char]) -> Vec<(bool, String)> {
+enum Segment {
+    Prose(String),
+    /// A `{code}` or `{noformat}` block.
+    Verbatim {
+        title: Option<String>,
+        body: String,
+    },
+}
+
+/// `{code}` and `{noformat}` blocks and the prose around them. An opener without its closer is
+/// prose.
+fn segments(chars: &[char]) -> Vec<Segment> {
     let mut out = vec![];
     let mut prose = String::new();
     let mut i = 0;
@@ -44,9 +58,12 @@ fn segments(chars: &[char]) -> Vec<(bool, String)> {
             && let Some((body, after)) = closing(chars, i + used, name)
         {
             if !prose.is_empty() {
-                out.push((false, std::mem::take(&mut prose)));
+                out.push(Segment::Prose(std::mem::take(&mut prose)));
             }
-            out.push((true, body));
+            out.push(Segment::Verbatim {
+                title: title(&chars[i..i + used]),
+                body,
+            });
             i = after;
             continue;
         }
@@ -54,7 +71,7 @@ fn segments(chars: &[char]) -> Vec<(bool, String)> {
         i += 1;
     }
     if !prose.is_empty() {
-        out.push((false, prose));
+        out.push(Segment::Prose(prose));
     }
     out
 }
@@ -141,9 +158,7 @@ fn inline_chars(s: &[char]) -> String {
                 '{' => macro_at(&s[i..])
                     .filter(|(name, _)| *name != "code" && *name != "noformat")
                     .map(|(name, used)| {
-                        let title = (name == "panel")
-                            .then(|| panel_title(&s[i..i + used]))
-                            .flatten();
+                        let title = (name == "panel").then(|| title(&s[i..i + used])).flatten();
                         (title.map(|t| t + "\n").unwrap_or_default(), used)
                     }),
                 '?' if next == Some('?') && opener(s, i, 2) => span(s, i + 2, ['?', '?'])
@@ -192,10 +207,12 @@ fn span(s: &[char], from: usize, close: [char; 2]) -> Option<usize> {
     (from..s.len().min(from + SPAN)).find(|&j| s[j] == close[0] && s.get(j + 1) == Some(&close[1]))
 }
 
-fn panel_title(m: &[char]) -> Option<String> {
+/// The `title=` parameter of the macro opener `m`: `{name:p1|title=...|p3}`.
+fn title(m: &[char]) -> Option<String> {
     let inner: String = m[1..m.len() - 1].iter().collect();
-    inner
-        .split(['|', ':'])
+    let (_, parameters) = inner.split_once(':')?;
+    parameters
+        .split('|')
         .find_map(|part| part.strip_prefix("title="))
         .map(str::to_string)
 }
@@ -311,6 +328,37 @@ mod tests {
     }
 
     #[test]
+    fn the_title_of_a_panel_code_or_noformat_block_is_kept_whole() {
+        for (wiki, text) in [
+            (
+                "{panel:title=Release: notes|bgColor=#eee}body{panel}",
+                "Release: notes\nbody",
+            ),
+            (
+                "{code:title=Example.java|borderStyle=solid}int x;{code}",
+                "Example.java\nint x;",
+            ),
+            ("{code:java}int x;{code}", "int x;"),
+            ("{noformat:title=Log: run 2}ok{noformat}", "Log: run 2\nok"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_keeps_its_blank_lines_trailing_spaces_and_indentation() {
+        for (wiki, text) in [
+            ("{code}\n  a\n\n\n\n  b  \n{code}", "  a\n\n\n\n  b  "),
+            (
+                "text  \n\n\n{noformat}\n\tx\n\n\ny\n{noformat}\n\n\nmore",
+                "text\n\tx\n\n\ny\nmore",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn a_lone_markup_character_stays() {
         for wiki in [
             "-", "*", "_", "[", "]", "!", "{", "{{", "??", "|", "\\", "h1.", "bq.",
@@ -363,6 +411,6 @@ mod tests {
             assert_eq!(plain(&run), run.trim_end());
         }
         let blocks = "{code}x{code}".repeat(5_000);
-        assert_eq!(plain(&blocks), vec!["x"; 5_000].join("\n\n"));
+        assert_eq!(plain(&blocks), vec!["x"; 5_000].join("\n"));
     }
 }
