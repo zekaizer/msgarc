@@ -19,7 +19,7 @@ The owner works with issues on Jira Data Center servers, and the talk about an i
 
 ## Considered Options
 
-- REST v2 search with `expand=changelog`, paged by `updated` from `startAt` 0, with an offset read of one second when a page holds one second only, and an upper bound taken from the server's `Date`
+- REST v2 search with `expand=changelog`, paged by `updated` from `startAt` 0, with an offset read of one second when a page holds one second only, and an upper bound taken from the server's `serverTime`, else its `Date`
 - REST v2 search paged by `startAt` over the whole result
 - A list of keys first, then one request per issue
 - The `gouqi` crate as the Jira client
@@ -27,7 +27,7 @@ The owner works with issues on Jira Data Center servers, and the talk about an i
 
 ## Decision Outcome
 
-Chosen option: "REST v2 search paged by `updated` with an offset read of one second", because a search that always starts at offset 0 from the last issue's `updated` is shifted by no edit, the one-second read covers bulk edits that put more issues in a second than a page holds, and the bound `updated < until`, with `until` from the `Date` header of the server's first answer, keeps an issue edited during the run from moving the cursor past issues not yet read.
+Chosen option: "REST v2 search paged by `updated` with an offset read of one second", because a search that always starts at offset 0 from the last issue's `updated` is shifted by no edit, the one-second read covers bulk edits that put more issues in a second than a page holds, and the bound `updated < until`, with `until` from the `serverTime` of the server's first answer, or from its `Date` header when it has none, keeps an issue edited during the run from moving the cursor past issues not yet read.
 
 - The crate `msgarc-plugin-jira` has the binary `msgarc-plugin-jira` and depends on `msgarc-protocol` only among our crates. It uses `ureq` 3 with rustls and ring, the HTTP client `msgarc-core` already uses, so `Cargo.lock` gains no new package.
 - One source reads one server. The plugin speaks to the address of `base_url` only: it follows no redirect, since ureq drops the token on one and the run would continue anonymously. A token is sent over `https` or to a loopback address only. `ca_file` replaces the public roots, since ureq cannot add to them without a new crate or an unstable API. No cookie is kept.
@@ -36,7 +36,7 @@ Chosen option: "REST v2 search paged by `updated` with an offset read of one sec
 
 ### Consequences
 
-- Good, because no edit during a run, no bulk edit and no lag of Jira's index loses an issue for good: the next run reads again the last 5 minutes before its cursor.
+- Good, because no edit during a run, no bulk edit and no lag of Jira's index shorter than 5 minutes loses an issue for good: the next run reads again the last 5 minutes before its cursor.
 - Good, because the plugin needs no administrator: a personal access token, or none on a public server, is enough.
 - Bad, because the issues of each page's last second are read twice. The host stores them once.
 - Bad, because Jira tells no reader which comment was deleted. Deleted comments and issues stay in the archive.

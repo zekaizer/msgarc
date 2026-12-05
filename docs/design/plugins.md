@@ -487,7 +487,7 @@ An issue is a container. Its id is the numeric issue id, which stays when the is
 - Text is plain text made from Jira's wiki markup. Bold, italic, citation and monospace markers, heading and quote markers, colors and panels are dropped and their words kept. `-del-`, `+ins+`, `^sup^` and `~sub~` stay as written, and so does a run of `*` or `_`, such as `__init__`.
 - A table row becomes its cells joined by ` | `. `\|` is a bar inside a cell, and a `|` inside a link, inside the braces of a macro such as `{panel:title=A|bgColor=red}`, or inside `{{...}}` does not end a cell. A list item becomes `- `, indented two spaces per level below the first; the numbers of an ordered list are dropped. `\\` is a line break. A `----` line, `{anchor}` and `{toc}` are removed.
 - A mention `[~name]` becomes `@name`, with no lookup. A link `[alias|target]` or `[alias|target|tooltip]` becomes `alias (target)`, an address `[url]` the address, an anchor link `[#name]` its name, an attachment `[^name]` `[attachment: name]`, and an image `[image: name]`; a link's tooltip and an image's parameters are dropped. The target of a link is an address, `#anchor`, `^file` or `~user`. Brackets of any other content, such as `a[0]`, `[DEMO-1]`, `[ERROR||WARN]` or `[a|b|c]`, or brackets around other brackets, stay as written.
-- `{code}` and `{noformat}` blocks stand on lines of their own and are kept as written, but for the line break right after the opener and the one right before the closer. The `title=` of a block or a panel stands on a line of its own before it.
+- `{code}` and `{noformat}` blocks stand on lines of their own and are kept as written, but for the line break right after the opener and the one right before the closer, and `\r\n` and `\r` become `\n` there as everywhere. The `title=` of a block or a panel stands on a line of its own before it.
 - Markup the plugin does not know stays as written, so that no word is lost. The same markup always gives the same text, so an item that did not change is not stored again.
 - Texts are cut at 1,000,000 characters, with a `log` record that names the item and not its content. Names, keys and summaries are cut at 1,000 characters.
 - Times are written in RFC 3339 with the offset Jira sends, which may be the reading account's: `+0000` becomes `+00:00`.
@@ -529,12 +529,12 @@ The cursor is `{"v": 1, "scope": "<16 hex digits>", "since": <epoch milliseconds
 
 ### Limits
 
-- The plugin was measured against one public Jira Data Center 10.3 read anonymously. Bearer tokens, rate limits, restricted comments and security levels were checked against Atlassian's documentation only.
+- The plugin read one public Jira Data Center 10.3 anonymously, through `msgarc`: its search, paging and mapping gave 226 issues, 425 comments and 637 changes, the counts Jira gives, and a moved issue was found by its old key. On a public Jira Data Center 10.3.26, each of 500 recent issues carried its `changelog`, the 95 without a history included. Everything else, such as Bearer tokens, rate limits, restricted comments, security levels and an index that lags, was checked against Atlassian's documentation and the fake server of the tests only.
 - Deleted comments and issues stay in the archive.
 - Attachments are named in the text only. The plugin declares neither `attachments` nor `discard`.
 - A window whose issue count changes a 4th time while it is read fails the run: it is read again at most 3 times. The next run tries again.
 - An issue whose index entry lags its last edit by more than 5 minutes can move the next search past issues not yet read, which are then lost until they are edited again.
-- When Jira's answer has no `serverTime` and a proxy writes `Date` by its own clock, a proxy clock ahead of Jira's can move the cursor past issues not yet read.
+- A clock ahead by more than 5 minutes moves the cursor ahead with it: that of the node that answers `serverInfo`, any node of a Data Center cluster, or, when the answer has no `serverTime`, that of a proxy that writes `Date`. The cursor never goes back, so an issue edited before the clock is corrected, at a time the cursor has passed, is read only when it is edited again.
 - The host replaces a stored item only when its title, text, recipients or folder change. `extra`, `sender` and `ts` keep the values of the first ingest: a security level added to an issue later, or a restriction added to a comment later, is not on the items stored before.
 - An issue that leaves a window and another that enters it between two pages of one read keep the count the same and are not seen. Only an edit with a time inside that window can enter it, and the next run reads again what lies within 5 minutes before its cursor.
 
