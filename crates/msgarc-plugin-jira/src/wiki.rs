@@ -30,6 +30,13 @@ pub(crate) fn plain(wiki: &str) -> String {
 /// How far an inline closer, a link or an image may lie from its opener: bounds the work per
 /// character on hostile input.
 const SPAN: usize = 500;
+/// One character a bounded scan looked at, counted in tests to bound the work.
+fn look(found: bool) -> bool {
+    #[cfg(test)]
+    tests::LOOKED.with(|looked| looked.set(looked.get() + 1));
+    found
+}
+
 /// The macros the converter knows. `{name}` of any other name is prose, such as `{x}` or JSON.
 const MACROS: [&str; 9] = [
     "code", "noformat", "quote", "panel", "color", "anchor", "toc", "section", "column",
@@ -147,7 +154,7 @@ fn cells(row: &[char]) -> Vec<String> {
                 i += 1;
                 continue;
             }
-            '[' => row[i..].iter().take(SPAN).position(|c| *c == ']'),
+            '[' => row[i..].iter().take(SPAN).position(|c| look(*c == ']')),
             '{' if row.get(i + 1) == Some(&'{') => {
                 span(row, i + 2, ['}', '}']).map(|end| end + 1 - i)
             }
@@ -228,14 +235,15 @@ fn opener(s: &[char], i: usize, width: usize) -> bool {
 /// The closer of the one-character opener at `i`: after a non-space, before a non-alphanumeric.
 fn closer(s: &[char], i: usize) -> Option<usize> {
     (i + 2..s.len().min(i + SPAN)).find(|&j| {
-        s[j] == s[i]
+        look(s[j] == s[i])
             && !s[j - 1].is_whitespace()
             && s.get(j + 1).is_none_or(|n| !n.is_alphanumeric())
     })
 }
 
 fn span(s: &[char], from: usize, close: [char; 2]) -> Option<usize> {
-    (from..s.len().min(from + SPAN)).find(|&j| s[j] == close[0] && s.get(j + 1) == Some(&close[1]))
+    (from..s.len().min(from + SPAN))
+        .find(|&j| look(s[j] == close[0]) && s.get(j + 1) == Some(&close[1]))
 }
 
 /// The `title=` parameter of the macro opener `m`: `{name:p1|title=...|p3}`.
@@ -251,7 +259,7 @@ fn title(m: &[char]) -> Option<String> {
 /// `[~name]`, `[^file]`, `[#anchor]`, `[alias|url]`, `[url]`. Other brackets, such as `a[0]`,
 /// are prose.
 fn link(s: &[char]) -> Option<(String, usize)> {
-    let end = s.iter().take(SPAN).position(|c| *c == ']')?;
+    let end = s.iter().take(SPAN).position(|c| look(*c == ']'))?;
     let inner: String = s[1..end].iter().collect();
     if inner.is_empty() || inner.contains('\n') {
         return None;
@@ -286,7 +294,7 @@ fn is_url(text: &str) -> bool {
 
 /// `!name!` or `!name|parameters!`, where the name holds no space.
 fn image(s: &[char]) -> Option<(String, usize)> {
-    let end = 1 + s[1..].iter().take(SPAN).position(|c| *c == '!')?;
+    let end = 1 + s[1..].iter().take(SPAN).position(|c| look(*c == '!'))?;
     let inner: String = s[1..end].iter().collect();
     let name = inner.split('|').next().unwrap_or_default();
     (!name.is_empty() && !name.contains(char::is_whitespace))
@@ -311,7 +319,13 @@ fn squeeze(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        pub(super) static LOOKED: Cell<usize> = const { Cell::new(0) };
+    }
 
     #[test]
     fn each_kind_of_markup_becomes_its_words() {
@@ -476,12 +490,49 @@ mod tests {
                 let mark = marks[(next(&mut state) as usize) % marks.len()];
                 chars.insert(at, mark);
             }
-            let text: String = chars.iter().collect();
             for cut in 0..=chars.len() {
                 let prefix: String = chars[..cut].iter().collect();
                 plain(&prefix);
             }
-            assert_eq!(plain(&text), plain(&text));
+            // Damage before or after a line of plain words takes none of them.
+            let text = format!(
+                "zebra quokka\n{}\nnumbat wombat",
+                chars.iter().collect::<String>()
+            );
+            let out = plain(&text);
+            assert!(
+                out.starts_with("zebra quokka\n") && out.ends_with("\nnumbat wombat"),
+                "{text:?} gave {out:?}"
+            );
+            // `[^f]` gives `[attachment: f]`: 12 characters, the most an opener adds.
+            let openers = text.chars().filter(|c| matches!(c, '[' | '!')).count();
+            assert!(
+                out.chars().count() <= text.chars().count() + 12 * openers,
+                "{text:?} gave {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_work_per_character_is_bounded() {
+        for run in [
+            "*a ".repeat(30_000),
+            "[".repeat(50_000),
+            "{{".repeat(20_000),
+            "!".repeat(50_000),
+            format!("|{}", "[".repeat(50_000)),
+        ] {
+            LOOKED.with(|looked| looked.set(0));
+            plain(&run);
+            let looked = LOOKED.with(Cell::get);
+            let chars = run.chars().count();
+            // A character starts a few scans, each of at most SPAN characters; without the
+            // bound a run of openers costs the square of its length.
+            assert!(
+                looked <= 4 * chars * SPAN,
+                "{looked} looks for {chars} characters of {:?}",
+                &run[..6]
+            );
         }
     }
 
