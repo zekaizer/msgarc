@@ -5,7 +5,8 @@ use std::time::Duration;
 use crate::config::{BaseUrl, Config};
 use crate::fetch::{Failure, Query, Source};
 use crate::jira::{
-    CommentPage, IssueId, Page, ServerInfo, parse_comments, parse_search, parse_server_info,
+    CommentPage, IssueId, Page, ServerInfo, http_date, parse_comments, parse_search,
+    parse_server_info,
 };
 
 /// A request, its body included, ends within this.
@@ -134,7 +135,7 @@ impl Http {
         }
         let mut response = request.call().map_err(|e| transport(e, &what))?;
         let status = response.status().as_u16();
-        let hints = hints(response.headers());
+        let hints = hints(response.headers(), jiff::Timestamp::now());
         let date = response
             .headers()
             .get("date")
@@ -281,18 +282,27 @@ fn jira_message(body: &str) -> String {
     format!(": {text}")
 }
 
-fn hints(headers: &ureq::http::HeaderMap) -> Hints {
+/// `now` is the local clock, which counts a dated `Retry-After` when the answer has no `Date`.
+fn hints(headers: &ureq::http::HeaderMap, now: jiff::Timestamp) -> Hints {
     let text = |name: &str| {
         headers
             .get(name)
             .and_then(|value| value.to_str().ok())
             .map(|value| value.trim().to_string())
     };
+    // The server's own clock, when it gives one, so that a skewed local clock does not count.
+    let answered = text("date")
+        .and_then(|date| http_date(&date).ok())
+        .unwrap_or(now);
+    let retry_after = text("retry-after").and_then(|value| match value.parse::<u64>() {
+        Ok(seconds) => Some(Duration::from_secs(seconds)),
+        Err(_) => http_date(&value).ok().map(|at| {
+            let seconds = at.as_second().saturating_sub(answered.as_second());
+            Duration::from_secs(seconds.max(0) as u64)
+        }),
+    });
     Hints {
-        // Whole seconds only; an HTTP-date waits the default.
-        retry_after: text("retry-after")
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_secs),
+        retry_after,
         location: text("location"),
         login_reason: text("x-seraph-loginreason"),
         content_type: text("content-type"),
@@ -407,20 +417,42 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_counts_whole_seconds_only() {
-        let parse = |value: &str| {
+    fn retry_after_is_seconds_or_an_http_date() {
+        let now: jiff::Timestamp = "2026-12-01T03:00:00Z".parse().unwrap();
+        let parse = |pairs: &[(&'static str, &str)]| {
             let mut headers = ureq::http::HeaderMap::new();
-            headers.insert("retry-after", value.parse().unwrap());
-            hints(&headers).retry_after
+            for (name, value) in pairs {
+                headers.insert(*name, value.parse().unwrap());
+            }
+            hints(&headers, now).retry_after
         };
-        assert_eq!(parse("120"), Some(Duration::from_secs(120)));
-        assert_eq!(parse(" 0 "), Some(Duration::ZERO));
-        assert_eq!(parse("Tue, 01 Dec 2026 03:00:20 GMT"), None);
+        let seconds = |n: u64| Some(Duration::from_secs(n));
+        assert_eq!(parse(&[("retry-after", "120")]), seconds(120));
+        assert_eq!(parse(&[("retry-after", " 0 ")]), seconds(0));
+        for date in [
+            "Tue, 01 Dec 2026 03:02:00 GMT",
+            "Tuesday, 01-Dec-26 03:02:00 GMT",
+            "Tue Dec  1 03:02:00 2026",
+        ] {
+            assert_eq!(parse(&[("retry-after", date)]), seconds(120), "{date}");
+            let answered = ("date", "Tue, 01 Dec 2026 03:01:00 GMT");
+            assert_eq!(
+                parse(&[("retry-after", date), answered]),
+                seconds(60),
+                "{date}: counted from the answer's Date"
+            );
+        }
+        assert_eq!(
+            parse(&[("retry-after", "Tue, 01 Dec 2026 02:00:00 GMT")]),
+            seconds(0),
+            "a date gone by"
+        );
+        assert_eq!(parse(&[("retry-after", "soon")]), None);
         let mut headers = ureq::http::HeaderMap::new();
         headers.insert("location", "https://jira.example.com/x".parse().unwrap());
         headers.insert("x-seraph-loginreason", "OUT".parse().unwrap());
         headers.insert("content-type", "application/json".parse().unwrap());
-        let found = hints(&headers);
+        let found = hints(&headers, now);
         assert_eq!(found.retry_after, None);
         assert_eq!(
             found.location.as_deref(),

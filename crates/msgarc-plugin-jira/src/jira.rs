@@ -188,9 +188,8 @@ pub(crate) fn parse_server_info(body: &str, date: Option<&str>) -> Result<Server
             .ms
             .0
             .div_euclid(1000),
-        (None, Some(date)) => jiff::fmt::rfc2822::DateTimeParser::new()
-            .parse_timestamp(date)
-            .map_err(|e| format!("the Date header of serverInfo, {date:?}, is not a time: {e}"))?
+        (None, Some(date)) => http_date(date)
+            .map_err(|e| format!("the Date header of serverInfo: {e}"))?
             .as_second(),
         (None, None) => {
             return Err(
@@ -206,6 +205,22 @@ pub(crate) fn parse_server_info(body: &str, date: Option<&str>) -> Result<Server
             .unwrap_or_else(|| "(no deployment type)".to_string()),
         until: Ms(seconds * 1000),
     })
+}
+
+/// An HTTP-date of RFC 9110: IMF-fixdate, or the obsolete RFC 850 and asctime forms.
+pub(crate) fn http_date(text: &str) -> Result<jiff::Timestamp, String> {
+    let text = text.trim();
+    let fixdate = || jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(text);
+    let obsolete = |format: &str| {
+        jiff::fmt::strtime::parse(format, text)
+            .and_then(|parsed| parsed.to_datetime())
+            .and_then(|at| at.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+            .map(|at| at.timestamp())
+    };
+    fixdate()
+        .or_else(|_| obsolete("%A, %d-%b-%y %H:%M:%S GMT"))
+        .or_else(|_| obsolete("%a %b %e %H:%M:%S %Y"))
+        .map_err(|_| format!("{text:?} is not an HTTP date"))
 }
 
 fn json<'a, T: Deserialize<'a>>(body: &'a str, what: &str) -> Result<T, String> {
@@ -640,6 +655,30 @@ pub(crate) mod tests {
         assert!(error.contains("Date"), "{error}");
         assert!(parse_server_info(&body, Some("tomorrow")).is_err());
         assert!(parse_server_info("[]", Some("Tue, 01 Dec 2026 03:00:20 GMT")).is_err());
+    }
+
+    #[test]
+    fn an_http_date_has_three_forms() {
+        for text in [
+            "Tue, 01 Dec 2026 03:00:20 GMT",
+            "Tuesday, 01-Dec-26 03:00:20 GMT",
+            "Tue Dec  1 03:00:20 2026",
+        ] {
+            let at = http_date(text).map(|at| at.as_millisecond());
+            assert_eq!(at, Ok(1_796_094_020_000), "{text}");
+            let info = parse_server_info(r#"{"version": "10.3.26"}"#, Some(text)).unwrap();
+            assert_eq!(info.until, Ms(1_796_094_020_000), "{text}");
+        }
+        for text in [
+            "",
+            "tomorrow",
+            "Tue, 01 Dec 2026 03:00:20",
+            "Tuesday, 01-Dec-26 03:00:20",
+            "Tue Dec 32 03:00:20 2026",
+            "Tue Dec  1 03:00:20",
+        ] {
+            assert!(http_date(text).is_err(), "{text}");
+        }
     }
 
     #[test]

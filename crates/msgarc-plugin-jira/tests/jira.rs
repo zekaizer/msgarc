@@ -402,6 +402,29 @@ fn a_rate_limit_is_waited_out() {
 }
 
 #[test]
+fn a_503_with_a_dated_retry_after_is_waited_out_as_a_rate_limit() {
+    let jira = FakeJira::start();
+    jira.add(issue(1, T));
+    // The fake's own Date: a wait of 0 s, in the asctime form.
+    jira.reply(
+        "/rest/api/2/search",
+        503,
+        "Retry-After: Tue Dec  1 04:00:20 2026\r\n",
+        "{}",
+    );
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(jira.searches().len(), 2);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("limits the rate; waiting 0 s")),
+        "{:?}",
+        run.logs()
+    );
+}
+
+#[test]
 fn a_proxy_in_the_environment_is_not_used_for_a_loopback_server() {
     let jira = FakeJira::start();
     jira.add(issue(1, T));
