@@ -130,30 +130,34 @@ fn line(text: &str) -> String {
         return format!("{indent}- {}", inline(text[marks + 1..].trim_start()));
     }
     if text.starts_with('|') {
-        let cells: Vec<String> = cells(&text.chars().collect::<Vec<_>>())
-            .iter()
-            .map(|cell| cell.trim())
-            .filter(|cell| !cell.is_empty())
-            .map(inline)
-            .collect();
+        let pieces = pieces(&text.chars().collect::<Vec<_>>());
+        // The row starts with a separator and may end with one. Every piece between two
+        // separators is a cell, an empty one too: dropping it would shift the cells after it
+        // under the wrong header.
+        let cells = match pieces.as_slice() {
+            [_, cells @ .., last] if last.is_empty() => cells,
+            [_, cells @ ..] => cells,
+            [] => &[],
+        };
         if !cells.is_empty() {
-            return cells.join(" | ");
+            let cells: Vec<String> = cells.iter().map(|cell| inline(cell.trim())).collect();
+            return cells.join(" | ").trim().to_string();
         }
     }
     inline(text)
 }
 
-/// The cells of a table row: split at each `|` that is not escaped and lies outside a link, a
-/// macro's braces and `{{...}}`.
-fn cells(row: &[char]) -> Vec<String> {
-    let mut cells = vec![];
-    let mut cell = String::new();
+/// A table row split at each separator, `|` or the `||` of a header row, that is not escaped and
+/// lies outside a link, a macro's braces and `{{...}}`.
+fn pieces(row: &[char]) -> Vec<String> {
+    let mut pieces = vec![];
+    let mut piece = String::new();
     let mut i = 0;
     while i < row.len() {
         let through = match row[i] {
             '|' => {
-                cells.push(std::mem::take(&mut cell));
-                i += 1;
+                pieces.push(std::mem::take(&mut piece));
+                i += if row.get(i + 1) == Some(&'|') { 2 } else { 1 };
                 continue;
             }
             '\\' if i + 1 < row.len() => Some(1),
@@ -165,11 +169,11 @@ fn cells(row: &[char]) -> Vec<String> {
             _ => None,
         };
         let next = i + through.unwrap_or(0) + 1;
-        cell.extend(&row[i..next]);
+        piece.extend(&row[i..next]);
         i = next;
     }
-    cells.push(cell);
-    cells
+    pieces.push(piece);
+    pieces
 }
 
 fn inline(text: &str) -> String {
@@ -568,6 +572,34 @@ mod tests {
             ("|a\\|b|c|", "a|b | c"),
             ("|a[0|b|c]|d|", "a[0 | b | c] | d"),
             ("|{panel:title=A|bgColor=red}text|b|", "A\ntext | b"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_table_row_keeps_the_position_of_its_cells() {
+        for (wiki, text) in [
+            (
+                "||Case||Threads||With cache||Without cache||Ratio||\n\
+                 |warm start| |640.5 ops/s|0.32 ops/s|2001x|",
+                "Case | Threads | With cache | Without cache | Ratio\n\
+                 warm start |  | 640.5 ops/s | 0.32 ops/s | 2001x",
+            ),
+            ("|a| |b|", "a |  | b"),
+            ("|a|\u{a0}|b|", "a |  | b"),
+            (
+                "|| ||Plan A||Plan B||\n||Search|ok|fails|",
+                "| Plan A | Plan B\nSearch | ok | fails",
+            ),
+            (
+                "above\n|| ||Plan A||Plan B||\n| |ok| |",
+                "above\n| Plan A | Plan B\n| ok |",
+            ),
+            ("|a|b| |", "a | b |"),
+            ("x\n| | |\ny", "x\n|\ny"),
+            ("x\n| | | |\ny", "x\n|  |\ny"),
+            ("|a|b", "a | b"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
