@@ -1,0 +1,368 @@
+//! Jira wiki markup, the notation of `description` and comment `body` in REST v2, as plain text.
+
+/// The words of `wiki` without its markup, for search and citation.
+///
+/// Total and pure: every input gives an output, the same input the same output, with no lookup.
+/// Markup it does not know, or an opener without its closer, stays as written. The content of
+/// `{code}` and `{noformat}` stays as written.
+pub(crate) fn plain(wiki: &str) -> String {
+    let text = wiki.replace("\r\n", "\n").replace('\r', "\n");
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    for (verbatim, segment) in segments(&chars) {
+        if verbatim {
+            out.push('\n');
+            out.push_str(segment.trim_matches('\n'));
+            out.push('\n');
+        } else {
+            let lines: Vec<String> = segment.split('\n').map(line).collect();
+            out.push_str(&lines.join("\n"));
+        }
+    }
+    squeeze(&out)
+}
+
+/// How far an inline closer, a link or an image may lie from its opener: bounds the work per
+/// character on hostile input.
+const SPAN: usize = 500;
+/// The macros the converter knows. `{name}` of any other name is prose, such as `{x}` or JSON.
+const MACROS: [&str; 9] = [
+    "code", "noformat", "quote", "panel", "color", "anchor", "toc", "section", "column",
+];
+/// The characters that `\` makes literal.
+const ESCAPABLE: &str = "*_+-^~?{}[]|!#";
+
+/// `{code}` and `{noformat}` blocks, verbatim (true), and the prose around them. An opener
+/// without its closer is prose.
+fn segments(chars: &[char]) -> Vec<(bool, String)> {
+    let mut out = vec![];
+    let mut prose = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((name, used)) = macro_at(&chars[i..])
+            && (name == "code" || name == "noformat")
+            && let Some((body, after)) = closing(chars, i + used, name)
+        {
+            if !prose.is_empty() {
+                out.push((false, std::mem::take(&mut prose)));
+            }
+            out.push((true, body));
+            i = after;
+            continue;
+        }
+        prose.push(chars[i]);
+        i += 1;
+    }
+    if !prose.is_empty() {
+        out.push((false, prose));
+    }
+    out
+}
+
+/// The text up to the next `{name}` from `from`, and the index after that macro.
+fn closing(chars: &[char], from: usize, name: &str) -> Option<(String, usize)> {
+    (from..chars.len()).find_map(|j| {
+        let (found, used) = macro_at(&chars[j..])?;
+        (found == name).then(|| (chars[from..j].iter().collect(), j + used))
+    })
+}
+
+/// `{name}` or `{name:parameters}` of a known name at the start of `s`: the name and the
+/// characters it takes.
+fn macro_at(s: &[char]) -> Option<(&'static str, usize)> {
+    if s.first() != Some(&'{') {
+        return None;
+    }
+    let end = s.iter().take(300).position(|c| *c == '}')?;
+    let inner: String = s[1..end].iter().collect();
+    let name = inner.split(':').next().unwrap_or_default();
+    MACROS
+        .into_iter()
+        .find(|known| *known == name)
+        .map(|known| (known, end + 1))
+}
+
+/// One line of prose: block markup at its start, then inline markup.
+fn line(text: &str) -> String {
+    let text = text.trim();
+    if text.len() >= 4 && text.chars().all(|c| c == '-') {
+        return String::new();
+    }
+    for level in 1..=6 {
+        if let Some(rest) = text.strip_prefix(&format!("h{level}. ")) {
+            return inline(rest);
+        }
+    }
+    if let Some(rest) = text.strip_prefix("bq. ") {
+        return inline(rest);
+    }
+    let marks = text
+        .chars()
+        .take_while(|c| matches!(c, '*' | '#' | '-'))
+        .count();
+    if marks > 0 && text[marks..].starts_with(' ') {
+        let indent = "  ".repeat(marks - 1);
+        return format!("{indent}- {}", inline(text[marks + 1..].trim_start()));
+    }
+    if text.starts_with('|') {
+        let cells: Vec<String> = text
+            .split('|')
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .map(inline)
+            .collect();
+        if !cells.is_empty() {
+            return cells.join(" | ");
+        }
+    }
+    inline(text)
+}
+
+fn inline(text: &str) -> String {
+    inline_chars(&text.chars().collect::<Vec<_>>())
+}
+
+fn inline_chars(s: &[char]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let next = s.get(i + 1).copied();
+        let replaced =
+            match c {
+                '\\' if next == Some('\\') => Some(("\n".to_string(), 2)),
+                '\\' => next
+                    .filter(|n| ESCAPABLE.contains(*n))
+                    .map(|n| (n.to_string(), 2)),
+                '[' => link(&s[i..]),
+                '!' if boundary(s, i) => image(&s[i..]),
+                '{' if next == Some('{') => span(s, i + 2, ['}', '}'])
+                    .map(|end| (s[i + 2..end].iter().collect(), end + 2 - i)),
+                '{' => macro_at(&s[i..])
+                    .filter(|(name, _)| *name != "code" && *name != "noformat")
+                    .map(|(name, used)| {
+                        let title = (name == "panel")
+                            .then(|| panel_title(&s[i..i + used]))
+                            .flatten();
+                        (title.map(|t| t + "\n").unwrap_or_default(), used)
+                    }),
+                '?' if next == Some('?') && opener(s, i, 2) => span(s, i + 2, ['?', '?'])
+                    .map(|end| (inline_chars(&s[i + 2..end]), end + 2 - i)),
+                '*' | '_' if opener(s, i, 1) => {
+                    closer(s, i).map(|end| (inline_chars(&s[i + 1..end]), end + 1 - i))
+                }
+                _ => None,
+            };
+        match replaced {
+            Some((text, used)) => {
+                out.push_str(&text);
+                i += used;
+            }
+            None => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Markup may open at the start or after a character that is not a letter or a digit.
+fn boundary(s: &[char], i: usize) -> bool {
+    i == 0 || !s[i - 1].is_alphanumeric()
+}
+
+/// An opener of `width` characters at `i`: at a boundary, followed by neither a space nor itself.
+fn opener(s: &[char], i: usize, width: usize) -> bool {
+    boundary(s, i)
+        && s.get(i + width)
+            .is_some_and(|c| !c.is_whitespace() && *c != s[i])
+}
+
+/// The closer of the one-character opener at `i`: after a non-space, before a non-alphanumeric.
+fn closer(s: &[char], i: usize) -> Option<usize> {
+    (i + 2..s.len().min(i + SPAN)).find(|&j| {
+        s[j] == s[i]
+            && !s[j - 1].is_whitespace()
+            && s.get(j + 1).is_none_or(|n| !n.is_alphanumeric())
+    })
+}
+
+fn span(s: &[char], from: usize, close: [char; 2]) -> Option<usize> {
+    (from..s.len().min(from + SPAN)).find(|&j| s[j] == close[0] && s.get(j + 1) == Some(&close[1]))
+}
+
+fn panel_title(m: &[char]) -> Option<String> {
+    let inner: String = m[1..m.len() - 1].iter().collect();
+    inner
+        .split(['|', ':'])
+        .find_map(|part| part.strip_prefix("title="))
+        .map(str::to_string)
+}
+
+/// `[~name]`, `[^file]`, `[alias|url]`, `[url]`.
+fn link(s: &[char]) -> Option<(String, usize)> {
+    let end = s.iter().take(SPAN).position(|c| *c == ']')?;
+    let inner: String = s[1..end].iter().collect();
+    if inner.is_empty() || inner.contains('\n') {
+        return None;
+    }
+    let text = if let Some(name) = inner.strip_prefix('~') {
+        format!("@{name}")
+    } else if let Some(file) = inner.strip_prefix('^') {
+        format!("[attachment: {file}]")
+    } else if let Some((alias, rest)) = inner.split_once('|') {
+        format!("{alias} ({})", rest.split('|').next().unwrap_or_default())
+    } else {
+        inner
+    };
+    Some((text, end + 1))
+}
+
+/// `!name!` or `!name|parameters!`, where the name holds no space.
+fn image(s: &[char]) -> Option<(String, usize)> {
+    let end = 1 + s[1..].iter().take(SPAN).position(|c| *c == '!')?;
+    let inner: String = s[1..end].iter().collect();
+    let name = inner.split('|').next().unwrap_or_default();
+    (!name.is_empty() && !name.contains(char::is_whitespace))
+        .then(|| (format!("[image: {name}]"), end + 1))
+}
+
+/// Trailing spaces dropped, runs of empty lines made one, the whole trimmed.
+fn squeeze(text: &str) -> String {
+    let mut out = String::new();
+    let mut blank = false;
+    for line in text.split('\n') {
+        let line = line.trim_end();
+        if line.is_empty() && blank {
+            continue;
+        }
+        blank = line.is_empty();
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_of_markup_becomes_its_words() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "*bold* and _em_ and ??cite?? and {{mono}}",
+                "bold and em and cite and mono",
+            ),
+            ("-del- +ins+ ^sup^ ~sub~", "-del- +ins+ ^sup^ ~sub~"),
+            (
+                "snake_case_name and a-b-c and 2 * 3 * 4 and 1+1+1 and C:\\temp",
+                "snake_case_name and a-b-c and 2 * 3 * 4 and 1+1+1 and C:\\temp",
+            ),
+            ("*bold _and em_ inside*", "bold and em inside"),
+            ("ping [~ada] now", "ping @ada now"),
+            (
+                "see [the docs|https://example.com/x] and [https://example.com/y] and [DEMO-1]",
+                "see the docs (https://example.com/x) and https://example.com/y and DEMO-1",
+            ),
+            (
+                "[the docs|https://example.com/x|a tip]",
+                "the docs (https://example.com/x)",
+            ),
+            (
+                "!shot.png! and !a.png|width=100! and Wow! Really!",
+                "[image: shot.png] and [image: a.png] and Wow! Really!",
+            ),
+            ("[^report.pdf]", "[attachment: report.pdf]"),
+            ("line one\\\\line two", "line one\nline two"),
+            ("h2. Title here\ntext", "Title here\ntext"),
+            ("h6. Small", "Small"),
+            ("bq. quoted words", "quoted words"),
+            ("* a\n** b\n# c\n- d\n#* e", "- a\n  - b\n- c\n- d\n  - e"),
+            ("||h1||h2||\n|c1|*c2*|", "h1 | h2\nc1 | c2"),
+            (
+                "before {code:java}if (a*b*c) { x_y_z }{code} after",
+                "before\nif (a*b*c) { x_y_z }\nafter",
+            ),
+            ("{code}[~ada] *not bold*{code}", "[~ada] *not bold*"),
+            ("{noformat}*not bold*{noformat}", "*not bold*"),
+            ("{quote}said it{quote}", "said it"),
+            ("{panel:title=Note|bgColor=#eee}body{panel}", "Note\nbody"),
+            ("{color:red}warn{color} text", "warn text"),
+            ("{anchor:top}{toc} start", "start"),
+            ("{jira:DEMO-1} stays", "{jira:DEMO-1} stays"),
+            (
+                "unterminated *bold and {code} open",
+                "unterminated *bold and {code} open",
+            ),
+            ("{\"json\": 1} stays", "{\"json\": 1} stays"),
+            ("\\*literal\\* and \\[x\\]", "*literal* and [x]"),
+            ("above\n----\nbelow", "above\n\nbelow"),
+            ("a\n\n\n\n\nb", "a\n\nb"),
+            ("a\r\nb\rc", "a\nb\nc"),
+            ("  padded line   \nnext", "padded line\nnext"),
+            ("한글 *굵게* 입니다", "한글 굵게 입니다"),
+            ("日本語 _斜体_ 😀 *🙂*", "日本語 斜体 😀 🙂"),
+        ];
+        for (wiki, text) in cases {
+            assert_eq!(plain(wiki), *text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_lone_markup_character_stays() {
+        for wiki in [
+            "-", "*", "_", "[", "]", "!", "{", "{{", "??", "|", "\\", "h1.", "bq.",
+        ] {
+            assert_eq!(plain(wiki), wiki, "{wiki:?}");
+        }
+    }
+
+    /// xorshift64: the same seed gives the same inputs on every machine.
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn damaged_markup_never_panics() {
+        let corpus = "h1. T\n* a *b* _c_ [~ada] [x|https://example.com] !i.png! [^f.pdf]\n\
+                      ||h||h||\n|c|c|\n{code:rust}x{code} {noformat}y{noformat} {quote}q{quote}\n\
+                      {panel:title=P}p{panel} {color:red}r{color} ??c?? {{m}} \\\\ \\* 한글 😀";
+        let marks = [
+            '{', '}', '[', ']', '!', '|', '\\', '*', '_', '?', '\n', '~', '^', '한',
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..300 {
+            let mut chars: Vec<char> = corpus.chars().collect();
+            for _ in 0..1 + next(&mut state) % 8 {
+                let at = (next(&mut state) as usize) % (chars.len() + 1);
+                let mark = marks[(next(&mut state) as usize) % marks.len()];
+                chars.insert(at, mark);
+            }
+            let text: String = chars.iter().collect();
+            for cut in 0..=chars.len() {
+                let prefix: String = chars[..cut].iter().collect();
+                plain(&prefix);
+            }
+            assert_eq!(plain(&text), plain(&text));
+        }
+    }
+
+    #[test]
+    fn long_runs_of_openers_stay_as_written() {
+        for run in [
+            "*a ".repeat(30_000),
+            "[".repeat(50_000),
+            "{{".repeat(20_000),
+            "!".repeat(50_000),
+        ] {
+            assert_eq!(plain(&run), run.trim_end());
+        }
+        let blocks = "{code}x{code}".repeat(5_000);
+        assert_eq!(plain(&blocks), vec!["x"; 5_000].join("\n\n"));
+    }
+}

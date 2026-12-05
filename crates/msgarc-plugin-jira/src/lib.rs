@@ -4,5 +4,6 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod config;
+mod wiki;
 
 pub use config::Config;
