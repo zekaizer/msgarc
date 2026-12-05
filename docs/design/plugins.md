@@ -436,6 +436,98 @@ A key that is not in the table fails the run.
 
 Conversation and message types are Teams' own constants, such as `Chat` and `RichText/Html`. `messages` is the sum of `deleted`, `without a time`, `left out as empty`, `left out for their ids` and the months, and the days and months are those of the items, in UTC. Damage is counted and does not fail the command; only a folder that is not an IndexedDB does. Run it on the real cache before the first ingest, and compare its counts with those of another reader.
 
+## Jira plugin
+
+`msgarc-plugin-jira` reads the issues, comments and selected changes of one Jira Data Center server through its REST API, version 2 (R51, [ADR 0017](../adr/0017-jira-plugin-reads-jira-data-center-over-rest-v2-with-ureq.md)). It is the binary of the crate `msgarc-plugin-jira` and is released next to `msgarc`. It answers `describe` with `kind: "issue"`, `incremental: true`, `deletes: false` and `annotate: true`. It does not read Jira Cloud, whose API differs in its search, its text format and its user ids.
+
+```toml
+[[source]]
+name   = "jira-work"
+plugin = "msgarc-plugin-jira"
+env    = ["JIRA_TOKEN", "HTTPS_PROXY", "NO_PROXY"]
+
+[source.config]
+base_url     = "https://jira.example.com"
+jql          = "project in (DEMO, OPS)"
+token_env    = "JIRA_TOKEN"
+restrictions = ["corp"]
+```
+
+| `[source.config]` key | Default | Meaning |
+|---|---|---|
+| `base_url` | required | The address of Jira with its context path, such as `https://jira.example.com/jira`. No user, query or fragment. A trailing `/` is dropped |
+| `jql` | required | The issues the source reads. It must not hold `ORDER BY` outside a quoted string, since the plugin orders the search itself. Parentheses and quotes must balance |
+| `token_env` | none | The name of the variable that holds a personal access token (Jira 8.14 and later). The plugin sends it as `Authorization: Bearer`, and only over `https` or to a loopback address. List the variable in the source's `env`. Without the key the plugin reads anonymously |
+| `ca_file` | none | A PEM file of certificates. With it, the plugin trusts only these certificates and no public root. If a TLS proxy stands between the plugin and Jira, put the proxy's CA in the same file |
+| `fields` | `status`, `assignee`, `resolution`, `summary`, `description`, `Key`, `project`, `priority`, `issuetype`, `Fix Version` | The changelog fields whose changes become items, compared without regard to case. Custom fields never match. `Comment` is refused |
+| `page_size` | 100 | Issues asked for in one search, 1 to 1,000. A server that caps the page lower is followed |
+| `restrictions` | `[]` | The restrictions that `describe` answers |
+
+A key that is not in the table fails the run.
+
+- One source reads one server. To read two servers, configure two sources, each with its own token variable.
+- The host passes only the variables that `env` names, so the proxy variables go there too. The plugin reads `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, and ignores them for a loopback `base_url`. Over SSH ([Remote execution](#remote-execution-ssh)) no variable crosses, so the token and proxy variables must be set on the machine where the plugin runs.
+- The plugin follows no redirect. ureq would drop the token on a redirect, and the run would continue anonymously and see fewer issues. A redirect fails the run, and the message names where it points.
+- A run stores nothing in its state folder. The position is the cursor alone.
+
+### The mapping of an issue to items
+
+An issue is a container. Its id is the numeric issue id, which stays when the issue moves to another project and its key changes. Its name is the current key and summary, such as `OPS-7 Login fails on Safari`, cut at 1,000 characters.
+
+| Item | `id` | `sender` | `ts` | Text | `category` |
+|---|---|---|---|---|---|
+| The issue as created | `i:<issue id>` | the creator | `created` | `title` is the key and summary at creation. The text is the description at creation | `auto/ticket` |
+| A comment | `c:<comment id>` | the author | `created` | the body | none |
+| A change | `h:<history id>` | the author of the change | the time of the change | one line per kept field, such as `status: Open → In Progress`, with `(none)` for an empty side. A `description` change holds the whole new description | `auto/ticket` |
+
+- The values at creation come from the changelog: the old value of the first change of `Key`, `summary` and `description`, or the current value when the field never changed. So the creation item stays the same however often the issue is edited, and a key that a move replaced stays searchable.
+- A change item is written for a history that changed at least one field of `fields`. `Comment` is never one: the changelog keeps the text of a deleted comment under that field.
+- `sender.id` is the user's `key`, which a rename does not change, and `sender.name` the display name. A comment or change without an author gets the name `(unknown)` and no id.
+- Text is plain text made from Jira's wiki markup. Bold, italic, citation and monospace markers, headings, quotes, lists, table bars, colors and panels are dropped and their words kept. A mention `[~name]` becomes `@name`, with no lookup. A link becomes its text and address, an attachment `[attachment: name]`, and an image `[image: name]`. `{code}` and `{noformat}` blocks are kept as written. Markup the plugin does not know stays as written, so that no word is lost. The same markup always gives the same text, so an item that did not change is not stored again.
+- Texts are cut at 1,000,000 characters, with a `log` record that names the item and not its content. Names, keys and summaries are cut at 1,000 characters.
+- Times are written in RFC 3339 with the server's offset: Jira's `+0000` becomes `+00:00`.
+- `extra` holds the issue's security level, `{"security": {"id", "name"}}`, on every item of an issue that has one, and a comment's `{"visibility": {"type", "value"}}` when Jira restricts it to a role or a group. The plugin gives them no restriction. They are what the account that reads them may see.
+- The plugin answers `annotate` from the id alone: `i:` and `h:` are `auto/ticket`, `c:` none. Its `annotator` is `jira-1`.
+- An edited comment keeps its id, so its last text replaces the stored one. A deleted comment or issue stays in the archive. Jira tells no reader which comment was deleted, and the plugin writes no `delete` record.
+
+### Incremental reading
+
+The cursor is `{"v": 1, "scope": "<16 hex digits>", "since": <epoch milliseconds>}`. `scope` is a hash of `base_url` and `jql`: a cursor of another scope starts the source from the beginning, with a `log` record. `since` says that every issue the search matches with `updated` before it has been written. A change of `fields` reaches the issues read before it only with `msgarc run ingest --source NAME --full`.
+
+1. The plugin reads `/rest/api/2/serverInfo`, logs Jira's version, and takes the end of the run, `until`, from the `Date` header of the answer: the server's clock. Every search adds `updated < until`. An issue edited during the run therefore waits for the next run, and the run ends.
+2. The first search starts 5 minutes before `since`, to read again what Jira's index had not caught up with when the previous run ended. It asks `(<jql>) AND updated >= <ms> AND updated < <until> ORDER BY updated ASC, id ASC` with `startAt` 0.
+3. Each next search starts at the `updated` of the last issue of the page, again at `startAt` 0. An issue edited during the run shifts no offset, since no offset is carried over. The issues of the boundary second come twice, and the host keeps them once.
+4. When a full page holds one second only, more issues share that second than a page holds. The plugin then pages through that second, `updated >= S AND updated < S + 1 s`, by `startAt`. If the count of the second changes, an issue comes twice or an issue lies outside it, the plugin reads the second again from 0, up to 4 times, and then fails the run.
+5. A cursor follows every page. When the search has no more issues, the last cursor says `until`.
+
+- Jira sorts by its index and answers with the time in its database. An issue edited while a page is read can come with an `updated` at or after `until`. The plugin writes it, since its content is current, but never moves `since` by it.
+- The comments that the search leaves out, beyond 1,000 for an issue, come from `/rest/api/2/issue/<id>/comment` by `startAt`.
+- A page that fails ends the run after the retries below. The host keeps what came before the last cursor, and the next run continues there.
+
+### Errors and waits
+
+| Answer | What the plugin does |
+|---|---|
+| 429, or 503 with `Retry-After` | waits the seconds of `Retry-After` (10 without them), plus up to a tenth, at most 10 times. A wait longer than 10 minutes fails the run |
+| another 5xx, a timeout, a reset or refused connection | tries again after 1, 2 and 4 seconds, then fails |
+| 401 | fails: the server refused the token in `token_env`, or wants one |
+| 403, 404, 400 | fails with Jira's message: no permission or a login demanded, a `base_url` without Jira's context path, a JQL error |
+| a redirect | fails with where it points |
+| a 2xx that is not Jira's JSON, such as a login page | fails |
+| an answer over 128 MiB | fails: lower `page_size` |
+
+- A request ends within 120 seconds, and a wait goes in pieces of at most 60 seconds. When a request or a piece would follow another without a line between them, the plugin writes a `log` record first, so the host's no-output timeout ([`idle_timeout_minutes`](#host-processing-rules)) does not end a run that waits for the server. That needs an `idle_timeout_minutes` of 3 or more.
+- No error message holds the token. A message names `token_env`, not its value.
+- The plugin keeps no cookie: Jira can refuse a valid token on a request that also carries its session cookie (JRASERVER-76340).
+
+### Limits
+
+- The plugin was measured against one public Jira Data Center 10.3 read anonymously. Bearer tokens, rate limits, restricted comments and security levels were checked against Atlassian's documentation only.
+- Deleted comments and issues stay in the archive.
+- Attachments are named in the text only. The plugin declares neither `attachments` nor `discard`.
+- More than 4 changes of one second's issue count during one read of that second fail the run. The next run tries again.
+- An issue that leaves a second and another that enters it between two pages of one read keep the count the same and are not seen. Only an edit with a time inside that second can enter it, and the next run reads that second again within its 5 minutes.
+
 ## Remote execution (SSH)
 
 When the daemon and the source are on different machines, `ssh` is used as the plugin command. An example is a setup where the daemon runs on a Linux server and the messenger export files are on a Win11 PC. A plugin receives the request on stdin and emits records on stdout, so the protocol passes through an SSH connection unchanged. The host runs `ssh` exactly like any other plugin.
