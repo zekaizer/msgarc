@@ -35,9 +35,15 @@ fn issue(id: u64, updated: i64) -> Issue {
 }
 
 fn page(total: u32, issues: &[(u64, i64)]) -> Page {
+    page_with_left_out(total, issues, 0)
+}
+
+/// A page that also held `left_out` issues it could not read.
+fn page_with_left_out(total: u32, issues: &[(u64, i64)], left_out: usize) -> Page {
     Page {
         total,
         issues: issues.iter().map(|(id, at)| issue(*id, *at)).collect(),
+        left_out: vec!["an issue cannot be read".to_string(); left_out],
     }
 }
 
@@ -465,6 +471,58 @@ fn a_second_that_keeps_changing_or_a_short_count_fails() {
     );
 }
 
+#[test]
+fn an_issue_left_out_counts_as_received_and_moves_nothing() {
+    let advance = climb(None)
+        .advance(page_with_left_out(3, &[(1, T), (2, T + 5000)], 1), H, 50)
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [1, 2]);
+    assert_eq!(advance.next, done(Some(U)), "the last page");
+
+    let advance = climb(Some(T))
+        .advance(page_with_left_out(9, &[(1, T), (2, T + 1000)], 1), H, 50)
+        .unwrap();
+    assert_eq!(advance.next, climb(Some(T + 1000)));
+
+    let advance = sweep(T, 2, Some((5, &[1, 2])), 0)
+        .advance(page_with_left_out(5, &[(3, T)], 1), H, 50)
+        .unwrap();
+    assert_eq!(
+        advance.next,
+        widened(sweep(T, 4, Some((5, &[1, 2, 3])), 0), 1000, true),
+        "the offset passes the issue left out"
+    );
+    let advance = sweep(T, 2, Some((5, &[1, 2])), 0)
+        .advance(page_with_left_out(5, &[], 3), H, 50)
+        .unwrap();
+    assert_eq!(advance.next, widened(climb(Some(T + 1000)), 2000, false));
+    let advance = climb(Some(T))
+        .advance(page_with_left_out(1, &[], 1), H, 50)
+        .unwrap();
+    assert_eq!(advance.next, done(Some(U)));
+}
+
+#[test]
+fn a_full_page_without_a_time_but_with_an_issue_left_out_reads_the_window_after_the_search() {
+    // The place of an issue that cannot be read is unknown, as that of a stray.
+    for readable in [&[][..], &[(1, U - 1000)][..]] {
+        let advance = climb(Some(T + 2500))
+            .advance(page_with_left_out(9, readable, 2), H, 50)
+            .unwrap();
+        assert!(advance.emit.is_empty());
+        assert_eq!(advance.next, sweep(T + 2000, 0, None, 0), "{readable:?}");
+        // Without a start, one window holds every time that may move the search.
+        let advance = climb(None)
+            .advance(page_with_left_out(9, readable, 2), H, 50)
+            .unwrap();
+        assert_eq!(
+            advance.next,
+            widened(sweep(0, 0, None, 0), U - 300_000, false),
+            "{readable:?}"
+        );
+    }
+}
+
 // --- The cursor ---
 
 #[test]
@@ -497,7 +555,8 @@ enum Event {
     Line(Value),
     Request(String),
     Sleep(Duration),
-    /// The model after a request: each issue's id, index time and whether the index caught up.
+    /// The model after a request: the id, the index time and whether the index caught up, of
+    /// each issue the plugin can read.
     World(Vec<(u64, i64, bool)>),
 }
 
@@ -831,6 +890,8 @@ struct Model {
     dress: Option<fn(&mut Issue)>,
     /// Counts the searches of windows wider than a second.
     wide: Rc<Cell<usize>>,
+    /// The issues whose JSON the plugin cannot read.
+    unreadable: BTreeSet<u64>,
 }
 
 impl Model {
@@ -855,6 +916,7 @@ impl Model {
             version: "10.3.26".to_string(),
             dress: None,
             wide: Rc::default(),
+            unreadable: BTreeSet::new(),
         }
     }
 
@@ -887,6 +949,7 @@ impl Model {
         let world = self
             .entries
             .iter()
+            .filter(|e| !self.unreadable.contains(&e.id))
             .map(|e| (e.id, e.idx, e.heals_at.is_none()))
             .collect();
         self.timeline.borrow_mut().push(Event::World(world));
@@ -956,16 +1019,21 @@ impl Source for Model {
             hook(&call, &mut self.entries, self.now);
             self.during = Some(hook);
         }
-        let issues = chosen
+        let (unreadable, readable): (Vec<&Entry>, Vec<&Entry>) = chosen
             .iter()
-            .map(|at| self.issue(&self.entries[*at]))
-            .collect();
-        self.searches.push(call.clone());
-        self.record_world();
-        Ok(Page {
+            .map(|at| &self.entries[*at])
+            .partition(|entry| self.unreadable.contains(&entry.id));
+        let page = Page {
             total: call.total,
-            issues,
-        })
+            issues: readable.iter().map(|entry| self.issue(entry)).collect(),
+            left_out: unreadable
+                .iter()
+                .map(|entry| format!("issue DEMO-{} cannot be read", entry.id))
+                .collect(),
+        };
+        self.searches.push(call);
+        self.record_world();
+        Ok(page)
     }
 
     fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<Option<CommentPage>, Failure> {
@@ -1087,14 +1155,18 @@ impl Host {
         Fetched { lines, result }
     }
 
-    /// Whether the host holds the last version of every issue of `model`, and its comments.
+    /// The issues of `model` that the host does not hold in their last version with their
+    /// comments, and the unreadable ones it does hold.
     fn missing(&self, model: &Model) -> Vec<String> {
         model
             .entries
             .iter()
             .filter(|entry| {
-                self.items.get(&format!("i:{}", entry.id))
-                    != Some(&format!("DEMO-{} v{}", entry.id, entry.version))
+                let held = self.items.get(&format!("i:{}", entry.id));
+                if model.unreadable.contains(&entry.id) {
+                    return held.is_some();
+                }
+                held != Some(&format!("DEMO-{} v{}", entry.id, entry.version))
                     || entry
                         .comments
                         .iter()
@@ -1572,6 +1644,34 @@ fn a_page_of_issues_all_edited_during_the_run_ends_the_run_where_it_was() {
 }
 
 #[test]
+fn an_unreadable_issue_is_left_out_with_a_warning_and_the_run_goes_on() {
+    for page_size in [1, 2, 3, 100] {
+        for unreadable in [1, 4, 7] {
+            let mut model = Model::of(&spread(7));
+            model.unreadable = BTreeSet::from([unreadable]);
+            let mut host = Host::default();
+            let run = host.fetch(&mut model, &config(page_size), None);
+            let label = format!("page {page_size}, issue {unreadable}");
+            assert_eq!(run.result, Ok(()), "{label}");
+            assert!(
+                host.missing(&model).is_empty(),
+                "{label}: {:?}",
+                host.missing(&model)
+            );
+            assert_eq!(host.items.len(), 6, "{label}");
+            assert_eq!(host.cursors.last(), Some(&U), "{label}");
+            let warning = json!({
+                "type": "log", "level": "warn",
+                "msg": format!("issue DEMO-{unreadable} cannot be read"),
+            });
+            assert!(run.lines.contains(&warning), "{label}: {:?}", run.logs());
+            // A page of one issue costs two searches for each issue as it is.
+            assert!(model.searches.len() <= 18, "{label}: {:?}", model.searches);
+        }
+    }
+}
+
+#[test]
 fn a_run_without_a_position_leaves_a_cursor_when_its_first_page_moves_nothing() {
     // Five issues edited about a minute before the run: none is older than the index lag.
     let recent: Vec<(u64, i64)> = (1..=5)
@@ -1861,6 +1961,8 @@ enum Disorder {
     /// run. Some issues were edited in the minutes before the run, and the index catches up
     /// within its first minute.
     Strays,
+    /// As `None`, and the plugin cannot read one issue in four.
+    Unreadable,
 }
 
 /// A world of clustered seconds where issues are edited between pages and while a page is read,
@@ -1924,6 +2026,11 @@ fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
     }
     model.cap = [1000, 1, 2, 3][(next(&mut rng) % 4) as usize];
     let page_size = 1 + (next(&mut rng) % 5) as u32;
+    if disorder == Disorder::Unreadable {
+        model.unreadable = (1..=count)
+            .filter(|_| next(&mut rng).is_multiple_of(4))
+            .collect();
+    }
     let edits = Rc::new(RefCell::new(next(&mut rng) % 6));
     let state = Rc::new(RefCell::new(rng));
     let roll = {
@@ -1984,6 +2091,15 @@ fn seeded_runs_with_a_database_behind_its_index_end_and_lose_nothing() {
 fn seeded_runs_through_dense_strays_read_wide_windows_and_lose_nothing() {
     let wide = seeded_runs_end(Disorder::Strays, true, 40);
     assert!(wide > 10_000, "{wide} searches of wide windows");
+}
+
+#[test]
+fn seeded_runs_leave_out_unreadable_issues_and_lose_no_other() {
+    let unreadable: usize = (1..=150)
+        .map(|seed| world(seed, Disorder::Unreadable).0.unreadable.len())
+        .sum();
+    assert!(unreadable > 300, "{unreadable} unreadable issues");
+    seeded_runs_end(Disorder::Unreadable, true, 150);
 }
 
 #[test]

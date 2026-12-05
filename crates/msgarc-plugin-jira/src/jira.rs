@@ -2,6 +2,7 @@
 //! trust these types.
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 /// Milliseconds since the Unix epoch, the unit of `updated` in JQL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,6 +142,16 @@ pub(crate) struct Change {
 pub(crate) struct Page {
     pub total: u32,
     pub issues: Vec<Issue>,
+    /// One text for each issue of the answer that cannot be read: it names the issue and what is
+    /// wrong with it, and holds no other value of the answer.
+    pub left_out: Vec<String>,
+}
+
+impl Page {
+    /// How many issues the answer holds, which offsets and the count of the search go by.
+    pub(crate) fn received(&self) -> u32 {
+        (self.issues.len() + self.left_out.len()) as u32
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,17 +168,26 @@ pub(crate) struct ServerInfo {
     pub until: Ms,
 }
 
+/// An issue of the answer that cannot be read is left out and named in `Page::left_out`; the
+/// others are read.
 pub(crate) fn parse_search(body: &str) -> Result<Page, String> {
     let wire: wire::Search = json(body, "the search")?;
-    let issues = wire
-        .issues
-        .into_iter()
-        .map(issue)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Page {
+    let mut page = Page {
         total: wire.total,
-        issues,
-    })
+        issues: vec![],
+        left_out: vec![],
+    };
+    for (at, raw) in wire.issues.into_iter().enumerate() {
+        match issue(raw.get()) {
+            Ok(issue) => page.issues.push(issue),
+            Err(Unread::Issue(fault)) => page.left_out.push(format!(
+                "{} cannot be read and is left out: {fault}",
+                named(raw.get(), at)
+            )),
+            Err(Unread::Search(message)) => return Err(message),
+        }
+    }
+    Ok(page)
 }
 
 pub(crate) fn parse_comments(body: &str) -> Result<CommentPage, String> {
@@ -228,36 +248,95 @@ fn json<'a, T: Deserialize<'a>>(body: &'a str, what: &str) -> Result<T, String> 
         .map_err(|e| format!("the answer to {what} is not what Jira sends: {e}"))
 }
 
-fn issue(wire: wire::Issue) -> Result<Issue, String> {
-    let key = wire.key;
-    let at = |field: &str| format!("{key}: {field}");
+/// Why the JSON of one issue of a search answer gives no issue.
+enum Unread {
+    /// The issue is left out. The text names a member and what is wrong with it, and holds no
+    /// value of the answer.
+    Issue(String),
+    /// The search did not answer what was asked: the run fails with this text.
+    Search(String),
+}
+
+/// What a `log` record calls an issue that cannot be read: its key and id as far as they can be
+/// read, or else its place in the page.
+fn named(raw: &str, at: usize) -> String {
+    let wire = serde_json::from_str::<wire::Issue>(raw).ok();
+    let text = |raw: Option<&RawValue>| serde_json::from_str::<String>(raw?.get()).ok();
+    let key = wire
+        .as_ref()
+        .and_then(|wire| text(wire.key))
+        .map(|key| crate::item::first(&key, crate::item::MAX_NAME_CHARS));
     let id = wire
-        .id
+        .as_ref()
+        .and_then(|wire| text(wire.id))
+        .and_then(|id| id.parse::<u64>().ok());
+    match (key, id) {
+        (Some(key), Some(id)) => format!("issue {key} (id {id})"),
+        (Some(key), None) => format!("issue {key}"),
+        (None, Some(id)) => format!("the issue of id {id}"),
+        (None, None) => format!("issue {} of the page", at + 1),
+    }
+}
+
+/// A member of an issue, read apart from the others so that a fault is known by its name.
+fn member<'a, T: Deserialize<'a>>(
+    raw: Option<&'a RawValue>,
+    name: &str,
+) -> Result<Option<T>, Unread> {
+    raw.map(|raw| serde_json::from_str(raw.get()))
+        .transpose()
+        .map_err(|e| Unread::Issue(format!("{name} {}", fault(&e))))
+}
+
+fn required<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>, name: &str) -> Result<T, Unread> {
+    member(raw, name)?.ok_or_else(|| Unread::Issue(format!("{name} is missing")))
+}
+
+/// The kind of a JSON error. serde's own text quotes values of the answer.
+fn fault(error: &serde_json::Error) -> &'static str {
+    match error.classify() {
+        serde_json::error::Category::Data => "is not of the form Jira sends",
+        _ => "holds text that is not valid JSON",
+    }
+}
+
+fn issue(raw: &str) -> Result<Issue, Unread> {
+    let wire: wire::Issue =
+        serde_json::from_str(raw).map_err(|e| Unread::Issue(format!("the issue {}", fault(&e))))?;
+    let id = required::<String>(wire.id, "id")?
         .parse()
-        .map_err(|_| format!("{}: is not a number: {:?}", at("id"), wire.id))?;
-    let fields = wire.fields;
-    let time = |field: &str, raw: Option<String>| {
-        let raw = raw.ok_or_else(|| format!("{} is missing", at(field)))?;
-        Stamp::parse(&raw).map_err(|e| format!("{}: {e}", at(field)))
+        .map_err(|_| Unread::Issue("id is not a number".to_string()))?;
+    let key: String = required(wire.key, "key")?;
+    let fields: wire::Fields = required(wire.fields, "fields")?;
+    let time = |raw: Option<&RawValue>, name: &str| {
+        Stamp::parse(&required::<String>(raw, name)?)
+            .map_err(|_| Unread::Issue(format!("{name} is not a time")))
     };
-    let created = time("created", fields.created)?;
-    let updated = time("updated", fields.updated)?;
-    let block = fields.comment.unwrap_or_default();
-    let mut list = comments(block.comments, &key)?;
+    let created = time(fields.created, "fields.created")?;
+    let updated = time(fields.updated, "fields.updated")?;
+    let block: wire::CommentBlock = member(fields.comment, "fields.comment")?.unwrap_or_default();
+    let mut list = comments(block.comments, &key).map_err(|_| {
+        Unread::Issue(
+            "fields.comment holds a comment whose id is not a number or whose created is not a time"
+                .to_string(),
+        )
+    })?;
     list.sort_by_key(|comment| (comment.created.ms, comment.id));
     list.dedup_by_key(|comment| comment.id);
-    let changelog = wire
-        .changelog
-        .ok_or_else(|| format!("the answer lacks the changelog of issue {key} (id {id})"))?;
+    let changelog: wire::Changelog = member(wire.changelog, "changelog")?.ok_or_else(|| {
+        Unread::Search(format!(
+            "the answer lacks the changelog of issue {key} (id {id})"
+        ))
+    })?;
     let returned = changelog.histories.len() as u32;
     let mut history = changelog
         .histories
         .into_iter()
         .map(|h| {
-            Ok(History {
-                id: number(&h.id, &at("history id"))?,
+            Some(History {
+                id: h.id.parse().ok()?,
                 author: h.author.and_then(person),
-                created: time("history created", h.created)?,
+                created: Stamp::parse(&h.created?).ok()?,
                 changes: h
                     .items
                     .into_iter()
@@ -270,16 +349,22 @@ fn issue(wire: wire::Issue) -> Result<Issue, String> {
                     .collect(),
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            Unread::Issue(
+                "changelog holds a history whose id is not a number or whose created is not a time"
+                    .to_string(),
+            )
+        })?;
     history.sort_by_key(|h| (h.created.ms, h.id));
     Ok(Issue {
         id: IssueId(id),
-        summary: fields.summary.unwrap_or_default(),
-        description: fields.description,
+        summary: member(fields.summary, "fields.summary")?.unwrap_or_default(),
+        description: member(fields.description, "fields.description")?,
         created,
         updated,
-        creator: fields.creator.and_then(person),
-        security: fields.security.map(|s| Named {
+        creator: member(fields.creator, "fields.creator")?.and_then(person),
+        security: member::<wire::Security>(fields.security, "fields.security")?.map(|s| Named {
             id: s.id.unwrap_or_default(),
             name: s.name.unwrap_or_default(),
         }),
@@ -334,31 +419,46 @@ fn person(user: wire::User) -> Option<Person> {
 /// fields are ignored: the server adds fields over versions.
 mod wire {
     use serde::Deserialize;
+    use serde_json::value::RawValue;
 
+    /// Each issue as raw JSON: one that cannot be read does not cost the page. Raw JSON also
+    /// passes a string escape that no string may hold, such as half of a surrogate pair.
     #[derive(Deserialize)]
-    pub(super) struct Search {
+    pub(super) struct Search<'a> {
         pub total: u32,
-        #[serde(default)]
-        pub issues: Vec<Issue>,
+        #[serde(borrow, default)]
+        pub issues: Vec<&'a RawValue>,
+    }
+
+    /// The members of an issue as raw JSON, null as absent, each read on its own.
+    #[derive(Deserialize)]
+    pub(super) struct Issue<'a> {
+        #[serde(borrow)]
+        pub id: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub key: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub fields: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub changelog: Option<&'a RawValue>,
     }
 
     #[derive(Deserialize)]
-    pub(super) struct Issue {
-        pub id: String,
-        pub key: String,
-        pub fields: Fields,
-        pub changelog: Option<Changelog>,
-    }
-
-    #[derive(Deserialize)]
-    pub(super) struct Fields {
-        pub summary: Option<String>,
-        pub description: Option<String>,
-        pub creator: Option<User>,
-        pub created: Option<String>,
-        pub updated: Option<String>,
-        pub security: Option<Security>,
-        pub comment: Option<CommentBlock>,
+    pub(super) struct Fields<'a> {
+        #[serde(borrow)]
+        pub summary: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub description: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub creator: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub created: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub updated: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub security: Option<&'a RawValue>,
+        #[serde(borrow)]
+        pub comment: Option<&'a RawValue>,
     }
 
     #[derive(Deserialize)]
@@ -643,30 +743,164 @@ pub(crate) mod tests {
         assert_eq!(creator(json!({"displayName": "Ada Example"})), None);
     }
 
+    /// The page of a search answer of three issues: OPS-7, then DEMO-8 of id 10002 as `damage`
+    /// leaves it, then DEMO-9. `rewrite` replaces a text of the answer as sent, for what a JSON
+    /// value cannot hold.
+    fn page_with_a_damaged_issue(
+        damage: impl FnOnce(&mut Value),
+        rewrite: Option<(&str, &str)>,
+    ) -> Page {
+        let mut answer = search_answer();
+        let whole = answer["issues"][0].clone();
+        let mut damaged = whole.clone();
+        damaged["id"] = json!("10002");
+        damaged["key"] = json!("DEMO-8");
+        damaged["fields"]["summary"] = json!("SECRET-SUMMARY");
+        damage(&mut damaged);
+        let mut last = whole.clone();
+        last["id"] = json!("10003");
+        last["key"] = json!("DEMO-9");
+        answer["issues"] = json!([whole, damaged, last]);
+        answer["total"] = json!(3);
+        let mut body = answer.to_string();
+        if let Some((from, to)) = rewrite {
+            assert!(body.contains(from));
+            body = body.replace(from, to);
+        }
+        parse_search(&body).unwrap_or_else(|error| panic!("the whole page fails: {error}"))
+    }
+
+    fn drop_member(of: &mut Value, name: &str) {
+        of.as_object_mut().unwrap().remove(name);
+    }
+
     #[test]
-    fn a_damaged_answer_names_the_issue_and_the_field() {
-        let damage = |path: &[&str], value: Value| {
-            let mut answer = search_answer();
-            let mut at = &mut answer["issues"][0];
-            for step in &path[..path.len() - 1] {
-                at = &mut at[*step];
-            }
-            at[path[path.len() - 1]] = value;
-            parse_search(&answer.to_string()).unwrap_err()
-        };
-        let error = damage(&["fields", "updated"], json!("soon"));
-        assert!(
-            error.contains("OPS-7") && error.contains("updated"),
-            "{error}"
+    fn an_issue_that_cannot_be_read_is_left_out_and_named_without_its_content() {
+        type Damage = fn(&mut Value);
+        let cases: [(&str, Damage, &str, &str); 12] = [
+            (
+                "updated is missing",
+                |issue| drop_member(&mut issue["fields"], "updated"),
+                "issue DEMO-8 (id 10002)",
+                "fields.updated is missing",
+            ),
+            (
+                "updated is a number",
+                |issue| issue["fields"]["updated"] = json!(1_796_094_020_000_i64),
+                "issue DEMO-8 (id 10002)",
+                "fields.updated is not of the form Jira sends",
+            ),
+            (
+                "updated is no time",
+                |issue| issue["fields"]["updated"] = json!("SECRET-TIME"),
+                "issue DEMO-8 (id 10002)",
+                "fields.updated is not a time",
+            ),
+            (
+                "created is null",
+                |issue| issue["fields"]["created"] = Value::Null,
+                "issue DEMO-8 (id 10002)",
+                "fields.created is missing",
+            ),
+            (
+                "fields is null",
+                |issue| issue["fields"] = Value::Null,
+                "issue DEMO-8 (id 10002)",
+                "fields is missing",
+            ),
+            (
+                "the id is not digits",
+                |issue| issue["id"] = json!("SECRET-ID"),
+                "issue DEMO-8 ",
+                "id is not a number",
+            ),
+            (
+                "the id is a number",
+                |issue| issue["id"] = json!(10002),
+                "issue DEMO-8 ",
+                "id is not of the form Jira sends",
+            ),
+            (
+                "the key is missing",
+                |issue| drop_member(issue, "key"),
+                "the issue of id 10002 ",
+                "key is missing",
+            ),
+            (
+                "the issue is no object",
+                |issue| *issue = json!("SECRET-ISSUE"),
+                "issue 2 of the page ",
+                "the issue is not of the form Jira sends",
+            ),
+            (
+                "a comment has no time",
+                |issue| issue["fields"]["comment"]["comments"][0]["created"] = json!("SECRET-TIME"),
+                "issue DEMO-8 (id 10002)",
+                "fields.comment holds a comment",
+            ),
+            (
+                "a history has no number",
+                |issue| issue["changelog"]["histories"][0]["id"] = json!("SECRET-ID"),
+                "issue DEMO-8 (id 10002)",
+                "changelog holds a history",
+            ),
+            (
+                "the changelog is a number",
+                |issue| issue["changelog"] = json!(5),
+                "issue DEMO-8 (id 10002)",
+                "changelog is not of the form Jira sends",
+            ),
+        ];
+        for (case, damage, name, fault) in cases {
+            let page = page_with_a_damaged_issue(damage, None);
+            assert_eq!(page.total, 3, "{case}");
+            let ids: Vec<u64> = page.issues.iter().map(|issue| issue.id.0).collect();
+            assert_eq!(ids, [10001, 10003], "{case}");
+            let [text] = page.left_out.as_slice() else {
+                panic!("{case}: {:?}", page.left_out)
+            };
+            assert!(text.starts_with(name), "{case}: {text}");
+            assert!(
+                text.ends_with(&format!("cannot be read and is left out: {fault}"))
+                    || text.contains(&format!("cannot be read and is left out: {fault} ")),
+                "{case}: {text}"
+            );
+            assert!(!text.contains("SECRET"), "{case}: {text}");
+            assert_eq!(page.received(), 3, "{case}");
+        }
+    }
+
+    #[test]
+    fn half_of_a_surrogate_pair_costs_one_issue_and_not_the_page() {
+        // Jira cuts a text at a count of UTF-16 units, which can split a character.
+        let lone = "\\ud83d";
+        let page = page_with_a_damaged_issue(
+            |issue| issue["fields"]["description"] = json!("SECRET-BODY @@"),
+            Some(("@@", lone)),
         );
-        let error = damage(&["id"], json!("ten"));
-        assert!(error.contains("OPS-7") && error.contains("id"), "{error}");
-        let error = damage(&["fields", "created"], Value::Null);
-        assert!(
-            error.contains("OPS-7") && error.contains("created"),
-            "{error}"
+        assert_eq!(page.issues.len(), 2);
+        assert_eq!(
+            page.left_out,
+            [
+                "issue DEMO-8 (id 10002) cannot be read and is left out: fields.description holds text that is not valid JSON"
+            ]
         );
+        let page =
+            page_with_a_damaged_issue(|issue| issue["key"] = json!("DEMO-@@"), Some(("@@", lone)));
+        assert_eq!(page.issues.len(), 2);
+        assert_eq!(
+            page.left_out,
+            [
+                "the issue of id 10002 cannot be read and is left out: key holds text that is not valid JSON"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_no_search_answer_fails() {
         assert!(parse_search("<html>login</html>").is_err());
+        assert!(parse_search(r#"{"issues": []}"#).is_err());
+        assert!(parse_search(r#"{"total": 1, "issues": {}}"#).is_err());
     }
 
     #[test]

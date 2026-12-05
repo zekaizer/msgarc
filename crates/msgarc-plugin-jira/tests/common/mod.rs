@@ -175,6 +175,8 @@ pub struct State {
     pub comment_page: usize,
     /// Whether answers carry a `Date` header.
     pub date: bool,
+    /// A text of every search answer and what replaces it, for what a JSON value cannot hold.
+    pub rewrite: Option<(String, String)>,
     after_search: Option<Hook>,
 }
 
@@ -195,6 +197,7 @@ impl FakeJira {
             embed: 1000,
             comment_page: 1000,
             date: true,
+            rewrite: None,
             after_search: None,
         }));
         let shared = state.clone();
@@ -376,7 +379,11 @@ fn answer(state: &mut State, request: &Request) -> (u16, String, String) {
             hook(request, &mut state.issues);
             state.after_search = Some(hook);
         }
-        return ok(body);
+        let (status, headers, mut body) = ok(body);
+        if let Some((from, to)) = &state.rewrite {
+            body = body.replace(from, to);
+        }
+        return (status, headers, body);
     }
     let comment = request
         .path

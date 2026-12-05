@@ -455,6 +455,34 @@ fn comments_of_an_issue_deleted_or_hidden_since_the_search_are_kept_as_read() {
 }
 
 #[test]
+fn an_issue_that_cannot_be_read_is_left_out_and_the_run_goes_on() {
+    let jira = FakeJira::start();
+    jira.add(issue(1, T));
+    jira.add(FakeIssue {
+        description: Some("cut in the middle of @@".to_string()),
+        ..issue(2, T + 1000)
+    });
+    jira.add(issue(3, T + 2000));
+    // Half of a surrogate pair, which no JSON string may hold.
+    jira.set(|state| state.rewrite = Some(("@@".to_string(), "\\ud83d".to_string())));
+    let config = jira.config(json!({}));
+    let run = fetch(&config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["i:1", "i:3"]);
+    let warning = json!({
+        "type": "log", "level": "warn",
+        "msg": "issue DEMO-2 (id 2) cannot be read and is left out: fields.description holds text that is not valid JSON",
+    });
+    assert!(run.records.contains(&warning), "{:?}", run.logs());
+    assert_eq!(run.cursors(), [NOW]);
+    assert_eq!(run.records.last().unwrap(), &json!({"type": "done"}));
+
+    let next = fetch(&config, &run.last_cursor());
+    assert!(next.success, "{}", next.stderr);
+    assert_eq!(next.cursors(), [NOW]);
+}
+
+#[test]
 fn a_rate_limit_is_waited_out() {
     let jira = FakeJira::start();
     jira.add(issue(1, T));

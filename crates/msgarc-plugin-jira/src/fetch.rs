@@ -301,7 +301,7 @@ fn settled(issue: &Issue, horizon: Horizon) -> bool {
 
 fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<Advance, String> {
     let until = horizon.until;
-    let got = page.issues.len() as u32;
+    let got = page.received();
     if got == 0 {
         return if page.total == 0 {
             Ok(Advance {
@@ -337,7 +337,8 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
         .iter()
         .filter(|issue| settled(issue, horizon))
         .partition(|issue| from.is_none_or(|from| issue.updated.ms >= from));
-    if usable.is_empty() && stray.is_empty() {
+    // An issue left out has no time at all: its place in the index is unknown, as a stray's.
+    if usable.is_empty() && stray.is_empty() && page.left_out.is_empty() {
         return Ok(Advance {
             emit: page.issues,
             next: Plan::Done { frontier: from },
@@ -375,9 +376,12 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
             "more issues than one page share one second; reading that second by offset",
         ),
         None => {
-            let at = from
-                .map(|from| Ms(from.0 - from.0.rem_euclid(SECOND_MS)))
-                .expect("a time before `from` implies a `from`");
+            let (at, width) = match from {
+                Some(from) => (Ms(from.0 - from.0.rem_euclid(SECOND_MS)), width),
+                // Only issues left out on a first page: no time is known, so one window holds
+                // every time that may move the search.
+                None => (Ms(0), i64::MAX),
+            };
             // A wide window ends where issues are settled, so that one whose index catches up
             // while the window is read leaves it and changes its count. Past that, one window
             // reaches `until`: the next run reads that stretch again, and a window of a second
@@ -391,7 +395,7 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
                     horizon.until.0 - at.0
                 }
                 .max(SECOND_MS),
-                "a full page held only issues that answer with a time before the search; reading the window after it by offset",
+                "a full page held no time that may move the search; reading the window after it by offset",
             )
         }
     };
@@ -452,7 +456,7 @@ impl Sweep {
                 wait: Duration::from_secs(1 << self.restarts),
             });
         }
-        let got = page.issues.len() as u32;
+        let got = page.received();
         if got == 0 && self.start_at < page.total {
             return Err(
                 "the search returned an empty page inside one window although its count says more"
@@ -556,6 +560,9 @@ pub(crate) fn run<S: Source, W: Write>(
         let page = call(out, sleeper, "GET /rest/api/2/search", || {
             source.search(&query)
         })?;
+        for left_out in &page.left_out {
+            out.log("warn", left_out)?;
+        }
         let Advance {
             emit,
             next,

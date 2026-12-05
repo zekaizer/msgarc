@@ -12,7 +12,8 @@ blake3.workspace = true
 jiff.workspace = true
 msgarc-protocol.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value`: an issue of a search answer is read on its own (plugins.md, "Errors and waits").
+serde_json = { workspace = true, features = ["raw_value"] }
 # The client msgarc-core uses, with rustls and ring; no cookie store (ADR 0017).
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 
