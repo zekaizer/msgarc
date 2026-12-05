@@ -611,6 +611,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_user_is_named_by_what_jira_gives() {
+        let creator = |user: Value| {
+            let mut answer = search_answer();
+            answer["issues"][0]["fields"]["creator"] = user;
+            parse_search(&answer.to_string()).unwrap().issues[0]
+                .creator
+                .clone()
+        };
+        let person = |key: &str, name: &str| {
+            Some(Person {
+                key: key.to_string(),
+                name: name.to_string(),
+            })
+        };
+        assert_eq!(
+            creator(json!({"name": "ada", "displayName": "Ada Example"})),
+            person("ada", "Ada Example")
+        );
+        assert_eq!(
+            creator(json!({"key": "JIRAUSER10100", "name": "ada"})),
+            person("JIRAUSER10100", "ada")
+        );
+        assert_eq!(
+            creator(json!({"key": "JIRAUSER10100"})),
+            person("JIRAUSER10100", "JIRAUSER10100")
+        );
+        assert_eq!(creator(json!({"displayName": "Ada Example"})), None);
+    }
+
+    #[test]
     fn a_damaged_answer_names_the_issue_and_the_field() {
         let damage = |path: &[&str], value: Value| {
             let mut answer = search_answer();

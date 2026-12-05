@@ -368,8 +368,16 @@ mod tests {
 
     #[test]
     fn a_jql_must_balance_and_not_be_blank() {
-        for jql in ["", "   ", "a = 1) OR (b = 2", "(a = 1", "a = \"x", "a = 'x"] {
-            refused(json!({"jql": jql}));
+        for (jql, why) in [
+            ("", "jql is blank"),
+            ("   ", "jql is blank"),
+            ("a = 1) OR (b = 2", "closes a parenthesis it did not open"),
+            ("(a = 1", "a parenthesis that does not close"),
+            ("a = \"x", "a quote that does not close"),
+            ("a = 'x", "a quote that does not close"),
+        ] {
+            let error = refused(json!({"jql": jql}));
+            assert!(error.contains(why), "{jql:?}: {error}");
         }
         assert!(config(json!({"jql": "(a = 1) OR (b = 2)"})).is_ok());
     }
@@ -464,6 +472,23 @@ mod tests {
         assert!(config(json!({"base_url": "https://jira.example.com", "token_env": "T"})).is_ok());
         assert!(config(json!({"base_url": "http://jira.example.com"})).is_ok());
         refused(json!({"token_env": " "}));
+        // `127.1` names 127.0.0.1 to the resolver but is no address to the parser: refused.
+        for host in [
+            "localhost.example.com",
+            "127.0.0.1.example.com",
+            "[::2]",
+            "127.1",
+        ] {
+            let url = format!("http://{host}:8080");
+            refused(json!({"base_url": url, "token_env": "T"}));
+        }
+        for host in ["127.0.0.1", "127.5.6.7", "[::1]", "localhost"] {
+            let url = format!("http://{host}:8080");
+            assert!(
+                config(json!({"base_url": url, "token_env": "T"})).is_ok(),
+                "{host}"
+            );
+        }
     }
 
     #[test]
@@ -488,5 +513,13 @@ mod tests {
             scope(json!({"base_url": "https://jira.example.com/jira"}))
         );
         assert_ne!(first, scope(json!({"jql": "project = OPS"})));
+    }
+
+    #[test]
+    fn the_scope_of_a_source_never_changes_across_versions() {
+        // A changed hash would make every source read everything again. Computed apart from this
+        // code: BLAKE3 of "https://jira.example.com\0project = DEMO", 16 hex digits.
+        let scope = config(json!({})).unwrap().scope();
+        assert_eq!(scope, "c967ba5b0ee8c4ba");
     }
 }

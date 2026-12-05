@@ -644,6 +644,8 @@ struct Model {
     /// The `until` of the last run.
     until: i64,
     version: String,
+    /// Changes every issue the model answers with.
+    dress: Option<fn(&mut Issue)>,
 }
 
 impl Model {
@@ -666,6 +668,7 @@ impl Model {
             requests: 0,
             until: 0,
             version: "10.3.26".to_string(),
+            dress: None,
         }
     }
 
@@ -701,6 +704,9 @@ impl Model {
             total: entry.comments.len() as u32,
             list: entry.comments.iter().take(self.embed).cloned().collect(),
         };
+        if let Some(dress) = self.dress {
+            dress(&mut issue);
+        }
         issue
     }
 }
@@ -959,6 +965,26 @@ fn a_long_version_is_cut_in_the_log() {
     assert_eq!(
         run.logs()[0],
         format!("Jira {} (Server)", "9".repeat(1_000))
+    );
+}
+
+#[test]
+fn a_cut_text_and_a_short_changelog_are_logged_without_their_content() {
+    let mut model = Model::of(&[(1, T)]);
+    model.dress = Some(|issue| {
+        issue.description = Some("x".repeat(item::MAX_TEXT_CHARS + 1));
+        issue.history_missing = 2;
+    });
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    let logs = run.logs();
+    assert!(
+        logs.contains(&"the text of i:1 was cut at 1000000 characters".to_string()),
+        "{logs:?}"
+    );
+    assert!(
+        logs.contains(&"the changelog of issue 1 lacks 2 entries".to_string()),
+        "{logs:?}"
     );
 }
 

@@ -380,6 +380,36 @@ mod tests {
     }
 
     #[test]
+    fn the_first_values_are_found_whatever_the_case_of_the_field() {
+        let mut moved = issue(search_answer());
+        moved.history = vec![history(
+            1,
+            "2026-11-02T09:16:00Z",
+            &[
+                ("KEY", "jira", Some("DEMO-1"), Some("OPS-7")),
+                ("Summary", "jira", Some("Login fails"), Some("x")),
+                ("DESCRIPTION", "jira", Some("*was* empty"), Some("y")),
+            ],
+        )];
+        let creation = &items(&moved, &kept(None)).items[0];
+        assert_eq!(creation.title.as_deref(), Some("DEMO-1 Login fails"));
+        assert_eq!(creation.text, "was empty");
+    }
+
+    #[test]
+    fn an_issue_without_a_creator_is_created_by_no_one_known() {
+        let mut answer = search_answer();
+        answer["issues"][0]["fields"]
+            .as_object_mut()
+            .unwrap()
+            .remove("creator");
+        let creation = items(&issue(answer), &kept(None)).items.remove(0);
+        assert_eq!(creation.id, "i:10001");
+        assert_eq!(creation.sender.id, None);
+        assert_eq!(creation.sender.name, "(unknown)");
+    }
+
+    #[test]
     fn a_change_item_holds_one_line_per_kept_field() {
         let mut edited = issue(search_answer());
         edited.comments.list.clear();
