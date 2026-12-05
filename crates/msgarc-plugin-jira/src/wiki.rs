@@ -67,21 +67,48 @@ fn block(text: &str, quoted: bool) -> String {
     lines.join("\n")
 }
 
-/// Where each `{quote}` of a stretch of prose starts and ends.
+/// The stretch that each `{quote}` of a stretch of prose takes out of it, where the quote opens
+/// or closes. A `{quote}` in a line that block markup starts leaves the line whole: its stretch
+/// is the empty one at the end of that line, and `inline` drops the macro. One that `inline`
+/// reads as text or inside a link is none: after a `\`, inside `{{...}}`, a link or the braces
+/// of another macro.
 fn quotes(segment: &Segment) -> Vec<(usize, usize)> {
     let Segment::Prose(chars) = segment else {
         return vec![];
     };
     let mut found = vec![];
-    let mut i = 0;
-    while i < chars.len() {
-        match macro_at(&chars[i..]) {
-            Some(("quote", used)) => {
-                found.push((i, i + used));
-                i += used;
-            }
-            _ => i += 1,
+    let mut start = 0;
+    for line in chars.split(|c| *c == '\n') {
+        let end = start + line.len();
+        let mut whole = None;
+        let mut i = 0;
+        while i < line.len() {
+            let next = line.get(i + 1);
+            i += match line[i] {
+                '\\' if next.is_some_and(|n| *n == '\\' || ESCAPABLE.contains(*n)) => 2,
+                '[' => link(&line[i..]).map_or(1, |(_, used)| used),
+                '{' if next == Some(&'{') => {
+                    span(line, i + 2, ['}', '}']).map_or(1, |close| close + 2 - i)
+                }
+                '{' => match macro_at(&line[i..]) {
+                    Some(("quote", used)) => {
+                        let whole = *whole.get_or_insert_with(|| {
+                            let text: String = line.iter().collect();
+                            !matches!(shape(text.trim()), Shape::Plain)
+                        });
+                        found.push(match whole {
+                            true => (end, end),
+                            false => (start + i, start + i + used),
+                        });
+                        used
+                    }
+                    Some((_, used)) => used,
+                    None => 1,
+                },
+                _ => 1,
+            };
         }
+        start = end + 1;
     }
     found
 }
@@ -846,6 +873,67 @@ mod tests {
     }
 
     #[test]
+    fn an_escaped_quote_macro_is_text_and_quotes_nothing() {
+        for (wiki, text) in [
+            (
+                "Write \\{quote} on a line, the quoted words, then \\{quote} again.",
+                "Write {quote} on a line, the quoted words, then {quote} again.",
+            ),
+            (
+                "see {{\\{quote}}} and {{\\{quote}}}",
+                "see \\{quote} and \\{quote}",
+            ),
+            ("\\{quote} {quote}said{quote}", "{quote}\n> said"),
+            ("{quote}said \\{quote} too{quote}", "> said {quote} too"),
+            ("zebra\\\\{quote}quokka{quote}", "zebra\n> quokka"),
+            ("zebra\\\\\\{quote}quokka", "zebra\n{quote}quokka"),
+            ("{{a {quote} b}} {quote}c{quote}", "a {quote} b\n> c"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_quote_macro_breaks_no_list_item_heading_table_row_or_link() {
+        for (wiki, text) in [
+            ("* {quote}alpha{quote}", "- alpha"),
+            ("h2. {quote}title{quote}", "title"),
+            ("bq. {quote}x{quote}", "> x"),
+            (
+                "[{quote}x{quote}|https://example.com]",
+                "x (https://example.com)",
+            ),
+            (
+                "see [{quote}x{quote}|https://example.com] now",
+                "see x (https://example.com) now",
+            ),
+            ("|{quote}alpha{quote}|beta|", "alpha | beta"),
+            // A line that lies in the quote whole keeps its mark.
+            (
+                "{quote}\n* one\n|a|b|\nh2. t\n{quote}\nafter",
+                "> - one\n> a | b\n> t\nafter",
+            ),
+            // The quote opens or closes at the end of such a line.
+            (
+                "* {quote}alpha\nbeta\n{quote}\ngamma",
+                "- alpha\n> beta\ngamma",
+            ),
+            (
+                "{quote}\nalpha\n* beta{quote}\ngamma",
+                "> alpha\n> - beta\ngamma",
+            ),
+            ("|a|{quote}|\nb\n{quote}c", "a |\n> b\nc"),
+            // A `{quote}` in a link pairs with none outside it.
+            (
+                "{quote}a [b{quote}|https://example.com] c{quote} d",
+                "> a b (https://example.com) c\nd",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn an_image_takes_only_parameters_of_their_form() {
         for (wiki, text) in [
             ("!x.png|thumbnail! ok", "[image: x.png] ok"),
@@ -1103,8 +1191,9 @@ mod tests {
             for _ in 0..1 + next(&mut state) % 30 {
                 let word = WORDS[(next(&mut state) as usize) % WORDS.len()];
                 let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
-                let token = match next(&mut state) % 14 {
+                let token = match next(&mut state) % 15 {
                     0..=2 => word.to_string(),
+                    14 => "\\{quote}".to_string(),
                     13 => {
                         let mark = ["*", "_"][(next(&mut state) % 2) as usize];
                         format!("{mark}{{{mark}}}{word} {other}{{{mark}}}{mark}")
@@ -1140,6 +1229,17 @@ mod tests {
                     "{word} lost: {wiki:?} gave {text:?}"
                 );
             }
+            // A `{quote}` after an odd count of `\` is escaped: its name is text.
+            let escaped = wiki
+                .match_indices("{quote}")
+                .filter(|(at, _)| {
+                    wiki[..*at].chars().rev().take_while(|c| *c == '\\').count() % 2 == 1
+                })
+                .count();
+            assert!(
+                count(&text, "quote") + count(&tips, "quote") >= escaped,
+                "an escaped {{quote}} lost: {wiki:?} gave {text:?}"
+            );
         }
     }
 
