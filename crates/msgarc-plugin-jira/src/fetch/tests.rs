@@ -90,7 +90,11 @@ fn a_run_starts_five_minutes_before_its_cursor() {
 fn each_plan_asks_its_own_search() {
     let config = config(50);
     let jql = &config.jql;
-    let text = |plan: Plan| plan.query(jql, 50, Ms(U)).map(|q| (q.text(), q.start_at));
+    let text = |plan: Plan| {
+        plan.query(jql, 50, Ms(U))
+            .unwrap()
+            .map(|q| (q.text(), q.start_at))
+    };
     assert_eq!(
         text(climb(None)),
         Some((
@@ -128,8 +132,19 @@ fn each_plan_asks_its_own_search() {
         ))
     );
     assert_eq!(text(done(Some(T))), None);
-    let query = climb(None).query(jql, 50, Ms(U)).unwrap();
+    let query = climb(None).query(jql, 50, Ms(U)).unwrap().unwrap();
     assert_eq!(query.max_results, 50);
+}
+
+#[test]
+fn a_second_is_not_read_past_the_ten_thousandth_issue() {
+    let config = config(100);
+    let at = |start_at: u32| sweep(T, start_at, Some((20_000, &[1])), 0);
+    let query = at(9_900).query(&config.jql, 100, Ms(U)).unwrap().unwrap();
+    assert_eq!(query.start_at, 9_900);
+    let error = at(10_000).query(&config.jql, 100, Ms(U)).unwrap_err();
+    assert!(error.contains("10,000 issues"), "{error}");
+    assert!(at(9_901).query(&config.jql, 100, Ms(U)).is_err());
 }
 
 #[test]

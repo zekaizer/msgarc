@@ -28,6 +28,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(600);
 /// The longest sleep between two lines on stdout, which the host's no-output timeout watches.
 const PAUSE_SLICE: Duration = Duration::from_secs(60);
 const CURSOR_VERSION: u32 = 1;
+/// Jira 11.2 and later answer no search whose `startAt` and `maxResults` pass this.
+const MAX_OFFSET: u32 = 10_000;
 
 /// What the loop needs from Jira: `Http` in the plugin, an in-memory model in the tests.
 pub(crate) trait Source {
@@ -214,19 +216,30 @@ impl Plan {
         Plan::Climb { from }
     }
 
-    pub(crate) fn query<'a>(&self, jql: &'a Jql, max_results: u32, until: Ms) -> Option<Query<'a>> {
+    pub(crate) fn query<'a>(
+        &self,
+        jql: &'a Jql,
+        max_results: u32,
+        until: Ms,
+    ) -> Result<Option<Query<'a>>, String> {
         let (from, until, start_at) = match self {
             Plan::Climb { from } => (*from, until, 0),
+            Plan::Sweep(sweep) if sweep.start_at + max_results > MAX_OFFSET => {
+                return Err(
+                    "more than 10,000 issues share one second; Jira 11.2 and later cannot page past that"
+                        .to_string(),
+                );
+            }
             Plan::Sweep(sweep) => (Some(sweep.at), sweep.end(until), sweep.start_at),
-            Plan::Done { .. } => return None,
+            Plan::Done { .. } => return Ok(None),
         };
-        Some(Query {
+        Ok(Some(Query {
             jql,
             from,
             until,
             start_at,
             max_results,
-        })
+        }))
     }
 
     /// What a cursor may claim after the page that led here.
@@ -428,7 +441,7 @@ pub(crate) fn run<S: Source, W: Write>(
         Resume::Fresh | Resume::Foreign => None,
     };
     let mut plan = Plan::start(resume);
-    while let Some(query) = plan.query(&config.jql, config.page_size, info.until) {
+    while let Some(query) = plan.query(&config.jql, config.page_size, info.until)? {
         let page = call(out, sleeper, "GET /rest/api/2/search", || {
             source.search(&query)
         })?;
