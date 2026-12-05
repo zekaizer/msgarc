@@ -1,0 +1,458 @@
+//! `[source.config]`, parsed once. Every later stage takes these types and does not check again.
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+const DEFAULT_PAGE_SIZE: u32 = 100;
+const MAX_PAGE_SIZE: u32 = 1000;
+/// The changelog fields kept as change items when `fields` is absent.
+const DEFAULT_FIELDS: [&str; 10] = [
+    "status",
+    "assignee",
+    "resolution",
+    "summary",
+    "description",
+    "Key",
+    "project",
+    "priority",
+    "issuetype",
+    "Fix Version",
+];
+
+#[derive(Debug)]
+pub struct Config {
+    pub(crate) base_url: BaseUrl,
+    pub(crate) jql: Jql,
+    /// The name of the variable; its value is read only when a fetch connects.
+    pub(crate) token_env: Option<String>,
+    pub(crate) ca_file: Option<PathBuf>,
+    pub(crate) kept: Kept,
+    pub(crate) page_size: u32,
+    pub(crate) restrictions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    base_url: String,
+    jql: String,
+    token_env: Option<String>,
+    ca_file: Option<String>,
+    fields: Option<Vec<String>>,
+    #[serde(default = "default_page_size")]
+    page_size: u32,
+    #[serde(default)]
+    restrictions: Vec<String>,
+}
+
+fn default_page_size() -> u32 {
+    DEFAULT_PAGE_SIZE
+}
+
+impl Config {
+    /// Everything that can be checked without a network, a file or a secret.
+    pub fn parse(value: Value) -> Result<Config, String> {
+        let invalid = |e: String| format!("[source.config] is not valid: {e}");
+        let raw: Raw = serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?;
+        Config::check(raw).map_err(invalid)
+    }
+
+    fn check(raw: Raw) -> Result<Config, String> {
+        let base_url = BaseUrl::parse(&raw.base_url)?;
+        if !(1..=MAX_PAGE_SIZE).contains(&raw.page_size) {
+            return Err(format!(
+                "page_size must be 1 to {MAX_PAGE_SIZE}, not {}",
+                raw.page_size
+            ));
+        }
+        if let Some(name) = &raw.token_env {
+            if name.trim().is_empty() {
+                return Err("token_env is blank".to_string());
+            }
+            if !base_url.is_tls() && !base_url.is_loopback() {
+                return Err(format!(
+                    "token_env needs an https base_url or a loopback one, not {}: the token would cross the network in plain text",
+                    base_url.0
+                ));
+            }
+        }
+        Ok(Config {
+            base_url,
+            jql: Jql::parse(&raw.jql)?,
+            token_env: raw.token_env,
+            ca_file: raw.ca_file.map(PathBuf::from),
+            kept: Kept::parse(raw.fields)?,
+            page_size: raw.page_size,
+            restrictions: raw.restrictions,
+        })
+    }
+
+    /// What a cursor belongs to: 16 hex digits of BLAKE3 over `base_url`, a NUL and `jql`.
+    pub(crate) fn scope(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.base_url.0.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.jql.0.as_bytes());
+        hasher.finalize().to_hex()[..16].to_string()
+    }
+}
+
+/// `http(s)://host[:port][/context]` without a trailing `/`, user, query or fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BaseUrl(String);
+
+impl BaseUrl {
+    fn parse(text: &str) -> Result<BaseUrl, String> {
+        let bad = |why: &str| Err(format!("base_url {text:?} {why}"));
+        if text.contains('#') {
+            return bad("has a fragment");
+        }
+        let Ok(uri) = text.trim().parse::<ureq::http::Uri>() else {
+            return bad("is not an address");
+        };
+        let scheme = uri.scheme_str().map(str::to_ascii_lowercase);
+        if !matches!(scheme.as_deref(), Some("http" | "https")) {
+            return bad("must start with https:// or http://");
+        }
+        let Some(authority) = uri.authority().filter(|a| !a.host().is_empty()) else {
+            return bad("has no host");
+        };
+        if authority.as_str().contains('@') {
+            return bad("holds a user; give the token through token_env");
+        }
+        if uri.query().is_some() {
+            return bad("has a query");
+        }
+        let path = uri.path().trim_end_matches('/');
+        Ok(BaseUrl(format!(
+            "{}://{}{path}",
+            scheme.unwrap_or_default(),
+            authority.as_str().to_ascii_lowercase()
+        )))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn is_tls(&self) -> bool {
+        self.0.starts_with("https://")
+    }
+
+    pub(crate) fn is_loopback(&self) -> bool {
+        let host = self
+            .0
+            .parse::<ureq::http::Uri>()
+            .ok()
+            .and_then(|uri| uri.host().map(str::to_string))
+            .unwrap_or_default();
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    pub(crate) fn endpoint(&self, path: &str) -> String {
+        format!("{}{path}", self.0)
+    }
+}
+
+/// A JQL that is not blank, whose quotes close and parentheses balance, and that holds no
+/// `ORDER BY` outside a quoted string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Jql(String);
+
+impl Jql {
+    fn parse(text: &str) -> Result<Jql, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("jql is blank".to_string());
+        }
+        let mut quote = None::<char>;
+        let mut escaped = false;
+        let mut depth = 0u32;
+        let mut word = String::new();
+        let mut after_order = false;
+        // `order`, then only whitespace, then `by`, is the clause; `order = 1 AND by = 2` is not.
+        let end_word = |word: &mut String, after_order: &mut bool| -> Result<(), String> {
+            let lower = word.to_lowercase();
+            word.clear();
+            if lower.is_empty() {
+                return Ok(());
+            }
+            if *after_order && lower == "by" {
+                return Err(
+                    "jql holds ORDER BY; leave it out, the plugin orders the search itself"
+                        .to_string(),
+                );
+            }
+            *after_order = lower == "order";
+            Ok(())
+        };
+        for c in text.chars() {
+            if let Some(open) = quote {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    c if c == open => quote = None,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                c if c.is_alphanumeric() || c == '_' => word.push(c),
+                c if c.is_whitespace() => end_word(&mut word, &mut after_order)?,
+                _ => {
+                    end_word(&mut word, &mut after_order)?;
+                    after_order = false;
+                    match c {
+                        '"' | '\'' => quote = Some(c),
+                        '(' => depth += 1,
+                        ')' => {
+                            depth = depth
+                                .checked_sub(1)
+                                .ok_or("jql closes a parenthesis it did not open".to_string())?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        end_word(&mut word, &mut after_order)?;
+        if quote.is_some() {
+            return Err("jql has a quote that does not close".to_string());
+        }
+        if depth != 0 {
+            return Err("jql has a parenthesis that does not close".to_string());
+        }
+        Ok(Jql(text.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The changelog fields kept as change items, lower-cased. It cannot hold `Comment`, whose
+/// changelog items carry the text of deleted comments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Kept(Vec<String>);
+
+impl Kept {
+    fn parse(fields: Option<Vec<String>>) -> Result<Kept, String> {
+        let fields =
+            fields.unwrap_or_else(|| DEFAULT_FIELDS.iter().map(|f| f.to_string()).collect());
+        let mut kept = Vec::with_capacity(fields.len());
+        for field in fields {
+            let field = field.trim().to_lowercase();
+            if field.is_empty() {
+                return Err("fields holds a blank name".to_string());
+            }
+            if field == "comment" {
+                return Err(
+                    "fields may not hold Comment: its changes hold the text of deleted comments"
+                        .to_string(),
+                );
+            }
+            kept.push(field);
+        }
+        Ok(Kept(kept))
+    }
+
+    pub(crate) fn keeps(&self, field: &str) -> bool {
+        self.0.contains(&field.trim().to_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn config(extra: Value) -> Result<Config, String> {
+        let mut value = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO"});
+        for (key, field) in extra.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        Config::parse(value)
+    }
+
+    fn refused(extra: Value) -> String {
+        config(extra.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{extra} is accepted"))
+    }
+
+    #[test]
+    fn a_configuration_with_every_key_parses() {
+        let config = config(json!({
+            "base_url": "https://jira.example.com/jira/",
+            "jql": "  project in (DEMO, OPS)  ",
+            "token_env": "JIRA_TOKEN",
+            "ca_file": "/etc/ssl/example-root.pem",
+            "fields": ["Status", "labels"],
+            "page_size": 50,
+            "restrictions": ["corp"],
+        }))
+        .unwrap();
+        assert_eq!(config.base_url.as_str(), "https://jira.example.com/jira");
+        assert_eq!(config.jql.as_str(), "project in (DEMO, OPS)");
+        assert_eq!(config.token_env.as_deref(), Some("JIRA_TOKEN"));
+        assert_eq!(
+            config.ca_file,
+            Some(PathBuf::from("/etc/ssl/example-root.pem"))
+        );
+        assert!(config.kept.keeps("status") && config.kept.keeps("LABELS"));
+        assert!(!config.kept.keeps("assignee"));
+        assert_eq!(config.page_size, 50);
+        assert_eq!(config.restrictions, ["corp"]);
+    }
+
+    #[test]
+    fn the_defaults_keep_ten_fields_and_ask_a_hundred_issues() {
+        let config = config(json!({})).unwrap();
+        assert_eq!(config.page_size, 100);
+        assert_eq!(config.token_env, None);
+        assert!(config.restrictions.is_empty());
+        for field in DEFAULT_FIELDS {
+            assert!(config.kept.keeps(field), "{field}");
+            assert!(config.kept.keeps(&field.to_uppercase()), "{field}");
+        }
+        assert!(!config.kept.keeps("labels"));
+        assert!(!config.kept.keeps("Comment"));
+    }
+
+    #[test]
+    fn an_unknown_or_a_missing_key_fails() {
+        let error = refused(json!({"overlap_seconds": 60}));
+        assert!(
+            error.starts_with("[source.config] is not valid: "),
+            "{error}"
+        );
+        assert!(error.contains("overlap_seconds"), "{error}");
+        assert!(Config::parse(json!({"jql": "project = DEMO"})).is_err());
+        assert!(Config::parse(json!({"base_url": "https://jira.example.com"})).is_err());
+    }
+
+    #[test]
+    fn a_jql_with_order_by_outside_a_string_fails() {
+        for jql in [
+            "project = DEMO ORDER BY created",
+            "project = DEMO order   by created",
+            "project = DEMO\nORDER\tBY created",
+            "(project = DEMO) Order By key",
+        ] {
+            assert!(refused(json!({"jql": jql})).contains("ORDER BY"), "{jql}");
+        }
+        for jql in [
+            "summary ~ \"order by me\"",
+            "summary ~ 'order by' AND type = Bug",
+            "summary ~ \"say \\\"order by\\\"\"",
+            "reorder by = 1",
+            "order = 1 AND by = 2",
+            "labels = order_by",
+        ] {
+            assert!(config(json!({"jql": jql})).is_ok(), "{jql}");
+        }
+    }
+
+    #[test]
+    fn a_jql_must_balance_and_not_be_blank() {
+        for jql in ["", "   ", "a = 1) OR (b = 2", "(a = 1", "a = \"x", "a = 'x"] {
+            refused(json!({"jql": jql}));
+        }
+        assert!(config(json!({"jql": "(a = 1) OR (b = 2)"})).is_ok());
+    }
+
+    #[test]
+    fn fields_refuse_comment_and_blank_names() {
+        for fields in [
+            json!(["status", "Comment"]),
+            json!(["COMMENT"]),
+            json!([" "]),
+        ] {
+            refused(json!({ "fields": fields }));
+        }
+        let config = config(json!({"fields": []})).unwrap();
+        assert!(!config.kept.keeps("status"));
+    }
+
+    #[test]
+    fn page_size_is_one_to_a_thousand() {
+        refused(json!({"page_size": 0}));
+        refused(json!({"page_size": 1001}));
+        assert_eq!(config(json!({"page_size": 1})).unwrap().page_size, 1);
+        assert_eq!(config(json!({"page_size": 1000})).unwrap().page_size, 1000);
+    }
+
+    #[test]
+    fn base_url_is_an_http_address_without_user_query_or_fragment() {
+        for url in [
+            "jira.example.com",
+            "ftp://jira.example.com",
+            "https://",
+            "https://ada@jira.example.com",
+            "https://jira.example.com/?a=1",
+            "https://jira.example.com/#top",
+        ] {
+            refused(json!({ "base_url": url }));
+        }
+        let parsed = |url: &str| config(json!({ "base_url": url })).unwrap().base_url;
+        assert_eq!(
+            parsed("HTTPS://Jira.Example.com:8443/jira/").as_str(),
+            "https://jira.example.com:8443/jira"
+        );
+        let url = parsed("https://jira.example.com/jira");
+        assert!(url.is_tls() && !url.is_loopback());
+        assert_eq!(
+            url.endpoint("/rest/api/2/search"),
+            "https://jira.example.com/jira/rest/api/2/search"
+        );
+        for loopback in [
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(parsed(loopback).is_loopback(), "{loopback}");
+            assert!(!parsed(loopback).is_tls(), "{loopback}");
+        }
+    }
+
+    #[test]
+    fn a_token_goes_over_https_or_to_a_loopback_address_only() {
+        let error = refused(json!({"base_url": "http://jira.example.com", "token_env": "T"}));
+        assert!(error.contains("token_env"), "{error}");
+        assert!(config(json!({"base_url": "http://127.0.0.1:9", "token_env": "T"})).is_ok());
+        assert!(config(json!({"base_url": "https://jira.example.com", "token_env": "T"})).is_ok());
+        assert!(config(json!({"base_url": "http://jira.example.com"})).is_ok());
+        refused(json!({"token_env": " "}));
+    }
+
+    #[test]
+    fn the_scope_changes_with_base_url_and_jql_only() {
+        let scope = |extra: Value| config(extra).unwrap().scope();
+        let first = scope(json!({}));
+        assert_eq!(first.len(), 16);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            first,
+            scope(json!({"base_url": "https://jira.example.com/"}))
+        );
+        assert_eq!(first, scope(json!({"jql": " project = DEMO "})));
+        assert_eq!(
+            first,
+            scope(
+                json!({"token_env": "T", "page_size": 5, "fields": ["status"], "restrictions": ["corp"]})
+            )
+        );
+        assert_ne!(
+            first,
+            scope(json!({"base_url": "https://jira.example.com/jira"}))
+        );
+        assert_ne!(first, scope(json!({"jql": "project = OPS"})));
+    }
+}
