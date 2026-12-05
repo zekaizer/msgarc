@@ -122,9 +122,9 @@ fn line(text: &str) -> String {
         return format!("{indent}- {}", inline(text[marks + 1..].trim_start()));
     }
     if text.starts_with('|') {
-        let cells: Vec<String> = text
-            .split('|')
-            .map(str::trim)
+        let cells: Vec<String> = cells(&text.chars().collect::<Vec<_>>())
+            .iter()
+            .map(|cell| cell.trim())
             .filter(|cell| !cell.is_empty())
             .map(inline)
             .collect();
@@ -133,6 +133,32 @@ fn line(text: &str) -> String {
         }
     }
     inline(text)
+}
+
+/// The cells of a table row: split at each `|` outside a link and outside `{{...}}`.
+fn cells(row: &[char]) -> Vec<String> {
+    let mut cells = vec![];
+    let mut cell = String::new();
+    let mut i = 0;
+    while i < row.len() {
+        let through = match row[i] {
+            '|' => {
+                cells.push(std::mem::take(&mut cell));
+                i += 1;
+                continue;
+            }
+            '[' => row[i..].iter().take(SPAN).position(|c| *c == ']'),
+            '{' if row.get(i + 1) == Some(&'{') => {
+                span(row, i + 2, ['}', '}']).map(|end| end + 1 - i)
+            }
+            _ => None,
+        };
+        let next = i + through.unwrap_or(0) + 1;
+        cell.extend(&row[i..next]);
+        i = next;
+    }
+    cells.push(cell);
+    cells
 }
 
 fn inline(text: &str) -> String {
@@ -161,6 +187,11 @@ fn inline_chars(s: &[char]) -> String {
                         let title = (name == "panel").then(|| title(&s[i..i + used])).flatten();
                         (title.map(|t| t + "\n").unwrap_or_default(), used)
                     }),
+                // `__init__` and `**` are words, not emphasis.
+                '*' | '_' if next == Some(c) => {
+                    let run = s[i..].iter().take_while(|m| **m == c).count();
+                    Some((s[i..i + run].iter().collect(), run))
+                }
                 '?' if next == Some('?') && opener(s, i, 2) => span(s, i + 2, ['?', '?'])
                     .map(|end| (inline_chars(&s[i + 2..end]), end + 2 - i)),
                 '*' | '_' if opener(s, i, 1) => {
@@ -217,7 +248,8 @@ fn title(m: &[char]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `[~name]`, `[^file]`, `[alias|url]`, `[url]`.
+/// `[~name]`, `[^file]`, `[#anchor]`, `[alias|url]`, `[url]`. Other brackets, such as `a[0]`,
+/// are prose.
 fn link(s: &[char]) -> Option<(String, usize)> {
     let end = s.iter().take(SPAN).position(|c| *c == ']')?;
     let inner: String = s[1..end].iter().collect();
@@ -228,12 +260,28 @@ fn link(s: &[char]) -> Option<(String, usize)> {
         format!("@{name}")
     } else if let Some(file) = inner.strip_prefix('^') {
         format!("[attachment: {file}]")
+    } else if let Some(anchor) = inner.strip_prefix('#') {
+        anchor.to_string()
     } else if let Some((alias, rest)) = inner.split_once('|') {
         format!("{alias} ({})", rest.split('|').next().unwrap_or_default())
-    } else {
+    } else if is_url(&inner) {
         inner
+    } else {
+        return None;
     };
     Some((text, end + 1))
+}
+
+/// `scheme://...`, `mailto:...` or `file:...`.
+fn is_url(text: &str) -> bool {
+    let scheme_rest = text.split_once("://").filter(|(scheme, rest)| {
+        !rest.is_empty()
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    });
+    scheme_rest.is_some() || text.starts_with("mailto:") || text.starts_with("file:")
 }
 
 /// `!name!` or `!name|parameters!`, where the name holds no space.
@@ -280,8 +328,8 @@ mod tests {
             ("*bold _and em_ inside*", "bold and em inside"),
             ("ping [~ada] now", "ping @ada now"),
             (
-                "see [the docs|https://example.com/x] and [https://example.com/y] and [DEMO-1]",
-                "see the docs (https://example.com/x) and https://example.com/y and DEMO-1",
+                "see [the docs|https://example.com/x] and [https://example.com/y]",
+                "see the docs (https://example.com/x) and https://example.com/y",
             ),
             (
                 "[the docs|https://example.com/x|a tip]",
@@ -355,6 +403,43 @@ mod tests {
             ),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn brackets_that_are_no_link_stay() {
+        for (wiki, text) in [
+            ("a[0] = b[i]", "a[0] = b[i]"),
+            ("[ERROR] disk full", "[ERROR] disk full"),
+            ("see [DEMO-1]", "see [DEMO-1]"),
+            ("[#Setup steps]", "Setup steps"),
+            ("[mailto:ada@example.com]", "mailto:ada@example.com"),
+            ("[file:///srv/share/x.txt]", "file:///srv/share/x.txt"),
+            ("[ftp://example.com/a]", "ftp://example.com/a"),
+            ("[a://]", "[a://]"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_table_cell_holds_its_links_and_monospace_whole() {
+        for (wiki, text) in [
+            (
+                "|[docs|https://example.com]|ok|",
+                "docs (https://example.com) | ok",
+            ),
+            ("|{{a|b}}|c|", "a|b | c"),
+            ("|a[|b|", "a[ | b"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_markers_opens_no_emphasis() {
+        for wiki in ["__init__", "**not bold**", "a __b__ c"] {
+            assert_eq!(plain(wiki), wiki, "{wiki:?}");
         }
     }
 
