@@ -260,19 +260,24 @@ impl Http {
         // type decide, and a message shows no more than its start.
         let jiras = (200..300).contains(&status) && hints.is_json();
         let mut bytes = vec![];
-        response
+        let read = response
             .body_mut()
             .with_config()
             .limit(self.max_body)
             .reader()
             .take(if jiras { u64::MAX } else { MAX_PAGE })
-            .read_to_end(&mut bytes)
-            .map_err(|e| match ureq::Error::from(e) {
+            .read_to_end(&mut bytes);
+        if let Err(e) = read {
+            match ureq::Error::from(e) {
                 ureq::Error::BodyExceedsLimit(limit) => {
-                    Failure::Fatal(too_large(&what, limit, issues))
+                    return Err(Failure::Fatal(too_large(&what, limit, issues)));
                 }
-                e => transport(e, &what, self.route),
-            })?;
+                // The status and the headers arrived: they decide, with the part of the body
+                // that was read. Only a 2xx is nothing without its body.
+                _ if !(200..300).contains(&status) => {}
+                e => return Err(transport(e, &what, self.route)),
+            }
+        }
         let body = if jiras {
             String::from_utf8(bytes)
                 .map_err(|_| Failure::Fatal(format!("{what}: the answer is not UTF-8")))?
@@ -358,8 +363,8 @@ fn too_large(what: &str, limit: u64, issues: Option<u32>) -> String {
     }
 }
 
-/// A request that got no status: a lookup, a connection or an answer that broke may pass, a
-/// certificate does not.
+/// A request that got no status, or a 2xx whose body broke: a lookup, a connection or an answer
+/// that broke may pass, a certificate does not.
 fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
     use std::io::ErrorKind;
     let text = match error {
@@ -1062,6 +1067,63 @@ mod tests {
         );
         let ok = json_answer(&format!("Content-Length: {}\r\n", whole.len()), whole);
         assert!(search_answered_with(ok, MAX_BODY).is_ok());
+    }
+
+    #[test]
+    fn an_answer_that_is_not_2xx_keeps_the_meaning_of_its_status_when_its_body_breaks() {
+        let cut = |status: &str, head: &str| {
+            format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n{head}\r\n{{\"errorMe")
+                .into_bytes()
+        };
+        let garbled = |status: &str, head: &str| {
+            format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{head}\r\nzz\r\n<html>")
+                .into_bytes()
+        };
+        let search = |raw: Vec<u8>| search_answered_with(raw, MAX_BODY).err();
+        let wait = Some(Failure::Throttled(Some(Duration::from_secs(30))));
+        assert_eq!(
+            search(cut("429 Too Many Requests", "Retry-After: 30\r\n")),
+            wait
+        );
+        assert_eq!(
+            search(garbled("429 Too Many Requests", "Retry-After: 30\r\n")),
+            wait
+        );
+        assert_eq!(
+            search(cut("503 Service Unavailable", "Retry-After: 30\r\n")),
+            wait
+        );
+        for raw in [
+            cut("503 Service Unavailable", ""),
+            garbled("503 Service Unavailable", ""),
+        ] {
+            assert_eq!(
+                search(raw),
+                Some(Failure::Transient(format!(
+                    "{PATH}: the server answered 503"
+                )))
+            );
+        }
+        assert_eq!(
+            search(cut("401 Unauthorized", "")),
+            Some(Failure::Fatal(format!(
+                "{PATH}: 401: the server wants a token; set token_env"
+            )))
+        );
+        assert_eq!(
+            search(cut(
+                "403 Forbidden",
+                "X-Seraph-LoginReason: AUTHENTICATION_DENIED\r\n"
+            )),
+            Some(Failure::Fatal(format!(
+                "{PATH}: 403: no permission, or the server demands a login (AUTHENTICATION_DENIED)"
+            )))
+        );
+        // The issue is gone, whatever became of the body that said so.
+        let comments = answered_with(cut("404 Not Found", ""), MAX_BODY, |http, _| {
+            http.comments(IssueId(7), 0)
+        });
+        assert_eq!(comments, Ok(None));
     }
 
     const DIRECT: Route = Route {
