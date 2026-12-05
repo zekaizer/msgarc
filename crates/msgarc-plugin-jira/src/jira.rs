@@ -246,7 +246,9 @@ fn issue(wire: wire::Issue) -> Result<Issue, String> {
     let mut list = comments(block.comments, &key)?;
     list.sort_by_key(|comment| (comment.created.ms, comment.id));
     list.dedup_by_key(|comment| comment.id);
-    let changelog = wire.changelog.unwrap_or_default();
+    let changelog = wire
+        .changelog
+        .ok_or_else(|| format!("the answer lacks the changelog of issue {id}"))?;
     let returned = changelog.histories.len() as u32;
     let mut history = changelog
         .histories
@@ -397,7 +399,7 @@ mod wire {
         pub value: Option<String>,
     }
 
-    #[derive(Deserialize, Default)]
+    #[derive(Deserialize)]
     pub(super) struct Changelog {
         pub total: Option<u32>,
         #[serde(default)]
@@ -595,6 +597,17 @@ pub(crate) mod tests {
         assert_eq!(issue.security, None);
         assert_eq!(issue.comments, Comments::default());
         assert_eq!(issue.history_missing, 3);
+    }
+
+    #[test]
+    fn an_issue_without_its_changelog_fails() {
+        let mut answer = search_answer();
+        answer["issues"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("changelog");
+        let error = parse_search(&answer.to_string()).unwrap_err();
+        assert_eq!(error, "the answer lacks the changelog of issue 10001");
     }
 
     #[test]

@@ -186,16 +186,21 @@ fn original<'a>(issue: &'a Issue, field: &str, current: Option<&'a str>) -> Opti
         .map_or(current, |change| change.from.as_deref())
 }
 
-/// One line per change of a kept field, in Jira's order; None when the history changed none.
+/// One line per change of a kept field, by field name regardless of case, then old and new
+/// value, so that Jira's order does not change the text; None when the history changed none.
 fn change_text(history: &History, kept: &Kept) -> Option<String> {
     let value = |text: Option<&str>| match text.map(str::trim).filter(|t| !t.is_empty()) {
         Some(text) => first(&text.replace(['\r', '\n'], " "), MAX_VALUE_CHARS),
         None => NONE.to_string(),
     };
-    let lines: Vec<String> = history
+    let mut changes: Vec<_> = history
         .changes
         .iter()
         .filter(|change| !change.custom && kept.keeps(&change.field))
+        .collect();
+    changes.sort_by_key(|change| (change.field.to_lowercase(), &change.from, &change.to));
+    let lines: Vec<String> = changes
+        .into_iter()
         .map(|change| {
             if change.field.eq_ignore_ascii_case("description") {
                 let text = plain(change.to.as_deref().unwrap_or_default());
@@ -439,6 +444,30 @@ mod tests {
                 .iter()
                 .any(|item| item.text.contains("deleted words"))
         );
+    }
+
+    #[test]
+    fn the_lines_of_a_change_do_not_depend_on_jiras_order() {
+        let mut edited = issue(search_answer());
+        edited.comments.list.clear();
+        edited.history = vec![history(
+            1,
+            "2026-11-02T09:16:00Z",
+            &[
+                ("status", "jira", Some("Open"), Some("Done")),
+                ("Fix Version", "jira", None, Some("2.0")),
+                ("assignee", "jira", None, Some("Ada Example")),
+                ("Fix Version", "jira", None, Some("1.0")),
+            ],
+        )];
+        let mut reversed = edited.clone();
+        reversed.history[0].changes.reverse();
+        let text = |issue: &Issue| items(issue, &kept(None)).items[1].text.clone();
+        assert_eq!(
+            text(&edited),
+            "assignee: (none) → Ada Example\nFix Version: (none) → 1.0\nFix Version: (none) → 2.0\nstatus: Open → Done"
+        );
+        assert_eq!(text(&edited), text(&reversed));
     }
 
     #[test]
