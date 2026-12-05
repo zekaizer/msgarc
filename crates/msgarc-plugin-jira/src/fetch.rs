@@ -74,6 +74,22 @@ pub(crate) trait Sleeper {
     fn sleep(&mut self, wait: Duration);
 }
 
+/// Sleeps the wait and up to a tenth more, so that clients told the same `Retry-After` do not
+/// come back together.
+pub(crate) struct ThreadSleeper;
+
+impl Sleeper for ThreadSleeper {
+    fn sleep(&mut self, wait: Duration) {
+        use std::hash::{BuildHasher, Hasher};
+        // std seeds each `RandomState` at random: a fraction without a crate for one number.
+        let fraction = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish() as f64
+            / u64::MAX as f64;
+        std::thread::sleep(wait + wait.mul_f64(fraction / 10.0));
+    }
+}
+
 /// The plugin's stdout. It writes a line before a blocking operation that would otherwise follow
 /// another without one, so that the host's no-output timeout does not end a run that waits.
 pub(crate) struct Out<W: Write> {

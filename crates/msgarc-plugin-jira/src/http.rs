@@ -1,0 +1,533 @@
+//! Jira's REST API over HTTP: the `Source` of a real run. It speaks to `base_url` only.
+
+use std::time::Duration;
+
+use crate::config::{BaseUrl, Config};
+use crate::fetch::{Failure, Query, Source};
+use crate::jira::{
+    CommentPage, IssueId, Page, ServerInfo, parse_comments, parse_search, parse_server_info,
+};
+
+/// A request, its body included, ends within this.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// One search page; ureq's own limit, 10 MiB, is below a page of 1,000 issues with changelogs.
+const MAX_BODY: u64 = 128 << 20;
+const COMMENT_PAGE: u32 = 1000;
+const FIELDS: &str = "summary,description,creator,created,updated,comment,security";
+
+pub(crate) struct Http {
+    agent: ureq::Agent,
+    base: BaseUrl,
+    auth: Auth,
+    max_body: u64,
+}
+
+#[derive(Debug)]
+pub(crate) enum Auth {
+    Anonymous,
+    Bearer { env: String, token: Secret },
+}
+
+/// A token; its `Debug` does not show it.
+pub(crate) struct Secret(String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// What a status means besides itself.
+#[derive(Debug, Default)]
+pub(crate) struct Hints {
+    retry_after: Option<Duration>,
+    location: Option<String>,
+    login_reason: Option<String>,
+    content_type: Option<String>,
+}
+
+impl Http {
+    /// The only place a token or a CA file is read. `env` reads a variable.
+    pub(crate) fn connect(
+        config: &Config,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Http, String> {
+        let auth = match &config.token_env {
+            None => Auth::Anonymous,
+            Some(name) => {
+                let value = env(name).ok_or_else(|| {
+                    format!(
+                        "the token variable {name} is not set; name it in the source's env list"
+                    )
+                })?;
+                let token = value.trim();
+                if token.is_empty() {
+                    return Err(format!("the token variable {name} is empty"));
+                }
+                if token.contains(['\r', '\n', '\0']) {
+                    return Err(format!("the token in {name} holds a line break or a NUL"));
+                }
+                Auth::Bearer {
+                    env: name.clone(),
+                    token: Secret(token.to_string()),
+                }
+            }
+        };
+        let mut tls = ureq::tls::TlsConfig::builder();
+        if let Some(path) = &config.ca_file {
+            let pem = std::fs::read(path)
+                .map_err(|e| format!("reading ca_file {}: {e}", path.display()))?;
+            let certificates: Vec<_> = ureq::tls::parse_pem(&pem)
+                .filter_map(|item| match item {
+                    Ok(ureq::tls::PemItem::Certificate(certificate)) => Some(certificate),
+                    _ => None,
+                })
+                .collect();
+            if certificates.is_empty() {
+                return Err(format!("ca_file {} holds no certificate", path.display()));
+            }
+            // Replaces the public roots: ureq cannot add to them.
+            tls = tls.root_certs(ureq::tls::RootCerts::Specific(std::sync::Arc::new(
+                certificates,
+            )));
+        }
+        // A loopback server is reached directly, whatever proxy the environment names.
+        let proxy = if config.base_url.is_loopback() {
+            None
+        } else {
+            ureq::Proxy::try_from_env()
+        };
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            // ureq drops the token on a redirect; the run would go on anonymously.
+            .max_redirects(0)
+            .proxy(proxy)
+            .tls_config(tls.build())
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .user_agent(format!("msgarc-plugin-jira/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Ok(Http {
+            agent,
+            base: config.base_url.clone(),
+            auth,
+            max_body: MAX_BODY,
+        })
+    }
+
+    /// The body of a 2xx answer to `GET path`, and its `Date` header.
+    fn get(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<(String, Option<String>), Failure> {
+        let what = format!("GET {path}");
+        let mut request = self
+            .agent
+            .get(self.base.endpoint(path))
+            .header("Accept", "application/json");
+        for (name, value) in query {
+            request = request.query(*name, value);
+        }
+        if let Auth::Bearer { token, .. } = &self.auth {
+            request = request.header("Authorization", &format!("Bearer {}", token.0));
+        }
+        let mut response = request.call().map_err(|e| transport(e, &what))?;
+        let status = response.status().as_u16();
+        let hints = hints(response.headers());
+        let date = response
+            .headers()
+            .get("date")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(self.max_body)
+            .read_to_string()
+            .map_err(|e| transport(e, &what))?;
+        judge(status, &hints, &body, &self.auth, &what)?;
+        Ok((body, date))
+    }
+}
+
+impl Source for Http {
+    fn server_info(&mut self) -> Result<ServerInfo, Failure> {
+        let (body, date) = self.get("/rest/api/2/serverInfo", &[])?;
+        parse_server_info(&body, date.as_deref()).map_err(Failure::Fatal)
+    }
+
+    fn search(&mut self, query: &Query) -> Result<Page, Failure> {
+        let (body, _) = self.get(
+            "/rest/api/2/search",
+            &[
+                ("jql", query.text()),
+                ("fields", FIELDS.to_string()),
+                ("expand", "changelog".to_string()),
+                ("maxResults", query.max_results.to_string()),
+                ("startAt", query.start_at.to_string()),
+            ],
+        )?;
+        parse_search(&body).map_err(Failure::Fatal)
+    }
+
+    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<CommentPage, Failure> {
+        let (body, _) = self.get(
+            &format!("/rest/api/2/issue/{}/comment", issue.0),
+            &[
+                ("startAt", start_at.to_string()),
+                ("maxResults", COMMENT_PAGE.to_string()),
+            ],
+        )?;
+        parse_comments(&body).map_err(Failure::Fatal)
+    }
+}
+
+/// A request that got no status: a timeout or a broken connection may pass, the rest does not.
+fn transport(error: ureq::Error, what: &str) -> Failure {
+    match error {
+        ureq::Error::Timeout(_) | ureq::Error::Io(_) | ureq::Error::ConnectionFailed => {
+            Failure::Transient(format!("{what}: {error}"))
+        }
+        ureq::Error::BodyExceedsLimit(limit) => Failure::Fatal(format!(
+            "{what}: the answer is larger than {} MiB; lower page_size",
+            limit >> 20
+        )),
+        error => Failure::Fatal(format!("{what}: {error}")),
+    }
+}
+
+/// Pure: what a status means. A message names the path, never the query, the token or the body
+/// of a 2xx.
+pub(crate) fn judge(
+    status: u16,
+    hints: &Hints,
+    body: &str,
+    auth: &Auth,
+    path: &str,
+) -> Result<(), Failure> {
+    let fatal = |message: String| Err(Failure::Fatal(format!("{path}: {message}")));
+    match status {
+        200..=299 => match &hints.content_type {
+            Some(kind) if kind.to_ascii_lowercase().contains("json") => Ok(()),
+            kind => fatal(format!(
+                "the answer is not Jira's JSON (content-type {}); base_url may lead to a login page or a proxy",
+                kind.as_deref().unwrap_or("none")
+            )),
+        },
+        300..=399 => {
+            let target = hints.location.as_deref().unwrap_or("nowhere");
+            let target = target.split(['?', '#']).next().unwrap_or_default();
+            fatal(format!(
+                "the server redirects to {target}; set base_url to the final address (a redirect would drop the token, so the plugin does not follow it)"
+            ))
+        }
+        401 => match auth {
+            Auth::Bearer { env, .. } => {
+                fatal(format!("401: the server refused the token in {env}"))
+            }
+            Auth::Anonymous => fatal("401: the server wants a token; set token_env".to_string()),
+        },
+        403 => fatal(format!(
+            "403: no permission, or the server demands a login{}{}",
+            hints
+                .login_reason
+                .as_deref()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default(),
+            jira_message(body)
+        )),
+        404 => fatal(format!(
+            "404: base_url may lack Jira's context path, such as https://host/jira{}",
+            jira_message(body)
+        )),
+        400 => fatal(format!("400{}", jira_message(body))),
+        429 => Err(Failure::Throttled(hints.retry_after)),
+        503 if hints.retry_after.is_some() => Err(Failure::Throttled(hints.retry_after)),
+        500..=599 => Err(Failure::Transient(format!(
+            "{path}: the server answered {status}"
+        ))),
+        _ => fatal(format!("unexpected status {status}")),
+    }
+}
+
+/// `: ` and the messages of a Jira error answer, or nothing when the body is not one.
+fn jira_message(body: &str) -> String {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Errors {
+        #[serde(default)]
+        error_messages: Vec<String>,
+        #[serde(default)]
+        errors: std::collections::BTreeMap<String, String>,
+    }
+    let Ok(errors) = serde_json::from_str::<Errors>(body) else {
+        return String::new();
+    };
+    let messages: Vec<String> = errors
+        .error_messages
+        .into_iter()
+        .chain(
+            errors
+                .errors
+                .into_iter()
+                .map(|(field, message)| format!("{field}: {message}")),
+        )
+        .collect();
+    if messages.is_empty() {
+        return String::new();
+    }
+    let text: String = messages.join("; ").chars().take(1000).collect();
+    format!(": {text}")
+}
+
+fn hints(headers: &ureq::http::HeaderMap) -> Hints {
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_string())
+    };
+    Hints {
+        // Whole seconds only; an HTTP-date waits the default.
+        retry_after: text("retry-after")
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_secs),
+        location: text("location"),
+        login_reason: text("x-seraph-loginreason"),
+        content_type: text("content-type"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn bearer() -> Auth {
+        Auth::Bearer {
+            env: "JIRA_TOKEN".to_string(),
+            token: Secret("t0ken-value".to_string()),
+        }
+    }
+
+    fn fatal(result: Result<(), Failure>) -> String {
+        match result {
+            Err(Failure::Fatal(message)) => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const PATH: &str = "GET /rest/api/2/search";
+
+    fn json_hints() -> Hints {
+        Hints {
+            content_type: Some("application/json;charset=UTF-8".to_string()),
+            ..Hints::default()
+        }
+    }
+
+    #[test]
+    fn each_status_has_its_meaning() {
+        assert_eq!(judge(200, &json_hints(), "{}", &bearer(), PATH), Ok(()));
+
+        let html = Hints {
+            content_type: Some("text/html".to_string()),
+            ..Hints::default()
+        };
+        let error = fatal(judge(200, &html, "<html>log in</html>", &bearer(), PATH));
+        assert!(
+            error.contains("not Jira's JSON") && error.contains("text/html"),
+            "{error}"
+        );
+        assert!(!error.contains("log in"), "{error}");
+        assert!(fatal(judge(200, &Hints::default(), "{}", &bearer(), PATH)).contains("JSON"));
+
+        let moved = Hints {
+            location: Some("https://sso.example.com/login?next=%2Fjira&ticket=x".to_string()),
+            ..Hints::default()
+        };
+        let error = fatal(judge(302, &moved, "", &bearer(), PATH));
+        assert!(error.contains("https://sso.example.com/login"), "{error}");
+        assert!(!error.contains("ticket"), "{error}");
+        assert!(error.contains("base_url"), "{error}");
+
+        let error = fatal(judge(401, &json_hints(), "{}", &bearer(), PATH));
+        assert!(
+            error.contains("401") && error.contains("JIRA_TOKEN"),
+            "{error}"
+        );
+        assert!(!error.contains("t0ken-value"), "{error}");
+        let error = fatal(judge(401, &json_hints(), "{}", &Auth::Anonymous, PATH));
+        assert!(error.contains("token_env"), "{error}");
+
+        let denied = Hints {
+            login_reason: Some("AUTHENTICATION_DENIED".to_string()),
+            ..json_hints()
+        };
+        let error = fatal(judge(403, &denied, "{}", &bearer(), PATH));
+        assert!(
+            error.contains("403") && error.contains("AUTHENTICATION_DENIED"),
+            "{error}"
+        );
+
+        let error = fatal(judge(404, &json_hints(), "", &bearer(), PATH));
+        assert!(error.contains("context path"), "{error}");
+
+        let jql = json!({"errorMessages": ["The value 'NOPE' does not exist for the field 'project'."], "errors": {}});
+        let error = fatal(judge(400, &json_hints(), &jql.to_string(), &bearer(), PATH));
+        assert!(error.contains("The value 'NOPE' does not exist"), "{error}");
+
+        let wait = |seconds: Option<u64>| Hints {
+            retry_after: seconds.map(Duration::from_secs),
+            ..Hints::default()
+        };
+        assert_eq!(
+            judge(429, &wait(Some(120)), "", &bearer(), PATH),
+            Err(Failure::Throttled(Some(Duration::from_secs(120))))
+        );
+        assert_eq!(
+            judge(429, &wait(None), "", &bearer(), PATH),
+            Err(Failure::Throttled(None))
+        );
+        assert_eq!(
+            judge(503, &wait(Some(0)), "", &bearer(), PATH),
+            Err(Failure::Throttled(Some(Duration::ZERO)))
+        );
+        for status in [500, 502, 503, 504] {
+            assert!(
+                matches!(judge(status, &wait(None), "", &bearer(), PATH), Err(Failure::Transient(m)) if m.contains(&status.to_string())),
+                "{status}"
+            );
+        }
+        assert!(fatal(judge(418, &Hints::default(), "", &bearer(), PATH)).contains("418"));
+    }
+
+    #[test]
+    fn retry_after_counts_whole_seconds_only() {
+        let parse = |value: &str| {
+            let mut headers = ureq::http::HeaderMap::new();
+            headers.insert("retry-after", value.parse().unwrap());
+            hints(&headers).retry_after
+        };
+        assert_eq!(parse("120"), Some(Duration::from_secs(120)));
+        assert_eq!(parse(" 0 "), Some(Duration::ZERO));
+        assert_eq!(parse("Tue, 01 Dec 2026 03:00:20 GMT"), None);
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("location", "https://jira.example.com/x".parse().unwrap());
+        headers.insert("x-seraph-loginreason", "OUT".parse().unwrap());
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let found = hints(&headers);
+        assert_eq!(found.retry_after, None);
+        assert_eq!(
+            found.location.as_deref(),
+            Some("https://jira.example.com/x")
+        );
+        assert_eq!(found.login_reason.as_deref(), Some("OUT"));
+        assert_eq!(found.content_type.as_deref(), Some("application/json"));
+    }
+
+    fn config(extra: serde_json::Value) -> Config {
+        let mut value = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO"});
+        for (key, field) in extra.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        Config::parse(value).unwrap()
+    }
+
+    fn connect(extra: serde_json::Value, token: Option<&str>) -> Result<Http, String> {
+        let token = token.map(str::to_string);
+        Http::connect(&config(extra), move |name| {
+            (name == "JIRA_TOKEN").then(|| token.clone()).flatten()
+        })
+    }
+
+    #[test]
+    fn the_token_comes_from_its_variable_and_never_shows() {
+        let http = connect(json!({"token_env": "JIRA_TOKEN"}), Some(" t0ken-value\n")).unwrap();
+        assert!(matches!(&http.auth, Auth::Bearer { token, .. } if token.0 == "t0ken-value"));
+        assert!(!format!("{:?}", http.auth).contains("t0ken-value"));
+        let error = connect(json!({"token_env": "JIRA_TOKEN"}), None)
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("JIRA_TOKEN") && error.contains("env"),
+            "{error}"
+        );
+        for bad in ["", "  ", "a\nb", "a\rb", "a\0b"] {
+            let error = connect(json!({"token_env": "JIRA_TOKEN"}), Some(bad))
+                .err()
+                .unwrap();
+            assert!(error.contains("JIRA_TOKEN"), "{bad:?}: {error}");
+            assert!(bad.trim().is_empty() || !error.contains(bad), "{error}");
+        }
+        assert!(matches!(
+            connect(json!({}), Some("unused")).unwrap().auth,
+            Auth::Anonymous
+        ));
+    }
+
+    #[test]
+    fn ca_file_must_hold_a_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let certificate = dir.path().join("root.crt");
+        // A PEM block of made-up bytes: parsing checks the armor, the handshake checks the rest.
+        std::fs::write(
+            &certificate,
+            "-----BEGIN CERTIFICATE-----\nAAECAwQFBgcICQoLDA0ODw==\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(connect(json!({"ca_file": certificate}), None).is_ok());
+
+        let empty = dir.path().join("empty.crt");
+        std::fs::write(&empty, "no certificate here\n").unwrap();
+        let error = connect(json!({"ca_file": empty}), None).err().unwrap();
+        assert!(error.contains("holds no certificate"), "{error}");
+
+        let missing = dir.path().join("missing.crt");
+        let error = connect(json!({"ca_file": missing}), None).err().unwrap();
+        assert!(error.contains("missing.crt"), "{error}");
+    }
+
+    #[test]
+    fn an_answer_over_the_limit_fails_and_names_page_size() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let body = format!(
+                "{{\"total\":0,\"issues\":[],\"pad\":\"{}\"}}",
+                "x".repeat(4096)
+            );
+            write!(
+                reader.into_inner(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let config = config(json!({"base_url": format!("http://{address}")}));
+        let mut http = Http::connect(&config, |_| None).unwrap();
+        http.max_body = 1024;
+        let query = Query {
+            jql: &config.jql,
+            from: None,
+            until: crate::jira::Ms(1),
+            start_at: 0,
+            max_results: 100,
+        };
+        match http.search(&query) {
+            Err(Failure::Fatal(message)) => assert!(message.contains("page_size"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        server.join().unwrap();
+    }
+}

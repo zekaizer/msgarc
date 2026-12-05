@@ -133,10 +133,6 @@ impl BaseUrl {
         )))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
     pub(crate) fn is_tls(&self) -> bool {
         self.0.starts_with("https://")
     }
@@ -299,7 +295,10 @@ mod tests {
             "restrictions": ["corp"],
         }))
         .unwrap();
-        assert_eq!(config.base_url.as_str(), "https://jira.example.com/jira");
+        assert_eq!(
+            config.base_url.endpoint(""),
+            "https://jira.example.com/jira"
+        );
         assert_eq!(config.jql.as_str(), "project in (DEMO, OPS)");
         assert_eq!(config.token_env.as_deref(), Some("JIRA_TOKEN"));
         assert_eq!(
@@ -403,7 +402,7 @@ mod tests {
         }
         let parsed = |url: &str| config(json!({ "base_url": url })).unwrap().base_url;
         assert_eq!(
-            parsed("HTTPS://Jira.Example.com:8443/jira/").as_str(),
+            parsed("HTTPS://Jira.Example.com:8443/jira/").endpoint(""),
             "https://jira.example.com:8443/jira"
         );
         let url = parsed("https://jira.example.com/jira");

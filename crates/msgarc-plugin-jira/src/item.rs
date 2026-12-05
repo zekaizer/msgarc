@@ -7,6 +7,8 @@ use crate::config::Kept;
 use crate::jira::{History, Issue, Ms, Person};
 use crate::wiki::plain;
 
+/// Names how `category` decides; another text makes the host ask `annotate` again.
+pub(crate) const ANNOTATOR: &str = "jira-1";
 pub(crate) const MAX_TEXT_CHARS: usize = 1_000_000;
 /// Keys, summaries, names, and the values in `extra`.
 const MAX_NAME_CHARS: usize = 1_000;
