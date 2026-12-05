@@ -210,7 +210,9 @@ fn a_missing_token_variable_fails_before_any_request() {
     let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &[], &[]);
     assert!(!run.success);
     assert!(
-        run.stderr.contains(TOKEN_ENV) && run.stderr.contains("env list"),
+        run.stderr.contains(&format!(
+            "the token variable {TOKEN_ENV} is not set in the environment the plugin was started with: the daemon must be started with it set, and the source's env list must name it"
+        )),
         "{}",
         run.stderr
     );
@@ -219,7 +221,17 @@ fn a_missing_token_variable_fails_before_any_request() {
 
 #[test]
 fn a_token_a_header_cannot_carry_fails_before_any_request() {
-    for token in ["pat-tokén", "pat\u{7f}x", "pat\u{1}x", "pat x", "pat\tx"] {
+    for (token, says) in [
+        ("pat-tokén", "holds a character a header cannot carry"),
+        ("pat\u{7f}x", "holds a character a header cannot carry"),
+        ("pat\u{1}x", "holds a character a header cannot carry"),
+        ("pat x", "holds whitespace; a token is one word"),
+        ("pat\tx", "holds whitespace; a token is one word"),
+        (
+            "Bearer pat-x",
+            "starts with the word Bearer; give the token alone",
+        ),
+    ] {
         let jira = FakeJira::start();
         let run = plugin(
             "fetch",
@@ -230,9 +242,8 @@ fn a_token_a_header_cannot_carry_fails_before_any_request() {
         );
         assert!(!run.success, "{token:?}");
         assert!(
-            run.stderr.contains(&format!(
-                "the token in {TOKEN_ENV} holds a character a header cannot carry"
-            )),
+            run.stderr
+                .contains(&format!("the token in {TOKEN_ENV} {says}")),
             "{token:?}: {}",
             run.stderr
         );

@@ -120,14 +120,25 @@ impl Http {
         let auth = match &config.token_env {
             None => Auth::Anonymous,
             Some(name) => {
+                // The host passes a variable of its own environment, and only one that `env`
+                // names.
                 let value = env(name).ok_or_else(|| {
                     format!(
-                        "the token variable {name} is not set; name it in the source's env list"
+                        "the token variable {name} is not set in the environment the plugin was started with: the daemon must be started with it set, and the source's env list must name it"
                     )
                 })?;
                 let token = value.trim();
                 if token.is_empty() {
                     return Err(format!("the token variable {name} is empty"));
+                }
+                if let Some((first, _)) = token.split_once(char::is_whitespace) {
+                    return Err(if first.eq_ignore_ascii_case("bearer") {
+                        format!(
+                            "the token in {name} starts with the word Bearer; give the token alone"
+                        )
+                    } else {
+                        format!("the token in {name} holds whitespace; a token is one word")
+                    });
                 }
                 if !token.bytes().all(|b| b.is_ascii_graphic()) {
                     return Err(format!(
@@ -785,6 +796,57 @@ mod tests {
             connect(json!({}), Some("unused")).unwrap().auth,
             Auth::Anonymous
         ));
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_sent_says_what_is_wrong_with_it() {
+        let refused = |token: Option<&str>| {
+            let error = connect(json!({"token_env": "JIRA_TOKEN"}), token)
+                .err()
+                .unwrap_or_else(|| panic!("{token:?} is accepted"));
+            assert!(!error.contains("t0ken"), "{error}");
+            error
+        };
+        assert_eq!(
+            refused(None),
+            "the token variable JIRA_TOKEN is not set in the environment the plugin was started with: the daemon must be started with it set, and the source's env list must name it"
+        );
+        for token in [
+            "Bearer t0ken-value",
+            "bearer t0ken-value",
+            " BEARER\tt0ken-value\n",
+        ] {
+            assert_eq!(
+                refused(Some(token)),
+                "the token in JIRA_TOKEN starts with the word Bearer; give the token alone",
+                "{token:?}"
+            );
+        }
+        for token in [
+            "t0ken value",
+            "t0ken\tvalue",
+            "t0ken\nvalue",
+            "Bearert0ken value",
+        ] {
+            assert_eq!(
+                refused(Some(token)),
+                "the token in JIRA_TOKEN holds whitespace; a token is one word",
+                "{token:?}"
+            );
+        }
+        for token in ["t0kén", "t0ken\u{7f}", "t0ken\0value"] {
+            assert_eq!(
+                refused(Some(token)),
+                "the token in JIRA_TOKEN holds a character a header cannot carry",
+                "{token:?}"
+            );
+        }
+        for token in ["", "  "] {
+            assert_eq!(
+                refused(Some(token)),
+                "the token variable JIRA_TOKEN is empty"
+            );
+        }
     }
 
     #[test]
