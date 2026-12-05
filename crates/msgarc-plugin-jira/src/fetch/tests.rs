@@ -1,6 +1,6 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use serde_json::json;
@@ -429,6 +429,8 @@ enum Event {
     Line(Value),
     Request(String),
     Sleep(Duration),
+    /// The model after a request: each issue's id, index time and whether the index caught up.
+    World(Vec<(u64, i64, bool)>),
 }
 
 type Timeline = Rc<RefCell<Vec<Event>>>;
@@ -494,7 +496,12 @@ fn sleeps(timeline: &Timeline) -> Vec<u64> {
 
 /// No two blocking operations follow each other without a line between them.
 fn assert_lively(timeline: &Timeline) {
-    let events = timeline.borrow();
+    let events: Vec<Event> = timeline
+        .borrow()
+        .iter()
+        .filter(|event| !matches!(event, Event::World(_)))
+        .cloned()
+        .collect();
     for pair in events.windows(2) {
         assert!(
             matches!(pair[0], Event::Line(_)) || matches!(pair[1], Event::Line(_)),
@@ -805,6 +812,15 @@ impl Model {
         }
     }
 
+    fn record_world(&self) {
+        let world = self
+            .entries
+            .iter()
+            .map(|e| (e.id, e.idx, e.heals_at.is_none()))
+            .collect();
+        self.timeline.borrow_mut().push(Event::World(world));
+    }
+
     fn issue(&self, entry: &Entry) -> Issue {
         let mut issue = issue(entry.id, entry.db);
         issue.summary = format!("v{}", entry.version);
@@ -823,6 +839,7 @@ impl Source for Model {
     fn server_info(&mut self) -> Result<ServerInfo, Failure> {
         self.tick("serverInfo")?;
         self.until = self.now - self.now.rem_euclid(1000);
+        self.record_world();
         Ok(ServerInfo {
             version: self.version.clone(),
             deployment: "Server".to_string(),
@@ -867,6 +884,7 @@ impl Source for Model {
             .map(|id| self.issue(self.entries.iter().find(|e| e.id == *id).unwrap()))
             .collect();
         self.searches.push(call.clone());
+        self.record_world();
         Ok(Page {
             total: call.total,
             issues,
@@ -883,7 +901,7 @@ impl Source for Model {
         if let Some(edit) = self.comment_edits.pop_front() {
             edit(&mut entry.comments);
         }
-        Ok(Some(CommentPage {
+        let page = CommentPage {
             total: entry.comments.len() as u32,
             comments: entry
                 .comments
@@ -892,7 +910,9 @@ impl Source for Model {
                 .take(self.comment_page)
                 .cloned()
                 .collect(),
-        }))
+        };
+        self.record_world();
+        Ok(Some(page))
     }
 }
 
@@ -900,6 +920,8 @@ impl Source for Model {
 /// ended, and the cursor.
 #[derive(Default)]
 struct Host {
+    /// Skips the checks of each cursor line, for worlds whose index lags more than 5 minutes.
+    lenient: bool,
     cursor: Option<Value>,
     cursors: Vec<i64>,
     /// Item id to the container name it was last written with.
@@ -941,6 +963,7 @@ impl Host {
     fn fetch(&mut self, model: &mut Model, config: &Config, die_at: Option<usize>) -> Fetched {
         let timeline = model.timeline.clone();
         let start = timeline.borrow().len();
+        let incoming = self.cursor.as_ref().and_then(|c| c["since"].as_i64());
         let mut out = out(&timeline, die_at);
         let result = resume(self.cursor.clone(), &config.scope()).and_then(|resume| {
             run(
@@ -952,6 +975,9 @@ impl Host {
             )
         });
         let result = result.and_then(|()| out.record(&Record::<Value>::Done));
+        if !self.lenient {
+            check_cursor_lines(&timeline.borrow()[start..], incoming, model.until);
+        }
         let lines: Vec<Value> = timeline.borrow()[start..]
             .iter()
             .filter_map(|event| match event {
@@ -984,7 +1010,7 @@ impl Host {
         Fetched { lines, result }
     }
 
-    /// Whether the host holds the last version of every issue of `model`.
+    /// Whether the host holds the last version of every issue of `model`, and its comments.
     fn missing(&self, model: &Model) -> Vec<String> {
         model
             .entries
@@ -992,9 +1018,48 @@ impl Host {
             .filter(|entry| {
                 self.items.get(&format!("i:{}", entry.id))
                     != Some(&format!("DEMO-{} v{}", entry.id, entry.version))
+                    || entry
+                        .comments
+                        .iter()
+                        .any(|c| !self.items.contains_key(&format!("c:{}", c.id)))
             })
             .map(|entry| format!("{entry:?}"))
             .collect()
+    }
+}
+
+/// Each cursor line of one run claims only what was written: every issue that the index holds
+/// caught up, more than 5 minutes before `until`, with a time below the cursor was written in
+/// this run before that line or lies below the cursor the run started from. And every item of a
+/// page comes before the cursor that follows the page.
+fn check_cursor_lines(events: &[Event], incoming: Option<i64>, until: i64) {
+    let mut written = BTreeSet::new();
+    let mut world: &[(u64, i64, bool)] = &[];
+    let mut closed = false;
+    for event in events {
+        match event {
+            Event::World(now) => world = now,
+            Event::Request(what) if what == "search" => closed = false,
+            Event::Line(line) if line["type"] == "item" => {
+                assert!(!closed, "an item after its page's cursor: {line}");
+                let id = line["id"].as_str().unwrap();
+                if let Some(issue) = id.strip_prefix("i:") {
+                    written.insert(issue.parse::<u64>().unwrap());
+                }
+            }
+            Event::Line(line) if line["type"] == "cursor" => {
+                closed = true;
+                let since = line["value"]["since"].as_i64().unwrap();
+                for (id, idx, caught_up) in world {
+                    let claimed = *caught_up && *idx < since && *idx < until - 300_000;
+                    assert!(
+                        !claimed || written.contains(id) || incoming.is_some_and(|c| *idx < c),
+                        "the cursor {since} claims issue {id} at {idx}, not written; started from {incoming:?}, until {until}"
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1466,20 +1531,26 @@ fn killed_at_every_line(
     let lines = Host::default().fetch(&mut whole, config, None).lines.len();
     for die in 0..=lines {
         let mut model = make();
-        let mut host = Host::default();
+        let mut host = Host {
+            lenient: !exact,
+            ..Host::default()
+        };
         host.fetch(&mut model, config, Some(die));
         // Runs follow until one reads up to its end with the world at rest: no edit during it,
-        // none unseen by the index. Runs after the first that ends start two minutes apart.
+        // none unseen by the index when it starts or ends. Runs after the first that ends start
+        // two minutes apart.
         let mut runs = 0;
         let mut gap = 1000;
         loop {
             let versions: Vec<u32> = model.entries.iter().map(|e| e.version).collect();
+            let behind = |model: &Model| model.entries.iter().any(|e| e.heals_at.is_some());
+            let lagged = behind(&model);
             model.now += gap;
             let run = host.fetch(&mut model, config, None);
             runs += 1;
             assert!(runs < 50, "{label}, die at {die}: the runs do not end");
             let edited = model.entries.iter().map(|e| e.version).ne(versions);
-            let lagging = model.entries.iter().any(|e| e.heals_at.is_some());
+            let lagging = lagged || behind(&model);
             let caught_up = run.cursors().last() == Some(&model.until);
             if run.result.is_ok() && !edited && !lagging && caught_up {
                 break;
@@ -1552,7 +1623,7 @@ fn next(state: &mut u64) -> u64 {
 /// How far Jira departs from what the design takes for granted.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Disorder {
-    /// The database time is never before the index time, and the index catches up within 61 s.
+    /// The database time is never before the index time, and the index catches up within 299 s.
     None,
     /// Some issues answer with a database time up to 10 s before their index time.
     Restored,
@@ -1564,12 +1635,28 @@ enum Disorder {
 /// some edits seen late by the index, and a clock that moves with every request.
 fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let seconds = 1 + next(&mut rng) % 6;
+    // Up to 6 crowded seconds within 4 hours, far apart beside the 5 minutes a run reads again.
+    let clusters: Vec<i64> = (0..1 + next(&mut rng) % 6)
+        .map(|_| (next(&mut rng) % 14_400) as i64 * 1000)
+        .collect();
     let count = 3 + next(&mut rng) % 20;
     let spec: Vec<(u64, i64)> = (1..=count)
-        .map(|id| (id, T + (next(&mut rng) % seconds) as i64 * 1000))
+        .map(|id| {
+            let cluster = clusters[(next(&mut rng) % clusters.len() as u64) as usize];
+            (id, T + cluster)
+        })
         .collect();
     let mut model = Model::of(&spec);
+    // Comments beyond what the search answer and one comment page hold.
+    model.embed = 2;
+    model.comment_page = 2;
+    for entry in &mut model.entries {
+        if next(&mut rng).is_multiple_of(6) {
+            entry.comments = (1..=3 + next(&mut rng) % 3)
+                .map(|k| comment(entry.id * 100 + k, T - 10_000 + k as i64))
+                .collect();
+        }
+    }
     if disorder == Disorder::Restored {
         for entry in &mut model.entries {
             if next(&mut rng).is_multiple_of(3) {
@@ -1580,9 +1667,9 @@ fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
     let max_lag = if disorder == Disorder::SlowIndex {
         900_000
     } else {
-        60_000
+        298_000
     };
-    model.now = T + 600_000;
+    model.now = T + 18_000_000;
     model.cap = [1000, 1, 2, 3][(next(&mut rng) % 4) as usize];
     let page_size = 1 + (next(&mut rng) % 5) as u32;
     let edits = Rc::new(RefCell::new(next(&mut rng) % 6));
@@ -1620,15 +1707,22 @@ fn seeded_runs_with_edits_and_kills_write_every_issue_in_its_last_state() {
     assert!(points > 3000, "{points}");
 }
 
-#[test]
-fn seeded_runs_end_when_jira_disagrees_with_itself() {
-    // An index more than 5 minutes behind may cost issues (a documented limit); a run still ends.
-    for (disorder, exact) in [(Disorder::Restored, true), (Disorder::SlowIndex, false)] {
-        for seed in 1..=150 {
-            let (_, page_size) = world(seed, disorder);
-            let make = || world(seed, disorder).0;
-            let label = format!("seed {seed}, exact {exact}");
-            killed_at_every_line(&label, &make, &config(page_size), exact);
-        }
+fn seeded_runs_end(disorder: Disorder, exact: bool) {
+    for seed in 1..=150 {
+        let (_, page_size) = world(seed, disorder);
+        let make = || world(seed, disorder).0;
+        let label = format!("seed {seed}, exact {exact}");
+        killed_at_every_line(&label, &make, &config(page_size), exact);
     }
+}
+
+#[test]
+fn seeded_runs_with_a_database_behind_its_index_end_and_lose_nothing() {
+    seeded_runs_end(Disorder::Restored, true);
+}
+
+#[test]
+fn seeded_runs_end_when_the_index_lags_more_than_five_minutes() {
+    // That may cost issues, a documented limit.
+    seeded_runs_end(Disorder::SlowIndex, false);
 }
