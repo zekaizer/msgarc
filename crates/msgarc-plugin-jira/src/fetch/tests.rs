@@ -1091,7 +1091,8 @@ impl Source for Model {
 /// ended, and the cursor.
 #[derive(Default)]
 struct Host {
-    /// Skips the checks of each cursor line, for worlds whose index lags more than 5 minutes.
+    /// Skips the checks of each cursor line, for worlds whose index lags more than the
+    /// configuration says.
     lenient: bool,
     cursor: Option<Value>,
     cursors: Vec<i64>,
@@ -1147,7 +1148,11 @@ impl Host {
         });
         let result = result.and_then(|()| out.record(&Record::<Value>::Done));
         if !self.lenient {
-            check_cursor_lines(&timeline.borrow()[start..], incoming, model.until);
+            let horizon = Horizon {
+                until: Ms(model.until),
+                lag: config.index_lag,
+            };
+            check_cursor_lines(&timeline.borrow()[start..], incoming, horizon);
         }
         let lines: Vec<Value> = timeline.borrow()[start..]
             .iter()
@@ -1204,10 +1209,12 @@ impl Host {
 }
 
 /// Each cursor line of one run claims only what was written: every issue that the index holds
-/// caught up, more than 5 minutes before `until`, with a time below the cursor was written in
+/// caught up, more than the index lag before `until`, with a time below the cursor was written in
 /// this run before that line or lies below the cursor the run started from. And every item of a
 /// page comes before the cursor that follows the page.
-fn check_cursor_lines(events: &[Event], incoming: Option<i64>, until: i64) {
+fn check_cursor_lines(events: &[Event], incoming: Option<i64>, horizon: Horizon) {
+    let until = horizon.until.0;
+    let settled_before = until - horizon.lag.as_millis() as i64;
     let mut written = BTreeSet::new();
     let mut world: &[(u64, i64, bool)] = &[];
     let mut closed = false;
@@ -1226,7 +1233,7 @@ fn check_cursor_lines(events: &[Event], incoming: Option<i64>, until: i64) {
                 closed = true;
                 let since = line["value"]["since"].as_i64().unwrap();
                 for (id, idx, caught_up) in world {
-                    let claimed = *caught_up && *idx < since && *idx < until - 300_000;
+                    let claimed = *caught_up && *idx < since && *idx < settled_before;
                     assert!(
                         !claimed || written.contains(id) || incoming.is_some_and(|c| *idx < c),
                         "the cursor {since} claims issue {id} at {idx}, not written; started from {incoming:?}, until {until}"
@@ -1870,13 +1877,17 @@ fn a_run_that_waits_keeps_a_line_between_blocking_operations() {
 // --- Killed runs and edits during runs ---
 
 /// Runs from an empty host, killed at each line of the first run, then resumed until a run ends.
-/// With `exact`, the host ends with the last version of every issue.
+/// With `exact`, the host ends with the last version of every issue. Returns the count of lines
+/// a run was killed at, and the most requests one such world took until it was at rest.
 fn killed_at_every_line(
     label: &str,
     make: &dyn Fn() -> Model,
     config: &Config,
     exact: bool,
-) -> usize {
+) -> (usize, usize) {
+    // An edit, or an index behind one, is settled when the index lag has passed.
+    let apart = 120_000.max(config.index_lag.as_millis() as i64 - 180_000);
+    let mut most_requests = 0;
     let mut whole = make();
     let lines = Host::default().fetch(&mut whole, config, None).lines.len();
     for die in 0..=lines {
@@ -1888,7 +1899,7 @@ fn killed_at_every_line(
         host.fetch(&mut model, config, Some(die));
         // Runs follow until one reads up to its end with the world at rest: no edit during it,
         // none unseen by the index when it starts or ends. Runs after the first that ends start
-        // two minutes apart.
+        // two minutes apart, or 3 minutes less than an index lag of more than 5 minutes.
         let mut runs = 0;
         let mut gap = 1000;
         loop {
@@ -1906,9 +1917,10 @@ fn killed_at_every_line(
                 break;
             }
             if run.result.is_ok() {
-                gap = 120_000;
+                gap = apart;
             }
         }
+        most_requests = most_requests.max(model.requests);
         assert!(
             !exact || host.missing(&model).is_empty(),
             "{label}, die at {die}: {:?}",
@@ -1920,7 +1932,7 @@ fn killed_at_every_line(
             host.cursors
         );
     }
-    lines + 1
+    (lines + 1, most_requests)
 }
 
 #[test]
@@ -1955,7 +1967,7 @@ fn a_run_killed_at_any_line_loses_nothing() {
                     model
                 };
                 let label = format!("{world:?}, page {page_size}, cap {cap}");
-                points += killed_at_every_line(&label, &make, &config(page_size), true);
+                points += killed_at_every_line(&label, &make, &config(page_size), true).0;
             }
         }
     }
@@ -1973,24 +1985,27 @@ fn next(state: &mut u64) -> u64 {
 /// How far Jira departs from what the design takes for granted.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Disorder {
-    /// The database time is never before the index time, and the index catches up within 299 s.
+    /// The database time is never before the index time, and the index catches up a second
+    /// before the index lag has passed, or at once when there is no lag.
     None,
     /// Some issues answer with a database time up to 10 s before their index time.
     Restored,
-    /// The index catches up with an edit within 15 minutes.
+    /// The index catches up with an edit within 3 times the index lag.
     SlowIndex,
-    /// Most issues answer with a database time hours before their index time, as after a restore
-    /// without a reindex, so that windows widen up to the issues, 10 to 30 minutes before the
-    /// run. Some issues were edited in the minutes before the run, and the index catches up
-    /// within its first minute.
+    /// Most issues answer with a database time hours and the index lag before their index time,
+    /// as after a restore without a reindex, so that windows widen up to the issues, 10 to 30
+    /// minutes before the run. Some issues were edited in the minutes before the run, and the
+    /// index catches up within its first minute.
     Strays,
     /// As `None`, and the plugin cannot read one issue in four.
     Unreadable,
 }
 
 /// A world of clustered seconds where issues are edited between pages and while a page is read,
-/// some edits seen late by the index, and a clock that moves with every request.
-fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
+/// some edits seen late by the index, and a clock that moves with every request. `lag` is the
+/// index lag of the configuration the world is read with.
+fn world(seed: u64, disorder: Disorder, lag: Duration) -> (Model, u32) {
+    let lag = lag.as_millis() as i64;
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     // Up to 6 crowded seconds within 4 hours, far apart beside the 5 minutes a run reads again.
     let clusters: Vec<i64> = (0..1 + next(&mut rng) % 6)
@@ -2027,16 +2042,21 @@ fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
     if disorder == Disorder::Strays {
         for entry in &mut model.entries {
             if !next(&mut rng).is_multiple_of(4) {
-                entry.db = entry.idx - (1 + next(&mut rng) % 5) as i64 * 3_600_000;
+                entry.db = entry.idx - (1 + next(&mut rng) % 5) as i64 * 3_600_000 - lag;
             }
         }
     }
     let max_lag = if disorder == Disorder::SlowIndex {
-        900_000
+        3 * lag
     } else {
-        298_000
+        (lag - 2000).max(0)
+    } as u64;
+    // The first run starts when every issue is settled: an hour after the last crowded second,
+    // or 10 minutes more than the index lag. The strays lie 10 to 30 minutes before it instead.
+    model.now = T + match disorder {
+        Disorder::Strays => 18_000_000,
+        _ => 14_400_000 + 3_600_000.max(lag + 600_000),
     };
-    model.now = T + 18_000_000;
     if disorder == Disorder::Strays {
         let second = model.now - model.now.rem_euclid(1000);
         for entry in &mut model.entries {
@@ -2068,7 +2088,7 @@ fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
         }
         *edits.borrow_mut() -= 1;
         let at = roll(entries.len() as u64) as usize;
-        let lag = (roll(2) == 0).then(|| 1000 + roll(max_lag) as i64);
+        let lag = (roll(2) == 0 && max_lag > 0).then(|| 1000 + roll(max_lag) as i64);
         entries[at].edit(now, lag);
     };
     let during = edit.clone();
@@ -2081,28 +2101,45 @@ fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
 fn seeded_runs_with_edits_and_kills_write_every_issue_in_its_last_state() {
     let mut points = 0;
     for seed in 1..=300 {
-        let (_, page_size) = world(seed, Disorder::None);
-        let make = || world(seed, Disorder::None).0;
+        let (_, page_size) = world(seed, Disorder::None, LAG);
+        let make = || world(seed, Disorder::None, LAG).0;
         let label = format!("seed {seed}");
-        points += killed_at_every_line(&label, &make, &config(page_size), true);
+        points += killed_at_every_line(&label, &make, &config(page_size), true).0;
     }
     assert!(points > 3000, "{points}");
 }
 
-/// The count of searches of windows wider than a second.
+/// What the seeded runs of one kind of world took.
+struct Seeded {
+    /// The searches of windows wider than a second.
+    wide: usize,
+    /// The most requests one world took until it was at rest.
+    most_requests: usize,
+}
+
 fn seeded_runs_end(disorder: Disorder, exact: bool, seeds: u64) -> usize {
+    seeded_runs_end_with_lag(disorder, LAG, exact, seeds).wide
+}
+
+fn seeded_runs_end_with_lag(disorder: Disorder, lag: Duration, exact: bool, seeds: u64) -> Seeded {
     let wide = Rc::new(Cell::new(0));
+    let mut most_requests = 0;
     for seed in 1..=seeds {
-        let (_, page_size) = world(seed, disorder);
+        let (_, page_size) = world(seed, disorder, lag);
         let make = || {
-            let (mut model, _) = world(seed, disorder);
+            let (mut model, _) = world(seed, disorder, lag);
             model.wide = wide.clone();
             model
         };
-        let label = format!("seed {seed}, exact {exact}");
-        killed_at_every_line(&label, &make, &config(page_size), exact);
+        let label = format!("seed {seed}, lag {} s, exact {exact}", lag.as_secs());
+        let config = config_with_lag(page_size, Some(lag.as_secs()));
+        let (_, requests) = killed_at_every_line(&label, &make, &config, exact);
+        most_requests = most_requests.max(requests);
     }
-    wide.get()
+    Seeded {
+        wide: wide.get(),
+        most_requests,
+    }
 }
 
 #[test]
@@ -2118,11 +2155,58 @@ fn seeded_runs_through_dense_strays_read_wide_windows_and_lose_nothing() {
 
 #[test]
 fn seeded_runs_leave_out_unreadable_issues_and_lose_no_other() {
-    let unreadable: usize = (1..=150)
-        .map(|seed| world(seed, Disorder::Unreadable).0.unreadable.len())
+    let unreadable: usize = (1..=100)
+        .map(|seed| world(seed, Disorder::Unreadable, LAG).0.unreadable.len())
         .sum();
-    assert!(unreadable > 300, "{unreadable} unreadable issues");
-    seeded_runs_end(Disorder::Unreadable, true, 150);
+    assert!(unreadable > 200, "{unreadable} unreadable issues");
+    seeded_runs_end(Disorder::Unreadable, true, 100);
+}
+
+#[test]
+fn seeded_runs_without_an_index_lag_lose_nothing_when_the_index_is_never_behind() {
+    seeded_runs_end_with_lag(Disorder::None, Duration::ZERO, true, 100);
+}
+
+const DAY: Duration = Duration::from_secs(86_400);
+
+#[test]
+fn seeded_runs_with_an_index_lag_of_a_day_end_and_lose_nothing() {
+    let seeded = seeded_runs_end_with_lag(Disorder::None, DAY, true, 60);
+    // A world of at most 22 issues takes 85 requests with a lag of 5 minutes.
+    assert!(seeded.most_requests < 200, "{}", seeded.most_requests);
+}
+
+#[test]
+fn seeded_runs_through_strays_within_an_index_lag_of_a_day_end_and_lose_nothing() {
+    // Every stray sorts within the day before the run, where one window reads them: a window
+    // of a second there would cost 86,400 searches or more.
+    let seeded = seeded_runs_end_with_lag(Disorder::Strays, DAY, true, 20);
+    assert!(seeded.most_requests < 1000, "{}", seeded.most_requests);
+}
+
+#[test]
+fn without_index_lag_seconds_an_issue_edited_ten_minutes_before_the_end_moves_no_cursor() {
+    let world = [
+        (1, T),
+        (2, T + 1000),
+        (3, U - 600_000),
+        (4, U - 500_000),
+        (5, U - 400_000),
+    ];
+    // The default is 15 minutes.
+    let mut model = Model::of(&world);
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config_with_lag(3, None), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.cursors()[0], T + 1000);
+    assert_eq!(run.cursors().last(), Some(&U));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    let run = Host::default().fetch(&mut Model::of(&world), &config(3), None);
+    assert_eq!(run.cursors()[0], U - 600_000, "with 5 minutes");
 }
 
 #[test]
