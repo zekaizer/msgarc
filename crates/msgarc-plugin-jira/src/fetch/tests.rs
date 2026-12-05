@@ -508,7 +508,23 @@ fn a_throttle_is_waited_out_in_pieces_with_a_line_before_each() {
         request,
     );
     assert_eq!(got, Ok("page"));
-    assert_eq!(sleeps(&timeline), [60, 60, 30, 10]);
+    assert_eq!(sleeps(&timeline), [60, 60, 30, 10, 2]);
+    assert_lively(&timeline);
+}
+
+#[test]
+fn a_throttle_that_names_no_wait_still_backs_off() {
+    let timeline = Timeline::default();
+    let mut answers = vec![Err(Failure::Throttled(Some(Duration::ZERO))); 6];
+    answers.push(Ok("page"));
+    let got = call(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        scripted(&timeline, answers),
+    );
+    assert_eq!(got, Ok("page"));
+    assert_eq!(sleeps(&timeline), [1, 2, 4, 8, 8]);
     assert_lively(&timeline);
 }
 

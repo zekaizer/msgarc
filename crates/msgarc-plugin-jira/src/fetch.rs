@@ -574,7 +574,12 @@ fn call<T, W: Write>(
                 transient += 1;
             }
             Err(Failure::Throttled(after)) => {
-                let wait = after.unwrap_or(DEFAULT_THROTTLE_WAIT);
+                // A server that names no wait, or one gone by, still gets fewer requests.
+                let backoff = match throttled {
+                    0 => Duration::ZERO,
+                    n => Duration::from_secs(1 << (n - 1).min(3)),
+                };
+                let wait = after.unwrap_or(DEFAULT_THROTTLE_WAIT).max(backoff);
                 if wait > MAX_RETRY_AFTER {
                     return Err(format!(
                         "{what}: the server asks to wait {} s, longer than this plugin waits; the cursor is kept, so a later run continues",
