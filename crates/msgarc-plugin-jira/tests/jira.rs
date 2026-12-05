@@ -647,9 +647,10 @@ fn a_proxy_in_the_environment_is_not_used_for_a_loopback_server() {
     assert_eq!(run.ids(), ["i:1"]);
 }
 
-/// A proxy on a loopback port that answers the nth `CONNECT` with the nth status and closes.
-/// After a 200 it reads the first TLS record of the client whole and writes `plain`. Its address
-/// with a user and a password, and the `CONNECT` lines it got.
+/// A proxy on a loopback port that answers the nth `CONNECT` with the nth status and closes, or
+/// closes without an answer when that status is 0. After a 200 it reads the first TLS record of
+/// the client whole and writes `plain`. Its address with a user and a password, and the `CONNECT`
+/// lines it got.
 fn fake_proxy(statuses: Vec<u16>, plain: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!(
@@ -669,6 +670,9 @@ fn fake_proxy(statuses: Vec<u16>, plain: &'static str) -> (String, Arc<Mutex<Vec
                 line.clear();
             }
             record.lock().unwrap().push(first.trim_end().to_string());
+            if status == 0 {
+                continue;
+            }
             let answer = format!("HTTP/1.1 {status} X\r\n\r\n");
             reader.get_mut().write_all(answer.as_bytes()).unwrap();
             if status == 200 {
@@ -717,6 +721,23 @@ fn a_proxy_that_fails_is_tried_again_and_one_that_wants_credentials_is_named() {
             "{output}"
         );
     }
+}
+
+#[test]
+fn a_proxy_that_closes_without_an_answer_is_tried_again() {
+    let (proxy, connects) = fake_proxy(vec![0, 407], "");
+    let run = fetch_through(&proxy);
+    assert!(!run.success);
+    assert_eq!(connects.lock().unwrap().len(), 2);
+    assert_eq!(
+        run.logs()[0],
+        "GET /rest/api/2/serverInfo: CONNECT proxy failed: proxy server did not respond, through the proxy that the environment names; trying again in 1 s"
+    );
+    assert!(
+        run.stderr.contains("wants credentials (407)"),
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]

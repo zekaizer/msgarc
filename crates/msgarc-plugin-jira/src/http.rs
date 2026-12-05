@@ -394,7 +394,8 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
                 Some(status) => Failure::Fatal(format!(
                     "{what}: {PROXY} refused the connection to the host of base_url ({status})"
                 )),
-                None => Failure::Fatal(format!("{what}: {text}{}", route.way())),
+                // No answer to `CONNECT`: the proxy closed the connection, as a server may.
+                None => Failure::Transient(format!("{what}: {text}{}", route.way())),
             }
         }
         _ => Failure::Fatal(format!("{what}: {text}")),
@@ -1145,10 +1146,11 @@ mod tests {
                 ))
             );
         }
+        // What ureq says of a proxy that closes the connection before it answers.
         let silent = ureq::Error::ConnectProxyFailed("proxy server did not respond".to_string());
         assert_eq!(
             transport(silent, PATH, THROUGH),
-            Failure::Fatal(format!(
+            Failure::Transient(format!(
                 "{PATH}: CONNECT proxy failed: proxy server did not respond, through the proxy that the environment names"
             ))
         );
