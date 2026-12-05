@@ -5,8 +5,9 @@
 /// Total and pure: every input gives an output, the same input the same output, with no lookup.
 /// Markup it does not know, or an opener without its closer, stays as written. The content of
 /// `{code}` and `{noformat}` stays as written but for the line breaks right after the opener and
-/// right before the closer, on lines of its own after the block's title. Every line between a
-/// `{quote}` and the next one starts with `> `, and so does a `bq. ` line.
+/// right before the closer, on lines of its own after the block's title. Outside such a block a
+/// run of empty lines is one empty line, and no empty line starts or ends the text. Every line
+/// between a `{quote}` and the next one starts with `> `, and so does a `bq. ` line.
 pub(crate) fn plain(wiki: &str) -> String {
     let text = wiki.replace("\r\n", "\n").replace('\r', "\n");
     let chars: Vec<char> = text.chars().collect();
@@ -16,55 +17,114 @@ pub(crate) fn plain(wiki: &str) -> String {
     // quotes nothing and stays in its prose, where it is dropped as a macro.
     let mut pairs = marks.iter().map(Vec::len).sum::<usize>() / 2;
     let mut quoted = false;
-    let mut parts: Vec<String> = vec![];
-    for (segment, marks) in segments.iter().zip(marks) {
+    let mut out = Lines::default();
+    for (at, (segment, marks)) in segments.iter().zip(marks).enumerate() {
         match segment {
             Segment::Prose(text) => {
+                // The neighbors of a stretch of prose are blocks.
+                let mut after = at > 0;
+                let before = at + 1 < segments.len();
                 let mut from = 0;
                 for (start, end) in marks {
                     if !quoted && pairs == 0 {
                         break;
                     }
-                    parts.push(block(&prose(&text[from..start]), quoted));
+                    out.prose(prose(&text[from..start], after, false), quoted);
+                    after = false;
                     if !quoted {
                         pairs -= 1;
                     }
                     quoted = !quoted;
                     from = end;
                 }
-                parts.push(block(&prose(&text[from..]), quoted));
+                out.prose(prose(&text[from..], after, before), quoted);
             }
             Segment::Verbatim { title, body } => {
-                parts.extend(title.iter().map(|title| block(title, quoted)));
                 let body = body.strip_prefix('\n').unwrap_or(body);
-                parts.push(block(body.strip_suffix('\n').unwrap_or(body), quoted));
+                let body = body.strip_suffix('\n').unwrap_or(body);
+                for part in title.iter().map(String::as_str).chain([body]) {
+                    if !part.is_empty() {
+                        out.verbatim(part, quoted);
+                    }
+                }
             }
         }
     }
-    parts.retain(|part| !part.is_empty());
-    parts.join("\n")
+    out.text()
 }
 
-/// The lines of a stretch of prose, each without its markup.
-fn prose(chars: &[char]) -> String {
-    let text: String = chars.iter().collect();
-    let lines: Vec<String> = text.split('\n').map(line).collect();
-    squeeze(&lines.join("\n"))
+/// The lines of the text so far.
+#[derive(Default)]
+struct Lines {
+    lines: Vec<String>,
+    /// Whether the last line is an empty line of prose.
+    blank: bool,
 }
 
-/// `text`, with the quote mark before each of its lines when it stands inside a quote.
-fn block(text: &str, quoted: bool) -> String {
-    if !quoted || text.is_empty() {
-        return text.to_string();
+impl Lines {
+    /// Adds lines of prose: an empty one neither starts the text nor follows another.
+    fn prose(&mut self, lines: Vec<String>, quoted: bool) {
+        for line in lines {
+            if line.is_empty() && (self.blank || self.lines.is_empty()) {
+                continue;
+            }
+            self.blank = line.is_empty();
+            self.push(&line, quoted);
+        }
     }
-    let lines: Vec<String> = text
-        .split('\n')
-        .map(|line| match line {
-            "" => ">".to_string(),
-            line => format!("> {line}"),
-        })
-        .collect();
-    lines.join("\n")
+
+    /// Adds the lines of a block or of its title as they are.
+    fn verbatim(&mut self, text: &str, quoted: bool) {
+        for line in text.split('\n') {
+            self.push(line, quoted);
+        }
+        self.blank = false;
+    }
+
+    /// The quote mark stands before a line inside a quote.
+    fn push(&mut self, line: &str, quoted: bool) {
+        self.lines.push(match (quoted, line) {
+            (false, line) => line.to_string(),
+            (true, "") => ">".to_string(),
+            (true, line) => format!("> {line}"),
+        });
+    }
+
+    fn text(mut self) -> String {
+        if self.blank {
+            self.lines.pop();
+        }
+        self.lines.join("\n")
+    }
+}
+
+/// The lines of a stretch of prose, each without its markup and its trailing spaces. A run of
+/// empty lines is one. The empty lines at its start and at its end go, but for one where a block
+/// stands: the stretch lies `after` a block, `before` one or both. There only what is left of
+/// the line of the block's macro goes, when it holds nothing.
+fn prose(chars: &[char], after: bool, before: bool) -> Vec<String> {
+    let text: String = chars.iter().collect();
+    // A line of wiki text may give several: `\\` is a line break.
+    let text = text.split('\n').map(line).collect::<Vec<_>>().join("\n");
+    let mut lines: Vec<&str> = text.split('\n').map(str::trim_end).collect();
+    let blank = |line: Option<&&str>| line == Some(&"");
+    if after && blank(lines.first()) {
+        lines.remove(0);
+    }
+    if before && blank(lines.last()) {
+        lines.pop();
+    }
+    lines.dedup_by(|line, last| line.is_empty() && last.is_empty());
+    if !after && blank(lines.first()) {
+        lines.remove(0);
+    }
+    if !before && blank(lines.last()) {
+        lines.pop();
+    }
+    if let Some(first) = lines.iter_mut().find(|line| !line.is_empty()) {
+        *first = first.trim_start();
+    }
+    lines.into_iter().map(str::to_string).collect()
 }
 
 /// The stretch that each `{quote}` of a stretch of prose takes out of it, where the quote opens
@@ -558,22 +618,6 @@ fn image(s: &[char]) -> Option<(String, usize)> {
         .then(|| (format!("[image: {name}]"), end + 1))
 }
 
-/// Trailing spaces dropped, runs of empty lines made one, the whole trimmed.
-fn squeeze(text: &str) -> String {
-    let mut out = String::new();
-    let mut blank = false;
-    for line in text.split('\n') {
-        let line = line.trim_end();
-        if line.is_empty() && blank {
-            continue;
-        }
-        blank = line.is_empty();
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.trim().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -670,8 +714,41 @@ mod tests {
             ("{code}\n  a\n\n\n\n  b  \n{code}", "  a\n\n\n\n  b  "),
             (
                 "text  \n\n\n{noformat}\n\tx\n\n\ny\n{noformat}\n\n\nmore",
-                "text\n\tx\n\n\ny\nmore",
+                "text\n\n\tx\n\n\ny\n\nmore",
             ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_line_before_or_after_a_code_block_is_kept_as_one() {
+        for (wiki, text) in [
+            ("say\n\n{code}\nx=1\n{code}", "say\n\nx=1"),
+            ("{code}\nx=1\n{code}\n\nafter", "x=1\n\nafter"),
+            (
+                "say\n\n \n\n{code}x{code}\n\n\n\nafter",
+                "say\n\nx\n\nafter",
+            ),
+            ("say\n\n{code:title=run.sh}x{code}", "say\n\nrun.sh\nx"),
+            ("say\n{code}x{code}\nafter", "say\nx\nafter"),
+            ("say {code}x{code} after", "say\nx\nafter"),
+            (
+                "{quote}\nsay\n\n{code}\nx=1\n{code}\n{quote}\nafter",
+                "> say\n>\n> x=1\nafter",
+            ),
+            (
+                "{quote}\n{noformat}x{noformat}\n\nsaid\n{quote}",
+                "> x\n>\n> said",
+            ),
+            ("{code}a{code}\n\n\n{noformat}b{noformat}", "a\n\nb"),
+            ("{code}a{code}\n{noformat}b{noformat}", "a\nb"),
+            ("{code}a{code} {noformat}b{noformat}", "a\nb"),
+            // No empty line starts or ends the text, and none stands twice around no block.
+            ("\n\n{code}x{code}\n\n", "x"),
+            ("a\n\n{code}{code}\n\nb", "a\n\nb"),
+            ("{code}{code}\n\nb", "b"),
+            ("a\n\n{code}{code}", "a"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
