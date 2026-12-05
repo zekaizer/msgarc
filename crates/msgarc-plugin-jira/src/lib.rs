@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod config;
+mod fetch;
 mod item;
 mod jira;
 mod wiki;

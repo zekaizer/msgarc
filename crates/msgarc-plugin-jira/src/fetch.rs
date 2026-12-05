@@ -1,0 +1,547 @@
+//! The incremental read: the paging plan, the cursor, retries and waits, and the loop that writes
+//! the records. `docs/design/plugins.md`, "Incremental reading", is the contract.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::time::Duration;
+
+use msgarc_protocol::Record;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{Config, Jql};
+use crate::item;
+use crate::jira::{CommentPage, Issue, IssueId, Ms, Page, ServerInfo};
+
+/// A run starts this long before its cursor, to read again what Jira's index had not caught up
+/// with when the previous run ended.
+const OVERLAP: Duration = Duration::from_secs(300);
+const SECOND_MS: i64 = 1000;
+/// A second whose issues change this many times more while being read fails the run.
+const MAX_RESTARTS: u8 = 3;
+/// Waits of 1, 2 and 4 seconds.
+const TRANSIENT_RETRIES: u32 = 3;
+const THROTTLE_RETRIES: u32 = 10;
+const DEFAULT_THROTTLE_WAIT: Duration = Duration::from_secs(10);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(600);
+/// The longest sleep between two lines on stdout, which the host's no-output timeout watches.
+const PAUSE_SLICE: Duration = Duration::from_secs(60);
+const CURSOR_VERSION: u32 = 1;
+
+/// What the loop needs from Jira: `Http` in the plugin, an in-memory model in the tests.
+pub(crate) trait Source {
+    fn server_info(&mut self) -> Result<ServerInfo, Failure>;
+    fn search(&mut self, query: &Query) -> Result<Page, Failure>;
+    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<CommentPage, Failure>;
+}
+
+/// One search: `updated >= from` (no bound when None) and `updated < until`, from `start_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Query<'a> {
+    pub jql: &'a Jql,
+    pub from: Option<Ms>,
+    pub until: Ms,
+    pub start_at: u32,
+    pub max_results: u32,
+}
+
+impl Query<'_> {
+    pub(crate) fn text(&self) -> String {
+        let from = self
+            .from
+            .map(|from| format!(" AND updated >= {}", from.0))
+            .unwrap_or_default();
+        format!(
+            "({}){from} AND updated < {} ORDER BY updated ASC, id ASC",
+            self.jql.as_str(),
+            self.until.0
+        )
+    }
+}
+
+/// How a request failed: decided where the status is known, acted on here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The server asks to wait; None when it names no time.
+    Throttled(Option<Duration>),
+    /// Worth a few more tries: a timeout, a reset, a 5xx.
+    Transient(String),
+    /// The text is the message the run fails with.
+    Fatal(String),
+}
+
+pub(crate) trait Sleeper {
+    fn sleep(&mut self, wait: Duration);
+}
+
+/// The plugin's stdout. It writes a line before a blocking operation that would otherwise follow
+/// another without one, so that the host's no-output timeout does not end a run that waits.
+pub(crate) struct Out<W: Write> {
+    w: W,
+    lines: u64,
+    /// `lines` when the previous blocking operation began.
+    mark: Option<u64>,
+}
+
+impl<W: Write> Out<W> {
+    pub(crate) fn new(w: W) -> Out<W> {
+        Out {
+            w,
+            lines: 0,
+            mark: None,
+        }
+    }
+
+    pub(crate) fn record(&mut self, value: &impl Serialize) -> Result<(), String> {
+        msgarc_protocol::write(&mut self.w, value)?;
+        self.lines += 1;
+        Ok(())
+    }
+
+    pub(crate) fn log(&mut self, level: &str, msg: &str) -> Result<(), String> {
+        self.record(&Record::<Value>::Log {
+            level: level.to_string(),
+            msg: msg.to_string(),
+        })
+    }
+
+    /// Call right before a request or a piece of a pause; `doing` names it.
+    pub(crate) fn before_blocking(&mut self, doing: impl FnOnce() -> String) -> Result<(), String> {
+        if self.mark == Some(self.lines) {
+            self.log("info", &format!("still working: {}", doing()))?;
+        }
+        self.mark = Some(self.lines);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    v: u32,
+    scope: String,
+    /// Every issue the search matches with `updated` before this has been written.
+    since: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resume {
+    Fresh,
+    /// A cursor of another `base_url` or `jql`.
+    Foreign,
+    At(Ms),
+}
+
+/// The position a cursor gives; a value this plugin did not write fails.
+pub(crate) fn resume(value: Option<Value>, scope: &str) -> Result<Resume, String> {
+    let value = match value {
+        None | Some(Value::Null) => return Ok(Resume::Fresh),
+        Some(value) => value,
+    };
+    let cursor = serde_json::from_value::<Cursor>(value)
+        .ok()
+        .filter(|cursor| cursor.v == CURSOR_VERSION)
+        .ok_or("the cursor is not one this plugin wrote; run a full re-ingest (--full)")?;
+    Ok(if cursor.scope == scope {
+        Resume::At(Ms(cursor.since))
+    } else {
+        Resume::Foreign
+    })
+}
+
+/// The paging of one run. The cursor is the high-water mark of `frontier()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Plan {
+    /// Read from `updated >= from` at `startAt` 0; the next page starts at the last issue's time.
+    Climb {
+        from: Option<Ms>,
+    },
+    /// A full page held one second only: read that second by offset.
+    Sweep(Sweep),
+    Done {
+        frontier: Option<Ms>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sweep {
+    at: Ms,
+    start_at: u32,
+    /// The count and the ids of this pass; None before its first page.
+    seen: Option<Seen>,
+    restarts: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    total: u32,
+    ids: BTreeSet<IssueId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Advance {
+    pub emit: Vec<Issue>,
+    pub next: Plan,
+    pub note: Option<&'static str>,
+}
+
+impl Plan {
+    pub(crate) fn start(resume: Resume) -> Plan {
+        let from = match resume {
+            Resume::At(cursor) => {
+                Some(Ms(cursor.0 - OVERLAP.as_millis() as i64)).filter(|from| from.0 > 0)
+            }
+            Resume::Fresh | Resume::Foreign => None,
+        };
+        Plan::Climb { from }
+    }
+
+    pub(crate) fn query<'a>(&self, jql: &'a Jql, max_results: u32, until: Ms) -> Option<Query<'a>> {
+        let (from, until, start_at) = match self {
+            Plan::Climb { from } => (*from, until, 0),
+            Plan::Sweep(sweep) => (Some(sweep.at), sweep.end(until), sweep.start_at),
+            Plan::Done { .. } => return None,
+        };
+        Some(Query {
+            jql,
+            from,
+            until,
+            start_at,
+            max_results,
+        })
+    }
+
+    /// What a cursor may claim after the page that led here.
+    pub(crate) fn frontier(&self) -> Option<Ms> {
+        match self {
+            Plan::Climb { from } => *from,
+            Plan::Sweep(sweep) => Some(sweep.at),
+            Plan::Done { frontier } => *frontier,
+        }
+    }
+
+    /// Pure: the plan and the page it asked for give the issues to write and the next plan.
+    pub(crate) fn advance(self, page: Page, until: Ms) -> Result<Advance, String> {
+        match self {
+            Plan::Done { .. } => Err("a finished plan asks for no page".to_string()),
+            Plan::Climb { from } => climb(from, page, until),
+            Plan::Sweep(sweep) => sweep.advance(page, until),
+        }
+    }
+}
+
+/// Whether an issue's time may move the frontier. Jira filters and sorts by its index but answers
+/// with the time in its database, so an issue whose index entry lags its last edit sorts by its
+/// old time. That is an issue edited during the run, at or after `until`, or shortly before it;
+/// the design takes the index to catch up within `OVERLAP`.
+fn settled(issue: &Issue, until: Ms) -> bool {
+    issue.updated.ms.0 < until.0 - OVERLAP.as_millis() as i64
+}
+
+fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
+    let got = page.issues.len() as u32;
+    if got == 0 {
+        return if page.total == 0 {
+            Ok(Advance {
+                emit: vec![],
+                next: Plan::Done {
+                    frontier: Some(until),
+                },
+                note: None,
+            })
+        } else {
+            Err(format!(
+                "the search counts {} issues and returned none",
+                page.total
+            ))
+        };
+    }
+    if got >= page.total {
+        // Every issue with `updated < until` from `from` on is on this page.
+        return Ok(Advance {
+            emit: page.issues,
+            next: Plan::Done {
+                frontier: Some(until),
+            },
+            note: None,
+        });
+    }
+    let mut settled_times = page
+        .issues
+        .iter()
+        .filter(|issue| settled(issue, until))
+        .map(|issue| issue.updated.ms);
+    let Some(first) = settled_times.next() else {
+        return Ok(Advance {
+            emit: page.issues,
+            next: Plan::Done { frontier: from },
+            note: Some(
+                "a whole page was edited during the run or Jira's index is behind; the next run continues",
+            ),
+        });
+    };
+    let last = settled_times.next_back().unwrap_or(first);
+    if first == last || from.is_some_and(|from| last <= from) {
+        // Asking `updated >= last` again would return this page again. The sweep reads that
+        // second from its start, so this page is not written now.
+        return Ok(Advance {
+            emit: vec![],
+            next: Plan::Sweep(Sweep {
+                at: last,
+                start_at: 0,
+                seen: None,
+                restarts: 0,
+            }),
+            note: Some("more issues than one page share one second; reading that second by offset"),
+        });
+    }
+    Ok(Advance {
+        emit: page.issues,
+        next: Plan::Climb { from: Some(last) },
+        note: None,
+    })
+}
+
+impl Sweep {
+    fn end(&self, until: Ms) -> Ms {
+        Ms((self.at.0 + SECOND_MS).min(until.0))
+    }
+
+    fn advance(mut self, page: Page, until: Ms) -> Result<Advance, String> {
+        let end = self.end(until);
+        // The second moved under the offset: its count changed, an id came twice, or an issue
+        // lies outside it.
+        let moved = self
+            .seen
+            .as_ref()
+            .is_some_and(|seen| seen.total != page.total)
+            || page.issues.iter().any(|issue| {
+                (settled(issue, until) && (issue.updated.ms < self.at || issue.updated.ms >= end))
+                    || self
+                        .seen
+                        .as_ref()
+                        .is_some_and(|seen| seen.ids.contains(&issue.id))
+            });
+        if moved {
+            if self.restarts >= MAX_RESTARTS {
+                return Err(format!(
+                    "the issues updated in one second changed {} times while being read",
+                    MAX_RESTARTS + 1
+                ));
+            }
+            // What was written stays written; the host drops repeats.
+            return Ok(Advance {
+                emit: vec![],
+                next: Plan::Sweep(Sweep {
+                    at: self.at,
+                    start_at: 0,
+                    seen: None,
+                    restarts: self.restarts + 1,
+                }),
+                note: Some("the issues of that second changed while being read; reading it again"),
+            });
+        }
+        let got = page.issues.len() as u32;
+        if got == 0 && self.start_at < page.total {
+            return Err(
+                "the search returned an empty page inside one second although its count says more"
+                    .to_string(),
+            );
+        }
+        let seen = self.seen.get_or_insert_with(|| Seen {
+            total: page.total,
+            ids: BTreeSet::new(),
+        });
+        seen.ids.extend(page.issues.iter().map(|issue| issue.id));
+        let reached = self.start_at + got;
+        let next = if reached >= page.total {
+            Plan::Climb { from: Some(end) }
+        } else {
+            Plan::Sweep(Sweep {
+                start_at: reached,
+                ..self
+            })
+        };
+        Ok(Advance {
+            emit: page.issues,
+            next,
+            note: None,
+        })
+    }
+}
+
+/// Writes the items of every issue `config.jql` selects that changed since `resume`, with a cursor
+/// after each page. The caller writes `done`.
+pub(crate) fn run<S: Source, W: Write>(
+    source: &mut S,
+    sleeper: &mut impl Sleeper,
+    config: &Config,
+    resume: Resume,
+    out: &mut Out<W>,
+) -> Result<(), String> {
+    let info = call(out, sleeper, "GET /rest/api/2/serverInfo", || {
+        source.server_info()
+    })?;
+    out.log(
+        "info",
+        &format!("Jira {} ({})", info.version, info.deployment),
+    )?;
+    if resume == Resume::Foreign {
+        out.log(
+            "info",
+            "the cursor belongs to another base_url or jql; reading from the start",
+        )?;
+    }
+    let scope = config.scope();
+    let mut written = match resume {
+        Resume::At(since) => Some(since),
+        Resume::Fresh | Resume::Foreign => None,
+    };
+    let mut plan = Plan::start(resume);
+    while let Some(query) = plan.query(&config.jql, config.page_size, info.until) {
+        let page = call(out, sleeper, "GET /rest/api/2/search", || {
+            source.search(&query)
+        })?;
+        let Advance { emit, next, note } = plan.advance(page, info.until)?;
+        if let Some(note) = note {
+            out.log("info", note)?;
+        }
+        for mut issue in emit {
+            complete(source, sleeper, out, &mut issue)?;
+            if issue.history_missing > 0 {
+                out.log(
+                    "warn",
+                    &format!(
+                        "the changelog of issue {} lacks {} entries",
+                        issue.id.0, issue.history_missing
+                    ),
+                )?;
+            }
+            let built = item::items(&issue, &config.kept);
+            for item in built.items {
+                out.record(&Record::<Value>::Item(Box::new(item)))?;
+            }
+            for id in built.cut {
+                out.log(
+                    "warn",
+                    &format!(
+                        "the text of {id} was cut at {} characters",
+                        item::MAX_TEXT_CHARS
+                    ),
+                )?;
+            }
+        }
+        // A cursor never claims less than the one the run started from.
+        written = written.max(next.frontier());
+        if let Some(since) = written {
+            out.record(&Record::Cursor {
+                value: Cursor {
+                    v: CURSOR_VERSION,
+                    scope: scope.clone(),
+                    since: since.0,
+                },
+            })?;
+        }
+        plan = next;
+    }
+    Ok(())
+}
+
+/// Reads the comments that the search answer left out. An offset here shifts only when this
+/// issue is edited, which brings it into a later run; so a page that adds nothing ends the
+/// paging instead of starting over.
+fn complete<S: Source, W: Write>(
+    source: &mut S,
+    sleeper: &mut impl Sleeper,
+    out: &mut Out<W>,
+    issue: &mut Issue,
+) -> Result<(), String> {
+    let id = issue.id;
+    let what = format!("GET /rest/api/2/issue/{}/comment", id.0);
+    while (issue.comments.list.len() as u32) < issue.comments.total {
+        let start_at = issue.comments.list.len() as u32;
+        let page = call(out, sleeper, &what, || source.comments(id, start_at))?;
+        if issue.comments.absorb(page) == 0 {
+            out.log(
+                "warn",
+                &format!(
+                    "the comments of issue {} changed while being read; a later run reads them again",
+                    id.0
+                ),
+            )?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The one retry path: a request is tried again after a transient failure and after a throttle.
+fn call<T, W: Write>(
+    out: &mut Out<W>,
+    sleeper: &mut impl Sleeper,
+    what: &str,
+    mut request: impl FnMut() -> Result<T, Failure>,
+) -> Result<T, String> {
+    let (mut transient, mut throttled) = (0, 0);
+    loop {
+        out.before_blocking(|| what.to_string())?;
+        match request() {
+            Ok(value) => return Ok(value),
+            Err(Failure::Fatal(message)) => return Err(message),
+            Err(Failure::Transient(message)) => {
+                if transient == TRANSIENT_RETRIES {
+                    return Err(format!("{message} (after {} tries)", transient + 1));
+                }
+                let wait = Duration::from_secs(1 << transient);
+                out.log(
+                    "warn",
+                    &format!("{message}; trying again in {} s", wait.as_secs()),
+                )?;
+                pause(out, sleeper, wait)?;
+                transient += 1;
+            }
+            Err(Failure::Throttled(after)) => {
+                let wait = after.unwrap_or(DEFAULT_THROTTLE_WAIT);
+                if wait > MAX_RETRY_AFTER {
+                    return Err(format!(
+                        "{what}: the server asks to wait {} s, longer than this plugin waits; the cursor is kept, so a later run continues",
+                        wait.as_secs()
+                    ));
+                }
+                if throttled == THROTTLE_RETRIES {
+                    return Err(format!(
+                        "{what}: the server still limits the rate after {THROTTLE_RETRIES} waits; the cursor is kept, so a later run continues"
+                    ));
+                }
+                out.log(
+                    "warn",
+                    &format!(
+                        "{what}: the server limits the rate; waiting {} s",
+                        wait.as_secs()
+                    ),
+                )?;
+                pause(out, sleeper, wait)?;
+                throttled += 1;
+            }
+        }
+    }
+}
+
+/// Sleeps `total` in pieces of at most `PAUSE_SLICE`, each a blocking operation of its own.
+fn pause<W: Write>(
+    out: &mut Out<W>,
+    sleeper: &mut impl Sleeper,
+    total: Duration,
+) -> Result<(), String> {
+    let mut left = total;
+    while !left.is_zero() {
+        let slice = left.min(PAUSE_SLICE);
+        out.before_blocking(|| format!("waiting, {} s left", left.as_secs()))?;
+        sleeper.sleep(slice);
+        left -= slice;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

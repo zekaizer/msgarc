@@ -1,0 +1,1256 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use serde_json::json;
+
+use super::*;
+use crate::jira::{Comment, Comments, Stamp};
+
+/// 2026-12-01T03:00:20Z.
+const T: i64 = 1_796_094_020_000;
+/// The end of the runs whose clock stands still.
+const U: i64 = T + 3_600_000;
+
+fn stamp(ms: i64) -> Stamp {
+    let at = jiff::Timestamp::from_millisecond(ms).unwrap();
+    Stamp::parse(&at.to_string()).unwrap()
+}
+
+fn issue(id: u64, updated: i64) -> Issue {
+    Issue {
+        id: IssueId(id),
+        key: format!("DEMO-{id}"),
+        summary: "v0".to_string(),
+        description: None,
+        created: stamp(T - 86_400_000),
+        updated: stamp(updated),
+        creator: None,
+        security: None,
+        comments: Comments::default(),
+        history: vec![],
+        history_missing: 0,
+    }
+}
+
+fn page(total: u32, issues: &[(u64, i64)]) -> Page {
+    Page {
+        total,
+        issues: issues.iter().map(|(id, at)| issue(*id, *at)).collect(),
+    }
+}
+
+fn config(page_size: u32) -> Config {
+    Config::parse(json!({
+        "base_url": "https://jira.example.com",
+        "jql": "project = DEMO",
+        "page_size": page_size,
+    }))
+    .unwrap()
+}
+
+fn ids(issues: &[Issue]) -> Vec<u64> {
+    issues.iter().map(|issue| issue.id.0).collect()
+}
+
+fn sweep(at: i64, start_at: u32, seen: Option<(u32, &[u64])>, restarts: u8) -> Plan {
+    Plan::Sweep(Sweep {
+        at: Ms(at),
+        start_at,
+        seen: seen.map(|(total, ids)| Seen {
+            total,
+            ids: ids.iter().map(|id| IssueId(*id)).collect(),
+        }),
+        restarts,
+    })
+}
+
+fn climb(from: Option<i64>) -> Plan {
+    Plan::Climb { from: from.map(Ms) }
+}
+
+fn done(frontier: Option<i64>) -> Plan {
+    Plan::Done {
+        frontier: frontier.map(Ms),
+    }
+}
+
+// --- The plan, one transition at a time ---
+
+#[test]
+fn a_run_starts_five_minutes_before_its_cursor() {
+    assert_eq!(Plan::start(Resume::Fresh), climb(None));
+    assert_eq!(Plan::start(Resume::Foreign), climb(None));
+    assert_eq!(Plan::start(Resume::At(Ms(T))), climb(Some(T - 300_000)));
+    assert_eq!(Plan::start(Resume::At(Ms(299_000))), climb(None));
+}
+
+#[test]
+fn each_plan_asks_its_own_search() {
+    let config = config(50);
+    let jql = &config.jql;
+    let text = |plan: Plan| plan.query(jql, 50, Ms(U)).map(|q| (q.text(), q.start_at));
+    assert_eq!(
+        text(climb(None)),
+        Some((
+            format!("(project = DEMO) AND updated < {U} ORDER BY updated ASC, id ASC"),
+            0
+        ))
+    );
+    assert_eq!(
+        text(climb(Some(T))),
+        Some((
+            format!(
+                "(project = DEMO) AND updated >= {T} AND updated < {U} ORDER BY updated ASC, id ASC"
+            ),
+            0
+        ))
+    );
+    assert_eq!(
+        text(sweep(T, 4, Some((9, &[1])), 0)),
+        Some((
+            format!(
+                "(project = DEMO) AND updated >= {T} AND updated < {} ORDER BY updated ASC, id ASC",
+                T + 1000
+            ),
+            4
+        ))
+    );
+    assert_eq!(
+        text(sweep(U - 500, 0, None, 0)),
+        Some((
+            format!(
+                "(project = DEMO) AND updated >= {} AND updated < {U} ORDER BY updated ASC, id ASC",
+                U - 500
+            ),
+            0
+        ))
+    );
+    assert_eq!(text(done(Some(T))), None);
+    let query = climb(None).query(jql, 50, Ms(U)).unwrap();
+    assert_eq!(query.max_results, 50);
+}
+
+#[test]
+fn an_empty_search_ends_the_run_at_until() {
+    let advance = climb(Some(T)).advance(page(0, &[]), Ms(U)).unwrap();
+    assert!(advance.emit.is_empty());
+    assert_eq!(advance.next, done(Some(U)));
+    assert_eq!(advance.next.frontier(), Some(Ms(U)));
+    assert!(climb(Some(T)).advance(page(3, &[]), Ms(U)).is_err());
+}
+
+#[test]
+fn the_last_page_ends_the_run_at_until() {
+    let advance = climb(None)
+        .advance(page(2, &[(1, T), (2, T + 5000)]), Ms(U))
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [1, 2]);
+    assert_eq!(advance.next, done(Some(U)));
+}
+
+#[test]
+fn a_full_page_climbs_to_its_last_issue() {
+    let advance = climb(Some(T))
+        .advance(page(9, &[(1, T), (2, T + 1000), (3, T + 7000)]), Ms(U))
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [1, 2, 3]);
+    assert_eq!(advance.next, climb(Some(T + 7000)));
+    assert_eq!(advance.next.frontier(), Some(Ms(T + 7000)));
+}
+
+#[test]
+fn a_full_page_of_one_second_turns_to_reading_that_second_by_offset() {
+    let advance = climb(Some(T - 5000))
+        .advance(page(9, &[(1, T), (2, T), (3, T)]), Ms(U))
+        .unwrap();
+    assert!(advance.emit.is_empty());
+    assert_eq!(advance.next, sweep(T, 0, None, 0));
+    assert_eq!(advance.next.frontier(), Some(Ms(T)));
+    assert!(advance.note.is_some());
+}
+
+#[test]
+fn an_issue_updated_less_than_five_minutes_before_until_is_written_but_moves_nothing() {
+    // Jira sorts by its index and answers with the time of its database: issue 3 was edited
+    // during the run, or just before it while the index had not caught up.
+    for edited in [U + 4000, U, U - 2000, U - 299_000] {
+        let advance = climb(Some(T))
+            .advance(page(9, &[(1, T), (2, T + 1000), (3, edited)]), Ms(U))
+            .unwrap();
+        assert_eq!(ids(&advance.emit), [1, 2, 3]);
+        assert_eq!(advance.next, climb(Some(T + 1000)));
+    }
+    let advance = climb(Some(T))
+        .advance(page(9, &[(1, T), (2, U - 300_001)]), Ms(U))
+        .unwrap();
+    assert_eq!(advance.next, climb(Some(U - 300_001)));
+
+    let advance = climb(Some(T))
+        .advance(page(9, &[(1, T), (2, U), (3, T)]), Ms(U))
+        .unwrap();
+    assert!(advance.emit.is_empty());
+    assert_eq!(advance.next, sweep(T, 0, None, 0));
+}
+
+#[test]
+fn a_full_page_of_issues_updated_during_the_run_ends_it_where_it_was() {
+    let advance = climb(Some(T))
+        .advance(page(9, &[(1, U), (2, U + 1000)]), Ms(U))
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [1, 2]);
+    assert_eq!(advance.next, done(Some(T)));
+    assert!(advance.note.is_some());
+}
+
+#[test]
+fn a_second_is_read_page_by_page_and_then_the_climb_goes_on() {
+    let advance = sweep(T, 0, None, 0)
+        .advance(page(5, &[(1, T), (2, T)]), Ms(U))
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [1, 2]);
+    assert_eq!(advance.next, sweep(T, 2, Some((5, &[1, 2])), 0));
+    assert_eq!(advance.next.frontier(), Some(Ms(T)));
+
+    let advance = sweep(T, 2, Some((5, &[1, 2])), 1)
+        .advance(page(5, &[(3, T), (4, T + 999), (5, T + 999)]), Ms(U))
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [3, 4, 5]);
+    assert_eq!(advance.next, climb(Some(T + 1000)));
+}
+
+#[test]
+fn a_second_that_changes_while_read_is_read_again() {
+    let restarted = sweep(T, 0, None, 1);
+    for (why, page) in [
+        ("count changed", page(4, &[(3, T), (4, T)])),
+        ("id repeated", page(5, &[(2, T), (3, T)])),
+        ("below the second", page(5, &[(3, T - 1), (4, T)])),
+        ("after the second", page(5, &[(3, T + 1000), (4, T)])),
+        (
+            "long after the second",
+            page(5, &[(3, U - 300_001), (4, T)]),
+        ),
+    ] {
+        let advance = sweep(T, 2, Some((5, &[1, 2])), 0)
+            .advance(page, Ms(U))
+            .unwrap();
+        assert!(advance.emit.is_empty(), "{why}");
+        assert_eq!(advance.next, restarted, "{why}");
+        assert!(advance.note.is_some(), "{why}");
+    }
+    // An issue edited during the run or just before lies after the second by its database
+    // time only.
+    for edited in [U + 1, U - 1000] {
+        let advance = sweep(T, 2, Some((5, &[1, 2])), 0)
+            .advance(page(5, &[(3, edited), (4, T)]), Ms(U))
+            .unwrap();
+        assert_eq!(ids(&advance.emit), [3, 4]);
+    }
+}
+
+#[test]
+fn a_second_that_keeps_changing_or_a_short_count_fails() {
+    let error = sweep(T, 2, Some((5, &[1, 2])), MAX_RESTARTS)
+        .advance(page(4, &[(3, T)]), Ms(U))
+        .unwrap_err();
+    assert!(error.contains("4 times"), "{error}");
+    assert!(
+        sweep(T, 2, Some((5, &[1, 2])), 0)
+            .advance(page(5, &[]), Ms(U))
+            .is_err()
+    );
+}
+
+// --- The cursor ---
+
+#[test]
+fn a_cursor_resumes_only_its_own_scope() {
+    assert_eq!(resume(None, "abc").unwrap(), Resume::Fresh);
+    assert_eq!(resume(Some(Value::Null), "abc").unwrap(), Resume::Fresh);
+    assert_eq!(
+        resume(Some(json!({"v": 1, "scope": "abc", "since": T})), "abc").unwrap(),
+        Resume::At(Ms(T))
+    );
+    assert_eq!(
+        resume(Some(json!({"v": 1, "scope": "xyz", "since": T})), "abc").unwrap(),
+        Resume::Foreign
+    );
+    for bad in [
+        json!({"v": 2, "scope": "abc", "since": T}),
+        json!({"v": 1, "scope": "abc"}),
+        json!({"v": 1, "scope": "abc", "since": T, "more": 1}),
+        json!("since"),
+    ] {
+        let error = resume(Some(bad.clone()), "abc").unwrap_err();
+        assert!(error.contains("--full"), "{bad}: {error}");
+    }
+}
+
+// --- Lines, requests and sleeps on one timeline ---
+
+#[derive(Debug, Clone, PartialEq)]
+enum Event {
+    Line(Value),
+    Request(String),
+    Sleep(Duration),
+}
+
+type Timeline = Rc<RefCell<Vec<Event>>>;
+
+/// Stdout that records each line on the timeline and fails from line `die_at` on: a host that
+/// ended the run.
+struct Lines {
+    timeline: Timeline,
+    partial: String,
+    written: usize,
+    die_at: Option<usize>,
+}
+
+impl Write for Lines {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.die_at.is_some_and(|die| self.written >= die) {
+            return Err(std::io::Error::other("the host ended the run"));
+        }
+        self.partial.push_str(std::str::from_utf8(buf).unwrap());
+        while let Some(end) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=end).collect();
+            let value = serde_json::from_str(line.trim_end()).unwrap();
+            self.timeline.borrow_mut().push(Event::Line(value));
+            self.written += 1;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Recorder(Timeline);
+
+impl Sleeper for Recorder {
+    fn sleep(&mut self, wait: Duration) {
+        self.0.borrow_mut().push(Event::Sleep(wait));
+    }
+}
+
+fn lines(timeline: &Timeline) -> Vec<Value> {
+    timeline
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Line(value) => Some(value.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sleeps(timeline: &Timeline) -> Vec<u64> {
+    timeline
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Sleep(wait) => Some(wait.as_secs()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// No two blocking operations follow each other without a line between them.
+fn assert_lively(timeline: &Timeline) {
+    let events = timeline.borrow();
+    for pair in events.windows(2) {
+        assert!(
+            matches!(pair[0], Event::Line(_)) || matches!(pair[1], Event::Line(_)),
+            "{pair:?} in {events:?}"
+        );
+    }
+}
+
+fn out(timeline: &Timeline, die_at: Option<usize>) -> Out<Lines> {
+    Out::new(Lines {
+        timeline: timeline.clone(),
+        partial: String::new(),
+        written: 0,
+        die_at,
+    })
+}
+
+#[test]
+fn a_blocking_operation_follows_a_line() {
+    let timeline = Timeline::default();
+    let mut out = out(&timeline, None);
+    out.before_blocking(|| "first".to_string()).unwrap();
+    assert!(lines(&timeline).is_empty());
+    out.before_blocking(|| "second".to_string()).unwrap();
+    out.before_blocking(|| "third".to_string()).unwrap();
+    out.log("info", "progress").unwrap();
+    out.before_blocking(|| "fourth".to_string()).unwrap();
+    let msgs: Vec<String> = lines(&timeline)
+        .iter()
+        .map(|line| line["msg"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(msgs.len(), 3);
+    assert!(msgs[0].contains("second") && msgs[1].contains("third"));
+    assert_eq!(msgs[2], "progress");
+}
+
+/// A request that answers from a script and records itself on the timeline.
+fn scripted<T: Clone>(
+    timeline: &Timeline,
+    answers: Vec<Result<T, Failure>>,
+) -> impl FnMut() -> Result<T, Failure> {
+    let timeline = timeline.clone();
+    let mut answers = VecDeque::from(answers);
+    move || {
+        timeline
+            .borrow_mut()
+            .push(Event::Request("scripted".to_string()));
+        answers.pop_front().expect("no request after the script")
+    }
+}
+
+#[test]
+fn a_transient_failure_is_tried_again_after_one_two_and_four_seconds() {
+    let timeline = Timeline::default();
+    let transient = || {
+        Err(Failure::Transient(
+            "GET /x: the server answered 502".to_string(),
+        ))
+    };
+    let request = scripted(&timeline, vec![transient(), transient(), Ok(7)]);
+    let got = call(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        request,
+    );
+    assert_eq!(got, Ok(7));
+    assert_eq!(sleeps(&timeline), [1, 2]);
+    assert_lively(&timeline);
+
+    let timeline = Timeline::default();
+    let request = scripted(&timeline, vec![transient(); 4]);
+    let error = call::<u8, _>(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        request,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("502") && error.contains("4 tries"),
+        "{error}"
+    );
+    assert_eq!(sleeps(&timeline), [1, 2, 4]);
+}
+
+#[test]
+fn a_throttle_is_waited_out_in_pieces_with_a_line_before_each() {
+    let timeline = Timeline::default();
+    let request = scripted(
+        &timeline,
+        vec![
+            Err(Failure::Throttled(Some(Duration::from_secs(150)))),
+            Err(Failure::Throttled(None)),
+            Err(Failure::Throttled(Some(Duration::ZERO))),
+            Ok("page"),
+        ],
+    );
+    let got = call(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        request,
+    );
+    assert_eq!(got, Ok("page"));
+    assert_eq!(sleeps(&timeline), [60, 60, 30, 10]);
+    assert_lively(&timeline);
+}
+
+#[test]
+fn a_throttle_too_long_or_too_often_fails_the_run_and_keeps_the_cursor() {
+    let timeline = Timeline::default();
+    let request = scripted(
+        &timeline,
+        vec![Err::<u8, _>(Failure::Throttled(Some(Duration::from_secs(
+            601,
+        ))))],
+    );
+    let error = call(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        request,
+    )
+    .unwrap_err();
+    assert!(error.contains("601") && error.contains("cursor"), "{error}");
+    assert!(sleeps(&timeline).is_empty());
+
+    let timeline = Timeline::default();
+    let request = scripted(&timeline, vec![Err::<u8, _>(Failure::Throttled(None)); 11]);
+    let error = call(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        request,
+    )
+    .unwrap_err();
+    assert!(error.contains("10 waits"), "{error}");
+    assert_eq!(sleeps(&timeline), [10; 10]);
+}
+
+#[test]
+fn a_fatal_failure_ends_at_once() {
+    let timeline = Timeline::default();
+    let request = scripted(
+        &timeline,
+        vec![Err::<u8, _>(Failure::Fatal(
+            "GET /x: 401: refused".to_string(),
+        ))],
+    );
+    let error = call(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        request,
+    )
+    .unwrap_err();
+    assert_eq!(error, "GET /x: 401: refused");
+    assert!(sleeps(&timeline).is_empty());
+}
+
+// --- A model of Jira ---
+
+#[derive(Debug, Clone)]
+struct Entry {
+    id: u64,
+    /// The time the index sorts and filters by.
+    idx: i64,
+    /// The time the database answers with.
+    db: i64,
+    version: u32,
+    /// When the index catches up with an edit.
+    heals_at: Option<i64>,
+    comments: Vec<Comment>,
+}
+
+impl Entry {
+    fn new(id: u64, at: i64) -> Entry {
+        Entry {
+            id,
+            idx: at,
+            db: at,
+            version: 0,
+            heals_at: None,
+            comments: vec![],
+        }
+    }
+
+    /// An edit at `now`: the index sees it at once, or after `lag`.
+    fn edit(&mut self, now: i64, lag: Option<i64>) {
+        let at = now - now.rem_euclid(1000);
+        self.version += 1;
+        self.db = at;
+        match lag {
+            Some(lag) => self.heals_at = Some(now + lag),
+            None => {
+                self.idx = at;
+                self.heals_at = None;
+            }
+        }
+    }
+}
+
+type Hook = Box<dyn FnMut(&SearchCall, &mut Vec<Entry>, i64)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchCall {
+    from: Option<i64>,
+    until: i64,
+    start_at: u32,
+    max_results: u32,
+    total: u32,
+}
+
+/// Jira's search over an index that may lag its database, with offset paging and a page cap.
+struct Model {
+    entries: Vec<Entry>,
+    now: i64,
+    /// How far the clock moves at each request.
+    step: Box<dyn FnMut() -> i64>,
+    cap: u32,
+    /// The comments a search answer embeds of an issue.
+    embed: usize,
+    comment_page: usize,
+    timeline: Timeline,
+    searches: Vec<SearchCall>,
+    comment_calls: Vec<(u64, u32)>,
+    /// Runs before a search selects its issues.
+    before: Option<Hook>,
+    /// Runs after a search selected its issues and before it reads them from the database.
+    during: Option<Hook>,
+    failures: VecDeque<Failure>,
+    requests: usize,
+    /// The `until` of the last run.
+    until: i64,
+}
+
+impl Model {
+    fn new(entries: Vec<Entry>) -> Model {
+        Model {
+            entries,
+            now: U,
+            step: Box::new(|| 0),
+            cap: 1000,
+            embed: 1000,
+            comment_page: 1000,
+            timeline: Timeline::default(),
+            searches: vec![],
+            comment_calls: vec![],
+            before: None,
+            during: None,
+            failures: VecDeque::new(),
+            requests: 0,
+            until: 0,
+        }
+    }
+
+    fn of(spec: &[(u64, i64)]) -> Model {
+        Model::new(spec.iter().map(|(id, at)| Entry::new(*id, *at)).collect())
+    }
+
+    fn tick(&mut self, what: &str) -> Result<(), Failure> {
+        self.requests += 1;
+        if self.requests > 10_000 {
+            return Err(Failure::Fatal("the run does not end".to_string()));
+        }
+        self.timeline
+            .borrow_mut()
+            .push(Event::Request(what.to_string()));
+        self.now += (self.step)();
+        for entry in &mut self.entries {
+            if entry.heals_at.is_some_and(|at| at <= self.now) {
+                entry.idx = entry.db;
+                entry.heals_at = None;
+            }
+        }
+        match self.failures.pop_front() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
+    }
+
+    fn issue(&self, entry: &Entry) -> Issue {
+        let mut issue = issue(entry.id, entry.db);
+        issue.summary = format!("v{}", entry.version);
+        issue.comments = Comments {
+            total: entry.comments.len() as u32,
+            list: entry.comments.iter().take(self.embed).cloned().collect(),
+        };
+        issue
+    }
+}
+
+impl Source for Model {
+    fn server_info(&mut self) -> Result<ServerInfo, Failure> {
+        self.tick("serverInfo")?;
+        self.until = self.now - self.now.rem_euclid(1000);
+        Ok(ServerInfo {
+            version: "10.3.26".to_string(),
+            deployment: "Server".to_string(),
+            until: Ms(self.until),
+        })
+    }
+
+    fn search(&mut self, query: &Query) -> Result<Page, Failure> {
+        self.tick("search")?;
+        let mut call = SearchCall {
+            from: query.from.map(|from| from.0),
+            until: query.until.0,
+            start_at: query.start_at,
+            max_results: query.max_results,
+            total: 0,
+        };
+        if let Some(mut hook) = self.before.take() {
+            hook(&call, &mut self.entries, self.now);
+            self.before = Some(hook);
+        }
+        let mut hits: Vec<(i64, u64)> = self
+            .entries
+            .iter()
+            .filter(|e| call.from.is_none_or(|from| e.idx >= from) && e.idx < call.until)
+            .map(|e| (e.idx, e.id))
+            .collect();
+        hits.sort();
+        call.total = hits.len() as u32;
+        let take = query.max_results.min(self.cap) as usize;
+        let chosen: Vec<u64> = hits
+            .iter()
+            .skip(query.start_at as usize)
+            .take(take)
+            .map(|(_, id)| *id)
+            .collect();
+        if let Some(mut hook) = self.during.take() {
+            hook(&call, &mut self.entries, self.now);
+            self.during = Some(hook);
+        }
+        let issues = chosen
+            .iter()
+            .map(|id| self.issue(self.entries.iter().find(|e| e.id == *id).unwrap()))
+            .collect();
+        self.searches.push(call.clone());
+        Ok(Page {
+            total: call.total,
+            issues,
+        })
+    }
+
+    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<CommentPage, Failure> {
+        self.tick("comments")?;
+        self.comment_calls.push((issue.0, start_at));
+        let entry = self.entries.iter().find(|e| e.id == issue.0).unwrap();
+        Ok(CommentPage {
+            total: entry.comments.len() as u32,
+            comments: entry
+                .comments
+                .iter()
+                .skip(start_at as usize)
+                .take(self.comment_page)
+                .cloned()
+                .collect(),
+        })
+    }
+}
+
+/// What the host keeps: the items up to the last cursor of a run that failed, all of a run that
+/// ended, and the cursor.
+#[derive(Default)]
+struct Host {
+    cursor: Option<Value>,
+    cursors: Vec<i64>,
+    /// Item id to the container name it was last written with.
+    items: BTreeMap<String, String>,
+}
+
+struct Fetched {
+    lines: Vec<Value>,
+    result: Result<(), String>,
+}
+
+impl Fetched {
+    fn ids(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|line| line["type"] == "item")
+            .map(|line| line["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn cursors(&self) -> Vec<i64> {
+        self.lines
+            .iter()
+            .filter(|line| line["type"] == "cursor")
+            .map(|line| line["value"]["since"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn logs(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|line| line["type"] == "log")
+            .map(|line| line["msg"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+impl Host {
+    fn fetch(&mut self, model: &mut Model, config: &Config, die_at: Option<usize>) -> Fetched {
+        let timeline = model.timeline.clone();
+        let start = timeline.borrow().len();
+        let mut out = out(&timeline, die_at);
+        let result = resume(self.cursor.clone(), &config.scope()).and_then(|resume| {
+            run(
+                model,
+                &mut Recorder(timeline.clone()),
+                config,
+                resume,
+                &mut out,
+            )
+        });
+        let result = result.and_then(|()| out.record(&Record::<Value>::Done));
+        let lines: Vec<Value> = timeline.borrow()[start..]
+            .iter()
+            .filter_map(|event| match event {
+                Event::Line(value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect();
+        let kept = if result.is_ok() {
+            lines.len()
+        } else {
+            lines
+                .iter()
+                .rposition(|line| line["type"] == "cursor")
+                .map_or(0, |at| at + 1)
+        };
+        for line in &lines[..kept] {
+            match line["type"].as_str().unwrap() {
+                "item" => {
+                    let name = line["container"]["name"].as_str().unwrap().to_string();
+                    self.items
+                        .insert(line["id"].as_str().unwrap().to_string(), name);
+                }
+                "cursor" => {
+                    self.cursors.push(line["value"]["since"].as_i64().unwrap());
+                    self.cursor = Some(line["value"].clone());
+                }
+                _ => {}
+            }
+        }
+        Fetched { lines, result }
+    }
+
+    /// Whether the host holds the last version of every issue of `model`.
+    fn missing(&self, model: &Model) -> Vec<String> {
+        model
+            .entries
+            .iter()
+            .filter(|entry| {
+                self.items.get(&format!("i:{}", entry.id))
+                    != Some(&format!("DEMO-{} v{}", entry.id, entry.version))
+            })
+            .map(|entry| format!("{entry:?}"))
+            .collect()
+    }
+}
+
+fn spread(n: u64) -> Vec<(u64, i64)> {
+    (1..=n).map(|id| (id, T + id as i64 * 1000)).collect()
+}
+
+// --- Runs against the model ---
+
+#[test]
+fn every_issue_is_written_with_a_cursor_after_every_page() {
+    let mut model = Model::of(&spread(12));
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(5), None);
+    assert_eq!(run.result, Ok(()));
+    // The last issue of a page starts the next page, so it comes twice.
+    let ids: Vec<String> = [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 9, 10, 11, 12]
+        .map(|id| format!("i:{id}"))
+        .to_vec();
+    assert_eq!(run.ids(), ids);
+    assert_eq!(run.cursors(), [T + 5000, T + 9000, U]);
+    assert_eq!(run.logs(), ["Jira 10.3.26 (Server)"]);
+    assert_eq!(run.lines.last().unwrap(), &json!({"type": "done"}));
+    let starts: Vec<(Option<i64>, u32)> = model
+        .searches
+        .iter()
+        .map(|s| (s.from, s.start_at))
+        .collect();
+    assert_eq!(
+        starts,
+        [(None, 0), (Some(T + 5000), 0), (Some(T + 9000), 0)]
+    );
+    assert!(
+        model
+            .searches
+            .iter()
+            .all(|s| s.until == U && s.max_results == 5)
+    );
+    let cursor = host.cursor.unwrap();
+    assert_eq!(cursor["v"], 1);
+    assert_eq!(cursor["scope"], config(5).scope());
+}
+
+#[test]
+fn the_next_run_reads_again_five_minutes_and_never_moves_the_cursor_back() {
+    let mut model = Model::of(&spread(3));
+    let mut host = Host::default();
+    host.fetch(&mut model, &config(10), None);
+    for later in 1..=5 {
+        model.now = U + later * 1000;
+        let run = host.fetch(&mut model, &config(10), None);
+        assert_eq!(run.result, Ok(()));
+        assert!(run.ids().is_empty());
+        assert_eq!(
+            model.searches.last().unwrap().from,
+            Some(U + (later - 1) * 1000 - 300_000)
+        );
+        assert_eq!(run.cursors(), [U + later * 1000]);
+    }
+    let mut model = Model::of(&[]);
+    model.now = T;
+    let run = host.fetch(&mut model, &config(10), None);
+    assert_eq!(
+        run.cursors(),
+        [U + 5000],
+        "a server clock behind the cursor"
+    );
+}
+
+#[test]
+fn a_cursor_of_another_jql_reads_from_the_start() {
+    let mut model = Model::of(&spread(2));
+    let mut host = Host {
+        cursor: Some(json!({"v": 1, "scope": "0123456789abcdef", "since": U})),
+        ..Host::default()
+    };
+    let run = host.fetch(&mut model, &config(10), None);
+    assert_eq!(run.ids(), ["i:1", "i:2"]);
+    assert_eq!(model.searches[0].from, None);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("another base_url or jql"))
+    );
+}
+
+#[test]
+fn more_issues_in_one_second_than_a_page_are_read_by_offset() {
+    let mut model = Model::of(&(1..=5).map(|id| (id, T)).collect::<Vec<_>>());
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert_eq!(run.result, Ok(()));
+    let starts: Vec<(Option<i64>, i64, u32)> = model
+        .searches
+        .iter()
+        .map(|s| (s.from, s.until, s.start_at))
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            (None, U, 0),
+            (Some(T), T + 1000, 0),
+            (Some(T), T + 1000, 2),
+            (Some(T), T + 1000, 4),
+            (Some(T + 1000), U, 0),
+        ]
+    );
+    assert_eq!(run.ids(), ["i:1", "i:2", "i:3", "i:4", "i:5"]);
+    assert_eq!(run.cursors(), [T, T, T, T + 1000, U]);
+}
+
+#[test]
+fn a_second_whose_last_page_ends_at_its_count_climbs_on() {
+    let mut spec: Vec<(u64, i64)> = (1..=6).map(|id| (id, T)).collect();
+    spec.push((7, T + 4000));
+    let mut model = Model::of(&spec);
+    let run = Host::default().fetch(&mut model, &config(3), None);
+    assert_eq!(run.ids().len(), 7);
+    let starts: Vec<u32> = model.searches.iter().map(|s| s.start_at).collect();
+    assert_eq!(starts, [0, 0, 3, 0]);
+}
+
+#[test]
+fn an_issue_leaving_its_second_while_it_is_read_restarts_that_second() {
+    let mut model = Model::of(&(1..=5).map(|id| (id, T)).collect::<Vec<_>>());
+    model.before = Some(Box::new(|call, entries, now| {
+        if call.until == T + 1000 && call.start_at == 2 && entries[0].version == 0 {
+            entries[0].edit(now, None);
+        }
+    }));
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert_eq!(run.result, Ok(()));
+    let window: Vec<u32> = model
+        .searches
+        .iter()
+        .filter(|s| s.until == T + 1000)
+        .map(|s| s.start_at)
+        .collect();
+    assert_eq!(window, [0, 2, 0, 2]);
+    for id in 2..=5 {
+        assert!(run.ids().contains(&format!("i:{id}")), "{id}");
+    }
+    model.now = U + 60_000;
+    host.fetch(&mut model, &config(2), None);
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+}
+
+#[test]
+fn a_second_whose_count_keeps_changing_fails_the_run() {
+    let mut model = Model::of(&(1..=6).map(|id| (id, T)).collect::<Vec<_>>());
+    model.before = Some(Box::new(|call, entries, now| {
+        if call.until == T + 1000
+            && call.start_at > 0
+            && let Some(entry) = entries.iter_mut().find(|e| e.idx == T)
+        {
+            entry.edit(now, None);
+        }
+    }));
+    let run = Host::default().fetch(&mut model, &config(2), None);
+    let error = run.result.unwrap_err();
+    assert!(error.contains("4 times"), "{error}");
+}
+
+#[test]
+fn an_issue_edited_while_its_page_is_read_moves_no_cursor_past_others() {
+    // Issue 5 sorts by its old index time but comes back with its new database time.
+    let mut model = Model::of(&spread(9));
+    model.during = Some(Box::new(|call, entries, now| {
+        if call.from.is_none() {
+            entries[4].edit(now + 30_000, None);
+        }
+    }));
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(5), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.cursors()[0], T + 4000);
+    let ids: Vec<String> = (1..=9).map(|id| format!("i:{id}")).collect();
+    for id in &ids {
+        assert!(run.ids().contains(id), "{id}");
+    }
+}
+
+#[test]
+fn an_issue_whose_index_lags_its_edit_moves_no_cursor_past_others() {
+    // Issue 5 was edited 2 s before the run; the index still sorts it at its old time.
+    let mut model = Model::of(&spread(9));
+    model.entries[4].db = U - 2000;
+    model.entries[4].version = 1;
+    model.entries[4].heals_at = Some(U + 30_000);
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(5), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.cursors(), [T + 4000, T + 8000, U]);
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+}
+
+#[test]
+fn a_page_of_issues_all_edited_during_the_run_ends_the_run_where_it_was() {
+    let mut model = Model::of(&spread(4));
+    model.during = Some(Box::new(|call, entries, now| {
+        if call.from == Some(T + 2000) {
+            for entry in entries.iter_mut().skip(1).take(2) {
+                entry.edit(now + 10_000, None);
+            }
+        }
+    }));
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.cursors(), [T + 2000, T + 2000]);
+    assert!(run.logs().iter().any(|log| log.contains("index")));
+    model.now = U + 60_000;
+    host.fetch(&mut model, &config(2), None);
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+}
+
+fn comment(id: u64, at: i64) -> Comment {
+    Comment {
+        id,
+        author: None,
+        body: format!("comment {id}"),
+        created: stamp(at),
+        visibility: None,
+    }
+}
+
+#[test]
+fn comments_beyond_the_search_answer_are_paged() {
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=5)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 2;
+    model.comment_page = 2;
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 2), (1, 4)]);
+    assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5"]);
+    assert_lively(&model.timeline);
+}
+
+#[test]
+fn a_comment_list_that_shifts_ends_its_paging() {
+    // The page after the first two holds the first two again, as after comments were deleted
+    // and others added between the search and the comment request.
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = [1, 2, 1, 2]
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .to_vec();
+    model.embed = 2;
+    model.comment_page = 2;
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 2)]);
+    assert_eq!(run.ids(), ["i:1", "c:1", "c:2"]);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("changed while being read"))
+    );
+}
+
+#[test]
+fn a_run_that_waits_keeps_a_line_between_blocking_operations() {
+    let mut model = Model::of(&[(1, T), (2, T + 1000)]);
+    model.entries[0].comments = (1..=6)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 1;
+    model.comment_page = 1;
+    model.failures = VecDeque::from([
+        Failure::Throttled(Some(Duration::from_secs(200))),
+        Failure::Transient("GET /x: the server answered 503".to_string()),
+    ]);
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(sleeps(&model.timeline), [60, 60, 60, 20, 1]);
+    assert_lively(&model.timeline);
+}
+
+// --- Killed runs and edits during runs ---
+
+/// Runs from an empty host, killed at each line of the first run, then resumed until a run ends.
+fn killed_at_every_line(label: &str, make: &dyn Fn() -> Model, config: &Config) -> usize {
+    let mut whole = make();
+    let lines = Host::default().fetch(&mut whole, config, None).lines.len();
+    for die in 0..=lines {
+        let mut model = make();
+        let mut host = Host::default();
+        host.fetch(&mut model, config, Some(die));
+        // Runs follow until one reads up to its end with the world at rest: no edit during it,
+        // none unseen by the index. Runs after the first that ends start two minutes apart.
+        let mut runs = 0;
+        let mut gap = 1000;
+        loop {
+            let versions: Vec<u32> = model.entries.iter().map(|e| e.version).collect();
+            model.now += gap;
+            let run = host.fetch(&mut model, config, None);
+            runs += 1;
+            assert!(runs < 50, "{label}, die at {die}: the runs do not end");
+            let edited = model.entries.iter().map(|e| e.version).ne(versions);
+            let lagging = model.entries.iter().any(|e| e.heals_at.is_some());
+            let caught_up = run.cursors().last() == Some(&model.until);
+            if run.result.is_ok() && !edited && !lagging && caught_up {
+                break;
+            }
+            if run.result.is_ok() {
+                gap = 120_000;
+            }
+        }
+        assert!(
+            host.missing(&model).is_empty(),
+            "{label}, die at {die}: {:?}",
+            host.missing(&model)
+        );
+        assert!(
+            host.cursors.windows(2).all(|w| w[0] <= w[1]),
+            "{label}, die at {die}: {:?}",
+            host.cursors
+        );
+    }
+    lines + 1
+}
+
+#[test]
+fn a_run_killed_at_any_line_loses_nothing() {
+    let worlds: Vec<Vec<(u64, i64)>> = vec![
+        spread(12),
+        (1..=7).map(|id| (id, T)).collect(),
+        vec![
+            (1, T),
+            (2, T + 2000),
+            (3, T + 2000),
+            (4, T + 2000),
+            (5, T + 2000),
+            (6, T + 2000),
+            (7, T + 3000),
+            (8, T + 3000),
+            (9, T + 4000),
+            (10, T + 4000),
+            (11, T + 4000),
+        ],
+        (1..=9)
+            .map(|id| (id, if id <= 5 { T } else { T + 1000 }))
+            .collect(),
+    ];
+    let mut points = 0;
+    for world in &worlds {
+        for page_size in [1, 2, 3, 4, 100] {
+            for cap in [1000, 2] {
+                let make = || {
+                    let mut model = Model::of(world);
+                    model.cap = cap;
+                    model
+                };
+                let label = format!("{world:?}, page {page_size}, cap {cap}");
+                points += killed_at_every_line(&label, &make, &config(page_size));
+            }
+        }
+    }
+    assert!(points > 800, "{points}");
+}
+
+/// xorshift64: the same seed gives the same world on every machine.
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// A world of clustered seconds where issues are edited between pages and while a page is read,
+/// some edits seen late by the index, and a clock that moves with every request.
+fn world(seed: u64) -> (Model, u32) {
+    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let seconds = 1 + next(&mut rng) % 6;
+    let count = 3 + next(&mut rng) % 20;
+    let spec: Vec<(u64, i64)> = (1..=count)
+        .map(|id| (id, T + (next(&mut rng) % seconds) as i64 * 1000))
+        .collect();
+    let mut model = Model::of(&spec);
+    model.now = T + 600_000;
+    model.cap = [1000, 1, 2, 3][(next(&mut rng) % 4) as usize];
+    let page_size = 1 + (next(&mut rng) % 5) as u32;
+    let edits = Rc::new(RefCell::new(next(&mut rng) % 6));
+    let state = Rc::new(RefCell::new(rng));
+    let roll = {
+        let state = state.clone();
+        move |n: u64| next(&mut state.borrow_mut()) % n
+    };
+    let clock = roll.clone();
+    model.step = Box::new(move || (clock(3) * 1000 + clock(1000)) as i64);
+    let edit = move |entries: &mut Vec<Entry>, now: i64| {
+        if *edits.borrow() == 0 || roll(3) != 0 {
+            return;
+        }
+        *edits.borrow_mut() -= 1;
+        let at = roll(entries.len() as u64) as usize;
+        let lag = (roll(2) == 0).then(|| 1000 + roll(60_000) as i64);
+        entries[at].edit(now, lag);
+    };
+    let during = edit.clone();
+    model.before = Some(Box::new(move |_, entries, now| edit(entries, now)));
+    model.during = Some(Box::new(move |_, entries, now| during(entries, now)));
+    (model, page_size)
+}
+
+#[test]
+fn seeded_runs_with_edits_and_kills_write_every_issue_in_its_last_state() {
+    let mut points = 0;
+    for seed in 1..=300 {
+        let (_, page_size) = world(seed);
+        let make = || world(seed).0;
+        points += killed_at_every_line(&format!("seed {seed}"), &make, &config(page_size));
+    }
+    assert!(points > 3000, "{points}");
+}
