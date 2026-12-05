@@ -153,6 +153,21 @@ impl Config {
                 );
             }
         }
+        let restrictions = names(key!(raw.restrictions))?.unwrap_or_default();
+        // The host's rule (`PROTOCOL.md`): it refuses the answer to `describe` otherwise, at
+        // the first run and not when the configuration is checked.
+        let is_name = |name: &String| {
+            (1..=32).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        };
+        if let Some(name) = restrictions.iter().find(|name| !is_name(name)) {
+            return Err(format!(
+                "restrictions holds {}, which is not a restriction name (at most 32 lowercase letters, digits, - and _)",
+                shown(&Value::String(name.clone()))
+            ));
+        }
         Ok(Config {
             base_url,
             jql: Jql::parse(&required(key!(raw.jql))?)?,
@@ -161,7 +176,7 @@ impl Config {
             kept: Kept::parse(names(key!(raw.fields))?)?,
             page_size,
             index_lag: Duration::from_secs(u64::from(index_lag_seconds)),
-            restrictions: names(key!(raw.restrictions))?.unwrap_or_default(),
+            restrictions,
         })
     }
 
@@ -512,6 +527,32 @@ mod tests {
             Config::parse(json!({"base_url": "https://jira.example.com"})).unwrap_err(),
             "[source.config] is not valid: jql is missing"
         );
+    }
+
+    #[test]
+    fn restrictions_take_the_names_the_host_takes() {
+        for good in ["corp", "hr_2", "a-b", "0", &"a".repeat(32)] {
+            let config = config(json!({"restrictions": [good]})).unwrap();
+            assert_eq!(config.restrictions, [good]);
+        }
+        for bad in [
+            "Corp Only",
+            "Corp",
+            "a b",
+            "한글",
+            "a.b",
+            "*",
+            "",
+            &"a".repeat(33),
+        ] {
+            let shown: String = bad.chars().take(40).collect();
+            assert_eq!(
+                refused(json!({"restrictions": ["corp", bad]})),
+                format!(
+                    "[source.config] is not valid: restrictions holds {shown:?}, which is not a restriction name (at most 32 lowercase letters, digits, - and _)"
+                ),
+            );
+        }
     }
 
     #[test]

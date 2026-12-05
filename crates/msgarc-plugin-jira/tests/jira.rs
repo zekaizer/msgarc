@@ -279,6 +279,10 @@ fn a_bad_configuration_or_cursor_fails_before_any_request() {
     for (op, config) in [
         ("describe", jira.config(json!({"overlap_seconds": 60}))),
         (
+            "describe",
+            jira.config(json!({"restrictions": ["Corp Only"]})),
+        ),
+        (
             "fetch",
             jira.config(json!({"jql": "project = DEMO ORDER BY key"})),
         ),
