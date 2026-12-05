@@ -4,6 +4,8 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod config;
+mod item;
+mod jira;
 mod wiki;
 
 pub use config::Config;
