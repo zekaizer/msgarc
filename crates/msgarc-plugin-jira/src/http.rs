@@ -153,8 +153,15 @@ impl Http {
         };
         let mut tls = ureq::tls::TlsConfig::builder();
         if let Some(path) = &config.ca_file {
-            let pem = std::fs::read(path)
-                .map_err(|e| format!("reading ca_file {}: {e}", path.display()))?;
+            let pem = std::fs::read(path).map_err(|e| {
+                // The host starts the plugin in the state folder of the source.
+                let relative = if path.is_relative() {
+                    "; a relative path is read from the plugin's state folder: give an absolute path"
+                } else {
+                    ""
+                };
+                format!("reading ca_file {}: {e}{relative}", path.display())
+            })?;
             // An editor on Windows may write a UTF-8 byte order mark before the first line.
             let pem = pem.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&pem);
             let certificates: Vec<_> = ureq::tls::parse_pem(pem)
@@ -880,6 +887,18 @@ mod tests {
         let missing = dir.path().join("missing.crt");
         let error = connect(json!({"ca_file": missing}), None).err().unwrap();
         assert!(error.contains("missing.crt"), "{error}");
+        assert!(!error.contains("relative"), "{error}");
+
+        let error = connect(json!({"ca_file": "certs/missing-ca.crt"}), None)
+            .err()
+            .unwrap();
+        assert!(
+            error.starts_with("reading ca_file certs/missing-ca.crt: ")
+                && error.ends_with(
+                    "; a relative path is read from the plugin's state folder: give an absolute path"
+                ),
+            "{error}"
+        );
     }
 
     fn search_of(config: &Config, max_results: u32) -> Query<'_> {
