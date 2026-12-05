@@ -248,7 +248,7 @@ fn issue(wire: wire::Issue) -> Result<Issue, String> {
     list.dedup_by_key(|comment| comment.id);
     let changelog = wire
         .changelog
-        .ok_or_else(|| format!("the answer lacks the changelog of issue {id}"))?;
+        .ok_or_else(|| format!("the answer lacks the changelog of issue {key} (id {id})"))?;
     let returned = changelog.histories.len() as u32;
     let mut history = changelog
         .histories
@@ -607,7 +607,10 @@ pub(crate) mod tests {
             .unwrap()
             .remove("changelog");
         let error = parse_search(&answer.to_string()).unwrap_err();
-        assert_eq!(error, "the answer lacks the changelog of issue 10001");
+        assert_eq!(
+            error,
+            "the answer lacks the changelog of issue OPS-7 (id 10001)"
+        );
     }
 
     #[test]
