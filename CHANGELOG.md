@@ -9,6 +9,8 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 - `msgarc-plugin-teams` answers `describe` with `incremental: true` and ends `fetch` with a cursor. The cursor marks no position, and every run still reads the whole cache: it remembers the version written of each message whose copies in the cache disagreed. When the client drops the newer copy and keeps an older one, such as the copy of a display language it no longer shows, a later run writes the deletion again or leaves the edited text as stored, instead of bringing the message back or undoing the edit. `--full` starts without it.
 - `msgarc-plugin-teams` writes three lines to stderr in a fetch, which the host appends to the source's log: the request, the read of the cache with its counts, and the lines written. A run that does not end shows where it stopped.
 
+- `msgarc-plugin-teams` writes an image other than an emoji as `[image]` in the text. A screenshot sent alone was left out as a message without text; it is now an item, and a text with an image holds `[image]` where the image was.
+
 ### Fixed
 
 - `msgarc-plugin-teams` passes over the zeros that a crash leaves at the end of a preallocated log, as LevelDB does, instead of failing the fetch of every account.
