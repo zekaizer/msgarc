@@ -142,7 +142,8 @@ fn line(text: &str) -> String {
     inline(text)
 }
 
-/// The cells of a table row: split at each `|` outside a link and outside `{{...}}`.
+/// The cells of a table row: split at each `|` that is not escaped and lies outside a link, a
+/// macro's braces and `{{...}}`.
 fn cells(row: &[char]) -> Vec<String> {
     let mut cells = vec![];
     let mut cell = String::new();
@@ -154,10 +155,12 @@ fn cells(row: &[char]) -> Vec<String> {
                 i += 1;
                 continue;
             }
-            '[' => row[i..].iter().take(SPAN).position(|c| look(*c == ']')),
+            '\\' if i + 1 < row.len() => Some(1),
+            '[' => link(&row[i..]).map(|(_, used)| used - 1),
             '{' if row.get(i + 1) == Some(&'{') => {
                 span(row, i + 2, ['}', '}']).map(|end| end + 1 - i)
             }
+            '{' => macro_at(&row[i..]).map(|(_, used)| used - 1),
             _ => None,
         };
         let next = i + through.unwrap_or(0) + 1;
@@ -470,6 +473,9 @@ mod tests {
             ),
             ("|{{a|b}}|c|", "a|b | c"),
             ("|a[|b|", "a[ | b"),
+            ("|a\\|b|c|", "a|b | c"),
+            ("|a[0|b|c]|d|", "a[0 | b | c] | d"),
+            ("|{panel:title=A|bgColor=red}text|b|", "A\ntext | b"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
