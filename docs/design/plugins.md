@@ -176,10 +176,12 @@ Prefer IMAP when the account offers it: POP3 reaches the maildrop only, so the u
 
 ### IMAP
 
+The examples of this file name a plugin as the [quickstart](../quickstart.md) installs it: by its path in the `plugins` folder of the data folder, with `.exe` at its end on Windows. A name without a path separator, such as `msgarc-plugin-imap`, is looked up in the `PATH` of the daemon instead ([Execution and format rules](#execution-and-format-rules)).
+
 ```toml
 [[source]]
 name   = "mail"
-plugin = "msgarc-plugin-imap"
+plugin = "plugins/msgarc-plugin-imap"
 env    = ["MSGARC_IMAP_PASSWORD"]   # the password reaches the plugin only through a named variable
 
 [source.config]
@@ -216,7 +218,7 @@ password_env = "MSGARC_IMAP_PASSWORD"
 ```toml
 [[source]]
 name   = "mail-pop"
-plugin = "msgarc-plugin-pop3"
+plugin = "plugins/msgarc-plugin-pop3"
 env    = ["MSGARC_POP3_PASSWORD"]
 
 [source.config]
@@ -237,7 +239,7 @@ The keys are those of the table above without `mailboxes`.
 ```toml
 [[source]]
 name   = "mail-archive"
-plugin = "msgarc-plugin-pst"
+plugin = "plugins/msgarc-plugin-pst.exe"
 
 [source.config]
 paths  = ['C:\Users\me\Documents\Outlook Files\archive-2024.pst', 'D:\mail-archives']
@@ -345,7 +347,7 @@ folder   = "Junk"
 ```toml
 [[source]]
 name   = "teams"
-plugin = "msgarc-plugin-teams"
+plugin = "plugins/msgarc-plugin-teams.exe"
 
 [source.config]
 path    = 'C:\Users\me\AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\WV2Profile_tfw\IndexedDB\https_teams.microsoft.com_0.indexeddb.leveldb'
@@ -444,7 +446,7 @@ Conversation and message types are Teams' own constants, such as `Chat` and `Ric
 ```toml
 [[source]]
 name   = "jira-work"
-plugin = "msgarc-plugin-jira"
+plugin = "plugins/msgarc-plugin-jira"
 env    = ["JIRA_TOKEN", "HTTPS_PROXY", "NO_PROXY"]
 
 [source.config]
