@@ -515,7 +515,7 @@ The cursor is `{"v": 1, "scope": "<16 hex digits>", "since": <epoch milliseconds
 | Answer | What the plugin does |
 |---|---|
 | 429, or 503 with `Retry-After` | waits the seconds of `Retry-After`, or until its HTTP-date counted from the answer's `Date` (no wait for a date gone by), 10 seconds without the header, but at least 0, 1, 2, 4 and then 8 seconds at the 1st, 2nd, 3rd, 4th and each later wait, plus up to a tenth, at most 10 times. A wait longer than 10 minutes fails the run |
-| another 5xx, a timeout, a failed name lookup, a reset or refused connection, an answer cut short or garbled | tries again after 1, 2 and 4 seconds, then fails |
+| another 5xx, a timeout, a failed name lookup, a reset or refused connection, an answer cut short or garbled | tries again after 1, 2 and 4 seconds, then fails. The message of a search that timed out says to lower `page_size` |
 | a certificate the plugin does not trust, a body that is not UTF-8 | fails |
 | 401 | fails: the server refused the token in `token_env`, or wants one |
 | 403, 404, 400 | fails with Jira's message: no permission or a login demanded, a `base_url` without Jira's context path, a JQL error. A 404 or 403 on an issue's comments is the exception above |

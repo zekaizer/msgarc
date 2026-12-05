@@ -15,6 +15,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_BODY: u64 = 128 << 20;
 const COMMENT_PAGE: u32 = 1000;
 const FIELDS: &str = "summary,description,creator,created,updated,comment,security";
+const SEARCH: &str = "/rest/api/2/search";
 
 pub(crate) struct Http {
     agent: ureq::Agent,
@@ -187,7 +188,7 @@ impl Source for Http {
 
     fn search(&mut self, query: &Query) -> Result<Page, Failure> {
         let (body, _) = self.get(
-            "/rest/api/2/search",
+            SEARCH,
             &[
                 ("jql", query.text()),
                 ("fields", FIELDS.to_string()),
@@ -228,6 +229,10 @@ fn transport(error: ureq::Error, what: &str) -> Failure {
         ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData => {
             Failure::Fatal(format!("{what}: {error}"))
         }
+        // A page of many issues with long changelogs may take longer than the timeout.
+        ureq::Error::Timeout(_) if what.ends_with(SEARCH) => Failure::Transient(format!(
+            "{what}: {error}; if this keeps happening, lower page_size"
+        )),
         ureq::Error::Timeout(_)
         | ureq::Error::Io(_)
         | ureq::Error::ConnectionFailed
@@ -643,6 +648,21 @@ mod tests {
         assert!(matches!(result, Err(Failure::Fatal(_))), "{result:?}");
         let ok = json_answer(&format!("Content-Length: {}\r\n", whole.len()), whole);
         assert!(search_answered_with(ok, MAX_BODY).is_ok());
+    }
+
+    #[test]
+    fn a_search_that_times_out_names_page_size() {
+        let timeout = || ureq::Error::Timeout(ureq::Timeout::Global);
+        let failure = transport(timeout(), PATH);
+        assert!(
+            matches!(&failure, Failure::Transient(m) if m.contains("lower page_size")),
+            "{failure:?}"
+        );
+        let failure = transport(timeout(), "GET /rest/api/2/issue/1/comment");
+        assert!(
+            matches!(&failure, Failure::Transient(m) if !m.contains("page_size")),
+            "{failure:?}"
+        );
     }
 
     #[test]
