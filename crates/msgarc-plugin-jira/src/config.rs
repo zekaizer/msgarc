@@ -99,7 +99,8 @@ impl Config {
     }
 }
 
-/// `http(s)://host[:port][/context]` without a trailing `/`, user, query or fragment.
+/// `http(s)://host[:port][/context]` without a trailing `/`, user, query, fragment or the default
+/// port of its scheme, so that the scope does not change with how the address is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BaseUrl(String);
 
@@ -125,11 +126,17 @@ impl BaseUrl {
         if uri.query().is_some() {
             return bad("has a query");
         }
+        let scheme = scheme.unwrap_or_default();
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let port = authority
+            .port_u16()
+            .filter(|port| *port != default_port)
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
         let path = uri.path().trim_end_matches('/');
         Ok(BaseUrl(format!(
-            "{}://{}{path}",
-            scheme.unwrap_or_default(),
-            authority.as_str().to_ascii_lowercase()
+            "{scheme}://{}{port}{path}",
+            authority.host().to_ascii_lowercase()
         )))
     }
 
@@ -419,6 +426,34 @@ mod tests {
             assert!(parsed(loopback).is_loopback(), "{loopback}");
             assert!(!parsed(loopback).is_tls(), "{loopback}");
         }
+    }
+
+    #[test]
+    fn base_url_drops_the_default_port_of_its_scheme() {
+        let endpoint = |url: &str| {
+            config(json!({ "base_url": url }))
+                .unwrap()
+                .base_url
+                .endpoint("")
+        };
+        for (url, kept) in [
+            (
+                "https://jira.example.com:443/jira",
+                "https://jira.example.com/jira",
+            ),
+            ("http://jira.example.com:80", "http://jira.example.com"),
+            ("http://[::1]:80/", "http://[::1]"),
+            ("https://jira.example.com:80", "https://jira.example.com:80"),
+            ("http://jira.example.com:443", "http://jira.example.com:443"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ] {
+            assert_eq!(endpoint(url), kept, "{url}");
+        }
+        let scope = |url: &str| config(json!({ "base_url": url })).unwrap().scope();
+        assert_eq!(
+            scope("https://jira.example.com:443"),
+            scope("https://jira.example.com")
+        );
     }
 
     #[test]
