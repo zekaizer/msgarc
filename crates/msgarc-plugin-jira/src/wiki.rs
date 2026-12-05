@@ -188,6 +188,12 @@ fn inline_chars(s: &[char]) -> String {
     while i < s.len() {
         let c = s[i];
         let next = s.get(i + 1).copied();
+        if let Some((text, used)) = braced(&s[i..]) {
+            out.push_str(&text);
+            i += used;
+            edge = i;
+            continue;
+        }
         let replaced = match c {
             '\\' if next == Some('\\') => {
                 edge = i + 2;
@@ -233,6 +239,38 @@ fn inline_chars(s: &[char]) -> String {
         }
     }
     out
+}
+
+/// What Jira's visual editor stores for a mark that does not stand at the edge of a word: the
+/// mark in braces before and after the words, and `{{{}words{}}}` for monospace.
+const BRACED: [(&str, &str); 8] = [
+    ("{*}", "{*}"),
+    ("{_}", "{_}"),
+    ("{-}", "{-}"),
+    ("{+}", "{+}"),
+    ("{^}", "{^}"),
+    ("{~}", "{~}"),
+    ("{??}", "{??}"),
+    (MONOSPACE_OPEN, "{}}}"),
+];
+const MONOSPACE_OPEN: &str = "{{{}";
+
+/// A brace form at the start of `s`: its words and the characters it takes. A braced mark
+/// without its pair is taken alone, as written, so that the mark opens no emphasis.
+fn braced(s: &[char]) -> Option<(String, usize)> {
+    let starts = |s: &[char], form: &str| s.iter().copied().take(form.len()).eq(form.chars());
+    let (open, close) = BRACED.into_iter().find(|(open, _)| starts(s, open))?;
+    let from = open.len();
+    let end =
+        (from..s.len().min(from + SPAN)).find(|&j| look(s[j] == '{') && starts(&s[j..], close));
+    match end {
+        Some(end) if open == MONOSPACE_OPEN => {
+            Some((s[from..end].iter().collect(), end + close.len()))
+        }
+        Some(end) => Some((inline_chars(&s[from..end]), end + close.len())),
+        None if open == MONOSPACE_OPEN => None,
+        None => Some((open.to_string(), from)),
+    }
 }
 
 /// An image may open at the start or after a character that is not a letter or a digit.
@@ -606,6 +644,49 @@ mod tests {
     }
 
     #[test]
+    fn the_brace_forms_of_the_visual_editor_give_their_words() {
+        for (wiki, text) in [
+            (
+                "It is {*}not yet reproduced{*}.",
+                "It is not yet reproduced.",
+            ),
+            (
+                "See {_}this{_}, un{*}believ{*}able",
+                "See this, unbelievable",
+            ),
+            ("{-}old{-} {+}new{+} x{^}2{^} H{~}2{~}O", "old new x2 H2O"),
+            ("{??}a source{??}", "a source"),
+            ("{{{}run.sh{}}} and {{{}a_b_c{}}}", "run.sh and a_b_c"),
+            (
+                "{*}[docs|https://example.com]{*}",
+                "docs (https://example.com)",
+            ),
+            ("{*}{_}both{_}{*} {*}one{*} {*}two{*}", "both one two"),
+            ("{*}a{*}*b*", "ab"),
+            ("|{*}head{*}|{{{}a|b{}}}|", "head | a|b"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_brace_form_without_its_pair_on_the_line_stays_as_written() {
+        for wiki in [
+            "{*}x",
+            "a {*} b",
+            "{*}b* c",
+            "a {_}b_ c",
+            "{??}b?? c",
+            "x{-}y {+}z",
+            "{*}a\n{*}b",
+            "{*}a{_}",
+            "{{{}x",
+        ] {
+            assert_eq!(plain(wiki), wiki, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn an_image_takes_only_parameters_of_their_form() {
         for (wiki, text) in [
             ("!x.png|thumbnail! ok", "[image: x.png] ok"),
@@ -838,17 +919,36 @@ mod tests {
             "\n",
             "|",
             "https://example.com/p",
+            "{*}",
+            "{_}",
+            "{??}",
+            "{{{}",
+            "{}}}",
         ];
         const AROUND: [&str; 7] = ["", "/", ".", ":", "$", "(", ")"];
         const EMPHASIS: [&str; 3] = ["*", "_", "??"];
+        const BRACES: [(&str, &str); 8] = [
+            ("{*}", "{*}"),
+            ("{_}", "{_}"),
+            ("{-}", "{-}"),
+            ("{+}", "{+}"),
+            ("{^}", "{^}"),
+            ("{~}", "{~}"),
+            ("{??}", "{??}"),
+            ("{{{}", "{}}}"),
+        ];
         let mut state = 0x2545_f491_4f6c_dd1d;
         for _ in 0..20_000 {
             let mut wiki = String::new();
             for _ in 0..1 + next(&mut state) % 30 {
                 let word = WORDS[(next(&mut state) as usize) % WORDS.len()];
                 let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
-                let token = match next(&mut state) % 12 {
+                let token = match next(&mut state) % 13 {
                     0..=2 => word.to_string(),
+                    12 => {
+                        let (open, close) = BRACES[(next(&mut state) as usize) % BRACES.len()];
+                        format!("{open}{word} {other}{close}")
+                    }
                     10 | 11 => {
                         let mut pick =
                             |from: &[&'static str]| from[(next(&mut state) as usize) % from.len()];
@@ -892,6 +992,9 @@ mod tests {
             format!("|{}", "{".repeat(20_000)),
             "{code}".repeat(4_000),
             format!("[{}|https://example.com/x] ", "*a ".repeat(150)).repeat(200),
+            format!("{{*}}{}", "a ".repeat(300)).repeat(100),
+            "{*}{_}{-}{+}{^}{~}{??}".repeat(3_000),
+            "{{{}".repeat(20_000),
         ] {
             LOOKED.with(|looked| looked.set(0));
             plain(&run);
