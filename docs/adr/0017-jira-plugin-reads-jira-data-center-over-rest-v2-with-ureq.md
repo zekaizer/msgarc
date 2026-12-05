@@ -36,9 +36,10 @@ Chosen option: "REST v2 search paged by `updated` with an offset read of one sec
 
 ### Consequences
 
-- Good, because no edit during a run, no bulk edit and no lag of Jira's index shorter than 5 minutes loses an issue for good: the next run reads again the last 5 minutes before its cursor.
+- Good, because no edit during a run, no bulk edit and no lag of Jira's index shorter than 5 minutes loses an issue for good: the next run reads again the last 5 minutes before its cursor. The exceptions are a clock more than 5 minutes ahead, of the server or of a proxy that writes `Date`, and an index that lags an edit by more than 5 minutes.
 - Good, because the plugin needs no administrator: a personal access token, or none on a public server, is enough.
 - Bad, because the issues of each page's last second are read twice. The host stores them once.
+- Bad, because the host replaces a stored item only when its title, text, recipients or folder change: `extra`, `sender` and `ts` keep the values of the first ingest.
 - Bad, because Jira tells no reader which comment was deleted. Deleted comments and issues stay in the archive.
 - Bad, because an issue that leaves a second and another that enters it between two pages of one offset read keep its count the same and go unseen until the next run reads that second again.
 - Bad, because Jira Data Center reaches its end of life on 2029-03-28. Jira Cloud has another search, another text format and other user ids, and would need a plugin of its own.
