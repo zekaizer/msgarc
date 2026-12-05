@@ -175,6 +175,30 @@ fn a_missing_token_variable_fails_before_any_request() {
 }
 
 #[test]
+fn a_token_a_header_cannot_carry_fails_before_any_request() {
+    for token in ["pat-tokén", "pat\u{7f}x", "pat\u{1}x", "pat x", "pat\tx"] {
+        let jira = FakeJira::start();
+        let run = plugin(
+            "fetch",
+            &jira.config(json!({})),
+            &Value::Null,
+            &[(TOKEN_ENV, token)],
+            &[],
+        );
+        assert!(!run.success, "{token:?}");
+        assert!(
+            run.stderr.contains(&format!(
+                "the token in {TOKEN_ENV} holds a character a header cannot carry"
+            )),
+            "{token:?}: {}",
+            run.stderr
+        );
+        assert!(!run.stdout.contains(token) && !run.stderr.contains(token));
+        assert!(jira.requests().is_empty(), "{token:?}");
+    }
+}
+
+#[test]
 fn describe_and_annotate_need_no_server_no_token_and_no_ca_file() {
     let jira = FakeJira::start();
     let config =

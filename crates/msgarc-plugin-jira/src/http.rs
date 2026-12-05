@@ -65,8 +65,10 @@ impl Http {
                 if token.is_empty() {
                     return Err(format!("the token variable {name} is empty"));
                 }
-                if token.contains(['\r', '\n', '\0']) {
-                    return Err(format!("the token in {name} holds a line break or a NUL"));
+                if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(format!(
+                        "the token in {name} holds a character a header cannot carry"
+                    ));
                 }
                 Auth::Bearer {
                     env: name.clone(),
@@ -531,7 +533,7 @@ mod tests {
             error.contains("JIRA_TOKEN") && error.contains("env"),
             "{error}"
         );
-        for bad in ["", "  ", "a\nb", "a\rb", "a\0b"] {
+        for bad in ["", "  ", "a\nb", "a\rb", "a\0b", "a b", "tokén", "a\u{7f}"] {
             let error = connect(json!({"token_env": "JIRA_TOKEN"}), Some(bad))
                 .err()
                 .unwrap();
