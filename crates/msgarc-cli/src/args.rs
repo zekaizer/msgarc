@@ -387,7 +387,13 @@ pub(crate) enum PluginCommand {
     /// List the sources with the executable each one runs.
     List,
     /// Call `describe` on the plugin of a source and show its answer.
-    Check { name: String },
+    Check {
+        name: String,
+        /// Also fetch from the start, up to the plugin's first cursor or its end, and count the
+        /// items and deletes; nothing is stored
+        #[arg(long)]
+        fetch: bool,
+    },
     /// Print the contract a plugin has to keep (protocol version 2).
     Protocol,
 }

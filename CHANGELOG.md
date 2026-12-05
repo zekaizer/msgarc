@@ -4,6 +4,10 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `msgarc plugin check NAME --fetch` reads the source from the start up to the plugin's first cursor or its end, without the daemon, and prints the items and deletes it counted and the time it took. It stores nothing. It shows whether a new or a failing source connects, reads and writes a batch the host would commit.
+
 ### Changed
 
 - `msgarc-plugin-teams` answers `describe` with `incremental: true` and ends `fetch` with a cursor. The cursor marks no position, and every run still reads the whole cache: it remembers the version written of each message whose copies in the cache disagreed. When the client drops the newer copy and keeps an older one, such as the copy of a display language it no longer shows, a later run writes the deletion again or leaves the edited text as stored, instead of bringing the message back or undoing the edit. `--full` starts without it.
