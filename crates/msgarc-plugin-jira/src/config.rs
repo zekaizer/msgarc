@@ -207,8 +207,20 @@ impl BaseUrl {
         }
         let scheme = scheme.unwrap_or_default();
         let default_port = if scheme == "https" { 443 } else { 80 };
-        let port = authority
-            .port_u16()
+        // `http` reads a port it cannot take as no port, and the request would go to the default
+        // one: the text after the host is checked here.
+        let after_host = authority.as_str().strip_prefix(authority.host());
+        let port = match after_host.and_then(|rest| rest.strip_prefix(':')) {
+            None => None,
+            Some(digits) => Some(
+                digits
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0 && digits.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or("base_url holds a port that is not a number from 1 to 65535")?,
+            ),
+        };
+        let port = port
             .filter(|port| *port != default_port)
             .map(|port| format!(":{port}"))
             .unwrap_or_default();
@@ -671,6 +683,49 @@ mod tests {
             scope("https://jira.example.com:443"),
             scope("https://jira.example.com")
         );
+    }
+
+    #[test]
+    fn a_port_that_is_no_number_from_1_to_65535_is_refused() {
+        for url in [
+            "https://jira.example.com:99999",
+            "https://jira.example.com:65536",
+            "https://jira.example.com:0",
+            "https://jira.example.com:abc",
+            "https://jira.example.com:-1",
+            "https://jira.example.com:+80",
+            "https://jira.example.com:8o80",
+            "https://jira.example.com:",
+            "https://jira.example.com:/jira",
+            "https://[::1]:99999",
+            "http://127.0.0.1:99999",
+        ] {
+            assert_eq!(
+                refused(json!({ "base_url": url })),
+                "[source.config] is not valid: base_url holds a port that is not a number from 1 to 65535",
+                "{url}"
+            );
+        }
+        let endpoint = |url: &str| {
+            config(json!({ "base_url": url }))
+                .unwrap()
+                .base_url
+                .endpoint("")
+        };
+        for (url, kept) in [
+            ("https://jira.example.com:1", "https://jira.example.com:1"),
+            (
+                "https://jira.example.com:65535/jira",
+                "https://jira.example.com:65535/jira",
+            ),
+            (
+                "https://jira.example.com:08443",
+                "https://jira.example.com:8443",
+            ),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ] {
+            assert_eq!(endpoint(url), kept, "{url}");
+        }
     }
 
     #[test]
