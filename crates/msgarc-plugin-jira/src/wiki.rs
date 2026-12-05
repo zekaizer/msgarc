@@ -1,0 +1,891 @@
+//! Jira wiki markup, the notation of `description` and comment `body` in REST v2, as plain text.
+
+/// The words of `wiki` without its markup, for search and citation.
+///
+/// Total and pure: every input gives an output, the same input the same output, with no lookup.
+/// Markup it does not know, or an opener without its closer, stays as written. The content of
+/// `{code}` and `{noformat}` stays as written but for the line breaks right after the opener and
+/// right before the closer, on lines of its own after the block's title.
+pub(crate) fn plain(wiki: &str) -> String {
+    let text = wiki.replace("\r\n", "\n").replace('\r', "\n");
+    let chars: Vec<char> = text.chars().collect();
+    let mut parts: Vec<String> = vec![];
+    for segment in segments(&chars) {
+        match segment {
+            Segment::Prose(text) => {
+                let lines: Vec<String> = text.split('\n').map(line).collect();
+                parts.push(squeeze(&lines.join("\n")));
+            }
+            Segment::Verbatim { title, body } => {
+                parts.extend(title);
+                let body = body.strip_prefix('\n').unwrap_or(&body);
+                parts.push(body.strip_suffix('\n').unwrap_or(body).to_string());
+            }
+        }
+    }
+    parts.retain(|part| !part.is_empty());
+    parts.join("\n")
+}
+
+/// How far an inline closer, a link or an image may lie from its opener: bounds the work per
+/// character on hostile input.
+const SPAN: usize = 500;
+/// One character a bounded scan looked at, counted in tests to bound the work.
+fn look(found: bool) -> bool {
+    #[cfg(test)]
+    tests::LOOKED.with(|looked| looked.set(looked.get() + 1));
+    found
+}
+
+/// The macros the converter knows. `{name}` of any other name is prose, such as `{x}` or JSON.
+const MACROS: [&str; 9] = [
+    "code", "noformat", "quote", "panel", "color", "anchor", "toc", "section", "column",
+];
+/// The characters that `\` makes literal.
+const ESCAPABLE: &str = "*_+-^~?{}[]|!#";
+
+enum Segment {
+    Prose(String),
+    /// A `{code}` or `{noformat}` block.
+    Verbatim {
+        title: Option<String>,
+        body: String,
+    },
+}
+
+/// `{code}` and `{noformat}` blocks and the prose around them. An opener without its closer is
+/// prose.
+fn segments(chars: &[char]) -> Vec<Segment> {
+    let mut out = vec![];
+    let mut prose = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((name, used)) = macro_at(&chars[i..])
+            && (name == "code" || name == "noformat")
+            && let Some((body, after)) = closing(chars, i + used, name)
+        {
+            if !prose.is_empty() {
+                out.push(Segment::Prose(std::mem::take(&mut prose)));
+            }
+            out.push(Segment::Verbatim {
+                title: title(&chars[i..i + used]),
+                body,
+            });
+            i = after;
+            continue;
+        }
+        prose.push(chars[i]);
+        i += 1;
+    }
+    if !prose.is_empty() {
+        out.push(Segment::Prose(prose));
+    }
+    out
+}
+
+/// The text up to the next `{name}` from `from`, and the index after that macro.
+fn closing(chars: &[char], from: usize, name: &str) -> Option<(String, usize)> {
+    (from..chars.len()).find_map(|j| {
+        look(true);
+        let (found, used) = macro_at(&chars[j..])?;
+        (found == name).then(|| (chars[from..j].iter().collect(), j + used))
+    })
+}
+
+/// `{name}` or `{name:parameters}` of a known name at the start of `s`: the name and the
+/// characters it takes.
+fn macro_at(s: &[char]) -> Option<(&'static str, usize)> {
+    if s.first() != Some(&'{') {
+        return None;
+    }
+    let end = s.iter().take(300).position(|c| look(*c == '}'))?;
+    let inner: String = s[1..end].iter().collect();
+    let name = inner.split(':').next().unwrap_or_default();
+    MACROS
+        .into_iter()
+        .find(|known| *known == name)
+        .map(|known| (known, end + 1))
+}
+
+/// One line of prose: block markup at its start, then inline markup.
+fn line(text: &str) -> String {
+    let text = text.trim();
+    if text.len() >= 4 && text.chars().all(|c| c == '-') {
+        return String::new();
+    }
+    for level in 1..=6 {
+        if let Some(rest) = text.strip_prefix(&format!("h{level}. ")) {
+            return inline(rest);
+        }
+    }
+    if let Some(rest) = text.strip_prefix("bq. ") {
+        return inline(rest);
+    }
+    let marks = text
+        .chars()
+        .take_while(|c| matches!(c, '*' | '#' | '-'))
+        .count();
+    if marks > 0 && text[marks..].starts_with(' ') {
+        let indent = "  ".repeat(marks - 1);
+        return format!("{indent}- {}", inline(text[marks + 1..].trim_start()));
+    }
+    if text.starts_with('|') {
+        let cells: Vec<String> = cells(&text.chars().collect::<Vec<_>>())
+            .iter()
+            .map(|cell| cell.trim())
+            .filter(|cell| !cell.is_empty())
+            .map(inline)
+            .collect();
+        if !cells.is_empty() {
+            return cells.join(" | ");
+        }
+    }
+    inline(text)
+}
+
+/// The cells of a table row: split at each `|` that is not escaped and lies outside a link, a
+/// macro's braces and `{{...}}`.
+fn cells(row: &[char]) -> Vec<String> {
+    let mut cells = vec![];
+    let mut cell = String::new();
+    let mut i = 0;
+    while i < row.len() {
+        let through = match row[i] {
+            '|' => {
+                cells.push(std::mem::take(&mut cell));
+                i += 1;
+                continue;
+            }
+            '\\' if i + 1 < row.len() => Some(1),
+            '[' => link(&row[i..]).map(|(_, used)| used - 1),
+            '{' if row.get(i + 1) == Some(&'{') => {
+                span(row, i + 2, ['}', '}']).map(|end| end + 1 - i)
+            }
+            '{' => macro_at(&row[i..]).map(|(_, used)| used - 1),
+            _ => None,
+        };
+        let next = i + through.unwrap_or(0) + 1;
+        cell.extend(&row[i..next]);
+        i = next;
+    }
+    cells.push(cell);
+    cells
+}
+
+fn inline(text: &str) -> String {
+    inline_chars(&text.chars().collect::<Vec<_>>())
+}
+
+fn inline_chars(s: &[char]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    // The index after the last line break or macro: emphasis may open there.
+    let mut edge = 0;
+    while i < s.len() {
+        let c = s[i];
+        let next = s.get(i + 1).copied();
+        let replaced = match c {
+            '\\' if next == Some('\\') => {
+                edge = i + 2;
+                Some(("\n".to_string(), 2))
+            }
+            '\\' => next
+                .filter(|n| ESCAPABLE.contains(*n))
+                .map(|n| (n.to_string(), 2)),
+            '[' => link(&s[i..]),
+            '!' if boundary(s, i) => image(&s[i..]),
+            '{' if next == Some('{') => {
+                span(s, i + 2, ['}', '}']).map(|end| (s[i + 2..end].iter().collect(), end + 2 - i))
+            }
+            '{' => macro_at(&s[i..])
+                .filter(|(name, _)| *name != "code" && *name != "noformat")
+                .map(|(name, used)| {
+                    edge = i + used;
+                    let title = (name == "panel").then(|| title(&s[i..i + used])).flatten();
+                    (title.map(|t| t + "\n").unwrap_or_default(), used)
+                }),
+            // `__init__` and `**` are words, not emphasis.
+            '*' | '_' if next == Some(c) => {
+                let run = s[i..].iter().take_while(|m| **m == c).count();
+                Some((s[i..i + run].iter().collect(), run))
+            }
+            '?' if next == Some('?') && opener(s, i, 2, edge) => (i + 2..s.len().min(i + SPAN))
+                .find(|&j| look(s[j] == '?') && s.get(j + 1) == Some(&'?') && closes(s, j + 2))
+                .map(|end| (inline_chars(&s[i + 2..end]), end + 2 - i)),
+            '*' | '_' if opener(s, i, 1, edge) => {
+                closer(s, i).map(|end| (inline_chars(&s[i + 1..end]), end + 1 - i))
+            }
+            _ => None,
+        };
+        match replaced {
+            Some((text, used)) => {
+                out.push_str(&text);
+                i += used;
+            }
+            None => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// An image may open at the start or after a character that is not a letter or a digit.
+fn boundary(s: &[char], i: usize) -> bool {
+    i == 0 || !s[i - 1].is_alphanumeric()
+}
+
+/// What emphasis may follow, besides the start of its text, whitespace, a line break and a macro.
+const BEFORE_EMPHASIS: &str = "([{\"'";
+/// What emphasis may precede, besides the end of its text, whitespace, a line break and a macro.
+const AFTER_EMPHASIS: &str = ".,;:!?)]}\"'";
+
+/// An emphasis opener of `width` characters at `i`: at the edge of a word, so that the `_` of a
+/// path or an address opens nothing, and before neither a space, itself nor `)`, as in `(*)`.
+fn opener(s: &[char], i: usize, width: usize, edge: usize) -> bool {
+    (i == edge || s[i - 1].is_whitespace() || BEFORE_EMPHASIS.contains(s[i - 1]))
+        && s.get(i + width)
+            .is_some_and(|c| !c.is_whitespace() && *c != s[i] && *c != ')')
+}
+
+/// The closer of the one-character opener at `i`: after a non-space, at the edge of a word.
+fn closer(s: &[char], i: usize) -> Option<usize> {
+    (i + 2..s.len().min(i + SPAN))
+        .find(|&j| look(s[j] == s[i]) && !s[j - 1].is_whitespace() && closes(s, j + 1))
+}
+
+/// Whether emphasis may close before `s[at..]`.
+fn closes(s: &[char], at: usize) -> bool {
+    let rest = &s[at..];
+    match rest.first() {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || AFTER_EMPHASIS.contains(*c)
+                || rest.starts_with(&['\\', '\\'])
+                || macro_starts(rest)
+        }
+    }
+}
+
+/// Whether `s` starts as a known macro does. It does not look for the `}`, which `macro_at`
+/// does: this runs for each closer a scan tries.
+fn macro_starts(s: &[char]) -> bool {
+    s.first() == Some(&'{')
+        && MACROS.iter().any(|name| {
+            let after = 1 + name.len();
+            s.len() > after
+                && s[1..after].iter().copied().eq(name.chars())
+                && matches!(s[after], ':' | '}')
+        })
+}
+
+fn span(s: &[char], from: usize, close: [char; 2]) -> Option<usize> {
+    (from..s.len().min(from + SPAN))
+        .find(|&j| look(s[j] == close[0]) && s.get(j + 1) == Some(&close[1]))
+}
+
+/// The `title=` parameter of the macro opener `m`: `{name:p1|title=...|p3}`.
+fn title(m: &[char]) -> Option<String> {
+    let inner: String = m[1..m.len() - 1].iter().collect();
+    let (_, parameters) = inner.split_once(':')?;
+    parameters
+        .split('|')
+        .find_map(|part| part.strip_prefix("title="))
+        .map(str::to_string)
+}
+
+/// `[target]`, `[alias|target]` or `[alias|target|tooltip]`, where the target is `~user`,
+/// `^file`, `#anchor` or an address. Other brackets, such as `a[0]` or `[a|b|c]`, are prose.
+/// The alias is inline text; the target stays as written.
+fn link(s: &[char]) -> Option<(String, usize)> {
+    let end = s.iter().take(SPAN).position(|c| look(*c == ']'))?;
+    let inner: String = s[1..end].iter().collect();
+    if inner.contains(['\n', '[']) {
+        return None;
+    }
+    let parts: Vec<&str> = inner.split('|').map(str::trim).collect();
+    let (alias, target) = match parts[..] {
+        [target] => (None, target),
+        [alias, target] | [alias, target, _] => (Some(alias), target),
+        _ => return None,
+    };
+    let named = |mark: char| target.strip_prefix(mark).filter(|rest| !rest.is_empty());
+    let shown = if let Some(name) = named('~') {
+        format!("@{name}")
+    } else if let Some(file) = named('^') {
+        format!("[attachment: {file}]")
+    } else if let Some(anchor) = named('#') {
+        anchor.to_string()
+    } else if is_url(target) {
+        target.to_string()
+    } else {
+        return None;
+    };
+    // The alias holds no `[`, so its markup opens no link inside this one.
+    let text = match alias {
+        Some(alias) => format!("{} ({target})", inline(alias)),
+        None => shown,
+    };
+    Some((text, end + 1))
+}
+
+/// `scheme://...`, `mailto:...` or `file:...`.
+fn is_url(text: &str) -> bool {
+    let scheme_rest = text.split_once("://").filter(|(scheme, rest)| {
+        !rest.is_empty()
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    });
+    scheme_rest.is_some() || text.starts_with("mailto:") || text.starts_with("file:")
+}
+
+/// `!name!` or `!name|parameters!`, where the name holds no whitespace and the parameters are
+/// `key=value` or `thumbnail` apart by commas, with whitespace only after a comma. Anything else
+/// between two `!` is prose, such as `!git|tail -f!`.
+fn image(s: &[char]) -> Option<(String, usize)> {
+    let end = 1 + s[1..].iter().take(SPAN).position(|c| look(*c == '!'))?;
+    let inner: String = s[1..end].iter().collect();
+    let (name, parameters) = match inner.split_once('|') {
+        Some((name, parameters)) => (name, Some(parameters)),
+        None => (inner.as_str(), None),
+    };
+    let parameter = |part: &str| {
+        part == "thumbnail"
+            || part.split_once('=').is_some_and(|(key, value)| {
+                !key.is_empty() && key.chars().all(char::is_alphanumeric) && !value.is_empty()
+            })
+    };
+    let parameters = parameters.is_none_or(|parameters| {
+        parameters.split(',').enumerate().all(|(at, part)| {
+            let part = if at == 0 { part } else { part.trim_start() };
+            !part.contains(char::is_whitespace) && parameter(part)
+        })
+    });
+    (!name.is_empty() && !name.contains(char::is_whitespace) && parameters)
+        .then(|| (format!("[image: {name}]"), end + 1))
+}
+
+/// Trailing spaces dropped, runs of empty lines made one, the whole trimmed.
+fn squeeze(text: &str) -> String {
+    let mut out = String::new();
+    let mut blank = false;
+    for line in text.split('\n') {
+        let line = line.trim_end();
+        if line.is_empty() && blank {
+            continue;
+        }
+        blank = line.is_empty();
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        pub(super) static LOOKED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn each_kind_of_markup_becomes_its_words() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "*bold* and _em_ and ??cite?? and {{mono}}",
+                "bold and em and cite and mono",
+            ),
+            ("-del- +ins+ ^sup^ ~sub~", "-del- +ins+ ^sup^ ~sub~"),
+            (
+                "snake_case_name and a-b-c and 2 * 3 * 4 and 1+1+1 and C:\\temp",
+                "snake_case_name and a-b-c and 2 * 3 * 4 and 1+1+1 and C:\\temp",
+            ),
+            ("*bold _and em_ inside*", "bold and em inside"),
+            ("ping [~ada] now", "ping @ada now"),
+            (
+                "see [the docs|https://example.com/x] and [https://example.com/y]",
+                "see the docs (https://example.com/x) and https://example.com/y",
+            ),
+            (
+                "[the docs|https://example.com/x|a tip]",
+                "the docs (https://example.com/x)",
+            ),
+            (
+                "!shot.png! and !a.png|width=100! and Wow! Really!",
+                "[image: shot.png] and [image: a.png] and Wow! Really!",
+            ),
+            ("[^report.pdf]", "[attachment: report.pdf]"),
+            ("line one\\\\line two", "line one\nline two"),
+            ("h2. Title here\ntext", "Title here\ntext"),
+            ("h6. Small", "Small"),
+            ("bq. quoted words", "quoted words"),
+            ("* a\n** b\n# c\n- d\n#* e", "- a\n  - b\n- c\n- d\n  - e"),
+            ("||h1||h2||\n|c1|*c2*|", "h1 | h2\nc1 | c2"),
+            (
+                "before {code:java}if (a*b*c) { x_y_z }{code} after",
+                "before\nif (a*b*c) { x_y_z }\nafter",
+            ),
+            ("{code}[~ada] *not bold*{code}", "[~ada] *not bold*"),
+            ("{noformat}*not bold*{noformat}", "*not bold*"),
+            ("{quote}said it{quote}", "said it"),
+            ("{panel:title=Note|bgColor=#eee}body{panel}", "Note\nbody"),
+            ("{color:red}warn{color} text", "warn text"),
+            ("{anchor:top}{toc} start", "start"),
+            ("{jira:DEMO-1} stays", "{jira:DEMO-1} stays"),
+            (
+                "unterminated *bold and {code} open",
+                "unterminated *bold and {code} open",
+            ),
+            ("{\"json\": 1} stays", "{\"json\": 1} stays"),
+            ("\\*literal\\* and \\[x\\]", "*literal* and [x]"),
+            ("above\n----\nbelow", "above\n\nbelow"),
+            ("a\n\n\n\n\nb", "a\n\nb"),
+            ("a\r\nb\rc", "a\nb\nc"),
+            ("  padded line   \nnext", "padded line\nnext"),
+            ("한글 *굵게* 입니다", "한글 굵게 입니다"),
+            ("日本語 _斜体_ 😀 *🙂*", "日本語 斜体 😀 🙂"),
+        ];
+        for (wiki, text) in cases {
+            assert_eq!(plain(wiki), *text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn the_title_of_a_panel_code_or_noformat_block_is_kept_whole() {
+        for (wiki, text) in [
+            (
+                "{panel:title=Release: notes|bgColor=#eee}body{panel}",
+                "Release: notes\nbody",
+            ),
+            (
+                "{code:title=Example.java|borderStyle=solid}int x;{code}",
+                "Example.java\nint x;",
+            ),
+            ("{code:java}int x;{code}", "int x;"),
+            ("{noformat:title=Log: run 2}ok{noformat}", "Log: run 2\nok"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_keeps_its_blank_lines_trailing_spaces_and_indentation() {
+        for (wiki, text) in [
+            ("{code}\n  a\n\n\n\n  b  \n{code}", "  a\n\n\n\n  b  "),
+            (
+                "text  \n\n\n{noformat}\n\tx\n\n\ny\n{noformat}\n\n\nmore",
+                "text\n\tx\n\n\ny\nmore",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn brackets_that_are_no_link_stay() {
+        for (wiki, text) in [
+            ("a[0] = b[i]", "a[0] = b[i]"),
+            ("[ERROR] disk full", "[ERROR] disk full"),
+            ("see [DEMO-1]", "see [DEMO-1]"),
+            ("[#Setup steps]", "Setup steps"),
+            ("[mailto:ada@example.com]", "mailto:ada@example.com"),
+            ("[file:///srv/share/x.txt]", "file:///srv/share/x.txt"),
+            ("[ftp://example.com/a]", "ftp://example.com/a"),
+            ("[a://]", "[a://]"),
+            ("levels [ERROR||WARN] ok", "levels [ERROR||WARN] ok"),
+            ("[a|b|c] and [a|b]", "[a|b|c] and [a|b]"),
+            (
+                "[x|https://example.com|tip|more]",
+                "[x|https://example.com|tip|more]",
+            ),
+            ("see a[b ||c d[#x] end", "see a[b ||c dx end"),
+            ("[~] [^] [#] [|]", "[~] [^] [#] [|]"),
+            (
+                "[ops|#Setup] [log|^run.txt] [ask|~ada]",
+                "ops (#Setup) log (^run.txt) ask (~ada)",
+            ),
+            (
+                "[docs | https://example.com ]",
+                "docs (https://example.com)",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn the_alias_of_a_link_loses_its_markup() {
+        for (wiki, text) in [
+            (
+                "[*Release notes*|https://example.com/r]",
+                "Release notes (https://example.com/r)",
+            ),
+            (
+                "[_notes_|https://example.com/r]",
+                "notes (https://example.com/r)",
+            ),
+            (
+                "[{{run.sh}}|https://example.com/r]",
+                "run.sh (https://example.com/r)",
+            ),
+            (
+                "[the *new* docs|https://example.com/x|a tip]",
+                "the new docs (https://example.com/x)",
+            ),
+            (
+                "[*ops*|#Setup] [??log??|^run.txt]",
+                "ops (#Setup) log (^run.txt)",
+            ),
+            (
+                "|[*docs*|https://example.com]|ok|",
+                "docs (https://example.com) | ok",
+            ),
+            (
+                "[snake_case_name|https://example.com/_x_]",
+                "snake_case_name (https://example.com/_x_)",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_table_cell_holds_its_links_and_monospace_whole() {
+        for (wiki, text) in [
+            (
+                "|[docs|https://example.com]|ok|",
+                "docs (https://example.com) | ok",
+            ),
+            ("|{{a|b}}|c|", "a|b | c"),
+            ("|a[|b|", "a[ | b"),
+            ("|a\\|b|c|", "a|b | c"),
+            ("|a[0|b|c]|d|", "a[0 | b | c] | d"),
+            ("|{panel:title=A|bgColor=red}text|b|", "A\ntext | b"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn an_image_takes_only_parameters_of_their_form() {
+        for (wiki, text) in [
+            ("!x.png|thumbnail! ok", "[image: x.png] ok"),
+            ("!x.png|width=10,height=20!", "[image: x.png]"),
+            ("!x.png|width=10, height=20,thumbnail!", "[image: x.png]"),
+            (
+                "run !git|tail the log then stop! ok",
+                "run !git|tail the log then stop! ok",
+            ),
+            (
+                "!x.png|alt=Login failure,width=10!",
+                "!x.png|alt=Login failure,width=10!",
+            ),
+            ("!x.png|width =10!", "!x.png|width =10!"),
+            ("!x.png|width!", "!x.png|width!"),
+            ("!x.png|=10!", "!x.png|=10!"),
+            ("!x.png|width=!", "!x.png|width=!"),
+            ("!x.png|width=1,!", "!x.png|width=1,!"),
+            ("!x.png|!", "!x.png|!"),
+            ("!a b.png|width=1!", "!a b.png|width=1!"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn emphasis_opens_and_closes_only_at_the_edge_of_a_word() {
+        for (wiki, text) in [
+            ("/var/log/_app_/x.log", "/var/log/_app_/x.log"),
+            (
+                "https://example.com/_foo_/bar",
+                "https://example.com/_foo_/bar",
+            ),
+            ("Bar$Inner._init_(", "Bar$Inner._init_("),
+            ("5*3*2=30 and a*b*c", "5*3*2=30 and a*b*c"),
+            ("x *bold*-not and not-_em_ y", "x *bold*-not and not-_em_ y"),
+            ("x ??cite??y", "x ??cite??y"),
+            ("(*) note *bold*", "(*) note bold"),
+            ("(_) and _em_ or (??) ??cite??", "(_) and em or (??) cite"),
+            ("(*bold*) [_em_] {??cite??}", "(bold) [em] {cite}"),
+            ("\"*bold*\" '_em_'", "\"bold\" 'em'"),
+            (
+                "*bold*, _em_; ??cite??: *b*! _e_? *x*.",
+                "bold, em; cite: b! e? x.",
+            ),
+            (
+                "{color:red}*warn*{color} and {quote}_said_{quote}",
+                "warn and said",
+            ),
+            ("*Steps:*\\\\_first_\\\\??last??", "Steps:\nfirst\nlast"),
+            ("*a* *b*", "a b"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn every_neighbor_of_a_marked_word_keeps_or_drops_its_markers_by_the_rule() {
+        const AROUND: [&str; 7] = ["", "/", ".", ":", "$", "(", ")"];
+        for mark in ["*", "_", "??"] {
+            for before in AROUND {
+                for after in AROUND {
+                    let wiki = format!("zebra {before}{mark}quokka{mark}{after} numbat");
+                    let opens = matches!(before, "" | "(");
+                    let closes = matches!(after, "" | "." | ":" | ")");
+                    let text = if opens && closes {
+                        format!("zebra {before}quokka{after} numbat")
+                    } else {
+                        wiki.clone()
+                    };
+                    assert_eq!(plain(&wiki), text, "{wiki:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_of_markers_opens_no_emphasis() {
+        for wiki in ["__init__", "**not bold**", "a __b__ c"] {
+            assert_eq!(plain(wiki), wiki, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_lone_markup_character_stays() {
+        for wiki in [
+            "-", "*", "_", "[", "]", "!", "{", "{{", "??", "|", "\\", "h1.", "bq.",
+        ] {
+            assert_eq!(plain(wiki), wiki, "{wiki:?}");
+        }
+    }
+
+    /// xorshift64: the same seed gives the same inputs on every machine.
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn damaged_markup_never_panics() {
+        let corpus = "h1. T\n* a *b* _c_ [~ada] [x|https://example.com] !i.png! [^f.pdf]\n\
+                      ||h||h||\n|c|c|\n{code:rust}x{code} {noformat}y{noformat} {quote}q{quote}\n\
+                      {panel:title=P}p{panel} {color:red}r{color} ??c?? {{m}} \\\\ \\* 한글 😀";
+        let marks = [
+            '{', '}', '[', ']', '!', '|', '\\', '*', '_', '?', '\n', '~', '^', '한',
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..300 {
+            let mut chars: Vec<char> = corpus.chars().collect();
+            for _ in 0..1 + next(&mut state) % 8 {
+                let at = (next(&mut state) as usize) % (chars.len() + 1);
+                let mark = marks[(next(&mut state) as usize) % marks.len()];
+                chars.insert(at, mark);
+            }
+            for cut in 0..=chars.len() {
+                let prefix: String = chars[..cut].iter().collect();
+                plain(&prefix);
+            }
+            // Damage before or after a line of plain words takes none of them.
+            let text = format!(
+                "zebra quokka\n{}\nnumbat wombat",
+                chars.iter().collect::<String>()
+            );
+            let out = plain(&text);
+            assert!(
+                out.starts_with("zebra quokka\n") && out.ends_with("\nnumbat wombat"),
+                "{text:?} gave {out:?}"
+            );
+            // `[^f]` gives `[attachment: f]`: 12 characters, the most an opener adds.
+            let openers = text.chars().filter(|c| matches!(c, '[' | '!')).count();
+            assert!(
+                out.chars().count() <= text.chars().count() + 12 * openers,
+                "{text:?} gave {out:?}"
+            );
+        }
+    }
+
+    /// The count of `word` in `text`.
+    fn count(text: &str, word: &str) -> usize {
+        text.matches(word).count()
+    }
+
+    /// The words of the tooltip of each `[alias|target|tip]` whose target is an address, an
+    /// anchor, an attachment or a user: the only words a link may drop.
+    fn tooltips(text: &str) -> String {
+        let mut tips = String::new();
+        for (open, _) in text.match_indices('[') {
+            let Some(inner) = text[open + 1..].split(']').next() else {
+                continue;
+            };
+            if inner.contains(['[', '\n']) || open + 1 + inner.len() == text.len() {
+                continue;
+            }
+            let parts: Vec<&str> = inner.split('|').collect();
+            let target = parts.get(1).map(|t| t.trim()).unwrap_or_default();
+            let linked = target.starts_with("https://")
+                || target.len() > 1 && target.starts_with(['#', '^', '~']);
+            if parts.len() == 3 && linked {
+                tips.push_str(parts[2]);
+                tips.push(' ');
+            }
+        }
+        tips
+    }
+
+    /// The words after each `=` of a `!name|parameters!` whose parameters are `key=value` pairs
+    /// or `thumbnail` apart by commas: the only words an image may drop.
+    fn image_values(text: &str) -> String {
+        let mut values = String::new();
+        for (open, _) in text.match_indices('!') {
+            let Some(inner) = text[open + 1..].split('!').next() else {
+                continue;
+            };
+            let Some((name, parameters)) = inner.split_once('|') else {
+                continue;
+            };
+            let pairs: Vec<Option<(&str, &str)>> = parameters
+                .split(',')
+                .map(|part| match part.trim_start() {
+                    "thumbnail" => Some(("", "")),
+                    part => part
+                        .split_once('=')
+                        .filter(|_| !part.contains(char::is_whitespace)),
+                })
+                .collect();
+            if name.is_empty() || name.contains(char::is_whitespace) || pairs.contains(&None) {
+                continue;
+            }
+            for (_, value) in pairs.into_iter().flatten() {
+                values.push_str(value);
+                values.push(' ');
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn punctuation_around_words_takes_none_of_them() {
+        const WORDS: [&str; 6] = ["zebra", "quokka", "numbat", "wombat", "dingo", "koala"];
+        let marks = [
+            "!",
+            "[",
+            "]",
+            "|",
+            "||",
+            "{",
+            "}",
+            "{{",
+            "}}",
+            "*",
+            "_",
+            "??",
+            "~",
+            "^",
+            "#",
+            "\\",
+            "-",
+            "+",
+            "/",
+            ".",
+            ":",
+            "$",
+            "(",
+            ")",
+            " ",
+            " ",
+            " ",
+            "\n",
+            "|",
+            "https://example.com/p",
+        ];
+        const AROUND: [&str; 7] = ["", "/", ".", ":", "$", "(", ")"];
+        const EMPHASIS: [&str; 3] = ["*", "_", "??"];
+        let mut state = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..20_000 {
+            let mut wiki = String::new();
+            for _ in 0..1 + next(&mut state) % 30 {
+                let word = WORDS[(next(&mut state) as usize) % WORDS.len()];
+                let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
+                let token = match next(&mut state) % 12 {
+                    0..=2 => word.to_string(),
+                    10 | 11 => {
+                        let mut pick =
+                            |from: &[&'static str]| from[(next(&mut state) as usize) % from.len()];
+                        let (before, mark, after) = (pick(&AROUND), pick(&EMPHASIS), pick(&AROUND));
+                        format!("{before}{mark}{word}{mark}{after}")
+                    }
+                    3 => format!("[{word}|https://example.com/p|{other}]"),
+                    4 => format!("[{word}|{other}|{word}]"),
+                    5 => format!(
+                        "[{}{word}]",
+                        ["~", "^", "#", "", "https://example.com/"]
+                            [(next(&mut state) % 5) as usize]
+                    ),
+                    6 => format!("!{word}.png|width=10, alt={other}!"),
+                    7 => format!("!{word}|{other}!"),
+                    _ => marks[(next(&mut state) as usize) % marks.len()].to_string(),
+                };
+                wiki.push_str(&token);
+            }
+            let text = plain(&wiki);
+            let tips = tooltips(&wiki) + &image_values(&wiki);
+            for word in WORDS {
+                assert!(
+                    count(&text, word) + count(&tips, word) >= count(&wiki, word),
+                    "{word} lost: {wiki:?} gave {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_work_per_character_is_bounded() {
+        for run in [
+            "*a ".repeat(30_000),
+            "[".repeat(50_000),
+            "{{".repeat(20_000),
+            "!".repeat(50_000),
+            format!("|{}", "[".repeat(50_000)),
+            "{".repeat(20_000),
+            format!("{{code}}{}", "{".repeat(20_000)),
+            format!("|{}", "{".repeat(20_000)),
+            "{code}".repeat(4_000),
+            format!("[{}|https://example.com/x] ", "*a ".repeat(150)).repeat(200),
+        ] {
+            LOOKED.with(|looked| looked.set(0));
+            plain(&run);
+            let looked = LOOKED.with(Cell::get);
+            let chars = run.chars().count();
+            // A character starts a few scans, each of at most SPAN characters; without the
+            // bound a run of openers costs the square of its length.
+            assert!(
+                looked <= 4 * chars * SPAN,
+                "{looked} looks for {chars} characters of {:?}",
+                &run[..6]
+            );
+        }
+    }
+
+    #[test]
+    fn long_runs_of_openers_stay_as_written() {
+        for run in [
+            "*a ".repeat(30_000),
+            "[".repeat(50_000),
+            "{{".repeat(20_000),
+            "!".repeat(50_000),
+        ] {
+            assert_eq!(plain(&run), run.trim_end());
+        }
+        let blocks = "{code}x{code}".repeat(5_000);
+        assert_eq!(plain(&blocks), vec!["x"; 5_000].join("\n"));
+    }
+}

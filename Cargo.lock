@@ -1198,6 +1198,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "msgarc-plugin-jira"
+version = "0.0.6"
+dependencies = [
+ "blake3",
+ "jiff",
+ "msgarc-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "msgarc-plugin-mail"
 version = "0.0.6"
 dependencies = [

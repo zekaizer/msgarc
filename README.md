@@ -15,7 +15,7 @@
 msgarc keeps a continuous backup of your mail and messenger conversations on your own machine. It gives LLM clients read-only tools, over MCP, to search that archive and quote what they find together with the surrounding conversation.
 
 > [!NOTE]
-> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`), serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log, and with `[embed]` adds semantic search through an embedding endpoint. `msgarc-plugin-imap` and `msgarc-plugin-pop3` read a mail account over IMAP or POP3, `msgarc-plugin-pst` imports archived Outlook mail from PST files, and `msgarc-plugin-teams` reads Microsoft Teams messages from the cache of the Teams desktop client.
+> msgarc is in early development. The daemon ingests through plugins on a schedule or on request, keeps the full-text index, starts at logon (`msgarc start`, `msgarc run`, `msgarc status`, `msgarc autostart enable`), serves the five MCP tools over stdio (`msgarc mcp`) and HTTP, with scopes, tokens and an audit log, and with `[embed]` adds semantic search through an embedding endpoint. `msgarc-plugin-imap` and `msgarc-plugin-pop3` read a mail account over IMAP or POP3, `msgarc-plugin-pst` imports archived Outlook mail from PST files, `msgarc-plugin-teams` reads Microsoft Teams messages from the cache of the Teams desktop client, and `msgarc-plugin-jira` reads the issues, comments and changes of a Jira Data Center server.
 
 ## Why
 
@@ -84,7 +84,7 @@ Phases 0 to 4 are done ([Phase 0 results](docs/design/phase0-results.md)). Phase
 
 ## Development
 
-A Cargo workspace with five crates: `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`, and two plugin crates on `msgarc-protocol` alone, `msgarc-plugin-mail` for the mail plugins and `msgarc-plugin-teams` for the Teams plugin.
+A Cargo workspace with six crates: `msgarc-cli` -> `msgarc-core` -> `msgarc-protocol`, and three plugin crates on `msgarc-protocol` alone, `msgarc-plugin-mail` for the mail plugins, `msgarc-plugin-teams` for the Teams plugin and `msgarc-plugin-jira` for the Jira plugin.
 
 ```bash
 cargo build

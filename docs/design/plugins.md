@@ -158,6 +158,7 @@ The host stores what an attachment is: its name, type and size, whether it is sh
 | `msgarc-plugin-jsonl` | as the input line says | A `referenced` attachment has a `ref` that is the path of a file below `path`, with `/` between its parts |
 | `msgarc-plugin-pst` | none | Not kept yet: the attachment is described only |
 | `msgarc-plugin-teams` | none | Not kept: the attachment is described by its name only ([Teams plugin](#teams-plugin)) |
+| `msgarc-plugin-jira` | none | Not kept: an attachment or image is named in the text only ([Jira plugin](#jira-plugin)) |
 
 - When the user asks for an original, the host first calls `describe`, and sends `attachment` only to a plugin that declares the capability `attachments`. It uses the source's entry in the configuration, also when the source is disabled; a source that left the configuration has no plugin, and its originals cannot be read.
 - The host hashes the bytes as they arrive and compares the size and, where the item has one, the hash. What differs is reported as changed and is not handed out.
@@ -435,6 +436,116 @@ A key that is not in the table fails the run.
 - `accounts`, then for each account, as `account 1`, `account 2` in the order of their keys: its databases and display languages, conversations by type, reply chains, messages, messages by type, copies merged away, messages deleted, without a time, left out as empty and left out for their ids, sender names taken from a profile, the first and the last day, items by month, and the damage that touches it.
 
 Conversation and message types are Teams' own constants, such as `Chat` and `RichText/Html`. `messages` is the sum of `deleted`, `without a time`, `left out as empty`, `left out for their ids` and the months, and the days and months are those of the items, in UTC. Damage is counted and does not fail the command; only a folder that is not an IndexedDB does. Run it on the real cache before the first ingest, and compare its counts with those of another reader.
+
+## Jira plugin
+
+`msgarc-plugin-jira` reads the issues, comments and selected changes of one Jira Data Center server through its REST API, version 2 (R51, [ADR 0017](../adr/0017-jira-plugin-reads-jira-data-center-over-rest-v2-with-ureq.md)). It is the binary of the crate `msgarc-plugin-jira` and is released next to `msgarc`. It answers `describe` with `kind: "issue"`, `incremental: true`, `deletes: false` and `annotate: true`. It does not read Jira Cloud, whose API differs in its search, its text format and its user ids: a server whose `serverInfo` names the deployment type `Cloud` fails the run before any search.
+
+```toml
+[[source]]
+name   = "jira-work"
+plugin = "msgarc-plugin-jira"
+env    = ["JIRA_TOKEN", "HTTPS_PROXY", "NO_PROXY"]
+
+[source.config]
+base_url     = "https://jira.example.com"
+jql          = "project in (DEMO, OPS)"
+token_env    = "JIRA_TOKEN"
+restrictions = ["corp"]
+```
+
+| `[source.config]` key | Default | Meaning |
+|---|---|---|
+| `base_url` | required | The address of Jira with its context path, such as `https://jira.example.com/jira`. No user, query or fragment. A trailing `/` and the default port of the scheme (443 for https, 80 for http) are dropped |
+| `jql` | required | The issues the source reads. It must not hold `ORDER BY` outside a quoted string, since the plugin orders the search itself. Parentheses and quotes must balance |
+| `token_env` | none | The name of the variable that holds a personal access token (Jira 8.14 and later). The plugin sends it as `Authorization: Bearer`, and only over `https` or to a loopback address. List the variable in the source's `env`. Without the key the plugin reads anonymously |
+| `ca_file` | none | A PEM file of certificates. With it, the plugin trusts only these certificates and no public root. If a TLS proxy stands between the plugin and Jira, put the proxy's CA in the same file |
+| `fields` | `status`, `assignee`, `resolution`, `summary`, `description`, `Key`, `project`, `priority`, `issuetype`, `Fix Version` | The changelog fields whose changes become items, compared without regard to case. Custom fields never match. `Comment` is refused |
+| `page_size` | 100 | Issues asked for in one search, 1 to 1,000. A server that caps the page lower is followed |
+| `index_lag_seconds` | 900 | How long Jira's search index may take to show an edit, 0 to 86,400: the index lag. A run reads again that long before its cursor, and an issue edited within that time before the end of the run does not move the cursor. A greater value reads more issues twice and, on a server with more edits in that time than a page holds, stores the newest edits up to that much later. A source whose oldest page of issues was all edited within that time reads no further until they are that old |
+| `restrictions` | `[]` | The restrictions that `describe` answers |
+
+A key that is not in the table fails the run. A value of the wrong type fails with its key and what the key takes, such as `index_lag_seconds must be a whole number from 0 to 86400, not 1.5`. A message about `base_url` says what is wrong with it and does not show the address, which may hold a password.
+
+- One source reads one server. To read two servers, configure two sources, each with its own token variable.
+- The host passes only the variables that `env` names, so the proxy variables go there too. The plugin reads `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, and ignores them for a loopback `base_url`. Over SSH ([Remote execution](#remote-execution-ssh)) no variable crosses, so the token and proxy variables must be set on the machine where the plugin runs.
+- The plugin follows no redirect. ureq would drop the token on a redirect, and the run would continue anonymously and see fewer issues. A redirect fails the run, and the message names where it points.
+- A run stores nothing in its state folder. The position is the cursor alone.
+
+### The mapping of an issue to items
+
+An issue is a container. Its id is the numeric issue id, which stays when the issue moves to another project and its key changes. Its name is the current key and summary, such as `OPS-7 Login fails on Safari`, cut at 1,000 characters.
+
+| Item | `id` | `sender` | `ts` | Text | `category` |
+|---|---|---|---|---|---|
+| The issue as created | `i:<issue id>` | the creator | `created` | `title` is the key and summary at creation. The text is the description at creation | `auto/ticket` |
+| A comment | `c:<comment id>` | the author | `created` | the body | none |
+| A change | `h:<history id>` | the author of the change | the time of the change | one line per kept field, such as `status: Open → In Progress`, with `(none)` for an empty side, sorted by field name regardless of case, then by the old and new value. A side is cut at 10,000 characters, and its line breaks become spaces. A `description` change holds the whole new description | `auto/ticket` |
+
+- The values at creation come from the changelog: the old value of the first change of `Key`, `summary` and `description`, field names compared regardless of case, or the current value when the field never changed. So the creation item stays the same however often the issue is edited, and a key that a move replaced stays searchable. A search answer without the changelog of an issue fails the run.
+- A change item is written for a history that changed at least one field of `fields`. `Comment` is never one: the changelog keeps the text of a deleted comment under that field.
+- `sender.id` is the user's `key`, which a rename does not change, or the user name when Jira sends no key. `sender.name` is the display name, or else the user name, or else the key. An item without an author, a creation without a creator included, gets the name `(unknown)` and no id.
+- Text is plain text made from Jira's wiki markup. Bold, italic, citation and monospace markers, heading and quote markers, colors and panels are dropped and their words kept. `-del-`, `+ins+`, `^sup^` and `~sub~` stay as written, and so does a run of `*` or `_`, such as `__init__`. A `*`, `_` or `??` opens only at the start of its text, after whitespace or after one of `( [ { " '`, and not before a `)`. It closes only at the end of its text, before whitespace or before one of `. , ; : ! ? ) ] } " '`. A line break and a macro count as such an edge. So `/var/log/_app_/x.log`, the `_foo_` in an address and `(*)` stay as written, and `{color:red}*warn*{color}` gives `warn`.
+- A table row becomes its cells joined by ` | `. `\|` is a bar inside a cell, and a `|` inside a link, inside the braces of a macro such as `{panel:title=A|bgColor=red}`, or inside `{{...}}` does not end a cell. A list item becomes `- `, indented two spaces per level below the first; the numbers of an ordered list are dropped. `\\` is a line break. A `----` line, `{anchor}` and `{toc}` are removed.
+- A mention `[~name]` becomes `@name`, with no lookup. A link `[alias|target]` or `[alias|target|tooltip]` becomes `alias (target)`, the alias without its markup and the target as written, an address `[url]` the address, an anchor link `[#name]` its name, an attachment `[^name]` `[attachment: name]`, and an image `!name!` or `!name|parameters!` `[image: name]`; a link's tooltip and an image's parameters are dropped. An image's name holds no whitespace and its parameters are `key=value` or `thumbnail` apart by commas, with whitespace only after a comma; any other text between two `!`, such as `!git|tail the log!`, stays as written. The target of a link is an address, `#anchor`, `^file` or `~user`. Brackets of any other content, such as `a[0]`, `[DEMO-1]`, `[ERROR||WARN]` or `[a|b|c]`, or brackets around other brackets, stay as written.
+- `{code}` and `{noformat}` blocks stand on lines of their own and are kept as written, but for the line break right after the opener and the one right before the closer, and `\r\n` and `\r` become `\n` there as everywhere. The `title=` of a block or a panel stands on a line of its own before it.
+- Markup the plugin does not know stays as written, so that no word is lost. The same markup always gives the same text, so an item that did not change is not stored again.
+- Texts are cut at 1,000,000 characters, with a `log` record that names the item and not its content. Names, keys and summaries are cut at 1,000 characters.
+- Times are written in RFC 3339 with the offset Jira sends, which may be the reading account's: `+0000` becomes `+00:00`.
+- `extra` holds the issue's security level, `{"security": {"id", "name"}}`, on every item of an issue that has one, and a comment's `{"visibility": {"type", "value"}}` when Jira restricts it to a role or a group. The plugin gives them no restriction. They are what the account that reads them may see.
+- The plugin answers `annotate` from the id alone: `i:` and `h:` are `auto/ticket`, `c:` none. Its `annotator` is `jira-1`.
+- An edited comment keeps its id, so its last text replaces the stored one. A deleted comment or issue stays in the archive. Jira tells no reader which comment was deleted, and the plugin writes no `delete` record.
+
+### Incremental reading
+
+The cursor is `{"v": 1, "scope": "<16 hex digits>", "since": <epoch milliseconds>}`. `scope` is a hash of `base_url` and `jql`: a cursor of another scope starts the source from the beginning, with a `log` record. `since` says that every issue the search matches with `updated` before it has been written. A run that starts without a cursor of its scope starts from a `since` of 0, which claims nothing, so every run that reads a page leaves a cursor: after `--full`, the cursor the host held before does not outlive the run. A change of `fields` reaches the issues read before it only with `msgarc run ingest --source NAME --full`.
+
+1. The plugin reads `/rest/api/2/serverInfo`, logs Jira's version, and takes the end of the run, `until`, from the answer's `serverTime`, Jira's clock, or from its `Date` header, in any HTTP-date form, when it has none. Every search adds `updated < until`. An issue edited during the run therefore waits for the next run, and the run ends.
+2. The first search starts the index lag (`index_lag_seconds`, 15 minutes by default) before `since`, to read again what Jira's index had not caught up with when the previous run ended. It asks `(<jql>) AND updated >= <ms> AND updated < <until> ORDER BY updated ASC, id ASC` with `startAt` 0.
+3. Each next search starts at the `updated` of the last issue of the page that was updated more than the index lag before `until` and not before the start of this search, again at `startAt` 0, when the page holds an earlier such time. An issue edited during the run shifts no offset, since no offset is carried over. The issues of the boundary second come twice, and the host keeps them once.
+4. Otherwise the plugin pages through a window, `updated >= S AND updated < S + W`, by `startAt`, and goes on from `S + W`. When the page holds such a time, more issues share one second than a page holds: `S` is that last time and `W` is 1 second. When it holds none, `S` is the second of the start of this search, and `W` is twice the width of the window before when that window held no such time either, up to one day, or else 1 second. A window wider than 1 second ends no later than the index lag before `until`, so that an issue whose index catches up while the window is read leaves it and changes its count. A window that would start within that time is one window up to `until`, however wide: the next run reads that stretch again, so nothing depends on its count. A page of a window wider than 1 second that holds such a time ends the window, and the next search starts at that time. A page that holds such a time makes the next window 1 second again. So a run of issues whose place in the index is unknown costs searches of the logarithm of its length in seconds, not one search per second, and those within the index lag of `until` cost the pages of one window, whatever the lag. If the count of the window changes or an issue comes twice, the plugin waits 1, 2 and then 4 seconds and reads the window again from 0, at most 3 times, and fails the run at the 4th change. An issue whose `updated` lies outside the window is written: Jira's index put it there. Jira 11.2 and later answer no search whose `startAt` plus `maxResults` passes 10,000. A window wider than 1 second whose count its paging could not read within that offset is read again from 0 at half its width; a window of 1 second whose paging would pass it fails the run.
+5. A cursor follows every page. When the search has no more issues, the last cursor says `until`. When a full page holds only issues updated within the index lag of `until`, the run ends there, with a `log` record, and a later run reads on once they are older than that.
+
+- Jira sorts by its index and answers with the time in its database. An issue edited during the run, or shortly before it while the index had not caught up, sorts by its old time and comes with a later `updated`. Moving the next search to that time would pass over the issues between. So the plugin writes every issue of a page, since its content is current, but moves neither the next search nor `since` by an issue updated less than the index lag before `until`, the time the configuration gives Jira's index to catch up.
+- An issue whose `updated` lies before the start of the search, as after a database restore without a reindex, moves nothing either. It is written with its page, also when that page turns to paging a window, since its place in the index is unknown. Each search starts at or after the second where the one before started. A run ends because that second never decreases and each issue moves it at most once.
+- An issue of a search answer that cannot be read ([Errors and waits](#errors-and-waits)) is left out. It counts as received for the count of the search, the offsets of a window and a full page, and it gives no time. A full page that holds no time of step 3 but such an issue is read as a window of step 4, since the place of that issue in the index is unknown. When that is the first search of a run without a start, one window from 0 to the index lag before `until` is read by `startAt` until a page holds a time of step 3.
+- The comments that the search leaves out, beyond 1,000 for an issue, come from `/rest/api/2/issue/<id>/comment` by `startAt`. When their count changes between two pages, the plugin reads them again from 0, at most 3 times, then keeps what it read, with a `log` record. A 404 or 403 there means the issue was deleted, or hidden from the account, since the search: the plugin keeps the comments it read, writes a `log` record that names the issue, and goes on.
+- A page that fails ends the run after the retries below. The host keeps what came before the last cursor, and the next run continues there.
+
+### Errors and waits
+
+| Answer | What the plugin does |
+|---|---|
+| 429, or 503 with `Retry-After` | waits the seconds of `Retry-After`, or until its HTTP-date counted from the answer's `Date` (no wait for a date gone by), 10 seconds without the header, but at least 0, 1, 2, 4 and then 8 seconds at the 1st, 2nd, 3rd, 4th and each later wait, plus up to a tenth, at most 10 times. A wait longer than 10 minutes fails the run |
+| another 5xx, a timeout, a failed name lookup, a reset or refused connection, an answer cut short or garbled | tries again after 1, 2 and 4 seconds, then fails. The message of a search that timed out says to lower `page_size`. The message of a refused or unreachable connection or a failed name lookup says whether the request went through the proxy that the environment names, without the proxy's address |
+| a certificate the plugin does not trust, a body that is not UTF-8 | fails |
+| an answer that is not TLS, for an `https` `base_url` | fails, and asks whether `base_url` is an http address |
+| an issue of a search answer that cannot be read: half of a surrogate pair in a text that Jira cut, `fields` that are null, an `updated` that is missing or no time, an id that is no number | leaves that issue out, writes a `log` warning and goes on with the others. The warning names the issue by its key and id, or by its place in the page when neither can be read, then the member, such as `fields.description`, and the kind of fault. It holds no other value of the answer |
+| `serverInfo` names the deployment type `Cloud`, in any letter case | fails before any search: Jira Cloud is not supported |
+| 401 | fails: the server refused the token in `token_env`, or wants one |
+| 403, 404, 400 | fails with Jira's message: no permission or a login demanded, a `base_url` without Jira's context path, a JQL error. A 404 or 403 on an issue's comments is the exception above |
+| a redirect | fails with where it points |
+| a 2xx that is not Jira's JSON, such as a login page | fails |
+| an answer over 128 MiB | fails: lower `page_size` |
+
+- A request ends within 120 seconds, and a wait goes in pieces of at most 60 seconds. When a request or a piece would follow another without a line between them, the plugin writes a `log` record first, so the host's no-output timeout ([`idle_timeout_minutes`](#host-processing-rules)) does not end a run that waits for the server. That needs an `idle_timeout_minutes` of 3 or more.
+- No `log` record and no error message of a fetch holds the token. A message names `token_env`, not its value. Where a server sends the token back, as a proxy that repeats the request's headers in a 403, the message shows `***` for it, and for a start of it of 6 characters or more that a cut left. An item is Jira's data and is written as it is.
+- A message shows at most 300 characters of a text the server sent: Jira's error messages, a content type, a redirect target, a key, a time, Jira's version.
+- The plugin keeps no cookie: Jira can refuse a valid token on a request that also carries its session cookie (JRASERVER-76340).
+
+### Limits
+
+- The plugin read one public Jira Data Center 10.3 anonymously, through `msgarc`: its search, paging and mapping gave 226 issues, 425 comments and 637 changes, the counts Jira gives, and a moved issue was found by its old key. On a public Jira Data Center 10.3.26, each of 500 recent issues carried its `changelog`, the 95 without a history included. Everything else, such as Bearer tokens, rate limits, restricted comments, security levels and an index that lags, was checked against Atlassian's documentation and the fake server of the tests only.
+- Deleted comments and issues stay in the archive.
+- Attachments are named in the text only. The plugin declares neither `attachments` nor `discard`.
+- A window whose issue count changes a 4th time while it is read fails the run: it is read again at most 3 times. The next run tries again. The window within the index lag of `until` is as wide as that lag, and an edit of any issue in it changes its count. It is read only where a full page holds an issue whose place in the index is unknown.
+- An issue that cannot be read is left out, with a `log` warning at every run that meets it. It is read again only when it is edited into a form the plugin reads, or when the source is read with `--full` after Jira's data is repaired. A fault in a page of an issue's comments beyond the search answer, or in the `serverInfo` answer, fails the run.
+- A full page of issues all edited within the index lag of `until` ends the run. With a large `index_lag_seconds`, a new source whose oldest page of issues is that recent waits that long before it reads further.
+- An issue whose index entry lags its last edit by more than `index_lag_seconds` can move the next search past issues not yet read, which are then lost until they are edited again or the source is read with `--full`. How long the index of a given server lags was not measured: raise the value for a cluster under load.
+- A clock ahead by more than the index lag moves the cursor ahead with it: that of the node that answers `serverInfo`, any node of a Data Center cluster, or, when the answer has no `serverTime`, that of a proxy that writes `Date`. The cursor never goes back, so an issue edited before the clock is corrected, at a time the cursor has passed, is read only when it is edited again.
+- When the changelog of an issue in the search answer is shorter than its `total`, the plugin writes a `log` warning that names the issue, and the missing changes are not written. The values at creation then come from the earliest change it has, or from the current value of a field none of them changed.
+- The host replaces a stored item only when its title, text, recipients or folder change. `extra`, `sender` and `ts` keep the values of the first ingest: a security level added to an issue later, or a restriction added to a comment later, is not on the items stored before.
+- An issue that leaves a window and another that enters it between two pages of one read keep the count the same and are not seen. Only an issue whose index catches up with an edit at a time inside that window can enter it. That time lies within the index lag before `until`, a stretch that the next run reads again, or earlier, after a lag of more than `index_lag_seconds`, the limit above.
 
 ## Remote execution (SSH)
 

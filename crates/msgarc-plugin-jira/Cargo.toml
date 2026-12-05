@@ -1,0 +1,21 @@
+[package]
+name = "msgarc-plugin-jira"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+# The host parses `ts` with jiff; a time it would refuse is not written.
+jiff.workspace = true
+msgarc-protocol.workspace = true
+serde.workspace = true
+# `raw_value`: an issue of a search answer is read on its own (plugins.md, "Errors and waits").
+serde_json = { workspace = true, features = ["raw_value"] }
+# The client msgarc-core uses, with rustls and ring; no cookie store (ADR 0017).
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+tempfile.workspace = true
