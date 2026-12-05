@@ -121,14 +121,19 @@ impl Http {
         if let Some(path) = &config.ca_file {
             let pem = std::fs::read(path)
                 .map_err(|e| format!("reading ca_file {}: {e}", path.display()))?;
-            let certificates: Vec<_> = ureq::tls::parse_pem(&pem)
+            // An editor on Windows may write a UTF-8 byte order mark before the first line.
+            let pem = pem.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&pem);
+            let certificates: Vec<_> = ureq::tls::parse_pem(pem)
                 .filter_map(|item| match item {
                     Ok(ureq::tls::PemItem::Certificate(certificate)) => Some(certificate),
                     _ => None,
                 })
                 .collect();
             if certificates.is_empty() {
-                return Err(format!("ca_file {} holds no certificate", path.display()));
+                return Err(format!(
+                    "ca_file {} holds no certificate; it must be PEM, with a -----BEGIN CERTIFICATE----- line",
+                    path.display()
+                ));
             }
             // Replaces the public roots: ureq cannot add to them.
             tls = tls.root_certs(ureq::tls::RootCerts::Specific(std::sync::Arc::new(
@@ -293,7 +298,7 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         // rustls reports a certificate it does not trust, and std a body that is not UTF-8, as
         // InvalidData.
         ureq::Error::Io(ref io) if io.kind() == ErrorKind::InvalidData => {
-            Failure::Fatal(format!("{what}: {text}"))
+            Failure::Fatal(format!("{what}: {text}{}", certificate_advice(&text)))
         }
         // No connection was made: a dead proxy and a dead Jira fail alike, so the message says
         // which way the request went.
@@ -323,6 +328,19 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
             limit >> 20
         )),
         _ => Failure::Fatal(format!("{what}: {text}")),
+    }
+}
+
+/// What to do about a certificate that rustls refused, after the fault that `text` names. ureq
+/// passes the fault of a handshake on as an io error and exports no type of rustls, so the name
+/// in the text is what there is to match.
+fn certificate_advice(text: &str) -> &'static str {
+    if text.contains("invalid peer certificate: UnknownIssuer") {
+        "; set ca_file to the PEM certificate of the CA that signed the server's certificate, with the intermediate certificates if the server does not send them"
+    } else if text.contains("CaUsedAsEndEntity") {
+        "; the server's certificate is marked as a CA, and rustls refuses such a certificate as a server certificate"
+    } else {
+        ""
     }
 }
 
@@ -670,10 +688,21 @@ mod tests {
         .unwrap();
         assert!(connect(json!({"ca_file": certificate}), None).is_ok());
 
+        // What an editor on Windows writes before the first line.
+        let marked = dir.path().join("marked.crt");
+        let pem = std::fs::read_to_string(&certificate).unwrap();
+        std::fs::write(&marked, format!("\u{feff}{pem}")).unwrap();
+        assert!(connect(json!({"ca_file": marked}), None).is_ok());
+
         let empty = dir.path().join("empty.crt");
         std::fs::write(&empty, "no certificate here\n").unwrap();
         let error = connect(json!({"ca_file": empty}), None).err().unwrap();
-        assert!(error.contains("holds no certificate"), "{error}");
+        assert!(
+            error.ends_with(
+                "empty.crt holds no certificate; it must be PEM, with a -----BEGIN CERTIFICATE----- line"
+            ),
+            "{error}"
+        );
 
         let missing = dir.path().join("missing.crt");
         let error = connect(json!({"ca_file": missing}), None).err().unwrap();
@@ -912,6 +941,36 @@ mod tests {
         assert!(
             matches!(&failure, Failure::Fatal(m) if !m.contains("base_url")),
             "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_is_refused_says_what_to_do() {
+        let refused = |fault: &str| {
+            let error = ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid peer certificate: {fault}"),
+            ));
+            match transport(error, PATH, DIRECT) {
+                Failure::Fatal(message) => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            refused("UnknownIssuer"),
+            format!(
+                "{PATH}: io: invalid peer certificate: UnknownIssuer; set ca_file to the PEM certificate of the CA that signed the server's certificate, with the intermediate certificates if the server does not send them"
+            )
+        );
+        assert_eq!(
+            refused("Other(OtherError(CaUsedAsEndEntity))"),
+            format!(
+                "{PATH}: io: invalid peer certificate: Other(OtherError(CaUsedAsEndEntity)); the server's certificate is marked as a CA, and rustls refuses such a certificate as a server certificate"
+            )
+        );
+        assert_eq!(
+            refused("Expired"),
+            format!("{PATH}: io: invalid peer certificate: Expired")
         );
     }
 
