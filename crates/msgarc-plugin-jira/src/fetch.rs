@@ -282,12 +282,14 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
             note: None,
         });
     }
-    let mut settled_times = page
+    // A settled time before `from` comes from a database behind its index, as after a restore
+    // without a reindex: the issue matched by its index time, which the answer does not give.
+    let (usable, stray): (Vec<&Issue>, Vec<&Issue>) = page
         .issues
         .iter()
         .filter(|issue| settled(issue, until))
-        .map(|issue| issue.updated.ms);
-    let Some(first) = settled_times.next() else {
+        .partition(|issue| from.is_none_or(|from| issue.updated.ms >= from));
+    if usable.is_empty() && stray.is_empty() {
         return Ok(Advance {
             emit: page.issues,
             next: Plan::Done { frontier: from },
@@ -295,26 +297,40 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
                 "a whole page was edited during the run or Jira's index is behind; the next run continues",
             ),
         });
-    };
-    let last = settled_times.next_back().unwrap_or(first);
-    if first == last || from.is_some_and(|from| last <= from) {
-        // Asking `updated >= last` again would return this page again. The sweep reads that
-        // second from its start, so this page is not written now.
+    }
+    // The next search must drop an issue of this page and start later than this one.
+    if let Some(last) = usable.last().map(|issue| issue.updated.ms)
+        && from.is_none_or(|from| last > from)
+        && usable.iter().any(|issue| issue.updated.ms < last)
+    {
         return Ok(Advance {
-            emit: vec![],
-            next: Plan::Sweep(Sweep {
-                at: last,
-                start_at: 0,
-                seen: None,
-                restarts: 0,
-            }),
-            note: Some("more issues than one page share one second; reading that second by offset"),
+            emit: page.issues,
+            next: Plan::Climb { from: Some(last) },
+            note: None,
         });
     }
+    // Asking `updated >= last` again would return this page again. The sweep reads that second
+    // from its start, so this page is not written now, except the issues whose place in the
+    // index is unknown and may lie before that second.
+    let at = usable
+        .last()
+        .map(|issue| issue.updated.ms)
+        .or(from.map(|from| Ms(from.0 - from.0.rem_euclid(SECOND_MS))))
+        .expect("a time before `from` implies a `from`");
+    let stray: BTreeSet<IssueId> = stray.iter().map(|issue| issue.id).collect();
     Ok(Advance {
-        emit: page.issues,
-        next: Plan::Climb { from: Some(last) },
-        note: None,
+        emit: page
+            .issues
+            .into_iter()
+            .filter(|issue| stray.contains(&issue.id))
+            .collect(),
+        next: Plan::Sweep(Sweep {
+            at,
+            start_at: 0,
+            seen: None,
+            restarts: 0,
+        }),
+        note: Some("more issues than one page share one second; reading that second by offset"),
     })
 }
 
@@ -325,19 +341,11 @@ impl Sweep {
 
     fn advance(mut self, page: Page, until: Ms) -> Result<Advance, String> {
         let end = self.end(until);
-        // The second moved under the offset: its count changed, an id came twice, or an issue
-        // lies outside it.
-        let moved = self
-            .seen
-            .as_ref()
-            .is_some_and(|seen| seen.total != page.total)
-            || page.issues.iter().any(|issue| {
-                (settled(issue, until) && (issue.updated.ms < self.at || issue.updated.ms >= end))
-                    || self
-                        .seen
-                        .as_ref()
-                        .is_some_and(|seen| seen.ids.contains(&issue.id))
-            });
+        // The second moved under the offset: its count changed or an id came twice. An issue
+        // whose returned time lies outside the second is in it by its index time.
+        let moved = self.seen.as_ref().is_some_and(|seen| {
+            seen.total != page.total || page.issues.iter().any(|issue| seen.ids.contains(&issue.id))
+        });
         if moved {
             if self.restarts >= MAX_RESTARTS {
                 return Err(format!(

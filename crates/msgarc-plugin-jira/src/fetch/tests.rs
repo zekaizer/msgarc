@@ -195,6 +195,31 @@ fn an_issue_updated_less_than_five_minutes_before_until_is_written_but_moves_not
 }
 
 #[test]
+fn a_returned_time_before_from_moves_nothing() {
+    // Issue 2 sorts after `from` by its index but answers with an earlier database time, as
+    // after a restore without a reindex.
+    let advance = climb(Some(T + 3000))
+        .advance(page(9, &[(1, T + 3000), (2, T + 1000)]), Ms(U))
+        .unwrap();
+    assert_eq!(advance.next, sweep(T + 3000, 0, None, 0));
+    assert_eq!(ids(&advance.emit), [2]);
+
+    let advance = climb(Some(T + 3000))
+        .advance(
+            page(9, &[(1, T + 3000), (2, T + 1000), (3, T + 6000)]),
+            Ms(U),
+        )
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [1, 2, 3]);
+    assert_eq!(advance.next, climb(Some(T + 6000)));
+
+    let advance = climb(Some(T + 3500))
+        .advance(page(9, &[(1, T + 1000), (2, T + 2000)]), Ms(U))
+        .unwrap();
+    assert_eq!(advance.next, sweep(T + 3000, 0, None, 0));
+}
+
+#[test]
 fn a_full_page_of_issues_updated_during_the_run_ends_it_where_it_was() {
     let advance = climb(Some(T))
         .advance(page(9, &[(1, U), (2, U + 1000)]), Ms(U))
@@ -226,12 +251,6 @@ fn a_second_that_changes_while_read_is_read_again() {
     for (why, page) in [
         ("count changed", page(4, &[(3, T), (4, T)])),
         ("id repeated", page(5, &[(2, T), (3, T)])),
-        ("below the second", page(5, &[(3, T - 1), (4, T)])),
-        ("after the second", page(5, &[(3, T + 1000), (4, T)])),
-        (
-            "long after the second",
-            page(5, &[(3, U - 300_001), (4, T)]),
-        ),
     ] {
         let advance = sweep(T, 2, Some((5, &[1, 2])), 0)
             .advance(page, Ms(U))
@@ -240,13 +259,21 @@ fn a_second_that_changes_while_read_is_read_again() {
         assert_eq!(advance.next, restarted, "{why}");
         assert!(advance.note.is_some(), "{why}");
     }
-    // An issue edited during the run or just before lies after the second by its database
-    // time only.
-    for edited in [U + 1, U - 1000] {
+}
+
+#[test]
+fn an_issue_whose_returned_time_lies_outside_the_second_belongs_to_it() {
+    // The index put it in the second; only its database time lies elsewhere.
+    for outside in [T - 1, T + 1000, U - 300_001, U - 1000, U + 1] {
         let advance = sweep(T, 2, Some((5, &[1, 2])), 0)
-            .advance(page(5, &[(3, edited), (4, T)]), Ms(U))
+            .advance(page(5, &[(3, outside), (4, T)]), Ms(U))
             .unwrap();
-        assert_eq!(ids(&advance.emit), [3, 4]);
+        assert_eq!(ids(&advance.emit), [3, 4], "{outside}");
+        assert_eq!(
+            advance.next,
+            sweep(T, 4, Some((5, &[1, 2, 3, 4])), 0),
+            "{outside}"
+        );
     }
 }
 
@@ -1030,6 +1057,28 @@ fn an_issue_whose_index_lags_its_edit_moves_no_cursor_past_others() {
 }
 
 #[test]
+fn an_issue_whose_database_time_is_before_its_index_time_ends_the_run_and_is_written() {
+    // Issue 3 sorts at T + 5 s by its index and answers with T + 1 s from its database.
+    let mut model = Model::of(&[
+        (1, T),
+        (2, T + 3000),
+        (3, T + 5000),
+        (4, T + 6000),
+        (5, T + 7000),
+    ]);
+    model.entries[2].db = T + 1000;
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    assert!(model.searches.len() < 20, "{:?}", model.searches);
+}
+
+#[test]
 fn a_page_of_issues_all_edited_during_the_run_ends_the_run_where_it_was() {
     let mut model = Model::of(&spread(4));
     model.during = Some(Box::new(|call, entries, now| {
@@ -1120,7 +1169,13 @@ fn a_run_that_waits_keeps_a_line_between_blocking_operations() {
 // --- Killed runs and edits during runs ---
 
 /// Runs from an empty host, killed at each line of the first run, then resumed until a run ends.
-fn killed_at_every_line(label: &str, make: &dyn Fn() -> Model, config: &Config) -> usize {
+/// With `exact`, the host ends with the last version of every issue.
+fn killed_at_every_line(
+    label: &str,
+    make: &dyn Fn() -> Model,
+    config: &Config,
+    exact: bool,
+) -> usize {
     let mut whole = make();
     let lines = Host::default().fetch(&mut whole, config, None).lines.len();
     for die in 0..=lines {
@@ -1148,7 +1203,7 @@ fn killed_at_every_line(label: &str, make: &dyn Fn() -> Model, config: &Config) 
             }
         }
         assert!(
-            host.missing(&model).is_empty(),
+            !exact || host.missing(&model).is_empty(),
             "{label}, die at {die}: {:?}",
             host.missing(&model)
         );
@@ -1193,7 +1248,7 @@ fn a_run_killed_at_any_line_loses_nothing() {
                     model
                 };
                 let label = format!("{world:?}, page {page_size}, cap {cap}");
-                points += killed_at_every_line(&label, &make, &config(page_size));
+                points += killed_at_every_line(&label, &make, &config(page_size), true);
             }
         }
     }
@@ -1208,9 +1263,20 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
+/// How far Jira departs from what the design takes for granted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disorder {
+    /// The database time is never before the index time, and the index catches up within 61 s.
+    None,
+    /// Some issues answer with a database time up to 10 s before their index time.
+    Restored,
+    /// The index catches up with an edit within 15 minutes.
+    SlowIndex,
+}
+
 /// A world of clustered seconds where issues are edited between pages and while a page is read,
 /// some edits seen late by the index, and a clock that moves with every request.
-fn world(seed: u64) -> (Model, u32) {
+fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let seconds = 1 + next(&mut rng) % 6;
     let count = 3 + next(&mut rng) % 20;
@@ -1218,6 +1284,18 @@ fn world(seed: u64) -> (Model, u32) {
         .map(|id| (id, T + (next(&mut rng) % seconds) as i64 * 1000))
         .collect();
     let mut model = Model::of(&spec);
+    if disorder == Disorder::Restored {
+        for entry in &mut model.entries {
+            if next(&mut rng).is_multiple_of(3) {
+                entry.db = entry.idx - (1 + next(&mut rng) % 10) as i64 * 1000;
+            }
+        }
+    }
+    let max_lag = if disorder == Disorder::SlowIndex {
+        900_000
+    } else {
+        60_000
+    };
     model.now = T + 600_000;
     model.cap = [1000, 1, 2, 3][(next(&mut rng) % 4) as usize];
     let page_size = 1 + (next(&mut rng) % 5) as u32;
@@ -1235,7 +1313,7 @@ fn world(seed: u64) -> (Model, u32) {
         }
         *edits.borrow_mut() -= 1;
         let at = roll(entries.len() as u64) as usize;
-        let lag = (roll(2) == 0).then(|| 1000 + roll(60_000) as i64);
+        let lag = (roll(2) == 0).then(|| 1000 + roll(max_lag) as i64);
         entries[at].edit(now, lag);
     };
     let during = edit.clone();
@@ -1248,9 +1326,23 @@ fn world(seed: u64) -> (Model, u32) {
 fn seeded_runs_with_edits_and_kills_write_every_issue_in_its_last_state() {
     let mut points = 0;
     for seed in 1..=300 {
-        let (_, page_size) = world(seed);
-        let make = || world(seed).0;
-        points += killed_at_every_line(&format!("seed {seed}"), &make, &config(page_size));
+        let (_, page_size) = world(seed, Disorder::None);
+        let make = || world(seed, Disorder::None).0;
+        let label = format!("seed {seed}");
+        points += killed_at_every_line(&label, &make, &config(page_size), true);
     }
     assert!(points > 3000, "{points}");
+}
+
+#[test]
+fn seeded_runs_end_when_jira_disagrees_with_itself() {
+    // An index more than 5 minutes behind may cost issues (a documented limit); a run still ends.
+    for (disorder, exact) in [(Disorder::Restored, true), (Disorder::SlowIndex, false)] {
+        for seed in 1..=150 {
+            let (_, page_size) = world(seed, disorder);
+            let make = || world(seed, disorder).0;
+            let label = format!("seed {seed}, exact {exact}");
+            killed_at_every_line(&label, &make, &config(page_size), exact);
+        }
+    }
 }
