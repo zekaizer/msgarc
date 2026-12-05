@@ -522,6 +522,22 @@ fn a_jql_error_shows_the_servers_message() {
 }
 
 #[test]
+fn a_run_ends_at_jiras_server_time_rather_than_the_date_of_the_answer() {
+    // A proxy in front of Jira writes `Date` by a clock 30 minutes ahead of Jira's.
+    let jira = FakeJira::start();
+    jira.add(issue(1, T));
+    jira.add(issue(2, NOW - 600_000));
+    let server_time = NOW - 1_800_000;
+    let info = json!({"version": "10.3.26", "deploymentType": "Server", "serverTime": jira_time(server_time + 789)});
+    jira.reply("/rest/api/2/serverInfo", 200, "", &info.to_string());
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(jira.searches()[0].bounds(), (None, server_time));
+    assert_eq!(run.ids(), ["i:1"]);
+    assert_eq!(run.cursors(), [server_time]);
+}
+
+#[test]
 fn a_server_answer_without_date_fails() {
     let jira = FakeJira::start();
     jira.set(|state| state.date = false);
