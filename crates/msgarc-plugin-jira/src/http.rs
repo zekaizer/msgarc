@@ -184,12 +184,21 @@ impl Source for Http {
     }
 }
 
-/// A request that got no status: a timeout or a broken connection may pass, the rest does not.
+/// A request that got no status: a lookup, a connection or an answer that broke may pass, a
+/// certificate or a body that is not UTF-8 does not.
 fn transport(error: ureq::Error, what: &str) -> Failure {
     match error {
-        ureq::Error::Timeout(_) | ureq::Error::Io(_) | ureq::Error::ConnectionFailed => {
-            Failure::Transient(format!("{what}: {error}"))
+        // rustls reports a certificate it does not trust, and std a body that is not UTF-8, as
+        // InvalidData.
+        ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData => {
+            Failure::Fatal(format!("{what}: {error}"))
         }
+        ureq::Error::Timeout(_)
+        | ureq::Error::Io(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound
+        | ureq::Error::Protocol(_)
+        | ureq::Error::BodyStalled => Failure::Transient(format!("{what}: {error}")),
         ureq::Error::BodyExceedsLimit(limit) => Failure::Fatal(format!(
             "{what}: the answer is larger than {} MiB; lower page_size",
             limit >> 20
@@ -524,8 +533,9 @@ mod tests {
         assert!(error.contains("missing.crt"), "{error}");
     }
 
-    #[test]
-    fn an_answer_over_the_limit_fails_and_names_page_size() {
+    /// A server on a loopback port that reads one request, writes `raw` and closes. The
+    /// search the test sends, and how it failed.
+    fn search_answered_with(raw: Vec<u8>, max_body: u64) -> Result<Page, Failure> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -535,20 +545,11 @@ mod tests {
             while reader.read_line(&mut line).unwrap() > 2 {
                 line.clear();
             }
-            let body = format!(
-                "{{\"total\":0,\"issues\":[],\"pad\":\"{}\"}}",
-                "x".repeat(4096)
-            );
-            write!(
-                reader.into_inner(),
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
+            reader.into_inner().write_all(&raw).unwrap();
         });
         let config = config(json!({"base_url": format!("http://{address}")}));
         let mut http = Http::connect(&config, |_| None).unwrap();
-        http.max_body = 1024;
+        http.max_body = max_body;
         let query = Query {
             jql: &config.jql,
             from: None,
@@ -556,10 +557,101 @@ mod tests {
             start_at: 0,
             max_results: 100,
         };
-        match http.search(&query) {
+        let result = http.search(&query);
+        server.join().unwrap();
+        result
+    }
+
+    fn json_answer(head: &str, body: &[u8]) -> Vec<u8> {
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{head}\r\n"
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    #[test]
+    fn an_answer_over_the_limit_fails_and_names_page_size() {
+        let body = format!(
+            "{{\"total\":0,\"issues\":[],\"pad\":\"{}\"}}",
+            "x".repeat(4096)
+        );
+        let head = format!("Content-Length: {}\r\n", body.len());
+        match search_answered_with(json_answer(&head, body.as_bytes()), 1024) {
             Err(Failure::Fatal(message)) => assert!(message.contains("page_size"), "{message}"),
             other => panic!("{other:?}"),
         }
-        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_broken_answer_is_tried_again_and_a_body_that_is_not_utf8_is_not() {
+        let whole = br#"{"total":0,"issues":[]}"#;
+        let cut = "Transfer-Encoding: chunked\r\n";
+        let chunked = json_answer(cut, b"40\r\n{\"total\":0,");
+        let short = json_answer("Content-Length: 100\r\n", whole);
+        let garbled = json_answer(cut, b"zz\r\n{\"total\":0,");
+        for (why, raw) in [
+            ("a cut chunk", chunked),
+            ("a short body", short),
+            ("a chunk size that is not one", garbled),
+        ] {
+            let result = search_answered_with(raw, MAX_BODY);
+            assert!(
+                matches!(result, Err(Failure::Transient(_))),
+                "{why}: {result:?}"
+            );
+        }
+        let latin1 = b"{\"total\":0,\"x\":\"\xe9\"}";
+        let head = format!("Content-Length: {}\r\n", latin1.len());
+        let result = search_answered_with(json_answer(&head, latin1), MAX_BODY);
+        assert!(matches!(result, Err(Failure::Fatal(_))), "{result:?}");
+        let ok = json_answer(&format!("Content-Length: {}\r\n", whole.len()), whole);
+        assert!(search_answered_with(ok, MAX_BODY).is_ok());
+    }
+
+    #[test]
+    fn a_request_without_a_status_is_tried_again_only_when_a_retry_can_help() {
+        use std::io::{Error, ErrorKind};
+        let transient = [
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+            ureq::Error::BodyStalled,
+            ureq::Error::Timeout(ureq::Timeout::Global),
+            ureq::Error::Io(Error::from(ErrorKind::ConnectionReset)),
+            ureq::Error::Io(Error::from(ErrorKind::ConnectionRefused)),
+            // What rustls answers when the peer closes during the handshake.
+            ureq::Error::Io(Error::from(ErrorKind::UnexpectedEof)),
+        ];
+        for error in transient {
+            let shown = error.to_string();
+            let failure = transport(error, PATH);
+            assert!(
+                matches!(&failure, Failure::Transient(m) if m.starts_with(PATH)),
+                "{shown}: {failure:?}"
+            );
+        }
+        let fatal = [
+            // rustls reports a certificate it does not trust as InvalidData.
+            ureq::Error::Io(Error::new(
+                ErrorKind::InvalidData,
+                "invalid peer certificate: UnknownIssuer",
+            )),
+            ureq::Error::Io(Error::new(
+                ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )),
+            ureq::Error::Tls("Rustls invalid dns name error"),
+            ureq::Error::BadUri("x".to_string()),
+            ureq::Error::BodyExceedsLimit(MAX_BODY),
+        ];
+        for error in fatal {
+            let shown = error.to_string();
+            let failure = transport(error, PATH);
+            assert!(
+                matches!(&failure, Failure::Fatal(m) if m.starts_with(PATH)),
+                "{shown}: {failure:?}"
+            );
+        }
     }
 }
