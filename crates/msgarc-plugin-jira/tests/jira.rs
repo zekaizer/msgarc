@@ -640,6 +640,36 @@ fn a_proxy_in_the_environment_is_not_used_for_a_loopback_server() {
     let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &env, &[]);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.ids(), ["i:1"]);
+
+    let env = [(TOKEN_ENV, TOKEN), ("ALL_PROXY", "socks5h://127.0.0.1:1")];
+    let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &env, &[]);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["i:1"]);
+}
+
+#[test]
+fn a_socks_proxy_in_the_environment_fails_the_run() {
+    let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO"});
+    for scheme in ["socks4", "socks4a", "socks5", "socks5h"] {
+        let proxy = format!("{scheme}://ada-example:s3cr3t@127.0.0.1:1");
+        let run = plugin(
+            "fetch",
+            &config,
+            &Value::Null,
+            &[("ALL_PROXY", &proxy)],
+            &[],
+        );
+        assert!(!run.success, "{scheme}");
+        assert!(
+            run.stderr.contains(
+                "the proxy that the environment names is a SOCKS proxy; this plugin speaks through http:// and https:// proxies only"
+            ),
+            "{scheme}: {}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+        assert!(run.records.is_empty(), "{scheme}: {}", run.stdout);
+    }
 }
 
 #[test]

@@ -43,12 +43,24 @@ impl Route {
     }
 
     /// `proxy` is the one the agent takes from the environment; `NO_PROXY` may except the host.
-    fn of(base: &BaseUrl, proxy: Option<&ureq::Proxy>) -> Route {
+    /// A SOCKS proxy on the way fails: ureq takes its address but, built without `socks-proxy`,
+    /// connects past it.
+    fn of(base: &BaseUrl, proxy: Option<&ureq::Proxy>) -> Result<Route, String> {
+        use ureq::ProxyProtocol::{Socks4, Socks4A, Socks5, Socks5h};
         let uri = base.endpoint("").parse::<ureq::http::Uri>().ok();
-        Route {
-            tls: base.is_tls(),
-            proxied: proxy.is_some_and(|proxy| uri.is_none_or(|uri| !proxy.is_no_proxy(&uri))),
+        let proxy = proxy.filter(|proxy| uri.is_none_or(|uri| !proxy.is_no_proxy(&uri)));
+        if proxy
+            .is_some_and(|proxy| matches!(proxy.protocol(), Socks4 | Socks4A | Socks5 | Socks5h))
+        {
+            return Err(
+                "the proxy that the environment names is a SOCKS proxy; this plugin speaks through http:// and https:// proxies only"
+                    .to_string(),
+            );
         }
+        Ok(Route {
+            tls: base.is_tls(),
+            proxied: proxy.is_some(),
+        })
     }
 }
 
@@ -129,7 +141,7 @@ impl Http {
         } else {
             ureq::Proxy::try_from_env()
         };
-        let route = Route::of(&config.base_url, proxy.as_ref());
+        let route = Route::of(&config.base_url, proxy.as_ref())?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // ureq drops the token on a redirect; the run would go on anonymously.
@@ -805,15 +817,51 @@ mod tests {
             proxied: false,
         };
         let jira = base("https://jira.example.com/jira");
-        assert_eq!(Route::of(&jira, Some(&proxy)), through);
-        assert_eq!(Route::of(&jira, Some(&excepted)), direct);
-        assert_eq!(Route::of(&jira, None), direct);
+        assert_eq!(Route::of(&jira, Some(&proxy)), Ok(through));
+        assert_eq!(Route::of(&jira, Some(&excepted)), Ok(direct));
+        assert_eq!(Route::of(&jira, None), Ok(direct));
         assert_eq!(
             Route::of(&base("http://other.example.com"), Some(&excepted)),
-            Route {
+            Ok(Route {
                 tls: false,
                 proxied: true
-            }
+            })
+        );
+    }
+
+    #[test]
+    fn a_socks_proxy_on_the_way_is_refused() {
+        let jira = config(json!({"base_url": "https://jira.example.com/jira"})).base_url;
+        for address in [
+            "socks4://proxy.example.com:1080",
+            "socks4a://proxy.example.com:1080",
+            "socks5://proxy.example.com:1080",
+            "socks5h://ada-example:s3cr3t@proxy.example.com:1080",
+            "socks://proxy.example.com",
+        ] {
+            let proxy = ureq::Proxy::new(address).unwrap();
+            assert_eq!(
+                Route::of(&jira, Some(&proxy)),
+                Err(
+                    "the proxy that the environment names is a SOCKS proxy; this plugin speaks through http:// and https:// proxies only"
+                        .to_string()
+                ),
+                "{address}"
+            );
+        }
+        // A host that `NO_PROXY` names is reached without the proxy, whatever the proxy speaks.
+        let excepted = ureq::Proxy::builder(ureq::ProxyProtocol::Socks5h)
+            .host("proxy.example.com")
+            .port(1080)
+            .no_proxy("jira.example.com")
+            .build()
+            .unwrap();
+        assert_eq!(
+            Route::of(&jira, Some(&excepted)),
+            Ok(Route {
+                tls: true,
+                proxied: false
+            })
         );
     }
 
