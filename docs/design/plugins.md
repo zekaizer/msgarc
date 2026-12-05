@@ -158,6 +158,7 @@ The host stores what an attachment is: its name, type and size, whether it is sh
 | `msgarc-plugin-jsonl` | as the input line says | A `referenced` attachment has a `ref` that is the path of a file below `path`, with `/` between its parts |
 | `msgarc-plugin-pst` | none | Not kept yet: the attachment is described only |
 | `msgarc-plugin-teams` | none | Not kept: the attachment is described by its name only ([Teams plugin](#teams-plugin)) |
+| `msgarc-plugin-jira` | none | Not kept: an attachment or image is named in the text only ([Jira plugin](#jira-plugin)) |
 
 - When the user asks for an original, the host first calls `describe`, and sends `attachment` only to a plugin that declares the capability `attachments`. It uses the source's entry in the configuration, also when the source is disabled; a source that left the configuration has no plugin, and its originals cannot be read.
 - The host hashes the bytes as they arrive and compares the size and, where the item has one, the hash. What differs is reported as changed and is not handed out.

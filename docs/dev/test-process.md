@@ -35,6 +35,7 @@ The hook only covers pushes from a clone that has `core.hooksPath` set (see [pub
 - `crates/msgarc-cli/tests/`: tests that need a real plugin process or the real binary. Cargo sets `CARGO_BIN_EXE_msgarc` and `CARGO_BIN_EXE_msgarc-plugin-jsonl` only for this package.
 - `crates/msgarc-plugin-mail/tests/`: the mail plugins as processes, against fake IMAP and POP3 servers of the test and PST files it writes.
 - `crates/msgarc-plugin-teams/tests/`: the Teams plugin as a process, on the committed cache that Edge wrote (`tests/golden/`) and on copies a test breaks. The unit tests of its format readers read the same cache and the V8 values that Node wrote.
+- `crates/msgarc-plugin-jira/tests/`: the Jira plugin as a process, against a fake Jira server of the test. The unit tests of its paging run against an in-memory model of Jira.
 - Order is RED then GREEN. A RED test must build and fail on an assertion; add a stub first if the call target does not exist yet.
 
 ## Tests do not depend on timing

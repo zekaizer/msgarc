@@ -12,7 +12,7 @@ Steps 1 to 3 need no account. The commands are given for Linux (bash) and Window
 
 ## 1. Install
 
-Each release has one archive per platform. It holds `msgarc` and five plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3`, `msgarc-plugin-pst` and `msgarc-plugin-teams`. Every executable runs on its own and needs no runtime.
+Each release has one archive per platform. It holds `msgarc` and six plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3`, `msgarc-plugin-pst`, `msgarc-plugin-teams` and `msgarc-plugin-jira`. Every executable runs on its own and needs no runtime.
 
 `msgarc` goes on your `PATH`. The plugins go into the `plugins` folder of the data folder, where the configuration below refers to them by a path relative to that folder. A plugin name without a path would be looked up in the daemon's `PATH` instead, and on Linux the `PATH` of a daemon that systemd starts at logon need not hold `~/.local/bin`.
 
@@ -217,7 +217,7 @@ msgarc run --source mail --wait
 
 The first run reads the whole account; later runs fetch only new mail. `msgarc status` shows the result of each source's last run.
 
-Other mail sources work the same way: `msgarc-plugin-pop3` for a POP3 maildrop and `msgarc-plugin-pst` for archived Outlook PST files. Their keys are in [Mail plugins](design/plugins.md#mail-plugins). Messages of Microsoft Teams are read from the cache of the desktop client by `msgarc-plugin-teams`; its keys are in [Teams plugin](design/plugins.md#teams-plugin).
+Other mail sources work the same way: `msgarc-plugin-pop3` for a POP3 maildrop and `msgarc-plugin-pst` for archived Outlook PST files. Their keys are in [Mail plugins](design/plugins.md#mail-plugins). Messages of Microsoft Teams are read from the cache of the desktop client by `msgarc-plugin-teams`; its keys are in [Teams plugin](design/plugins.md#teams-plugin). Issues, comments and changes of a Jira Data Center server are read by `msgarc-plugin-jira`; its keys are in [Jira plugin](design/plugins.md#jira-plugin).
 
 A mail plugin also says what a mail is. Spam that the server flagged, bounces and automatic replies become `noise`, which a search leaves out unless you add `--category noise`; review notices and invitations become `auto`. Rules of your own go into the source's configuration, and after a change the next run applies them to the mail already archived:
 

@@ -57,8 +57,8 @@ Release archives:
 
 | Asset | Content |
 |---|---|
-| `msgarc-x86_64-unknown-linux-musl.tar.gz` | `msgarc` and the plugins `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3`, `msgarc-plugin-pst` and `msgarc-plugin-teams`, statically linked with musl |
-| `msgarc-x86_64-pc-windows-msvc.zip` | `msgarc.exe` and the same five plugins as `.exe`, with the C runtime linked statically (`+crt-static`), so that they need no Visual C++ redistributable |
+| `msgarc-x86_64-unknown-linux-musl.tar.gz` | `msgarc` and the plugins `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3`, `msgarc-plugin-pst`, `msgarc-plugin-teams` and `msgarc-plugin-jira`, statically linked with musl |
+| `msgarc-x86_64-pc-windows-msvc.zip` | `msgarc.exe` and the same six plugins as `.exe`, with the C runtime linked statically (`+crt-static`), so that they need no Visual C++ redistributable |
 
 Each archive also holds `README.md`, `LICENSE` and the plugin contract `PROTOCOL.md`, and comes with a `.sha256` file. Asset names carry no version, so `releases/download/vX.Y.Z/<asset>` differs between releases only in the tag. `releases/latest/download/<asset>` skips pre-releases: it resolves only once a release that is not a pre-release exists, and until then it answers 404. Every executable runs on its own: it needs no shared library outside the operating system.
 
