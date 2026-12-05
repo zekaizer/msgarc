@@ -1373,6 +1373,16 @@ mod tests {
     }
 
     #[test]
+    fn a_message_of_an_image_alone_is_an_item_of_the_image() {
+        // A screenshot pasted alone: Teams writes an `img`, no text and no file.
+        let screenshot = only_item(&posted(message(
+            "1790000100007",
+            json!({"content": "<p><img alt=\"image\" src=\"https://example.com/views/imgo\" itemtype=\"http://schema.skype.com/AMSImage\"></p>"}),
+        )));
+        assert_eq!(screenshot.text, "[image]");
+    }
+
+    #[test]
     fn a_text_over_the_limit_is_cut_and_counted() {
         let text_of = |chars: usize| {
             let account = posted(message(

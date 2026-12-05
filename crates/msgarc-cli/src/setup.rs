@@ -3,9 +3,11 @@
 
 use std::io::Write;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use msgarc_core::Error;
-use msgarc_core::plugin::{Plugin, ProcessPlugin};
+use msgarc_core::plugin::{Plugin, ProcessPlugin, Record};
 
 use crate::args::{EmbedCommand, PluginCommand, TokenCommand};
 use crate::load_config;
@@ -124,7 +126,7 @@ pub(crate) fn plugin(command: PluginCommand) -> Result<ExitCode, Error> {
             .map_err(|e| Error::Io("writing to standard output".to_string(), e))?;
             Ok(ExitCode::SUCCESS)
         }
-        PluginCommand::Check { name } => {
+        PluginCommand::Check { name, fetch } => {
             let config = load_config()?;
             let source = config
                 .sources
@@ -140,6 +142,35 @@ pub(crate) fn plugin(command: PluginCommand) -> Result<ExitCode, Error> {
                 describe.capabilities.incremental,
                 describe.capabilities.deletes
             );
+            if fetch {
+                // The first cursor proves a batch that the host would commit; reading on could take
+                // hours for a mail account.
+                let stop = AtomicBool::new(false);
+                let plugin = ProcessPlugin::for_source(&config, source)?.cancelled_by(&stop);
+                let started = Instant::now();
+                let (mut items, mut deletes) = (0u64, 0u64);
+                let fetched = plugin.fetch(None, &mut |record| {
+                    if !stop.load(Ordering::Relaxed) {
+                        match record {
+                            Record::Item(_) => items += 1,
+                            Record::Delete { .. } => deletes += 1,
+                            Record::Cursor { .. } => stop.store(true, Ordering::Relaxed),
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                });
+                let end = match fetched {
+                    Ok(()) if stop.load(Ordering::Relaxed) => "the first cursor",
+                    Ok(()) => "done",
+                    Err(Error::Cancelled) => "the first cursor",
+                    Err(error) => return Err(error),
+                };
+                out!(
+                    "fetch: {items} items, {deletes} deletes, to {end} in {:.1} s",
+                    started.elapsed().as_secs_f64()
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

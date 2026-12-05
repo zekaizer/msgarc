@@ -11,7 +11,7 @@ use std::borrow::Cow;
 /// - Whitespace outside `pre` and `codeblock` collapses to one space, as a browser shows it; inside
 ///   them it stays, line breaks included. A table cell is set off from the cell before it by a space.
 /// - An emoji, an `img` whose `itemtype` is `http://schema.skype.com/Emoji` or an `emoji` element, is
-///   its `alt` text; any other image is nothing.
+///   its `alt` text; any other image is `[image]`.
 /// - A mention, a `span` whose `itemtype` is `http://schema.skype.com/Mention`, is its text.
 /// - A quoted reply, a `blockquote` whose `itemtype` is `http://schema.skype.com/Reply`, goes with
 ///   everything it holds: the quoted message is an item of its own when the cache has it, and its
@@ -57,6 +57,9 @@ pub(crate) fn text(html: &str) -> (String, Option<String>) {
 }
 
 const EMOJI: &str = "http://schema.skype.com/Emoji";
+/// What any image but an emoji stands as: a screenshot sent alone is a message too, and its `alt`
+/// is a word such as `image` that Teams writes for every one.
+const IMAGE: &str = "[image]";
 const REPLY: &str = "http://schema.skype.com/Reply";
 
 /// What stands at a `<`.
@@ -216,6 +219,8 @@ impl Page {
             "img" | "emoji" if !tag.end => {
                 if tag.name == "emoji" || tag.attribute("itemtype").as_deref() == Some(EMOJI) {
                     self.shown(&tag.attribute("alt").unwrap_or_default());
+                } else {
+                    self.shown(IMAGE);
                 }
             }
             "td" | "th" => self.space = true,
@@ -392,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn an_emoji_element_is_its_alt_and_another_image_is_nothing() {
+    fn an_emoji_element_is_its_alt_and_another_image_stands_as_one() {
         assert_eq!(
             shown(
                 "<p>ok <emoji id=\"1f642_slightlysmilingface\" alt=\"🙂\" title=\"Slightly smiling face\"></emoji> done</p>"
@@ -401,7 +406,7 @@ mod tests {
         );
         assert_eq!(
             shown("<p>see <img src=\"https://example.com/chart.png\" alt=\"chart\"> this</p>"),
-            "see this"
+            "see [image] this"
         );
         assert_eq!(
             shown("<IMG ItemType='http://schema.skype.com/Emoji' ALT='&#x1F642;'>"),

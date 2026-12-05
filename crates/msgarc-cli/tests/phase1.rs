@@ -525,6 +525,46 @@ fn plugin_list_and_check() {
 }
 
 #[test]
+fn plugin_check_with_fetch_reads_to_the_first_cursor_and_stores_nothing() {
+    let world = World::new();
+    std::fs::write(
+        world.input().join("a.jsonl"),
+        numbered(0..5).join("\n") + "\n",
+    )
+    .unwrap();
+    // The jsonl plugin writes a cursor after every two lines: the check stops at the first.
+    world.configure("", "cursor_every = 2");
+    let checked = world
+        .msgarc(&["plugin", "check", "chat-main", "--fetch"])
+        .ok()
+        .stdout;
+    assert!(
+        checked.contains("\nfetch: 2 items, 0 deletes, to the first cursor in "),
+        "{checked}"
+    );
+    // By default it writes its cursor after the last line, before done.
+    world.configure("", "");
+    let whole = world
+        .msgarc(&["plugin", "check", "chat-main", "--fetch"])
+        .ok()
+        .stdout;
+    assert!(
+        whole.contains("\nfetch: 5 items, 0 deletes, to the first cursor in "),
+        "{whole}"
+    );
+    assert!(
+        !world.data().join("archive.db").exists(),
+        "nothing is stored"
+    );
+    world.configure("", "fail_after_records = 1");
+    let failed = world
+        .msgarc(&["plugin", "check", "chat-main", "--fetch"])
+        .failed();
+    assert!(!failed.stdout.contains("fetch:"), "{}", failed.stdout);
+    assert!(!failed.stderr.is_empty());
+}
+
+#[test]
 fn usage_and_configuration_errors_have_their_exit_codes() {
     let world = World::new();
     assert_eq!(
