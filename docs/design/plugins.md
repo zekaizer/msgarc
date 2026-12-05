@@ -456,7 +456,7 @@ restrictions = ["corp"]
 
 | `[source.config]` key | Default | Meaning |
 |---|---|---|
-| `base_url` | required | The address of Jira with its context path, such as `https://jira.example.com/jira`. No user, query or fragment. A trailing `/` is dropped |
+| `base_url` | required | The address of Jira with its context path, such as `https://jira.example.com/jira`. No user, query or fragment. A trailing `/` and the default port of the scheme (443 for https, 80 for http) are dropped |
 | `jql` | required | The issues the source reads. It must not hold `ORDER BY` outside a quoted string, since the plugin orders the search itself. Parentheses and quotes must balance |
 | `token_env` | none | The name of the variable that holds a personal access token (Jira 8.14 and later). The plugin sends it as `Authorization: Bearer`, and only over `https` or to a loopback address. List the variable in the source's `env`. Without the key the plugin reads anonymously |
 | `ca_file` | none | A PEM file of certificates. With it, the plugin trusts only these certificates and no public root. If a TLS proxy stands between the plugin and Jira, put the proxy's CA in the same file |
@@ -479,14 +479,18 @@ An issue is a container. Its id is the numeric issue id, which stays when the is
 |---|---|---|---|---|---|
 | The issue as created | `i:<issue id>` | the creator | `created` | `title` is the key and summary at creation. The text is the description at creation | `auto/ticket` |
 | A comment | `c:<comment id>` | the author | `created` | the body | none |
-| A change | `h:<history id>` | the author of the change | the time of the change | one line per kept field, such as `status: Open → In Progress`, with `(none)` for an empty side. A `description` change holds the whole new description | `auto/ticket` |
+| A change | `h:<history id>` | the author of the change | the time of the change | one line per kept field, such as `status: Open → In Progress`, with `(none)` for an empty side, sorted by field name regardless of case, then by the old and new value. A side is cut at 10,000 characters, and its line breaks become spaces. A `description` change holds the whole new description | `auto/ticket` |
 
-- The values at creation come from the changelog: the old value of the first change of `Key`, `summary` and `description`, or the current value when the field never changed. So the creation item stays the same however often the issue is edited, and a key that a move replaced stays searchable.
+- The values at creation come from the changelog: the old value of the first change of `Key`, `summary` and `description`, field names compared regardless of case, or the current value when the field never changed. So the creation item stays the same however often the issue is edited, and a key that a move replaced stays searchable. A search answer without the changelog of an issue fails the run.
 - A change item is written for a history that changed at least one field of `fields`. `Comment` is never one: the changelog keeps the text of a deleted comment under that field.
-- `sender.id` is the user's `key`, which a rename does not change, and `sender.name` the display name. A comment or change without an author gets the name `(unknown)` and no id.
-- Text is plain text made from Jira's wiki markup. Bold, italic, citation and monospace markers, headings, quotes, lists, table bars, colors and panels are dropped and their words kept. A mention `[~name]` becomes `@name`, with no lookup. A link becomes its text and address, an attachment `[attachment: name]`, and an image `[image: name]`. `{code}` and `{noformat}` blocks are kept as written. Markup the plugin does not know stays as written, so that no word is lost. The same markup always gives the same text, so an item that did not change is not stored again.
+- `sender.id` is the user's `key`, which a rename does not change, or the user name when Jira sends no key. `sender.name` is the display name, or else the user name, or else the key. An item without an author, a creation without a creator included, gets the name `(unknown)` and no id.
+- Text is plain text made from Jira's wiki markup. Bold, italic, citation and monospace markers, heading and quote markers, colors and panels are dropped and their words kept. `-del-`, `+ins+`, `^sup^` and `~sub~` stay as written, and so does a run of `*` or `_`, such as `__init__`.
+- A table row becomes its cells joined by ` | `. A list item becomes `- `, indented two spaces per level below the first; the numbers of an ordered list are dropped. `\\` is a line break. A `----` line, `{anchor}` and `{toc}` are removed.
+- A mention `[~name]` becomes `@name`, with no lookup. A link becomes its text and address, an anchor link `[#name]` its name, an attachment `[attachment: name]`, and an image `[image: name]`; a link's tooltip and an image's parameters are dropped. Brackets that are none of these and hold no address, such as `a[0]` or `[DEMO-1]`, stay as written.
+- `{code}` and `{noformat}` blocks stand on lines of their own and are kept as written, but for the line break right after the opener and the one right before the closer. The `title=` of a block or a panel stands on a line of its own before it.
+- Markup the plugin does not know stays as written, so that no word is lost. The same markup always gives the same text, so an item that did not change is not stored again.
 - Texts are cut at 1,000,000 characters, with a `log` record that names the item and not its content. Names, keys and summaries are cut at 1,000 characters.
-- Times are written in RFC 3339 with the server's offset: Jira's `+0000` becomes `+00:00`.
+- Times are written in RFC 3339 with the offset Jira sends, which may be the reading account's: `+0000` becomes `+00:00`.
 - `extra` holds the issue's security level, `{"security": {"id", "name"}}`, on every item of an issue that has one, and a comment's `{"visibility": {"type", "value"}}` when Jira restricts it to a role or a group. The plugin gives them no restriction. They are what the account that reads them may see.
 - The plugin answers `annotate` from the id alone: `i:` and `h:` are `auto/ticket`, `c:` none. Its `annotator` is `jira-1`.
 - An edited comment keeps its id, so its last text replaces the stored one. A deleted comment or issue stays in the archive. Jira tells no reader which comment was deleted, and the plugin writes no `delete` record.
@@ -495,24 +499,26 @@ An issue is a container. Its id is the numeric issue id, which stays when the is
 
 The cursor is `{"v": 1, "scope": "<16 hex digits>", "since": <epoch milliseconds>}`. `scope` is a hash of `base_url` and `jql`: a cursor of another scope starts the source from the beginning, with a `log` record. `since` says that every issue the search matches with `updated` before it has been written. A change of `fields` reaches the issues read before it only with `msgarc run ingest --source NAME --full`.
 
-1. The plugin reads `/rest/api/2/serverInfo`, logs Jira's version, and takes the end of the run, `until`, from the `Date` header of the answer: the server's clock. Every search adds `updated < until`. An issue edited during the run therefore waits for the next run, and the run ends.
+1. The plugin reads `/rest/api/2/serverInfo`, logs Jira's version, and takes the end of the run, `until`, from the answer's `serverTime`, Jira's clock, or from its `Date` header, in any HTTP-date form, when it has none. Every search adds `updated < until`. An issue edited during the run therefore waits for the next run, and the run ends.
 2. The first search starts 5 minutes before `since`, to read again what Jira's index had not caught up with when the previous run ended. It asks `(<jql>) AND updated >= <ms> AND updated < <until> ORDER BY updated ASC, id ASC` with `startAt` 0.
-3. Each next search starts at the `updated` of the last issue of the page that was updated more than 5 minutes before `until`, again at `startAt` 0. An issue edited during the run shifts no offset, since no offset is carried over. The issues of the boundary second come twice, and the host keeps them once.
-4. When the issues of a full page that were updated more than 5 minutes before `until` share one second, more issues share that second than a page holds. The plugin then pages through that second, `updated >= S AND updated < S + 1 s`, by `startAt`. If the count of the second changes, an issue comes twice or an issue lies outside it, the plugin reads the second again from 0, up to 4 times, and then fails the run.
+3. Each next search starts at the `updated` of the last issue of the page that was updated more than 5 minutes before `until` and not before the start of this search, again at `startAt` 0, when the page holds an earlier such time. An issue edited during the run shifts no offset, since no offset is carried over. The issues of the boundary second come twice, and the host keeps them once.
+4. Otherwise more issues share one second than a page holds: the second of that last time, or of the start of this search when the page holds no such time. The plugin then pages through that second, `updated >= S AND updated < S + 1 s`, by `startAt`, and goes on from `S + 1 s`. If the count of the second changes or an issue comes twice, the plugin reads the second again from 0, at most 3 times, and fails the run at the 4th change. An issue whose `updated` lies outside the second is written: Jira's index put it there. A second whose paging would pass its 10,000th issue fails the run, since Jira 11.2 and later answer no search past that offset.
 5. A cursor follows every page. When the search has no more issues, the last cursor says `until`. When a full page holds no issue updated more than 5 minutes before `until`, the run ends there, with a `log` record, and the next run continues.
 
 - Jira sorts by its index and answers with the time in its database. An issue edited during the run, or shortly before it while the index had not caught up, sorts by its old time and comes with a later `updated`. Moving the next search to that time would pass over the issues between. So the plugin writes every issue of a page, since its content is current, but moves neither the next search nor `since` by an issue updated less than 5 minutes before `until`, the time the design gives Jira's index to catch up.
-- The comments that the search leaves out, beyond 1,000 for an issue, come from `/rest/api/2/issue/<id>/comment` by `startAt`.
+- An issue whose `updated` lies before the start of the search, as after a database restore without a reindex, moves nothing either. It is written with its page, also when that page turns to paging one second, since its place in the index is unknown. Each search at `startAt` 0 outside the paging of a second starts later than the one before, so a run ends.
+- The comments that the search leaves out, beyond 1,000 for an issue, come from `/rest/api/2/issue/<id>/comment` by `startAt`. When their count changes between two pages, the plugin reads them again from 0, at most 3 times, then keeps what it read, with a `log` record. A 404 or 403 there means the issue was deleted, or hidden from the account, since the search: the plugin keeps the comments it read, writes a `log` record that names the issue, and goes on.
 - A page that fails ends the run after the retries below. The host keeps what came before the last cursor, and the next run continues there.
 
 ### Errors and waits
 
 | Answer | What the plugin does |
 |---|---|
-| 429, or 503 with `Retry-After` | waits the seconds of `Retry-After` (10 without them), plus up to a tenth, at most 10 times. A wait longer than 10 minutes fails the run |
-| another 5xx, a timeout, a reset or refused connection | tries again after 1, 2 and 4 seconds, then fails |
+| 429, or 503 with `Retry-After` | waits the seconds of `Retry-After`, or until its HTTP-date counted from the answer's `Date` (no wait for a date gone by), 10 seconds without the header, plus up to a tenth, at most 10 times. A wait longer than 10 minutes fails the run |
+| another 5xx, a timeout, a failed name lookup, a reset or refused connection, an answer cut short or garbled | tries again after 1, 2 and 4 seconds, then fails |
+| a certificate the plugin does not trust, a body that is not UTF-8 | fails |
 | 401 | fails: the server refused the token in `token_env`, or wants one |
-| 403, 404, 400 | fails with Jira's message: no permission or a login demanded, a `base_url` without Jira's context path, a JQL error |
+| 403, 404, 400 | fails with Jira's message: no permission or a login demanded, a `base_url` without Jira's context path, a JQL error. A 404 or 403 on an issue's comments is the exception above |
 | a redirect | fails with where it points |
 | a 2xx that is not Jira's JSON, such as a login page | fails |
 | an answer over 128 MiB | fails: lower `page_size` |
@@ -526,7 +532,10 @@ The cursor is `{"v": 1, "scope": "<16 hex digits>", "since": <epoch milliseconds
 - The plugin was measured against one public Jira Data Center 10.3 read anonymously. Bearer tokens, rate limits, restricted comments and security levels were checked against Atlassian's documentation only.
 - Deleted comments and issues stay in the archive.
 - Attachments are named in the text only. The plugin declares neither `attachments` nor `discard`.
-- More than 4 changes of one second's issue count during one read of that second fail the run. The next run tries again.
+- A second whose issue count changes a 4th time while it is read fails the run: it is read again at most 3 times. The next run tries again.
+- An issue whose index entry lags its last edit by more than 5 minutes can move the next search past issues not yet read, which are then lost until they are edited again.
+- When Jira's answer has no `serverTime` and a proxy writes `Date` by its own clock, a proxy clock ahead of Jira's can move the cursor past issues not yet read.
+- The host replaces a stored item only when its title, text, recipients or folder change. `extra`, `sender` and `ts` keep the values of the first ingest: a security level added to an issue later, or a restriction added to a comment later, is not on the items stored before.
 - An issue that leaves a second and another that enters it between two pages of one read keep the count the same and are not seen. Only an edit with a time inside that second can enter it, and the next run reads that second again within its 5 minutes.
 
 ## Remote execution (SSH)
