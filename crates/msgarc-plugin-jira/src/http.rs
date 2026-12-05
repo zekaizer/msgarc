@@ -349,6 +349,13 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         ureq::Error::Timeout(_) => format!("no answer within {} s", REQUEST_TIMEOUT.as_secs()),
         _ => shown(&error.to_string()),
     };
+    // A lookup that gave no address, or one that failed: ureq passes on the io error of std,
+    // which has this text on Unix and a kind that only std can name.
+    let name_not_found = match error {
+        ureq::Error::HostNotFound => true,
+        ureq::Error::Io(_) => text.contains("failed to lookup address information"),
+        _ => false,
+    };
     match error {
         // What rustls says of a first record that is no TLS: a peer that speaks plain HTTP. The
         // first TLS of a request through an `https://` proxy is the proxy's own.
@@ -374,7 +381,14 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         }
         // No connection was made: a dead proxy and a dead Jira fail alike, so the message says
         // which way the request went.
-        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
+        _ if name_not_found => {
+            let whose = match route.via {
+                Via::Direct => "",
+                Via::Proxy | Via::TlsProxy => "; the name that was not found may be the proxy's",
+            };
+            Failure::Transient(format!("{what}: {text}{}{whose}", route.way()))
+        }
+        ureq::Error::ConnectionFailed => {
             Failure::Transient(format!("{what}: {text}{}", route.way()))
         }
         ureq::Error::Io(ref io)
@@ -981,12 +995,11 @@ mod tests {
     #[test]
     fn a_connection_that_fails_says_whether_a_proxy_was_used() {
         use std::io::{Error, ErrorKind};
-        let failures: [fn() -> ureq::Error; 5] = [
+        let failures: [fn() -> ureq::Error; 4] = [
             || ureq::Error::Io(Error::from(ErrorKind::ConnectionRefused)),
             || ureq::Error::Io(Error::from(ErrorKind::HostUnreachable)),
             || ureq::Error::Io(Error::from(ErrorKind::NetworkUnreachable)),
             || ureq::Error::ConnectionFailed,
-            || ureq::Error::HostNotFound,
         ];
         for failure in failures {
             let shown = failure().to_string();
@@ -1016,6 +1029,36 @@ mod tests {
             matches!(&failure, Failure::Transient(m) if !m.contains("proxy")),
             "{failure:?}"
         );
+    }
+
+    #[test]
+    fn a_name_that_is_not_found_says_whether_it_may_be_the_proxys() {
+        // What ureq passes on when the lookup of the system fails: the error of std on Unix,
+        // whose kind only std can name. `HostNotFound` is a lookup that gave no address.
+        const NOT_FOUND: &str = "failed to lookup address information: Name or service not known";
+        let failed = || ureq::Error::Io(std::io::Error::other(NOT_FOUND));
+        let empty = || ureq::Error::HostNotFound;
+        for (via, says) in [
+            (Via::Direct, ", without a proxy"),
+            (
+                Via::Proxy,
+                ", through the proxy that the environment names; the name that was not found may be the proxy's",
+            ),
+            (
+                Via::TlsProxy,
+                ", through the proxy that the environment names; the name that was not found may be the proxy's",
+            ),
+        ] {
+            let route = Route { tls: true, via };
+            assert_eq!(
+                transport(failed(), PATH, route),
+                Failure::Transient(format!("{PATH}: io: {NOT_FOUND}{says}"))
+            );
+            assert_eq!(
+                transport(empty(), PATH, route),
+                Failure::Transient(format!("{PATH}: host not found{says}"))
+            );
+        }
     }
 
     #[test]
