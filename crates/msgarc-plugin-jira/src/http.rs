@@ -88,6 +88,14 @@ pub(crate) struct Hints {
     content_type: Option<String>,
 }
 
+impl Hints {
+    fn is_json(&self) -> bool {
+        self.content_type
+            .as_deref()
+            .is_some_and(|kind| kind.to_ascii_lowercase().contains("json"))
+    }
+}
+
 impl Http {
     /// The only place a token or a CA file is read. `env` reads a variable.
     pub(crate) fn connect(
@@ -214,19 +222,25 @@ impl Http {
             .get("date")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let body = response
+        let bytes = response
             .body_mut()
             .with_config()
             .limit(self.max_body)
-            // The page of a gateway may be in another encoding: its status decides, not its text.
-            .lossy_utf8(!(200..300).contains(&status))
-            .read_to_string()
+            .read_to_vec()
             .map_err(|e| match e {
                 ureq::Error::BodyExceedsLimit(limit) => {
                     Failure::Fatal(too_large(&what, limit, issues))
                 }
                 e => transport(e, &what, self.route),
             })?;
+        // Any other answer may be the page of a gateway or a login in another encoding: its
+        // status and its content type decide, not its text.
+        let body = if (200..300).contains(&status) && hints.is_json() {
+            String::from_utf8(bytes)
+                .map_err(|_| Failure::Fatal(format!("{what}: the answer is not UTF-8")))?
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
         Ok(Answer {
             what,
             status,
@@ -307,7 +321,7 @@ fn too_large(what: &str, limit: u64, issues: Option<u32>) -> String {
 }
 
 /// A request that got no status: a lookup, a connection or an answer that broke may pass, a
-/// certificate or a body that is not UTF-8 does not.
+/// certificate does not.
 fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
     use std::io::ErrorKind;
     let text = match error {
@@ -329,8 +343,7 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
             };
             Failure::Fatal(format!("{what}: {text}; {who}"))
         }
-        // rustls reports a certificate it does not trust, and std a body that is not UTF-8, as
-        // InvalidData.
+        // rustls reports a certificate it does not trust as InvalidData.
         ureq::Error::Io(ref io) if io.kind() == ErrorKind::InvalidData => {
             Failure::Fatal(format!("{what}: {text}{}", certificate_advice(&text)))
         }
@@ -404,13 +417,11 @@ pub(crate) fn judge(
 ) -> Result<(), Failure> {
     let fatal = |message: String| Err(Failure::Fatal(format!("{path}: {message}")));
     match status {
-        200..=299 => match &hints.content_type {
-            Some(kind) if kind.to_ascii_lowercase().contains("json") => Ok(()),
-            kind => fatal(format!(
-                "the answer is not Jira's JSON (content-type {}); base_url may lead to a login page or a proxy",
-                shown(kind.as_deref().unwrap_or("none"))
-            )),
-        },
+        200..=299 if hints.is_json() => Ok(()),
+        200..=299 => fatal(format!(
+            "the answer is not Jira's JSON (content-type {}); base_url may lead to a login page or a proxy",
+            shown(hints.content_type.as_deref().unwrap_or("none"))
+        )),
         300..=399 => {
             let target = hints.location.as_deref().unwrap_or("nowhere");
             let target = shown(target.split(['?', '#']).next().unwrap_or_default());
@@ -886,7 +897,10 @@ mod tests {
         let latin1 = b"{\"total\":0,\"x\":\"\xe9\"}";
         let head = format!("Content-Length: {}\r\n", latin1.len());
         let result = search_answered_with(json_answer(&head, latin1), MAX_BODY);
-        assert!(matches!(result, Err(Failure::Fatal(_))), "{result:?}");
+        assert_eq!(
+            result.err(),
+            Some(Failure::Fatal(format!("{PATH}: the answer is not UTF-8")))
+        );
         let ok = json_answer(&format!("Content-Length: {}\r\n", whole.len()), whole);
         assert!(search_answered_with(ok, MAX_BODY).is_ok());
     }
@@ -1167,10 +1181,6 @@ mod tests {
             ureq::Error::Io(Error::new(
                 ErrorKind::InvalidData,
                 "invalid peer certificate: UnknownIssuer",
-            )),
-            ureq::Error::Io(Error::new(
-                ErrorKind::InvalidData,
-                "stream did not contain valid UTF-8",
             )),
             ureq::Error::Tls("Rustls invalid dns name error"),
             ureq::Error::BadUri("x".to_string()),

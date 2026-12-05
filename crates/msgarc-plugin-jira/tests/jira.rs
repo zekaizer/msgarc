@@ -793,6 +793,29 @@ fn an_answer_that_is_not_jiras_json_fails() {
 }
 
 #[test]
+fn a_login_page_that_is_not_utf8_is_named_a_login_page() {
+    for kind in ["text/html; charset=euc-kr", "application/xhtml+xml"] {
+        let jira = FakeJira::start();
+        jira.reply(
+            "/rest/api/2/serverInfo",
+            200,
+            &format!("Content-Type: {kind}\r\n"),
+            EUC_KR_PAGE,
+        );
+        let run = fetch(&jira.config(json!({})), &Value::Null);
+        assert!(!run.success, "{kind}");
+        assert!(
+            run.stderr.contains(&format!(
+                "the answer is not Jira's JSON (content-type {kind}); base_url may lead to a login page or a proxy"
+            )),
+            "{kind}: {}",
+            run.stderr
+        );
+        assert_eq!(jira.requests().len(), 1, "{kind}");
+    }
+}
+
+#[test]
 fn a_jql_error_shows_the_servers_message() {
     let jira = FakeJira::start();
     let error = json!({"errorMessages": ["The value 'NOPE' does not exist for the field 'project'."], "errors": {}});
