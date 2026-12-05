@@ -166,44 +166,76 @@ fn macro_at(s: &[char]) -> Option<(&'static str, usize)> {
         .map(|known| (known, end + 1))
 }
 
-/// One line of prose: block markup at its start, then inline markup.
-fn line(text: &str) -> String {
-    let text = text.trim();
+/// A line of prose by the block markup at its start.
+enum Shape<'a> {
+    /// A `----` line.
+    Rule,
+    Heading(&'a str),
+    /// A `bq. ` line.
+    Quoted(&'a str),
+    Item {
+        /// 1 for the outermost list.
+        level: usize,
+        text: &'a str,
+    },
+    /// The cells of a table row.
+    Row(Vec<String>),
+    Plain,
+}
+
+/// `text` is trimmed.
+fn shape(text: &str) -> Shape<'_> {
     if text.len() >= 4 && text.chars().all(|c| c == '-') {
-        return String::new();
+        return Shape::Rule;
     }
     for level in 1..=6 {
         if let Some(rest) = text.strip_prefix(&format!("h{level}. ")) {
-            return inline(rest);
+            return Shape::Heading(rest);
         }
     }
     if let Some(rest) = text.strip_prefix("bq. ") {
-        return format!("> {}", inline(rest));
+        return Shape::Quoted(rest);
     }
     let marks = text
         .chars()
         .take_while(|c| matches!(c, '*' | '#' | '-'))
         .count();
     if marks > 0 && text[marks..].starts_with(' ') {
-        let indent = "  ".repeat(marks - 1);
-        return format!("{indent}- {}", inline(text[marks + 1..].trim_start()));
+        return Shape::Item {
+            level: marks,
+            text: text[marks + 1..].trim_start(),
+        };
     }
     if text.starts_with('|') {
-        let pieces = pieces(&text.chars().collect::<Vec<_>>());
+        let mut pieces = pieces(&text.chars().collect::<Vec<_>>());
         // The row starts with a separator and may end with one. Every piece between two
         // separators is a cell, an empty one too: dropping it would shift the cells after it
         // under the wrong header.
-        let cells = match pieces.as_slice() {
-            [_, cells @ .., last] if last.is_empty() => cells,
-            [_, cells @ ..] => cells,
-            [] => &[],
-        };
-        if !cells.is_empty() {
-            let cells: Vec<String> = cells.iter().map(|cell| inline(cell.trim())).collect();
-            return cells.join(" | ").trim().to_string();
+        pieces.remove(0);
+        if pieces.last().is_some_and(String::is_empty) {
+            pieces.pop();
+        }
+        if !pieces.is_empty() {
+            return Shape::Row(pieces);
         }
     }
-    inline(text)
+    Shape::Plain
+}
+
+/// One line of prose: block markup at its start, then inline markup.
+fn line(text: &str) -> String {
+    let text = text.trim();
+    match shape(text) {
+        Shape::Rule => String::new(),
+        Shape::Heading(rest) => inline(rest),
+        Shape::Quoted(rest) => format!("> {}", inline(rest)),
+        Shape::Item { level, text } => format!("{}- {}", "  ".repeat(level - 1), inline(text)),
+        Shape::Row(cells) => {
+            let cells: Vec<String> = cells.iter().map(|cell| inline(cell.trim())).collect();
+            cells.join(" | ").trim().to_string()
+        }
+        Shape::Plain => inline(text),
+    }
 }
 
 /// A table row split at each separator, `|` or the `||` of a header row, that is not escaped and
