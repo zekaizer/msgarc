@@ -262,6 +262,7 @@ fn title(m: &[char]) -> Option<String> {
 
 /// `[target]`, `[alias|target]` or `[alias|target|tooltip]`, where the target is `~user`,
 /// `^file`, `#anchor` or an address. Other brackets, such as `a[0]` or `[a|b|c]`, are prose.
+/// The alias is inline text; the target stays as written.
 fn link(s: &[char]) -> Option<(String, usize)> {
     let end = s.iter().take(SPAN).position(|c| look(*c == ']'))?;
     let inner: String = s[1..end].iter().collect();
@@ -286,8 +287,9 @@ fn link(s: &[char]) -> Option<(String, usize)> {
     } else {
         return None;
     };
+    // The alias holds no `[`, so its markup opens no link inside this one.
     let text = match alias {
-        Some(alias) => format!("{alias} ({target})"),
+        Some(alias) => format!("{} ({target})", inline(alias)),
         None => shown,
     };
     Some((text, end + 1))
@@ -476,6 +478,42 @@ mod tests {
             (
                 "[docs | https://example.com ]",
                 "docs (https://example.com)",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn the_alias_of_a_link_loses_its_markup() {
+        for (wiki, text) in [
+            (
+                "[*Release notes*|https://example.com/r]",
+                "Release notes (https://example.com/r)",
+            ),
+            (
+                "[_notes_|https://example.com/r]",
+                "notes (https://example.com/r)",
+            ),
+            (
+                "[{{run.sh}}|https://example.com/r]",
+                "run.sh (https://example.com/r)",
+            ),
+            (
+                "[the *new* docs|https://example.com/x|a tip]",
+                "the new docs (https://example.com/x)",
+            ),
+            (
+                "[*ops*|#Setup] [??log??|^run.txt]",
+                "ops (#Setup) log (^run.txt)",
+            ),
+            (
+                "|[*docs*|https://example.com]|ok|",
+                "docs (https://example.com) | ok",
+            ),
+            (
+                "[snake_case_name|https://example.com/_x_]",
+                "snake_case_name (https://example.com/_x_)",
             ),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
@@ -720,6 +758,7 @@ mod tests {
             format!("{{code}}{}", "{".repeat(20_000)),
             format!("|{}", "{".repeat(20_000)),
             "{code}".repeat(4_000),
+            format!("[{}|https://example.com/x] ", "*a ".repeat(150)).repeat(200),
         ] {
             LOOKED.with(|looked| looked.set(0));
             plain(&run);
