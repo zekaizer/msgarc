@@ -5,26 +5,85 @@
 /// Total and pure: every input gives an output, the same input the same output, with no lookup.
 /// Markup it does not know, or an opener without its closer, stays as written. The content of
 /// `{code}` and `{noformat}` stays as written but for the line breaks right after the opener and
-/// right before the closer, on lines of its own after the block's title.
+/// right before the closer, on lines of its own after the block's title. Every line between a
+/// `{quote}` and the next one starts with `> `, and so does a `bq. ` line.
 pub(crate) fn plain(wiki: &str) -> String {
     let text = wiki.replace("\r\n", "\n").replace('\r', "\n");
     let chars: Vec<char> = text.chars().collect();
+    let segments = segments(&chars);
+    let marks: Vec<Vec<(usize, usize)>> = segments.iter().map(quotes).collect();
+    // The first `{quote}` pairs with the second, the third with the fourth. One left over
+    // quotes nothing and stays in its prose, where it is dropped as a macro.
+    let mut pairs = marks.iter().map(Vec::len).sum::<usize>() / 2;
+    let mut quoted = false;
     let mut parts: Vec<String> = vec![];
-    for segment in segments(&chars) {
+    for (segment, marks) in segments.iter().zip(marks) {
         match segment {
             Segment::Prose(text) => {
-                let lines: Vec<String> = text.split('\n').map(line).collect();
-                parts.push(squeeze(&lines.join("\n")));
+                let mut from = 0;
+                for (start, end) in marks {
+                    if !quoted && pairs == 0 {
+                        break;
+                    }
+                    parts.push(block(&prose(&text[from..start]), quoted));
+                    if !quoted {
+                        pairs -= 1;
+                    }
+                    quoted = !quoted;
+                    from = end;
+                }
+                parts.push(block(&prose(&text[from..]), quoted));
             }
             Segment::Verbatim { title, body } => {
-                parts.extend(title);
-                let body = body.strip_prefix('\n').unwrap_or(&body);
-                parts.push(body.strip_suffix('\n').unwrap_or(body).to_string());
+                parts.extend(title.iter().map(|title| block(title, quoted)));
+                let body = body.strip_prefix('\n').unwrap_or(body);
+                parts.push(block(body.strip_suffix('\n').unwrap_or(body), quoted));
             }
         }
     }
     parts.retain(|part| !part.is_empty());
     parts.join("\n")
+}
+
+/// The lines of a stretch of prose, each without its markup.
+fn prose(chars: &[char]) -> String {
+    let text: String = chars.iter().collect();
+    let lines: Vec<String> = text.split('\n').map(line).collect();
+    squeeze(&lines.join("\n"))
+}
+
+/// `text`, with the quote mark before each of its lines when it stands inside a quote.
+fn block(text: &str, quoted: bool) -> String {
+    if !quoted || text.is_empty() {
+        return text.to_string();
+    }
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| match line {
+            "" => ">".to_string(),
+            line => format!("> {line}"),
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// Where each `{quote}` of a stretch of prose starts and ends.
+fn quotes(segment: &Segment) -> Vec<(usize, usize)> {
+    let Segment::Prose(chars) = segment else {
+        return vec![];
+    };
+    let mut found = vec![];
+    let mut i = 0;
+    while i < chars.len() {
+        match macro_at(&chars[i..]) {
+            Some(("quote", used)) => {
+                found.push((i, i + used));
+                i += used;
+            }
+            _ => i += 1,
+        }
+    }
+    found
 }
 
 /// How far an inline closer, a link or an image may lie from its opener: bounds the work per
@@ -45,7 +104,7 @@ const MACROS: [&str; 9] = [
 const ESCAPABLE: &str = "*_+-^~?{}[]|!#";
 
 enum Segment {
-    Prose(String),
+    Prose(Vec<char>),
     /// A `{code}` or `{noformat}` block.
     Verbatim {
         title: Option<String>,
@@ -57,7 +116,7 @@ enum Segment {
 /// prose.
 fn segments(chars: &[char]) -> Vec<Segment> {
     let mut out = vec![];
-    let mut prose = String::new();
+    let mut prose = vec![];
     let mut i = 0;
     while i < chars.len() {
         if let Some((name, used)) = macro_at(&chars[i..])
@@ -119,7 +178,7 @@ fn line(text: &str) -> String {
         }
     }
     if let Some(rest) = text.strip_prefix("bq. ") {
-        return inline(rest);
+        return format!("> {}", inline(rest));
     }
     let marks = text
         .chars()
@@ -467,7 +526,7 @@ mod tests {
             ("line one\\\\line two", "line one\nline two"),
             ("h2. Title here\ntext", "Title here\ntext"),
             ("h6. Small", "Small"),
-            ("bq. quoted words", "quoted words"),
+            ("bq. quoted words", "> quoted words"),
             ("* a\n** b\n# c\n- d\n#* e", "- a\n  - b\n- c\n- d\n  - e"),
             ("||h1||h2||\n|c1|*c2*|", "h1 | h2\nc1 | c2"),
             (
@@ -476,7 +535,7 @@ mod tests {
             ),
             ("{code}[~ada] *not bold*{code}", "[~ada] *not bold*"),
             ("{noformat}*not bold*{noformat}", "*not bold*"),
-            ("{quote}said it{quote}", "said it"),
+            ("{quote}said it{quote}", "> said it"),
             ("{panel:title=Note|bgColor=#eee}body{panel}", "Note\nbody"),
             ("{color:red}warn{color} text", "warn text"),
             ("{anchor:top}{toc} start", "start"),
@@ -687,6 +746,50 @@ mod tests {
     }
 
     #[test]
+    fn every_quoted_line_starts_with_a_mark() {
+        for (wiki, text) in [
+            (
+                "I disagree.\n{quote}\nIt works on my machine.\n\nAlways has.\n{quote}\nNot on mine.",
+                "I disagree.\n> It works on my machine.\n>\n> Always has.\nNot on mine.",
+            ),
+            (
+                "before {quote}said *it*{quote} after",
+                "before\n> said it\nafter",
+            ),
+            (
+                "{quote}a\n{code:title=run.sh}x = 1\n\ny = 2{code}\nb{quote}c",
+                "> a\n> run.sh\n> x = 1\n>\n> y = 2\n> b\nc",
+            ),
+            ("{quote}\n* one\nbq. inner\n{quote}", "> - one\n> > inner"),
+            ("{quote}one{quote}{quote}two{quote}", "> one\n> two"),
+            ("{quote}{code}a  \n\n  b{code}{quote}", "> a  \n>\n>   b"),
+            ("{quote}{quote}", ""),
+            ("{code}{quote}x{quote}{code}", "{quote}x{quote}"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_quote_that_is_nested_or_not_closed_loses_no_word() {
+        for (wiki, text) in [
+            ("{quote}zebra quokka", "zebra quokka"),
+            ("zebra {quote}quokka\nnumbat", "zebra quokka\nnumbat"),
+            (
+                "{quote}zebra{quote} quokka {quote}numbat",
+                "> zebra\nquokka numbat",
+            ),
+            (
+                "{quote}zebra {quote}quokka{quote} numbat{quote} wombat",
+                "> zebra\nquokka\n> numbat\nwombat",
+            ),
+            ("{quote}zebra{code}quokka{code}", "zebra\nquokka"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn an_image_takes_only_parameters_of_their_form() {
         for (wiki, text) in [
             ("!x.png|thumbnail! ok", "[image: x.png] ok"),
@@ -734,7 +837,7 @@ mod tests {
             ),
             (
                 "{color:red}*warn*{color} and {quote}_said_{quote}",
-                "warn and said",
+                "warn and\n> said",
             ),
             ("*Steps:*\\\\_first_\\\\??last??", "Steps:\nfirst\nlast"),
             ("*a* *b*", "a b"),
@@ -919,6 +1022,7 @@ mod tests {
             "\n",
             "|",
             "https://example.com/p",
+            "{quote}",
             "{*}",
             "{_}",
             "{??}",
