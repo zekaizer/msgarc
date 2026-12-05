@@ -17,7 +17,8 @@ use crate::jira::{CommentPage, Issue, IssueId, Ms, Page, ServerInfo};
 /// with when the previous run ended.
 const OVERLAP: Duration = Duration::from_secs(300);
 const SECOND_MS: i64 = 1000;
-/// A second whose issues change this many times more while being read fails the run.
+/// How many times a read whose offsets moved starts again: a second of issues, then fails the
+/// run; the comments of an issue, then keeps what was read.
 const MAX_RESTARTS: u8 = 3;
 /// Waits of 1, 2 and 4 seconds.
 const TRANSIENT_RETRIES: u32 = 3;
@@ -32,7 +33,8 @@ const CURSOR_VERSION: u32 = 1;
 pub(crate) trait Source {
     fn server_info(&mut self) -> Result<ServerInfo, Failure>;
     fn search(&mut self, query: &Query) -> Result<Page, Failure>;
-    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<CommentPage, Failure>;
+    /// None when the issue is gone, or hidden from this account, since the search.
+    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<Option<CommentPage>, Failure>;
 }
 
 /// One search: `updated >= from` (no bound when None) and `updated < until`, from `start_at`.
@@ -475,9 +477,10 @@ pub(crate) fn run<S: Source, W: Write>(
     Ok(())
 }
 
-/// Reads the comments that the search answer left out. An offset here shifts only when this
-/// issue is edited, which brings it into a later run; so a page that adds nothing ends the
-/// paging instead of starting over.
+/// Reads the comments that the search answer left out. A count that changes between pages
+/// moved the offsets, so the paging starts again from 0, up to `MAX_RESTARTS` times. A page that
+/// adds nothing to the first pass means the offsets moved with the count unchanged: the paging
+/// ends there, and the issue's edit brings it into a later run.
 fn complete<S: Source, W: Write>(
     source: &mut S,
     sleeper: &mut impl Sleeper,
@@ -486,10 +489,38 @@ fn complete<S: Source, W: Write>(
 ) -> Result<(), String> {
     let id = issue.id;
     let what = format!("GET /rest/api/2/issue/{}/comment", id.0);
-    while (issue.comments.list.len() as u32) < issue.comments.total {
-        let start_at = issue.comments.list.len() as u32;
-        let page = call(out, sleeper, &what, || source.comments(id, start_at))?;
-        if issue.comments.absorb(page) == 0 {
+    let mut start_at = issue.comments.list.len() as u32;
+    let mut restarts = 0;
+    while start_at < issue.comments.total {
+        let Some(page) = call(out, sleeper, &what, || source.comments(id, start_at))? else {
+            out.log(
+                "warn",
+                &format!(
+                    "issue {} is gone or hidden since the search; the comments read so far are kept",
+                    id.0
+                ),
+            )?;
+            break;
+        };
+        let got = page.comments.len() as u32;
+        let moved = page.total != issue.comments.total;
+        let new = issue.comments.absorb(page);
+        if moved {
+            if restarts == MAX_RESTARTS {
+                out.log(
+                    "warn",
+                    &format!(
+                        "the comments of issue {} kept changing while being read; the ones read are kept",
+                        id.0
+                    ),
+                )?;
+                break;
+            }
+            restarts += 1;
+            start_at = 0;
+            continue;
+        }
+        if got == 0 || (new == 0 && restarts == 0) {
             out.log(
                 "warn",
                 &format!(
@@ -499,6 +530,7 @@ fn complete<S: Source, W: Write>(
             )?;
             break;
         }
+        start_at += got;
     }
     Ok(())
 }

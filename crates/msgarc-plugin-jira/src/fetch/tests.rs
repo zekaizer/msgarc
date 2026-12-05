@@ -592,6 +592,7 @@ impl Entry {
 }
 
 type Hook = Box<dyn FnMut(&SearchCall, &mut Vec<Entry>, i64)>;
+type CommentEdit = Box<dyn FnOnce(&mut Vec<Comment>)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SearchCall {
@@ -615,6 +616,10 @@ struct Model {
     timeline: Timeline,
     searches: Vec<SearchCall>,
     comment_calls: Vec<(u64, u32)>,
+    /// Each comment request first applies the next of these to the issue's comments.
+    comment_edits: VecDeque<CommentEdit>,
+    /// Issues whose comment requests find them gone.
+    gone: Vec<u64>,
     /// Runs before a search selects its issues.
     before: Option<Hook>,
     /// Runs after a search selected its issues and before it reads them from the database.
@@ -638,6 +643,8 @@ impl Model {
             timeline: Timeline::default(),
             searches: vec![],
             comment_calls: vec![],
+            comment_edits: VecDeque::new(),
+            gone: vec![],
             before: None,
             during: None,
             failures: VecDeque::new(),
@@ -737,11 +744,17 @@ impl Source for Model {
         })
     }
 
-    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<CommentPage, Failure> {
+    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<Option<CommentPage>, Failure> {
         self.tick("comments")?;
         self.comment_calls.push((issue.0, start_at));
-        let entry = self.entries.iter().find(|e| e.id == issue.0).unwrap();
-        Ok(CommentPage {
+        if self.gone.contains(&issue.0) {
+            return Ok(None);
+        }
+        let entry = self.entries.iter_mut().find(|e| e.id == issue.0).unwrap();
+        if let Some(edit) = self.comment_edits.pop_front() {
+            edit(&mut entry.comments);
+        }
+        Ok(Some(CommentPage {
             total: entry.comments.len() as u32,
             comments: entry
                 .comments
@@ -750,7 +763,7 @@ impl Source for Model {
                 .take(self.comment_page)
                 .cloned()
                 .collect(),
-        })
+        }))
     }
 }
 
@@ -1159,6 +1172,79 @@ fn a_comment_list_that_shifts_ends_its_paging() {
         run.logs()
             .iter()
             .any(|log| log.contains("changed while being read"))
+    );
+}
+
+#[test]
+fn comments_whose_count_changes_while_paged_are_read_again_from_the_start() {
+    // Before the first comment page, comment 1 is deleted and comments 6 and 7 are added: the
+    // offsets shift by one and comment 3 would fall between two pages.
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=5)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 2;
+    model.comment_page = 2;
+    model
+        .comment_edits
+        .push_back(Box::new(|comments: &mut Vec<Comment>| {
+            comments.remove(0);
+            comments.extend([6, 7].map(|id| comment(id, T - 10_000 + id as i64)));
+        }));
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 2), (1, 0), (1, 2), (1, 4)]);
+    assert_eq!(
+        run.ids(),
+        ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5", "c:6", "c:7"]
+    );
+}
+
+#[test]
+fn comments_whose_count_keeps_changing_are_kept_as_read() {
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=3)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 1;
+    model.comment_page = 1;
+    for id in 10..20 {
+        model
+            .comment_edits
+            .push_back(Box::new(move |comments: &mut Vec<Comment>| {
+                comments.push(comment(id, T - 5_000 + id as i64));
+            }));
+    }
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls.len(), 4, "{:?}", model.comment_calls);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("comments of issue 1") && log.contains("kept")),
+        "{:?}",
+        run.logs()
+    );
+    assert!(run.ids().contains(&"c:1".to_string()));
+}
+
+#[test]
+fn comments_of_an_issue_gone_since_the_search_are_kept_as_read() {
+    let mut model = Model::of(&[(1, T), (2, T + 1000)]);
+    model.entries[0].comments = (1..=3)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 1;
+    model.gone = vec![1];
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.ids(), ["i:1", "c:1", "i:2"]);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("issue 1") && log.contains("gone")),
+        "{:?}",
+        run.logs()
     );
 }
 

@@ -390,6 +390,33 @@ fn comments_beyond_the_search_answer_are_paged() {
 }
 
 #[test]
+fn comments_of_an_issue_deleted_or_hidden_since_the_search_are_kept_as_read() {
+    for status in [404, 403] {
+        let jira = FakeJira::start();
+        jira.set(|state| state.embed = 1);
+        jira.add(issue(1, T).comment(1, None, "first", T - 3000).comment(
+            2,
+            None,
+            "second",
+            T - 2000,
+        ));
+        jira.add(issue(2, T + 1000));
+        let gone = json!({"errorMessages": ["Issue Does Not Exist"], "errors": {}});
+        jira.reply("/rest/api/2/issue/1/comment", status, "", &gone.to_string());
+        let run = fetch(&jira.config(json!({})), &Value::Null);
+        assert!(run.success, "{status}: {}", run.stderr);
+        assert_eq!(run.ids(), ["i:1", "c:1", "i:2"], "{status}");
+        assert!(
+            run.logs()
+                .iter()
+                .any(|log| log.contains("issue 1") && log.contains("gone")),
+            "{status}: {:?}",
+            run.logs()
+        );
+    }
+}
+
+#[test]
 fn a_rate_limit_is_waited_out() {
     let jira = FakeJira::start();
     jira.add(issue(1, T));

@@ -122,6 +122,12 @@ impl Http {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<(String, Option<String>), Failure> {
+        let answer = self.send(path, query)?;
+        answer.judge(&self.auth)?;
+        Ok((answer.body, answer.date))
+    }
+
+    fn send(&self, path: &str, query: &[(&str, String)]) -> Result<Answer, Failure> {
         let what = format!("GET {path}");
         let mut request = self
             .agent
@@ -147,8 +153,27 @@ impl Http {
             .limit(self.max_body)
             .read_to_string()
             .map_err(|e| transport(e, &what))?;
-        judge(status, &hints, &body, &self.auth, &what)?;
-        Ok((body, date))
+        Ok(Answer {
+            what,
+            status,
+            hints,
+            body,
+            date,
+        })
+    }
+}
+
+struct Answer {
+    what: String,
+    status: u16,
+    hints: Hints,
+    body: String,
+    date: Option<String>,
+}
+
+impl Answer {
+    fn judge(&self, auth: &Auth) -> Result<(), Failure> {
+        judge(self.status, &self.hints, &self.body, auth, &self.what)
     }
 }
 
@@ -172,15 +197,23 @@ impl Source for Http {
         parse_search(&body).map_err(Failure::Fatal)
     }
 
-    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<CommentPage, Failure> {
-        let (body, _) = self.get(
+    /// The search showed the issue, so a 404 or a 403 here means it was deleted, or hidden from
+    /// this account, since.
+    fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<Option<CommentPage>, Failure> {
+        let answer = self.send(
             &format!("/rest/api/2/issue/{}/comment", issue.0),
             &[
                 ("startAt", start_at.to_string()),
                 ("maxResults", COMMENT_PAGE.to_string()),
             ],
         )?;
-        parse_comments(&body).map_err(Failure::Fatal)
+        if matches!(answer.status, 403 | 404) {
+            return Ok(None);
+        }
+        answer.judge(&self.auth)?;
+        parse_comments(&answer.body)
+            .map(Some)
+            .map_err(Failure::Fatal)
     }
 }
 
