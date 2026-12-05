@@ -147,10 +147,10 @@ impl Config {
                 return Err("token_env is blank".to_string());
             }
             if !base_url.is_tls() && !base_url.is_loopback() {
-                return Err(format!(
-                    "token_env needs an https base_url or a loopback one, not {}: the token would cross the network in plain text",
-                    base_url.0
-                ));
+                return Err(
+                    "token_env needs an https base_url or a loopback one: the token would cross the network in plain text"
+                        .to_string(),
+                );
             }
         }
         Ok(Config {
@@ -181,13 +181,14 @@ impl Config {
 pub(crate) struct BaseUrl(String);
 
 impl BaseUrl {
+    /// No message shows the address: it may hold a password or a token.
     fn parse(text: &str) -> Result<BaseUrl, String> {
-        let bad = |why: &str| Err(format!("base_url {text:?} {why}"));
+        let bad = |why: &str| Err(format!("base_url {why}"));
         if text.contains('#') {
-            return bad("has a fragment");
+            return bad("holds a fragment; leave out the part from the #");
         }
         let Ok(uri) = text.trim().parse::<ureq::http::Uri>() else {
-            return bad("is not an address");
+            return bad("is not an address; write it as https://host/context");
         };
         let scheme = uri.scheme_str().map(str::to_ascii_lowercase);
         if !matches!(scheme.as_deref(), Some("http" | "https")) {
@@ -197,10 +198,12 @@ impl BaseUrl {
             return bad("has no host");
         };
         if authority.as_str().contains('@') {
-            return bad("holds a user; give the token through token_env");
+            return bad(
+                "holds a user or a password; leave them out and name the token's variable in token_env",
+            );
         }
         if uri.query().is_some() {
-            return bad("has a query");
+            return bad("holds a query; leave out the part from the ?");
         }
         let scheme = scheme.unwrap_or_default();
         let default_port = if scheme == "https" { 443 } else { 80 };
@@ -601,6 +604,44 @@ mod tests {
         ] {
             assert!(parsed(loopback).is_loopback(), "{loopback}");
             assert!(!parsed(loopback).is_tls(), "{loopback}");
+        }
+    }
+
+    #[test]
+    fn a_message_about_base_url_does_not_show_the_address() {
+        let user = "base_url holds a user or a password; leave them out and name the token's variable in token_env";
+        for (url, says) in [
+            ("https://ada-example:s3cr3t@jira.example.com", user),
+            ("https://s3cr3t@jira.example.com/jira", user),
+            (
+                "https://jira.example.com/?os_password=s3cr3t",
+                "base_url holds a query; leave out the part from the ?",
+            ),
+            (
+                "https://jira.example.com/jira#s3cr3t",
+                "base_url holds a fragment; leave out the part from the #",
+            ),
+            (
+                "https://ada-example:s3cr3t@jira.example.com/?a=1#top",
+                "base_url holds a fragment; leave out the part from the #",
+            ),
+            (
+                "ftp://ada-example:s3cr3t@jira.example.com",
+                "base_url must start with https:// or http://",
+            ),
+            ("s3cr3t jira", "base_url is not an address"),
+            ("https://ada-example:s3cr3t@", "base_url"),
+            (
+                "http://jira.example.com/s3cr3t",
+                "token_env needs an https base_url or a loopback one",
+            ),
+        ] {
+            let error = refused(json!({"base_url": url, "token_env": "T"}));
+            assert!(error.contains(says), "{url}: {error}");
+            assert!(
+                !error.contains("s3cr3t") && !error.contains("ada-example"),
+                "{error}"
+            );
         }
     }
 
