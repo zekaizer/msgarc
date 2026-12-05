@@ -810,6 +810,30 @@ fn a_jql_error_shows_the_servers_message() {
 }
 
 #[test]
+fn control_characters_of_a_servers_text_reach_neither_stderr_nor_a_log_record() {
+    let jira = FakeJira::start();
+    let info = json!({"version": "10.3\u{1b}[31m.26", "deploymentType": "Server\r\n"});
+    jira.reply("/rest/api/2/serverInfo", 200, "", &info.to_string());
+    // A title for the terminal, a color, and a line that looks like one of the log.
+    let error = json!({"errorMessages": ["\u{1b}]0;title\u{7}\u{1b}[31mFAKE\u{1b}[0m\n2026-12-06T00:00:00Z msgarc-plugin-jira: a forged line\u{2028}and another"], "errors": {}});
+    jira.reply("/rest/api/2/search", 400, "", &error.to_string());
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(!run.success);
+    assert_eq!(run.logs()[0], "Jira 10.3 [31m.26 (Server  )");
+    let message = run.stderr.strip_suffix('\n').unwrap_or(&run.stderr);
+    assert!(
+        message.ends_with(
+            "400:  ]0;title  [31mFAKE [0m 2026-12-06T00:00:00Z msgarc-plugin-jira: a forged line and another"
+        ),
+        "{message:?}"
+    );
+    assert!(
+        !message.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+        "{message:?}"
+    );
+}
+
+#[test]
 fn a_run_ends_at_jiras_server_time_rather_than_the_date_of_the_answer() {
     // A proxy in front of Jira writes `Date` by a clock 30 minutes ahead of Jira's.
     let jira = FakeJira::start();
