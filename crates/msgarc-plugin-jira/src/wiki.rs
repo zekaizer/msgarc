@@ -305,12 +305,29 @@ fn is_url(text: &str) -> bool {
     scheme_rest.is_some() || text.starts_with("mailto:") || text.starts_with("file:")
 }
 
-/// `!name!` or `!name|parameters!`, where the name holds no space.
+/// `!name!` or `!name|parameters!`, where the name holds no whitespace and the parameters are
+/// `key=value` or `thumbnail` apart by commas, with whitespace only after a comma. Anything else
+/// between two `!` is prose, such as `!git|tail -f!`.
 fn image(s: &[char]) -> Option<(String, usize)> {
     let end = 1 + s[1..].iter().take(SPAN).position(|c| look(*c == '!'))?;
     let inner: String = s[1..end].iter().collect();
-    let name = inner.split('|').next().unwrap_or_default();
-    (!name.is_empty() && !name.contains(char::is_whitespace))
+    let (name, parameters) = match inner.split_once('|') {
+        Some((name, parameters)) => (name, Some(parameters)),
+        None => (inner.as_str(), None),
+    };
+    let parameter = |part: &str| {
+        part == "thumbnail"
+            || part.split_once('=').is_some_and(|(key, value)| {
+                !key.is_empty() && key.chars().all(char::is_alphanumeric) && !value.is_empty()
+            })
+    };
+    let parameters = parameters.is_none_or(|parameters| {
+        parameters.split(',').enumerate().all(|(at, part)| {
+            let part = if at == 0 { part } else { part.trim_start() };
+            !part.contains(char::is_whitespace) && parameter(part)
+        })
+    });
+    (!name.is_empty() && !name.contains(char::is_whitespace) && parameters)
         .then(|| (format!("[image: {name}]"), end + 1))
 }
 
@@ -483,6 +500,32 @@ mod tests {
     }
 
     #[test]
+    fn an_image_takes_only_parameters_of_their_form() {
+        for (wiki, text) in [
+            ("!x.png|thumbnail! ok", "[image: x.png] ok"),
+            ("!x.png|width=10,height=20!", "[image: x.png]"),
+            ("!x.png|width=10, height=20,thumbnail!", "[image: x.png]"),
+            (
+                "run !git|tail the log then stop! ok",
+                "run !git|tail the log then stop! ok",
+            ),
+            (
+                "!x.png|alt=Login failure,width=10!",
+                "!x.png|alt=Login failure,width=10!",
+            ),
+            ("!x.png|width =10!", "!x.png|width =10!"),
+            ("!x.png|width!", "!x.png|width!"),
+            ("!x.png|=10!", "!x.png|=10!"),
+            ("!x.png|width=!", "!x.png|width=!"),
+            ("!x.png|width=1,!", "!x.png|width=1,!"),
+            ("!x.png|!", "!x.png|!"),
+            ("!a b.png|width=1!", "!a b.png|width=1!"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn a_run_of_markers_opens_no_emphasis() {
         for wiki in ["__init__", "**not bold**", "a __b__ c"] {
             assert_eq!(plain(wiki), wiki, "{wiki:?}");
@@ -573,11 +616,42 @@ mod tests {
         tips
     }
 
+    /// The words after each `=` of a `!name|parameters!` whose parameters are `key=value` pairs
+    /// or `thumbnail` apart by commas: the only words an image may drop.
+    fn image_values(text: &str) -> String {
+        let mut values = String::new();
+        for (open, _) in text.match_indices('!') {
+            let Some(inner) = text[open + 1..].split('!').next() else {
+                continue;
+            };
+            let Some((name, parameters)) = inner.split_once('|') else {
+                continue;
+            };
+            let pairs: Vec<Option<(&str, &str)>> = parameters
+                .split(',')
+                .map(|part| match part.trim_start() {
+                    "thumbnail" => Some(("", "")),
+                    part => part
+                        .split_once('=')
+                        .filter(|_| !part.contains(char::is_whitespace)),
+                })
+                .collect();
+            if name.is_empty() || name.contains(char::is_whitespace) || pairs.contains(&None) {
+                continue;
+            }
+            for (_, value) in pairs.into_iter().flatten() {
+                values.push_str(value);
+                values.push(' ');
+            }
+        }
+        values
+    }
+
     #[test]
     fn punctuation_around_words_takes_none_of_them() {
         const WORDS: [&str; 6] = ["zebra", "quokka", "numbat", "wombat", "dingo", "koala"];
-        // No `!`: an image drops its parameters by rule.
         let marks = [
+            "!",
             "[",
             "]",
             "|",
@@ -608,7 +682,7 @@ mod tests {
             for _ in 0..1 + next(&mut state) % 30 {
                 let word = WORDS[(next(&mut state) as usize) % WORDS.len()];
                 let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
-                let token = match next(&mut state) % 8 {
+                let token = match next(&mut state) % 10 {
                     0..=2 => word.to_string(),
                     3 => format!("[{word}|https://example.com/p|{other}]"),
                     4 => format!("[{word}|{other}|{word}]"),
@@ -617,12 +691,14 @@ mod tests {
                         ["~", "^", "#", "", "https://example.com/"]
                             [(next(&mut state) % 5) as usize]
                     ),
+                    6 => format!("!{word}.png|width=10, alt={other}!"),
+                    7 => format!("!{word}|{other}!"),
                     _ => marks[(next(&mut state) as usize) % marks.len()].to_string(),
                 };
                 wiki.push_str(&token);
             }
             let text = plain(&wiki);
-            let tips = tooltips(&wiki);
+            let tips = tooltips(&wiki) + &image_values(&wiki);
             for word in WORDS {
                 assert!(
                     count(&text, word) + count(&tips, word) >= count(&wiki, word),
