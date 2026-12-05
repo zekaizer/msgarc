@@ -4,9 +4,11 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.0.7] - 2026-12-05
+
 ### Added
 
-- `msgarc-plugin-jira`, a sixth plugin in the release archives, reads the issues, comments and selected changes of one Jira Data Center server through its REST API, version 2, with a personal access token or anonymously (R51, [ADR 0017](docs/adr/0017-jira-plugin-reads-jira-data-center-over-rest-v2-with-ureq.md)). An issue is a container that keeps its id when it moves; its creation, with the key, summary and description it had then, each comment and each change of the configured fields are items. It reads incrementally by `updated` up to the server's time at the start of the run, and a run that fails or is ended at any line loses no issue, within the limits of R51: Jira's index catches up within `index_lag_seconds`, 15 minutes by default, and no server or proxy clock runs ahead by more than that. Wiki markup becomes plain text. [Jira plugin](docs/design/plugins.md#jira-plugin) has its keys.
+- `msgarc-plugin-jira`, a sixth plugin in the release archives, reads the issues, comments and selected changes of one Jira Data Center server through its REST API, version 2, with a personal access token or anonymously (R51, [ADR 0017](docs/adr/0017-jira-plugin-reads-jira-data-center-over-rest-v2-with-ureq.md)). An issue is a container that keeps its id when it moves; its creation, with the key, summary and description it had then, each comment and each change of the configured fields are items. It reads incrementally by `updated` up to the server's time at the start of the run, and a run that fails or is ended at any line loses no issue, within the limits of R51: Jira's index catches up within `index_lag_seconds`, 15 minutes by default, and no server or proxy clock runs ahead by more than that. An issue whose answer cannot be read is left out with a warning in the log, and the run goes on. Wiki markup becomes plain text. Jira Cloud is refused. [Jira plugin](docs/design/plugins.md#jira-plugin) has its keys.
 - `msgarc plugin check NAME --fetch` reads the source from the start up to the plugin's first cursor or its end, without the daemon, and prints the items and deletes it counted and the time it took. It stores nothing. It shows whether a new or a failing source connects, reads and writes a batch the host would commit.
 
 ### Changed
@@ -117,6 +119,8 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.7]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.7
+[0.0.6]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.6
 [0.0.5]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.5
 [0.0.4]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.4
 [0.0.3]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.3
