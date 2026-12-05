@@ -179,37 +179,44 @@ fn inline(text: &str) -> String {
 fn inline_chars(s: &[char]) -> String {
     let mut out = String::new();
     let mut i = 0;
+    // The index after the last line break or macro: emphasis may open there.
+    let mut edge = 0;
     while i < s.len() {
         let c = s[i];
         let next = s.get(i + 1).copied();
-        let replaced =
-            match c {
-                '\\' if next == Some('\\') => Some(("\n".to_string(), 2)),
-                '\\' => next
-                    .filter(|n| ESCAPABLE.contains(*n))
-                    .map(|n| (n.to_string(), 2)),
-                '[' => link(&s[i..]),
-                '!' if boundary(s, i) => image(&s[i..]),
-                '{' if next == Some('{') => span(s, i + 2, ['}', '}'])
-                    .map(|end| (s[i + 2..end].iter().collect(), end + 2 - i)),
-                '{' => macro_at(&s[i..])
-                    .filter(|(name, _)| *name != "code" && *name != "noformat")
-                    .map(|(name, used)| {
-                        let title = (name == "panel").then(|| title(&s[i..i + used])).flatten();
-                        (title.map(|t| t + "\n").unwrap_or_default(), used)
-                    }),
-                // `__init__` and `**` are words, not emphasis.
-                '*' | '_' if next == Some(c) => {
-                    let run = s[i..].iter().take_while(|m| **m == c).count();
-                    Some((s[i..i + run].iter().collect(), run))
-                }
-                '?' if next == Some('?') && opener(s, i, 2) => span(s, i + 2, ['?', '?'])
-                    .map(|end| (inline_chars(&s[i + 2..end]), end + 2 - i)),
-                '*' | '_' if opener(s, i, 1) => {
-                    closer(s, i).map(|end| (inline_chars(&s[i + 1..end]), end + 1 - i))
-                }
-                _ => None,
-            };
+        let replaced = match c {
+            '\\' if next == Some('\\') => {
+                edge = i + 2;
+                Some(("\n".to_string(), 2))
+            }
+            '\\' => next
+                .filter(|n| ESCAPABLE.contains(*n))
+                .map(|n| (n.to_string(), 2)),
+            '[' => link(&s[i..]),
+            '!' if boundary(s, i) => image(&s[i..]),
+            '{' if next == Some('{') => {
+                span(s, i + 2, ['}', '}']).map(|end| (s[i + 2..end].iter().collect(), end + 2 - i))
+            }
+            '{' => macro_at(&s[i..])
+                .filter(|(name, _)| *name != "code" && *name != "noformat")
+                .map(|(name, used)| {
+                    edge = i + used;
+                    let title = (name == "panel").then(|| title(&s[i..i + used])).flatten();
+                    (title.map(|t| t + "\n").unwrap_or_default(), used)
+                }),
+            // `__init__` and `**` are words, not emphasis.
+            '*' | '_' if next == Some(c) => {
+                let run = s[i..].iter().take_while(|m| **m == c).count();
+                Some((s[i..i + run].iter().collect(), run))
+            }
+            '?' if next == Some('?') && opener(s, i, 2, edge) => (i + 2..s.len().min(i + SPAN))
+                .find(|&j| look(s[j] == '?') && s.get(j + 1) == Some(&'?') && closes(s, j + 2))
+                .map(|end| (inline_chars(&s[i + 2..end]), end + 2 - i)),
+            '*' | '_' if opener(s, i, 1, edge) => {
+                closer(s, i).map(|end| (inline_chars(&s[i + 1..end]), end + 1 - i))
+            }
+            _ => None,
+        };
         match replaced {
             Some((text, used)) => {
                 out.push_str(&text);
@@ -224,25 +231,54 @@ fn inline_chars(s: &[char]) -> String {
     out
 }
 
-/// Markup may open at the start or after a character that is not a letter or a digit.
+/// An image may open at the start or after a character that is not a letter or a digit.
 fn boundary(s: &[char], i: usize) -> bool {
     i == 0 || !s[i - 1].is_alphanumeric()
 }
 
-/// An opener of `width` characters at `i`: at a boundary, followed by neither a space nor itself.
-fn opener(s: &[char], i: usize, width: usize) -> bool {
-    boundary(s, i)
+/// What emphasis may follow, besides the start of its text, whitespace, a line break and a macro.
+const BEFORE_EMPHASIS: &str = "([{\"'";
+/// What emphasis may precede, besides the end of its text, whitespace, a line break and a macro.
+const AFTER_EMPHASIS: &str = ".,;:!?)]}\"'";
+
+/// An emphasis opener of `width` characters at `i`: at the edge of a word, so that the `_` of a
+/// path or an address opens nothing, and before neither a space, itself nor `)`, as in `(*)`.
+fn opener(s: &[char], i: usize, width: usize, edge: usize) -> bool {
+    (i == edge || s[i - 1].is_whitespace() || BEFORE_EMPHASIS.contains(s[i - 1]))
         && s.get(i + width)
-            .is_some_and(|c| !c.is_whitespace() && *c != s[i])
+            .is_some_and(|c| !c.is_whitespace() && *c != s[i] && *c != ')')
 }
 
-/// The closer of the one-character opener at `i`: after a non-space, before a non-alphanumeric.
+/// The closer of the one-character opener at `i`: after a non-space, at the edge of a word.
 fn closer(s: &[char], i: usize) -> Option<usize> {
-    (i + 2..s.len().min(i + SPAN)).find(|&j| {
-        look(s[j] == s[i])
-            && !s[j - 1].is_whitespace()
-            && s.get(j + 1).is_none_or(|n| !n.is_alphanumeric())
-    })
+    (i + 2..s.len().min(i + SPAN))
+        .find(|&j| look(s[j] == s[i]) && !s[j - 1].is_whitespace() && closes(s, j + 1))
+}
+
+/// Whether emphasis may close before `s[at..]`.
+fn closes(s: &[char], at: usize) -> bool {
+    let rest = &s[at..];
+    match rest.first() {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || AFTER_EMPHASIS.contains(*c)
+                || rest.starts_with(&['\\', '\\'])
+                || macro_starts(rest)
+        }
+    }
+}
+
+/// Whether `s` starts as a known macro does. It does not look for the `}`, which `macro_at`
+/// does: this runs for each closer a scan tries.
+fn macro_starts(s: &[char]) -> bool {
+    s.first() == Some(&'{')
+        && MACROS.iter().any(|name| {
+            let after = 1 + name.len();
+            s.len() > after
+                && s[1..after].iter().copied().eq(name.chars())
+                && matches!(s[after], ':' | '}')
+        })
 }
 
 fn span(s: &[char], from: usize, close: [char; 2]) -> Option<usize> {
@@ -564,6 +600,57 @@ mod tests {
     }
 
     #[test]
+    fn emphasis_opens_and_closes_only_at_the_edge_of_a_word() {
+        for (wiki, text) in [
+            ("/var/log/_app_/x.log", "/var/log/_app_/x.log"),
+            (
+                "https://example.com/_foo_/bar",
+                "https://example.com/_foo_/bar",
+            ),
+            ("Bar$Inner._init_(", "Bar$Inner._init_("),
+            ("5*3*2=30 and a*b*c", "5*3*2=30 and a*b*c"),
+            ("x *bold*-not and not-_em_ y", "x *bold*-not and not-_em_ y"),
+            ("x ??cite??y", "x ??cite??y"),
+            ("(*) note *bold*", "(*) note bold"),
+            ("(_) and _em_ or (??) ??cite??", "(_) and em or (??) cite"),
+            ("(*bold*) [_em_] {??cite??}", "(bold) [em] {cite}"),
+            ("\"*bold*\" '_em_'", "\"bold\" 'em'"),
+            (
+                "*bold*, _em_; ??cite??: *b*! _e_? *x*.",
+                "bold, em; cite: b! e? x.",
+            ),
+            (
+                "{color:red}*warn*{color} and {quote}_said_{quote}",
+                "warn and said",
+            ),
+            ("*Steps:*\\\\_first_\\\\??last??", "Steps:\nfirst\nlast"),
+            ("*a* *b*", "a b"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn every_neighbor_of_a_marked_word_keeps_or_drops_its_markers_by_the_rule() {
+        const AROUND: [&str; 7] = ["", "/", ".", ":", "$", "(", ")"];
+        for mark in ["*", "_", "??"] {
+            for before in AROUND {
+                for after in AROUND {
+                    let wiki = format!("zebra {before}{mark}quokka{mark}{after} numbat");
+                    let opens = matches!(before, "" | "(");
+                    let closes = matches!(after, "" | "." | ":" | ")");
+                    let text = if opens && closes {
+                        format!("zebra {before}quokka{after} numbat")
+                    } else {
+                        wiki.clone()
+                    };
+                    assert_eq!(plain(&wiki), text, "{wiki:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_run_of_markers_opens_no_emphasis() {
         for wiki in ["__init__", "**not bold**", "a __b__ c"] {
             assert_eq!(plain(wiki), wiki, "{wiki:?}");
@@ -707,6 +794,12 @@ mod tests {
             "\\",
             "-",
             "+",
+            "/",
+            ".",
+            ":",
+            "$",
+            "(",
+            ")",
             " ",
             " ",
             " ",
@@ -714,14 +807,22 @@ mod tests {
             "|",
             "https://example.com/p",
         ];
+        const AROUND: [&str; 7] = ["", "/", ".", ":", "$", "(", ")"];
+        const EMPHASIS: [&str; 3] = ["*", "_", "??"];
         let mut state = 0x2545_f491_4f6c_dd1d;
         for _ in 0..20_000 {
             let mut wiki = String::new();
             for _ in 0..1 + next(&mut state) % 30 {
                 let word = WORDS[(next(&mut state) as usize) % WORDS.len()];
                 let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
-                let token = match next(&mut state) % 10 {
+                let token = match next(&mut state) % 12 {
                     0..=2 => word.to_string(),
+                    10 | 11 => {
+                        let mut pick =
+                            |from: &[&'static str]| from[(next(&mut state) as usize) % from.len()];
+                        let (before, mark, after) = (pick(&AROUND), pick(&EMPHASIS), pick(&AROUND));
+                        format!("{before}{mark}{word}{mark}{after}")
+                    }
                     3 => format!("[{word}|https://example.com/p|{other}]"),
                     4 => format!("[{word}|{other}|{word}]"),
                     5 => format!(
