@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -775,6 +775,8 @@ struct Model {
     version: String,
     /// Changes every issue the model answers with.
     dress: Option<fn(&mut Issue)>,
+    /// Counts the searches of windows wider than a second.
+    wide: Rc<Cell<usize>>,
 }
 
 impl Model {
@@ -798,6 +800,7 @@ impl Model {
             until: 0,
             version: "10.3.26".to_string(),
             dress: None,
+            wide: Rc::default(),
         }
     }
 
@@ -863,6 +866,11 @@ impl Source for Model {
 
     fn search(&mut self, query: &Query) -> Result<Page, Failure> {
         self.tick("search")?;
+        if query.from.is_some_and(|from| query.until.0 - from.0 > 1000)
+            && query.until.0 < self.until
+        {
+            self.wide.set(self.wide.get() + 1);
+        }
         let mut call = SearchCall {
             from: query.from.map(|from| from.0),
             until: query.until.0,
@@ -1718,6 +1726,11 @@ enum Disorder {
     Restored,
     /// The index catches up with an edit within 15 minutes.
     SlowIndex,
+    /// Most issues answer with a database time hours before their index time, as after a restore
+    /// without a reindex, so that windows widen up to the issues, 10 to 30 minutes before the
+    /// run. Some issues were edited in the minutes before the run, and the index catches up
+    /// within its first minute.
+    Strays,
 }
 
 /// A world of clustered seconds where issues are edited between pages and while a page is read,
@@ -1726,7 +1739,10 @@ fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     // Up to 6 crowded seconds within 4 hours, far apart beside the 5 minutes a run reads again.
     let clusters: Vec<i64> = (0..1 + next(&mut rng) % 6)
-        .map(|_| (next(&mut rng) % 14_400) as i64 * 1000)
+        .map(|_| match disorder {
+            Disorder::Strays => (17_400 - next(&mut rng) % 1200) as i64 * 1000,
+            _ => (next(&mut rng) % 14_400) as i64 * 1000,
+        })
         .collect();
     let count = 3 + next(&mut rng) % 20;
     let spec: Vec<(u64, i64)> = (1..=count)
@@ -1753,12 +1769,29 @@ fn world(seed: u64, disorder: Disorder) -> (Model, u32) {
             }
         }
     }
+    if disorder == Disorder::Strays {
+        for entry in &mut model.entries {
+            if !next(&mut rng).is_multiple_of(4) {
+                entry.db = entry.idx - (1 + next(&mut rng) % 5) as i64 * 3_600_000;
+            }
+        }
+    }
     let max_lag = if disorder == Disorder::SlowIndex {
         900_000
     } else {
         298_000
     };
     model.now = T + 18_000_000;
+    if disorder == Disorder::Strays {
+        let second = model.now - model.now.rem_euclid(1000);
+        for entry in &mut model.entries {
+            if next(&mut rng).is_multiple_of(4) {
+                entry.db = second - (1 + next(&mut rng) % 200) as i64 * 1000;
+                entry.version += 1;
+                entry.heals_at = Some(model.now + (next(&mut rng) % 60_000) as i64);
+            }
+        }
+    }
     model.cap = [1000, 1, 2, 3][(next(&mut rng) % 4) as usize];
     let page_size = 1 + (next(&mut rng) % 5) as u32;
     let edits = Rc::new(RefCell::new(next(&mut rng) % 6));
@@ -1796,22 +1829,35 @@ fn seeded_runs_with_edits_and_kills_write_every_issue_in_its_last_state() {
     assert!(points > 3000, "{points}");
 }
 
-fn seeded_runs_end(disorder: Disorder, exact: bool) {
-    for seed in 1..=150 {
+/// The count of searches of windows wider than a second.
+fn seeded_runs_end(disorder: Disorder, exact: bool, seeds: u64) -> usize {
+    let wide = Rc::new(Cell::new(0));
+    for seed in 1..=seeds {
         let (_, page_size) = world(seed, disorder);
-        let make = || world(seed, disorder).0;
+        let make = || {
+            let (mut model, _) = world(seed, disorder);
+            model.wide = wide.clone();
+            model
+        };
         let label = format!("seed {seed}, exact {exact}");
         killed_at_every_line(&label, &make, &config(page_size), exact);
     }
+    wide.get()
 }
 
 #[test]
 fn seeded_runs_with_a_database_behind_its_index_end_and_lose_nothing() {
-    seeded_runs_end(Disorder::Restored, true);
+    seeded_runs_end(Disorder::Restored, true, 150);
+}
+
+#[test]
+fn seeded_runs_through_dense_strays_read_wide_windows_and_lose_nothing() {
+    let wide = seeded_runs_end(Disorder::Strays, true, 40);
+    assert!(wide > 10_000, "{wide} searches of wide windows");
 }
 
 #[test]
 fn seeded_runs_end_when_the_index_lags_more_than_five_minutes() {
     // That may cost issues, a documented limit.
-    seeded_runs_end(Disorder::SlowIndex, false);
+    seeded_runs_end(Disorder::SlowIndex, false, 150);
 }
