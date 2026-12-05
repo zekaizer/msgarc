@@ -661,8 +661,9 @@ pub(crate) fn run<S: Source, W: Write>(
 
 /// Reads the comments that the search answer left out. A count that changes between pages
 /// moved the offsets, so the paging starts again from 0, up to `MAX_RESTARTS` times. A page that
-/// adds nothing to the first pass means the offsets moved with the count unchanged: the paging
-/// ends there, and the issue's edit brings it into a later run.
+/// adds nothing to the first pass starts it again from 0 as well: the search answer did not hold
+/// the first comments of the issue, or the offsets moved with the count unchanged. A pass from 0
+/// reads up to the count.
 fn complete<S: Source, W: Write>(
     source: &mut S,
     sleeper: &mut impl Sleeper,
@@ -687,7 +688,8 @@ fn complete<S: Source, W: Write>(
         let got = page.comments.len() as u32;
         let moved = page.total != issue.comments.total;
         let new = issue.comments.absorb(page);
-        if moved {
+        let repeated = got > 0 && new == 0 && restarts == 0;
+        if moved || repeated {
             if restarts == MAX_RESTARTS {
                 out.log(
                     "warn",
@@ -702,7 +704,7 @@ fn complete<S: Source, W: Write>(
             start_at = 0;
             continue;
         }
-        if got == 0 || (new == 0 && restarts == 0) {
+        if got == 0 {
             out.log(
                 "warn",
                 &format!(

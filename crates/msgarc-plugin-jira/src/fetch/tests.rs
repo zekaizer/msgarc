@@ -895,6 +895,8 @@ struct Model {
     cap: u32,
     /// The comments a search answer embeds of an issue.
     embed: usize,
+    /// Whether those are the newest comments of the issue instead of the oldest.
+    embed_newest: bool,
     comment_page: usize,
     timeline: Timeline,
     searches: Vec<SearchCall>,
@@ -928,6 +930,7 @@ impl Model {
             step: Box::new(|| 0),
             cap: 1000,
             embed: 1000,
+            embed_newest: false,
             comment_page: 1000,
             timeline: Timeline::default(),
             searches: vec![],
@@ -984,9 +987,19 @@ impl Model {
     fn issue(&self, entry: &Entry) -> Issue {
         let mut issue = issue(entry.id, entry.db);
         issue.summary = format!("v{}", entry.version);
+        let before = match self.embed_newest {
+            true => entry.comments.len().saturating_sub(self.embed),
+            false => 0,
+        };
         issue.comments = Comments {
             total: entry.comments.len() as u32,
-            list: entry.comments.iter().take(self.embed).cloned().collect(),
+            list: entry
+                .comments
+                .iter()
+                .skip(before)
+                .take(self.embed)
+                .cloned()
+                .collect(),
         };
         if let Some(dress) = self.dress {
             dress(&mut issue);
@@ -1763,7 +1776,7 @@ fn comments_beyond_the_search_answer_are_paged() {
 }
 
 #[test]
-fn a_comment_list_that_shifts_ends_its_paging() {
+fn a_comment_page_that_adds_nothing_starts_the_paging_again_from_the_start() {
     // The page after the first two holds the first two again, as after comments were deleted
     // and others added between the search and the comment request.
     let mut model = Model::of(&[(1, T)]);
@@ -1774,13 +1787,56 @@ fn a_comment_list_that_shifts_ends_its_paging() {
     model.comment_page = 2;
     let run = Host::default().fetch(&mut model, &config(10), None);
     assert_eq!(run.result, Ok(()));
-    assert_eq!(model.comment_calls, [(1, 2)]);
+    assert_eq!(model.comment_calls, [(1, 2), (1, 0), (1, 2)]);
     assert_eq!(run.ids(), ["i:1", "c:1", "c:2"]);
-    assert!(
-        run.logs()
-            .iter()
-            .any(|log| log.contains("changed while being read"))
+}
+
+#[test]
+fn every_comment_is_read_when_the_search_answer_holds_the_newest_ones() {
+    // Which comments a search answer holds of an issue with more than it embeds was not
+    // measured. Were they the newest, the pages after their count would hold them again.
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=7)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 2;
+    model.embed_newest = true;
+    model.comment_page = 2;
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(
+        model.comment_calls,
+        [(1, 2), (1, 4), (1, 6), (1, 0), (1, 2), (1, 4), (1, 6)]
     );
+    assert_eq!(
+        run.ids(),
+        ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5", "c:6", "c:7"]
+    );
+
+    for (count, embed, page) in [(3u64, 2, 2), (4, 2, 2), (5, 2, 1), (9, 4, 4), (30, 10, 10)] {
+        let mut model = Model::of(&[(1, T)]);
+        model.entries[0].comments = (1..=count)
+            .map(|id| comment(id, T - 10_000 + id as i64))
+            .collect();
+        model.embed = embed;
+        model.embed_newest = true;
+        model.comment_page = page;
+        let run = Host::default().fetch(&mut model, &config(10), None);
+        let shape = format!("{count} comments, {embed} in the search answer, pages of {page}");
+        assert_eq!(run.result, Ok(()), "{shape}");
+        let written = run.ids();
+        for id in 1..=count {
+            assert!(written.contains(&format!("c:{id}")), "c:{id} of {shape}");
+        }
+        // The pages after the embedded comments, then every page once.
+        let pages = |comments: usize| comments.div_ceil(page);
+        let count = count as usize;
+        assert!(
+            model.comment_calls.len() <= pages(count - embed) + pages(count),
+            "{shape}: {:?}",
+            model.comment_calls
+        );
+    }
 }
 
 #[test]
