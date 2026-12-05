@@ -158,7 +158,7 @@ struct Reply {
     path: String,
     status: u16,
     headers: String,
-    body: String,
+    body: Vec<u8>,
 }
 
 type Hook = Box<dyn FnMut(&Request, &mut Vec<FakeIssue>) + Send>;
@@ -219,12 +219,18 @@ impl FakeJira {
     }
 
     /// The next request to `path` gets this answer instead of Jira's.
-    pub fn reply(&self, path: &str, status: u16, headers: &str, body: &str) {
+    pub fn reply(
+        &self,
+        path: &str,
+        status: u16,
+        headers: &str,
+        body: &(impl AsRef<[u8]> + ?Sized),
+    ) {
         self.state.lock().unwrap().replies.push_back(Reply {
             path: path.to_string(),
             status,
             headers: headers.to_string(),
-            body: body.to_string(),
+            body: body.as_ref().to_vec(),
         });
     }
 
@@ -335,10 +341,10 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     ));
     let mut stream = reader.into_inner();
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.write_all(&body);
 }
 
-fn answer(state: &mut State, request: &Request) -> (u16, String, String) {
+fn answer(state: &mut State, request: &Request) -> (u16, String, Vec<u8>) {
     if let Some(at) = state
         .replies
         .iter()
@@ -347,7 +353,7 @@ fn answer(state: &mut State, request: &Request) -> (u16, String, String) {
         let reply = state.replies.remove(at).unwrap();
         return (reply.status, reply.headers, reply.body);
     }
-    let ok = |body: Value| (200, String::new(), body.to_string());
+    let ok = |body: Value| (200, String::new(), body.to_string().into_bytes());
     if request.path == "/rest/api/2/serverInfo" {
         return ok(
             json!({"baseUrl": "https://jira.example.com", "version": "10.3.26", "versionNumbers": [10, 3, 26], "deploymentType": "Server", "buildNumber": 10_030_026, "serverTitle": "Example Jira"}),
@@ -358,7 +364,7 @@ fn answer(state: &mut State, request: &Request) -> (u16, String, String) {
         if !jql.starts_with("(project = DEMO)") || !jql.ends_with(ORDER) {
             let error =
                 json!({"errorMessages": [format!("fake: unexpected JQL {jql}")], "errors": {}});
-            return (400, String::new(), error.to_string());
+            return (400, String::new(), error.to_string().into_bytes());
         }
         let (from, until) = request.bounds();
         let mut hits: Vec<&FakeIssue> = state
@@ -379,11 +385,11 @@ fn answer(state: &mut State, request: &Request) -> (u16, String, String) {
             hook(request, &mut state.issues);
             state.after_search = Some(hook);
         }
-        let (status, headers, mut body) = ok(body);
+        let mut body = body.to_string();
         if let Some((from, to)) = &state.rewrite {
             body = body.replace(from, to);
         }
-        return (status, headers, body);
+        return (200, String::new(), body.into_bytes());
     }
     let comment = request
         .path
@@ -405,7 +411,9 @@ fn answer(state: &mut State, request: &Request) -> (u16, String, String) {
     (
         404,
         String::new(),
-        json!({"errorMessages": ["fake: no such resource"]}).to_string(),
+        json!({"errorMessages": ["fake: no such resource"]})
+            .to_string()
+            .into_bytes(),
     )
 }
 

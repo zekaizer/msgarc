@@ -194,6 +194,8 @@ impl Http {
             .body_mut()
             .with_config()
             .limit(self.max_body)
+            // The page of a gateway may be in another encoding: its status decides, not its text.
+            .lossy_utf8(!(200..300).contains(&status))
             .read_to_string()
             .map_err(|e| transport(e, &what, self.route))?;
         Ok(Answer {

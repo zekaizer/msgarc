@@ -557,6 +557,74 @@ fn a_503_with_a_dated_retry_after_is_waited_out_as_a_rate_limit() {
     );
 }
 
+/// A maintenance page of a gateway in EUC-KR, which is no UTF-8.
+const EUC_KR_PAGE: &[u8] = b"<html>\xbc\xad\xba\xf1\xbd\xba \xc1\xa1\xb0\xcb \xc1\xdf</html>";
+const EUC_KR_HTML: &str = "Content-Type: text/html; charset=euc-kr\r\n";
+
+#[test]
+fn a_503_whose_page_is_not_utf8_is_tried_again() {
+    let jira = FakeJira::start();
+    jira.add(issue(1, T));
+    jira.reply("/rest/api/2/search", 503, EUC_KR_HTML, EUC_KR_PAGE);
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(jira.searches().len(), 2);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("the server answered 503; trying again in 1 s")),
+        "{:?}",
+        run.logs()
+    );
+    assert_eq!(run.ids(), ["i:1"]);
+}
+
+#[test]
+fn a_429_whose_page_is_not_utf8_is_waited_out() {
+    let jira = FakeJira::start();
+    jira.add(issue(1, T));
+    let headers = format!("Retry-After: 0\r\n{EUC_KR_HTML}");
+    jira.reply("/rest/api/2/search", 429, &headers, EUC_KR_PAGE);
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(jira.searches().len(), 2);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("limits the rate; waiting 0 s")),
+        "{:?}",
+        run.logs()
+    );
+}
+
+#[test]
+fn a_401_whose_page_is_not_utf8_names_the_token_variable() {
+    let jira = FakeJira::start();
+    jira.reply("/rest/api/2/serverInfo", 401, EUC_KR_HTML, EUC_KR_PAGE);
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains(&format!("401: the server refused the token in {TOKEN_ENV}")),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(jira.requests().len(), 1);
+
+    let jira = FakeJira::start();
+    jira.reply("/rest/api/2/serverInfo", 401, EUC_KR_HTML, EUC_KR_PAGE);
+    let mut config = jira.config(json!({}));
+    config.as_object_mut().unwrap().remove("token_env");
+    let run = plugin("fetch", &config, &Value::Null, &[], &[]);
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("401: the server wants a token; set token_env"),
+        "{}",
+        run.stderr
+    );
+}
+
 #[test]
 fn a_proxy_in_the_environment_is_not_used_for_a_loopback_server() {
     let jira = FakeJira::start();
