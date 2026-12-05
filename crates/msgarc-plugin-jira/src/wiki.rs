@@ -256,26 +256,35 @@ fn title(m: &[char]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `[~name]`, `[^file]`, `[#anchor]`, `[alias|url]`, `[url]`. Other brackets, such as `a[0]`,
-/// are prose.
+/// `[target]`, `[alias|target]` or `[alias|target|tooltip]`, where the target is `~user`,
+/// `^file`, `#anchor` or an address. Other brackets, such as `a[0]` or `[a|b|c]`, are prose.
 fn link(s: &[char]) -> Option<(String, usize)> {
     let end = s.iter().take(SPAN).position(|c| look(*c == ']'))?;
     let inner: String = s[1..end].iter().collect();
-    if inner.is_empty() || inner.contains('\n') {
+    if inner.contains(['\n', '[']) {
         return None;
     }
-    let text = if let Some(name) = inner.strip_prefix('~') {
+    let parts: Vec<&str> = inner.split('|').map(str::trim).collect();
+    let (alias, target) = match parts[..] {
+        [target] => (None, target),
+        [alias, target] | [alias, target, _] => (Some(alias), target),
+        _ => return None,
+    };
+    let named = |mark: char| target.strip_prefix(mark).filter(|rest| !rest.is_empty());
+    let shown = if let Some(name) = named('~') {
         format!("@{name}")
-    } else if let Some(file) = inner.strip_prefix('^') {
+    } else if let Some(file) = named('^') {
         format!("[attachment: {file}]")
-    } else if let Some(anchor) = inner.strip_prefix('#') {
+    } else if let Some(anchor) = named('#') {
         anchor.to_string()
-    } else if let Some((alias, rest)) = inner.split_once('|') {
-        format!("{alias} ({})", rest.split('|').next().unwrap_or_default())
-    } else if is_url(&inner) {
-        inner
+    } else if is_url(target) {
+        target.to_string()
     } else {
         return None;
+    };
+    let text = match alias {
+        Some(alias) => format!("{alias} ({target})"),
+        None => shown,
     };
     Some((text, end + 1))
 }
@@ -431,6 +440,22 @@ mod tests {
             ("[file:///srv/share/x.txt]", "file:///srv/share/x.txt"),
             ("[ftp://example.com/a]", "ftp://example.com/a"),
             ("[a://]", "[a://]"),
+            ("levels [ERROR||WARN] ok", "levels [ERROR||WARN] ok"),
+            ("[a|b|c] and [a|b]", "[a|b|c] and [a|b]"),
+            (
+                "[x|https://example.com|tip|more]",
+                "[x|https://example.com|tip|more]",
+            ),
+            ("see a[b ||c d[#x] end", "see a[b ||c dx end"),
+            ("[~] [^] [#] [|]", "[~] [^] [#] [|]"),
+            (
+                "[ops|#Setup] [log|^run.txt] [ask|~ada]",
+                "ops (#Setup) log (^run.txt) ask (~ada)",
+            ),
+            (
+                "[docs | https://example.com ]",
+                "docs (https://example.com)",
+            ),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
@@ -510,6 +535,93 @@ mod tests {
                 out.chars().count() <= text.chars().count() + 12 * openers,
                 "{text:?} gave {out:?}"
             );
+        }
+    }
+
+    /// The count of `word` in `text`.
+    fn count(text: &str, word: &str) -> usize {
+        text.matches(word).count()
+    }
+
+    /// The words of the tooltip of each `[alias|target|tip]` whose target is an address, an
+    /// anchor, an attachment or a user: the only words a link may drop.
+    fn tooltips(text: &str) -> String {
+        let mut tips = String::new();
+        for (open, _) in text.match_indices('[') {
+            let Some(inner) = text[open + 1..].split(']').next() else {
+                continue;
+            };
+            if inner.contains(['[', '\n']) || open + 1 + inner.len() == text.len() {
+                continue;
+            }
+            let parts: Vec<&str> = inner.split('|').collect();
+            let target = parts.get(1).map(|t| t.trim()).unwrap_or_default();
+            let linked = target.starts_with("https://")
+                || target.len() > 1 && target.starts_with(['#', '^', '~']);
+            if parts.len() == 3 && linked {
+                tips.push_str(parts[2]);
+                tips.push(' ');
+            }
+        }
+        tips
+    }
+
+    #[test]
+    fn punctuation_around_words_takes_none_of_them() {
+        const WORDS: [&str; 6] = ["zebra", "quokka", "numbat", "wombat", "dingo", "koala"];
+        // No `!`: an image drops its parameters by rule.
+        let marks = [
+            "[",
+            "]",
+            "|",
+            "||",
+            "{",
+            "}",
+            "{{",
+            "}}",
+            "*",
+            "_",
+            "??",
+            "~",
+            "^",
+            "#",
+            "\\",
+            "-",
+            "+",
+            " ",
+            " ",
+            " ",
+            "\n",
+            "|",
+            "https://example.com/p",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..20_000 {
+            let mut wiki = String::new();
+            for _ in 0..1 + next(&mut state) % 30 {
+                let word = WORDS[(next(&mut state) as usize) % WORDS.len()];
+                let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
+                let token = match next(&mut state) % 8 {
+                    0..=2 => word.to_string(),
+                    3 => format!("[{word}|https://example.com/p|{other}]"),
+                    4 => format!("[{word}|{other}|{word}]"),
+                    5 => format!(
+                        "[{}{word}]",
+                        ["~", "^", "#", "", "https://example.com/"]
+                            [(next(&mut state) % 5) as usize]
+                    ),
+                    _ => marks[(next(&mut state) as usize) % marks.len()].to_string(),
+                };
+                wiki.push_str(&token);
+            }
+            let text = plain(&wiki);
+            let tips = tooltips(&wiki);
+            for word in WORDS {
+                assert!(
+                    count(&text, word) + count(&tips, word) >= count(&wiki, word),
+                    "{word} lost: {wiki:?} gave {text:?}"
+                );
+            }
         }
     }
 
