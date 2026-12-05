@@ -1,5 +1,6 @@
 //! Jira's REST API over HTTP: the `Source` of a real run. It speaks to `base_url` only.
 
+use std::io::Read;
 use std::time::Duration;
 
 use crate::config::{BaseUrl, Config};
@@ -13,6 +14,8 @@ use crate::jira::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// One search page; ureq's own limit, 10 MiB, is below a page of 1,000 issues with changelogs.
 const MAX_BODY: u64 = 128 << 20;
+/// How much is read of an answer that is not Jira's: an error answer of Jira is far shorter.
+const MAX_PAGE: u64 = 1 << 20;
 const COMMENT_PAGE: u32 = 1000;
 const FIELDS: &str = "summary,description,creator,created,updated,comment,security";
 const SEARCH: &str = "/rest/api/2/search";
@@ -222,20 +225,25 @@ impl Http {
             .get("date")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let bytes = response
+        // Only Jira's answer is read whole and as it is. Any other answer may be the page of a
+        // gateway or a login, of any length and in another encoding: its status and its content
+        // type decide, and a message shows no more than its start.
+        let jiras = (200..300).contains(&status) && hints.is_json();
+        let mut bytes = vec![];
+        response
             .body_mut()
             .with_config()
             .limit(self.max_body)
-            .read_to_vec()
-            .map_err(|e| match e {
+            .reader()
+            .take(if jiras { u64::MAX } else { MAX_PAGE })
+            .read_to_end(&mut bytes)
+            .map_err(|e| match ureq::Error::from(e) {
                 ureq::Error::BodyExceedsLimit(limit) => {
                     Failure::Fatal(too_large(&what, limit, issues))
                 }
                 e => transport(e, &what, self.route),
             })?;
-        // Any other answer may be the page of a gateway or a login in another encoding: its
-        // status and its content type decide, not its text.
-        let body = if (200..300).contains(&status) && hints.is_json() {
+        let body = if jiras {
             String::from_utf8(bytes)
                 .map_err(|_| Failure::Fatal(format!("{what}: the answer is not UTF-8")))?
         } else {
@@ -307,8 +315,8 @@ impl Source for Http {
     }
 }
 
-/// The message of an answer over the limit. A search of several issues can ask for fewer. A
-/// search of one cannot, and no cursor passes that issue.
+/// The message of a 2xx answer of Jira over the limit. A search of several issues can ask for
+/// fewer. A search of one cannot, and no cursor passes that issue.
 fn too_large(what: &str, limit: u64, issues: Option<u32>) -> String {
     let mib = limit >> 20;
     match issues {
@@ -806,7 +814,8 @@ mod tests {
             while reader.read_line(&mut line).unwrap() > 2 {
                 line.clear();
             }
-            reader.into_inner().write_all(&raw).unwrap();
+            // The client may close before it has read the whole of a long page.
+            let _ = reader.into_inner().write_all(&raw);
         });
         let config = config(json!({"base_url": format!("http://{address}")}));
         let mut http = Http::connect(&config, |_| None).unwrap();
@@ -873,6 +882,43 @@ mod tests {
         assert_eq!(
             fatal(answered_with(over(), LIMIT, |http, _| http.comments(IssueId(7), 0)).err()),
             "GET /rest/api/2/issue/7/comment: the answer is larger than 1 MiB"
+        );
+    }
+
+    #[test]
+    fn a_page_over_the_limit_that_is_not_jiras_answer_is_judged_by_its_status() {
+        const LIMIT: u64 = 1 << 20;
+        let page = |status: &str, kind: &str| {
+            let body = "x".repeat(2 * LIMIT as usize);
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        };
+        let search_of_one = |raw: Vec<u8>| {
+            answered_with(raw, LIMIT, |http, config| {
+                http.search(&search_of(config, 1))
+            })
+            .err()
+        };
+        assert_eq!(
+            search_of_one(page("503 Service Unavailable", "text/html")),
+            Some(Failure::Transient(format!(
+                "{PATH}: the server answered 503"
+            )))
+        );
+        assert_eq!(
+            search_of_one(page("404 Not Found", "application/json")),
+            Some(Failure::Fatal(format!(
+                "{PATH}: 404: base_url may lack Jira's context path, such as https://host/jira"
+            )))
+        );
+        assert_eq!(
+            search_of_one(page("200 OK", "text/html")),
+            Some(Failure::Fatal(format!(
+                "{PATH}: the answer is not Jira's JSON (content-type text/html); base_url may lead to a login page or a proxy"
+            )))
         );
     }
 
