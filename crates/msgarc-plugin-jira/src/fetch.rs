@@ -203,6 +203,8 @@ pub(crate) struct Advance {
     pub emit: Vec<Issue>,
     pub next: Plan,
     pub note: Option<&'static str>,
+    /// How long to wait before the next search.
+    pub wait: Duration,
 }
 
 impl Plan {
@@ -279,6 +281,7 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
                     frontier: Some(until),
                 },
                 note: None,
+                wait: Duration::ZERO,
             })
         } else {
             Err(format!(
@@ -295,6 +298,7 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
                 frontier: Some(until),
             },
             note: None,
+            wait: Duration::ZERO,
         });
     }
     // A settled time before `from` comes from a database behind its index, as after a restore
@@ -311,6 +315,7 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
             note: Some(
                 "a whole page was edited during the run or Jira's index is behind; the next run continues",
             ),
+            wait: Duration::ZERO,
         });
     }
     // The next search must drop an issue of this page and start later than this one.
@@ -322,6 +327,7 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
             emit: page.issues,
             next: Plan::Climb { from: Some(last) },
             note: None,
+            wait: Duration::ZERO,
         });
     }
     // Asking `updated >= last` again would return this page again. The sweep reads that second
@@ -346,6 +352,7 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
             restarts: 0,
         }),
         note: Some("more issues than one page share one second; reading that second by offset"),
+        wait: Duration::ZERO,
     })
 }
 
@@ -378,6 +385,7 @@ impl Sweep {
                     restarts: self.restarts + 1,
                 }),
                 note: Some("the issues of that second changed while being read; reading it again"),
+                wait: Duration::from_secs(1 << self.restarts),
             });
         }
         let got = page.issues.len() as u32;
@@ -405,6 +413,7 @@ impl Sweep {
             emit: page.issues,
             next,
             note: None,
+            wait: Duration::ZERO,
         })
     }
 }
@@ -445,7 +454,12 @@ pub(crate) fn run<S: Source, W: Write>(
         let page = call(out, sleeper, "GET /rest/api/2/search", || {
             source.search(&query)
         })?;
-        let Advance { emit, next, note } = plan.advance(page, info.until)?;
+        let Advance {
+            emit,
+            next,
+            note,
+            wait,
+        } = plan.advance(page, info.until)?;
         if let Some(note) = note {
             out.log("info", note)?;
         }
@@ -485,6 +499,7 @@ pub(crate) fn run<S: Source, W: Write>(
                 },
             })?;
         }
+        pause(out, sleeper, wait)?;
         plan = next;
     }
     Ok(())

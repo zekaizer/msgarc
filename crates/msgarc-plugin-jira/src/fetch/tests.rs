@@ -273,6 +273,7 @@ fn a_second_that_changes_while_read_is_read_again() {
         assert!(advance.emit.is_empty(), "{why}");
         assert_eq!(advance.next, restarted, "{why}");
         assert!(advance.note.is_some(), "{why}");
+        assert_eq!(advance.wait, Duration::from_secs(1), "{why}");
     }
 }
 
@@ -1075,6 +1076,7 @@ fn an_issue_leaving_its_second_while_it_is_read_restarts_that_second() {
         .map(|s| s.start_at)
         .collect();
     assert_eq!(window, [0, 2, 0, 2]);
+    assert_eq!(sleeps(&model.timeline), [1]);
     for id in 2..=5 {
         assert!(run.ids().contains(&format!("i:{id}")), "{id}");
     }
@@ -1101,6 +1103,8 @@ fn a_second_whose_count_keeps_changing_fails_the_run() {
     let run = Host::default().fetch(&mut model, &config(2), None);
     let error = run.result.unwrap_err();
     assert!(error.contains("4 times"), "{error}");
+    assert_eq!(sleeps(&model.timeline), [1, 2, 4]);
+    assert_lively(&model.timeline);
 }
 
 #[test]
