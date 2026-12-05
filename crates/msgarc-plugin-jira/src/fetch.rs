@@ -342,7 +342,7 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
             emit: page.issues,
             next: Plan::Done { frontier: from },
             note: Some(
-                "a whole page was edited during the run or Jira's index is behind; the next run continues",
+                "a full page holds only issues edited within index_lag_seconds of the end of the run; a later run reads on once they are older",
             ),
             wait: Duration::ZERO,
         });
@@ -541,9 +541,11 @@ pub(crate) fn run<S: Source, W: Write>(
         )?;
     }
     let scope = config.scope();
+    // A run without a position starts from a cursor that claims nothing, so that it leaves one
+    // even when no page moves it: the host then drops the cursor it held before a `--full` run.
     let mut written = match resume {
-        Resume::At(since) => Some(since),
-        Resume::Fresh | Resume::Foreign => None,
+        Resume::At(since) => since,
+        Resume::Fresh | Resume::Foreign => Ms(0),
     };
     let horizon = Horizon {
         until: info.until,
@@ -589,16 +591,14 @@ pub(crate) fn run<S: Source, W: Write>(
             }
         }
         // A cursor never claims less than the one the run started from.
-        written = written.max(next.frontier());
-        if let Some(since) = written {
-            out.record(&Record::Cursor {
-                value: Cursor {
-                    v: CURSOR_VERSION,
-                    scope: scope.clone(),
-                    since: since.0,
-                },
-            })?;
-        }
+        written = written.max(next.frontier().unwrap_or(written));
+        out.record(&Record::Cursor {
+            value: Cursor {
+                v: CURSOR_VERSION,
+                scope: scope.clone(),
+                since: written.0,
+            },
+        })?;
         pause(out, sleeper, wait)?;
         plan = next;
     }

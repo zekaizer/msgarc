@@ -1571,6 +1571,42 @@ fn a_page_of_issues_all_edited_during_the_run_ends_the_run_where_it_was() {
     );
 }
 
+#[test]
+fn a_run_without_a_position_leaves_a_cursor_when_its_first_page_moves_nothing() {
+    // Five issues edited about a minute before the run: none is older than the index lag.
+    let recent: Vec<(u64, i64)> = (1..=5)
+        .map(|id| (id, U - 70_000 + id as i64 * 1000))
+        .collect();
+    let config = config(2);
+    let mut model = Model::of(&recent);
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config, None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.ids(), ["i:1", "i:2"]);
+    assert_eq!(run.cursors(), [0], "a cursor that claims nothing");
+    assert_eq!(run.lines.last().unwrap(), &json!({"type": "done"}));
+    let logs = run.logs();
+    assert!(
+        logs.iter()
+            .any(|log| log.contains("index_lag_seconds") && log.contains("a later run reads on")),
+        "{logs:?}"
+    );
+    host.fetch(&mut model, &config, None);
+    assert_eq!(model.searches.last().unwrap().from, None);
+
+    // The cursor of another scope does not outlive such a run.
+    let mut host = Host {
+        cursor: Some(json!({"v": 1, "scope": "0123456789abcdef", "since": U})),
+        ..Host::default()
+    };
+    let run = host.fetch(&mut Model::of(&recent), &config, None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(
+        host.cursor,
+        Some(json!({"v": 1, "scope": config.scope(), "since": 0}))
+    );
+}
+
 fn comment(id: u64, at: i64) -> Comment {
     Comment {
         id,
