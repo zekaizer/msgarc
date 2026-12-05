@@ -21,7 +21,35 @@ pub(crate) struct Http {
     agent: ureq::Agent,
     base: BaseUrl,
     auth: Auth,
+    route: Route,
     max_body: u64,
+}
+
+/// How the requests travel, for the message of one that got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Route {
+    tls: bool,
+    /// Through the proxy that the environment names.
+    proxied: bool,
+}
+
+impl Route {
+    fn way(self) -> &'static str {
+        if self.proxied {
+            ", through the proxy that the environment names"
+        } else {
+            ", without a proxy"
+        }
+    }
+
+    /// `proxy` is the one the agent takes from the environment; `NO_PROXY` may except the host.
+    fn of(base: &BaseUrl, proxy: Option<&ureq::Proxy>) -> Route {
+        let uri = base.endpoint("").parse::<ureq::http::Uri>().ok();
+        Route {
+            tls: base.is_tls(),
+            proxied: proxy.is_some_and(|proxy| uri.is_none_or(|uri| !proxy.is_no_proxy(&uri))),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -101,6 +129,7 @@ impl Http {
         } else {
             ureq::Proxy::try_from_env()
         };
+        let route = Route::of(&config.base_url, proxy.as_ref());
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // ureq drops the token on a redirect; the run would go on anonymously.
@@ -115,6 +144,7 @@ impl Http {
             agent,
             base: config.base_url.clone(),
             auth,
+            route,
             max_body: MAX_BODY,
         })
     }
@@ -150,7 +180,9 @@ impl Http {
         if let Auth::Bearer { token, .. } = &self.auth {
             request = request.header("Authorization", &format!("Bearer {}", token.0));
         }
-        let mut response = request.call().map_err(|e| transport(e, &what))?;
+        let mut response = request
+            .call()
+            .map_err(|e| transport(e, &what, self.route))?;
         let status = response.status().as_u16();
         let hints = hints(response.headers(), jiff::Timestamp::now());
         let date = response
@@ -163,7 +195,7 @@ impl Http {
             .with_config()
             .limit(self.max_body)
             .read_to_string()
-            .map_err(|e| transport(e, &what))?;
+            .map_err(|e| transport(e, &what, self.route))?;
         Ok(Answer {
             what,
             status,
@@ -230,13 +262,39 @@ impl Source for Http {
 
 /// A request that got no status: a lookup, a connection or an answer that broke may pass, a
 /// certificate or a body that is not UTF-8 does not.
-fn transport(error: ureq::Error, what: &str) -> Failure {
+fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
+    use std::io::ErrorKind;
     let text = shown(&error.to_string());
     match error {
+        // What rustls says of a first record that is no TLS: a server that speaks plain HTTP.
+        ureq::Error::Io(ref io)
+            if route.tls
+                && io.kind() == ErrorKind::InvalidData
+                && text.contains("InvalidContentType") =>
+        {
+            Failure::Fatal(format!(
+                "{what}: {text}; the server did not answer with TLS: is base_url an http address?"
+            ))
+        }
         // rustls reports a certificate it does not trust, and std a body that is not UTF-8, as
         // InvalidData.
-        ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData => {
+        ureq::Error::Io(ref io) if io.kind() == ErrorKind::InvalidData => {
             Failure::Fatal(format!("{what}: {text}"))
+        }
+        // No connection was made: a dead proxy and a dead Jira fail alike, so the message says
+        // which way the request went.
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
+            Failure::Transient(format!("{what}: {text}{}", route.way()))
+        }
+        ureq::Error::Io(ref io)
+            if matches!(
+                io.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+            ) =>
+        {
+            Failure::Transient(format!("{what}: {text}{}", route.way()))
         }
         // A page of many issues with long changelogs may take longer than the timeout.
         ureq::Error::Timeout(_) if what.ends_with(SEARCH) => Failure::Transient(format!(
@@ -244,8 +302,6 @@ fn transport(error: ureq::Error, what: &str) -> Failure {
         )),
         ureq::Error::Timeout(_)
         | ureq::Error::Io(_)
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::HostNotFound
         | ureq::Error::Protocol(_)
         | ureq::Error::BodyStalled => Failure::Transient(format!("{what}: {text}")),
         ureq::Error::BodyExceedsLimit(limit) => Failure::Fatal(format!(
@@ -687,15 +743,137 @@ mod tests {
         assert!(search_answered_with(ok, MAX_BODY).is_ok());
     }
 
+    const DIRECT: Route = Route {
+        tls: false,
+        proxied: false,
+    };
+
+    #[test]
+    fn a_connection_that_fails_says_whether_a_proxy_was_used() {
+        use std::io::{Error, ErrorKind};
+        let failures: [fn() -> ureq::Error; 5] = [
+            || ureq::Error::Io(Error::from(ErrorKind::ConnectionRefused)),
+            || ureq::Error::Io(Error::from(ErrorKind::HostUnreachable)),
+            || ureq::Error::Io(Error::from(ErrorKind::NetworkUnreachable)),
+            || ureq::Error::ConnectionFailed,
+            || ureq::Error::HostNotFound,
+        ];
+        for failure in failures {
+            let shown = failure().to_string();
+            for (proxied, says) in [
+                (true, ", through the proxy that the environment names"),
+                (false, ", without a proxy"),
+            ] {
+                let route = Route { tls: true, proxied };
+                let failure = transport(failure(), PATH, route);
+                assert_eq!(
+                    failure,
+                    Failure::Transient(format!("{PATH}: {shown}{says}"))
+                );
+            }
+        }
+        // A connection that was made says nothing of the way.
+        let failure = transport(
+            ureq::Error::Io(Error::from(ErrorKind::ConnectionReset)),
+            PATH,
+            DIRECT,
+        );
+        assert!(
+            matches!(&failure, Failure::Transient(m) if !m.contains("proxy")),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_goes_through_the_proxy_of_the_environment_unless_no_proxy_names_the_host() {
+        let base = |url: &str| config(json!({"base_url": url})).base_url;
+        let proxy = ureq::Proxy::new("http://proxy.example.com:3128").unwrap();
+        let excepted = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+            .host("proxy.example.com")
+            .port(3128)
+            .no_proxy("jira.example.com")
+            .build()
+            .unwrap();
+        let through = Route {
+            tls: true,
+            proxied: true,
+        };
+        let direct = Route {
+            tls: true,
+            proxied: false,
+        };
+        let jira = base("https://jira.example.com/jira");
+        assert_eq!(Route::of(&jira, Some(&proxy)), through);
+        assert_eq!(Route::of(&jira, Some(&excepted)), direct);
+        assert_eq!(Route::of(&jira, None), direct);
+        assert_eq!(
+            Route::of(&base("http://other.example.com"), Some(&excepted)),
+            Route {
+                tls: false,
+                proxied: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_server_that_answers_tls_with_plain_http_is_asked_about_base_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Reads the one record of the client's hello whole, so that the close resets nothing.
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0; 5];
+            stream.read_exact(&mut head).unwrap();
+            let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+            stream.read_exact(&mut hello).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let config = config(json!({"base_url": format!("https://{address}")}));
+        let mut http = Http::connect(&config, |_| None).unwrap();
+        let query = Query {
+            jql: &config.jql,
+            from: None,
+            until: crate::jira::Ms(1),
+            start_at: 0,
+            max_results: 100,
+        };
+        let result = http.search(&query);
+        server.join().unwrap();
+        match result {
+            Err(Failure::Fatal(message)) => assert!(
+                message.ends_with(
+                    "; the server did not answer with TLS: is base_url an http address?"
+                ),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // The same fault of a server reached without TLS, were there one, says nothing of it.
+        let garbled = || {
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "received corrupt message of type InvalidContentType",
+            ))
+        };
+        let failure = transport(garbled(), PATH, DIRECT);
+        assert!(
+            matches!(&failure, Failure::Fatal(m) if !m.contains("base_url")),
+            "{failure:?}"
+        );
+    }
+
     #[test]
     fn a_search_that_times_out_names_page_size() {
         let timeout = || ureq::Error::Timeout(ureq::Timeout::Global);
-        let failure = transport(timeout(), PATH);
+        let failure = transport(timeout(), PATH, DIRECT);
         assert!(
             matches!(&failure, Failure::Transient(m) if m.contains("lower page_size")),
             "{failure:?}"
         );
-        let failure = transport(timeout(), "GET /rest/api/2/issue/1/comment");
+        let failure = transport(timeout(), "GET /rest/api/2/issue/1/comment", DIRECT);
         assert!(
             matches!(&failure, Failure::Transient(m) if !m.contains("page_size")),
             "{failure:?}"
@@ -717,7 +895,7 @@ mod tests {
         ];
         for error in transient {
             let shown = error.to_string();
-            let failure = transport(error, PATH);
+            let failure = transport(error, PATH, DIRECT);
             assert!(
                 matches!(&failure, Failure::Transient(m) if m.starts_with(PATH)),
                 "{shown}: {failure:?}"
@@ -739,7 +917,7 @@ mod tests {
         ];
         for error in fatal {
             let shown = error.to_string();
-            let failure = transport(error, PATH);
+            let failure = transport(error, PATH, DIRECT);
             assert!(
                 matches!(&failure, Failure::Fatal(m) if m.starts_with(PATH)),
                 "{shown}: {failure:?}"
