@@ -462,10 +462,7 @@ fn comments_beyond_the_search_answer_are_paged() {
         .collect();
     assert_eq!(
         pages,
-        [
-            ("/rest/api/2/issue/1/comment".to_string(), 2),
-            ("/rest/api/2/issue/1/comment".to_string(), 4)
-        ]
+        [0, 2, 4].map(|at| ("/rest/api/2/issue/1/comment".to_string(), at))
     );
     assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5"]);
 }

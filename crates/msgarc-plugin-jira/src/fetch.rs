@@ -659,11 +659,10 @@ pub(crate) fn run<S: Source, W: Write>(
     Ok(())
 }
 
-/// Reads the comments that the search answer left out. A count that changes between pages
-/// moved the offsets, so the paging starts again from 0, up to `MAX_RESTARTS` times. A page that
-/// adds nothing to the first pass starts it again from 0 as well: the search answer did not hold
-/// the first comments of the issue, or the offsets moved with the count unchanged. A pass from 0
-/// reads up to the count.
+/// Reads every comment of an issue whose search answer holds fewer than its count, from offset 0
+/// and merged by id: which of them that answer holds, and in which order, is not relied on. A
+/// count that changes between pages moved the offsets, so the paging starts again from 0, up to
+/// `MAX_RESTARTS` times.
 fn complete<S: Source, W: Write>(
     source: &mut S,
     sleeper: &mut impl Sleeper,
@@ -671,50 +670,44 @@ fn complete<S: Source, W: Write>(
     issue: &mut Issue,
 ) -> Result<(), String> {
     let id = issue.id;
+    if issue.comments.list.len() as u32 >= issue.comments.total {
+        return Ok(());
+    }
     let what = format!("GET /rest/api/2/issue/{}/comment", id.0);
-    let mut start_at = issue.comments.list.len() as u32;
+    let mut start_at = 0;
     let mut restarts = 0;
     while start_at < issue.comments.total {
         let Some(page) = call(out, sleeper, &what, || source.comments(id, start_at))? else {
-            out.log(
+            return out.log(
                 "warn",
                 &format!(
                     "issue {} is gone or hidden since the search; the comments read so far are kept",
                     id.0
                 ),
-            )?;
-            break;
+            );
         };
         let got = page.comments.len() as u32;
         let moved = page.total != issue.comments.total;
-        let new = issue.comments.absorb(page);
-        let repeated = got > 0 && new == 0 && restarts == 0;
-        if moved || repeated {
-            if restarts == MAX_RESTARTS {
-                out.log(
-                    "warn",
-                    &format!(
-                        "the comments of issue {} kept changing while being read; the ones read are kept",
-                        id.0
-                    ),
-                )?;
-                break;
-            }
+        issue.comments.absorb(page);
+        if moved && restarts < MAX_RESTARTS {
             restarts += 1;
             start_at = 0;
             continue;
         }
-        if got == 0 {
-            out.log(
-                "warn",
-                &format!(
-                    "the comments of issue {} changed while being read; a later run reads them again",
-                    id.0
-                ),
-            )?;
+        if moved || got == 0 {
             break;
         }
         start_at += got;
+    }
+    let read = issue.comments.list.len() as u32;
+    if read < issue.comments.total {
+        out.log(
+            "warn",
+            &format!(
+                "the paging of the comments of issue {} ended at {read} of {}; the ones read are kept",
+                id.0, issue.comments.total
+            ),
+        )?;
     }
     Ok(())
 }

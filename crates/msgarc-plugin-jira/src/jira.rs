@@ -113,9 +113,8 @@ pub(crate) struct Comments {
 }
 
 impl Comments {
-    /// Adds the comments of `page` that are not here yet and returns how many were new.
-    pub(crate) fn absorb(&mut self, page: CommentPage) -> usize {
-        let before = self.list.len();
+    /// Adds the comments of `page` that are not here yet.
+    pub(crate) fn absorb(&mut self, page: CommentPage) {
         for comment in page.comments {
             if !self.list.iter().any(|known| known.id == comment.id) {
                 self.list.push(comment);
@@ -124,7 +123,6 @@ impl Comments {
         self.list
             .sort_by_key(|comment| (comment.created.ms, comment.id));
         self.total = page.total;
-        self.list.len() - before
     }
 }
 
@@ -991,10 +989,12 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(page.total, 3);
         assert_eq!(page.comments.len(), 2);
-        assert_eq!(issue.comments.absorb(page.clone()), 1);
-        let ids: Vec<u64> = issue.comments.list.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [20003, 20001, 20002]);
-        assert_eq!(issue.comments.absorb(page), 0);
+        let ids =
+            |issue: &Issue| -> Vec<u64> { issue.comments.list.iter().map(|c| c.id).collect() };
+        issue.comments.absorb(page.clone());
+        assert_eq!(ids(&issue), [20003, 20001, 20002]);
+        issue.comments.absorb(page);
+        assert_eq!(ids(&issue), [20003, 20001, 20002]);
     }
 
     #[test]
