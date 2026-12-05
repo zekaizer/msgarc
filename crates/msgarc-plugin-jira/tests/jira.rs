@@ -131,6 +131,46 @@ fn a_token_goes_as_bearer_to_base_url_only_and_into_no_message() {
 }
 
 #[test]
+fn a_token_the_server_sends_back_is_in_no_message() {
+    // A proxy that answers 403 with the request's headers in its body.
+    let echo = |text: String| json!({"errorMessages": [text], "errors": {}}).to_string();
+    for body in [
+        echo(format!("Forbidden. Authorization: Bearer {TOKEN}")),
+        // The message is cut inside the token.
+        echo(format!("{}{TOKEN}", "x".repeat(288))),
+    ] {
+        let jira = FakeJira::start();
+        jira.reply("/rest/api/2/search", 403, "", &body);
+        let run = fetch(&jira.config(json!({})), &Value::Null);
+        assert!(!run.success);
+        assert!(
+            run.stderr.contains("403") && run.stderr.contains("***"),
+            "{}",
+            run.stderr
+        );
+        for output in [&run.stdout, &run.stderr] {
+            assert!(!output.contains(&TOKEN[..6]), "{output}");
+        }
+    }
+
+    // An issue that cannot be read, whose key is the token, is named in a `log` record.
+    let jira = FakeJira::start();
+    jira.add(FakeIssue {
+        key: TOKEN.to_string(),
+        description: Some("@@".to_string()),
+        ..issue(1, T)
+    });
+    jira.set(|state| state.rewrite = Some(("@@".to_string(), "\\ud83d".to_string())));
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.logs()[1],
+        "issue *** (id 1) cannot be read and is left out: fields.description holds text that is not valid JSON"
+    );
+    assert!(!run.stdout.contains(&TOKEN[..6]), "{}", run.stdout);
+}
+
+#[test]
 fn a_redirect_is_not_followed() {
     let jira = FakeJira::start();
     let elsewhere = FakeJira::start();

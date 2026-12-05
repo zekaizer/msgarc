@@ -30,14 +30,16 @@ pub fn serve(
         Op::Fetch => {
             let resume = fetch::resume(request.cursor, &config.scope())?;
             let mut jira = http::Http::connect(&config, |name| std::env::var(name).ok())?;
-            let mut out = fetch::Out::new(output);
+            // A server may send the token back: no `log` record and no error message holds it.
+            let mut out = fetch::Out::new(output).hiding(jira.token());
             fetch::run(
                 &mut jira,
                 &mut fetch::ThreadSleeper,
                 &config,
                 resume,
                 &mut out,
-            )?;
+            )
+            .map_err(|message| out.hide(&message))?;
             out.record(&Record::<Value>::Done)
         }
         Op::Annotate => annotate(input, &mut output),

@@ -4,6 +4,15 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+/// How much of a text that the server sent a message shows.
+const MAX_SHOWN_CHARS: usize = 300;
+
+/// A text that the server sent, as a message shows it. No message takes such a text another
+/// way: an answer may hold megabytes where a key or a time belongs.
+pub(crate) fn shown(text: &str) -> String {
+    text.chars().take(MAX_SHOWN_CHARS).collect()
+}
+
 /// Milliseconds since the Unix epoch, the unit of `updated` in JQL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Ms(pub i64);
@@ -21,7 +30,7 @@ pub(crate) struct Stamp {
 impl Stamp {
     /// Accepts `Z`, `+hh:mm` and Jira's `+hhmm`; writes `+hh:mm`.
     pub(crate) fn parse(raw: &str) -> Result<Stamp, String> {
-        let not_a_time = |e: String| format!("{raw:?} is not a time: {e}");
+        let not_a_time = |e: String| format!("{:?} is not a time: {}", shown(raw), shown(&e));
         let at: jiff::Timestamp = raw
             .parse()
             .map_err(|e: jiff::Error| not_a_time(e.to_string()))?;
@@ -240,12 +249,16 @@ pub(crate) fn http_date(text: &str) -> Result<jiff::Timestamp, String> {
     fixdate()
         .or_else(|_| obsolete("%A, %d-%b-%y %H:%M:%S GMT"))
         .or_else(|_| obsolete("%a %b %e %H:%M:%S %Y"))
-        .map_err(|_| format!("{text:?} is not an HTTP date"))
+        .map_err(|_| format!("{:?} is not an HTTP date", shown(text)))
 }
 
 fn json<'a, T: Deserialize<'a>>(body: &'a str, what: &str) -> Result<T, String> {
-    serde_json::from_str(body)
-        .map_err(|e| format!("the answer to {what} is not what Jira sends: {e}"))
+    serde_json::from_str(body).map_err(|e| {
+        format!(
+            "the answer to {what} is not what Jira sends: {}",
+            shown(&e.to_string())
+        )
+    })
 }
 
 /// Why the JSON of one issue of a search answer gives no issue.
@@ -265,7 +278,7 @@ fn named(raw: &str, at: usize) -> String {
     let key = wire
         .as_ref()
         .and_then(|wire| text(wire.key))
-        .map(|key| crate::item::first(&key, crate::item::MAX_NAME_CHARS));
+        .map(|key| shown(&key));
     let id = wire
         .as_ref()
         .and_then(|wire| text(wire.id))
@@ -325,7 +338,8 @@ fn issue(raw: &str) -> Result<Issue, Unread> {
     list.dedup_by_key(|comment| comment.id);
     let changelog: wire::Changelog = member(wire.changelog, "changelog")?.ok_or_else(|| {
         Unread::Search(format!(
-            "the answer lacks the changelog of issue {key} (id {id})"
+            "the answer lacks the changelog of issue {} (id {id})",
+            shown(&key)
         ))
     })?;
     let returned = changelog.histories.len() as u32;
@@ -381,7 +395,7 @@ fn issue(raw: &str) -> Result<Issue, Unread> {
 fn comments(wire: Vec<wire::Comment>, owner: &str) -> Result<Vec<Comment>, String> {
     wire.into_iter()
         .map(|c| {
-            let at = |field: &str| format!("{owner}: comment {}: {field}", c.id);
+            let at = |field: &str| format!("{owner}: comment {}: {field}", shown(&c.id));
             let created = c
                 .created
                 .as_deref()
@@ -402,7 +416,7 @@ fn comments(wire: Vec<wire::Comment>, owner: &str) -> Result<Vec<Comment>, Strin
 
 fn number(text: &str, what: &str) -> Result<u64, String> {
     text.parse()
-        .map_err(|_| format!("{what} is not a number: {text:?}"))
+        .map_err(|_| format!("{what} is not a number: {:?}", shown(text)))
 }
 
 /// A user Jira names by neither key nor name is no one.
@@ -894,6 +908,42 @@ pub(crate) mod tests {
                 "the issue of id 10002 cannot be read and is left out: key holds text that is not valid JSON"
             ]
         );
+    }
+
+    #[test]
+    fn a_text_of_five_megabytes_in_an_answer_makes_no_long_message() {
+        let huge = "K".repeat(5_000_000);
+        let short = |message: &str| {
+            assert!(message.len() < 800, "{} bytes", message.len());
+            assert!(message.contains(&"K".repeat(200)) && !message.contains(&"K".repeat(301)));
+        };
+
+        let mut answer = search_answer();
+        answer["issues"][0]["key"] = json!(huge);
+        drop_member(&mut answer["issues"][0], "changelog");
+        short(&parse_search(&answer.to_string()).unwrap_err());
+
+        let page = page_with_a_damaged_issue(
+            |issue| {
+                issue["key"] = json!(huge);
+                drop_member(&mut issue["fields"], "updated");
+            },
+            None,
+        );
+        short(&page.left_out[0]);
+
+        let mut answer = search_answer();
+        answer["total"] = json!(huge);
+        short(&parse_search(&answer.to_string()).unwrap_err());
+
+        let comments = json!({"total": 1, "comments": [{"id": "1", "created": huge}]});
+        short(&parse_comments(&comments.to_string()).unwrap_err());
+        let comments = json!({"total": 1, "comments": [{"id": huge, "created": "2026-11-02T11:00:00.000+0000"}]});
+        short(&parse_comments(&comments.to_string()).unwrap_err());
+
+        let info = json!({"version": "10.3.26", "serverTime": huge}).to_string();
+        short(&parse_server_info(&info, None).unwrap_err());
+        short(&parse_server_info(r#"{"version": "10.3.26"}"#, Some(&huge)).unwrap_err());
     }
 
     #[test]

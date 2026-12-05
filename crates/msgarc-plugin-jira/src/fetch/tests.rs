@@ -665,6 +665,32 @@ fn a_blocking_operation_follows_a_line() {
     assert_eq!(msgs[2], "progress");
 }
 
+#[test]
+fn no_log_record_holds_the_token_or_the_start_of_it_that_a_cut_left() {
+    let timeline = Timeline::default();
+    let token = "pat-6f1d0e2c9b8a";
+    let mut out = out(&timeline, None).hiding(Some(token.to_string()));
+    out.log(
+        "warn",
+        &format!("403: Authorization: Bearer {token}; again {token}{token}, cut pat-6f, short pat-6 stays"),
+    )
+    .unwrap();
+    assert_eq!(
+        lines(&timeline)[0]["msg"],
+        "403: Authorization: Bearer ***; again ******, cut ***, short pat-6 stays"
+    );
+    assert_eq!(
+        out.hide(&format!("{token} at the start")),
+        "*** at the start"
+    );
+    assert_eq!(out.hide("한글 pat-6f1d0e 끝"), "한글 *** 끝");
+    out.record(&json!({"type": "item", "text": token})).unwrap();
+    assert_eq!(lines(&timeline)[1]["text"], token, "an item is Jira's data");
+
+    let plain = Out::new(Vec::new());
+    assert_eq!(plain.hide("pat-6f1d0e2c9b8a"), "pat-6f1d0e2c9b8a");
+}
+
 /// A request that answers from a script and records itself on the timeline.
 fn scripted<T: Clone>(
     timeline: &Timeline,
@@ -1284,10 +1310,7 @@ fn a_long_version_is_cut_in_the_log() {
     model.version = "9".repeat(5_000);
     let run = Host::default().fetch(&mut model, &config(10), None);
     assert_eq!(run.result, Ok(()));
-    assert_eq!(
-        run.logs()[0],
-        format!("Jira {} (Server)", "9".repeat(1_000))
-    );
+    assert_eq!(run.logs()[0], format!("Jira {} (Server)", "9".repeat(300)));
 }
 
 #[test]

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::config::{Config, Jql};
 use crate::item;
-use crate::jira::{CommentPage, Issue, IssueId, Ms, Page, ServerInfo};
+use crate::jira::{CommentPage, Issue, IssueId, Ms, Page, ServerInfo, shown};
 
 const SECOND_MS: i64 = 1000;
 /// The widest window a sweep reads: one that follows sweeps that found no usable time doubles.
@@ -100,6 +100,8 @@ pub(crate) struct Out<W: Write> {
     lines: u64,
     /// `lines` when the previous blocking operation began.
     mark: Option<u64>,
+    /// The token: a server may send it back, and no `log` record may hold it.
+    secret: Option<String>,
 }
 
 impl<W: Write> Out<W> {
@@ -108,6 +110,19 @@ impl<W: Write> Out<W> {
             w,
             lines: 0,
             mark: None,
+            secret: None,
+        }
+    }
+
+    pub(crate) fn hiding(self, secret: Option<String>) -> Out<W> {
+        Out { secret, ..self }
+    }
+
+    /// `message` without the secret, for a text that leaves the plugin another way than `log`.
+    pub(crate) fn hide(&self, message: &str) -> String {
+        match self.secret.as_deref() {
+            Some(secret) if !secret.is_empty() => hide(message, secret),
+            _ => message.to_string(),
         }
     }
 
@@ -120,7 +135,7 @@ impl<W: Write> Out<W> {
     pub(crate) fn log(&mut self, level: &str, msg: &str) -> Result<(), String> {
         self.record(&Record::<Value>::Log {
             level: level.to_string(),
-            msg: msg.to_string(),
+            msg: self.hide(msg),
         })
     }
 
@@ -132,6 +147,34 @@ impl<W: Write> Out<W> {
         self.mark = Some(self.lines);
         Ok(())
     }
+}
+
+/// The shortest start of a secret that is hidden: a text cut for a message may end inside it.
+const HIDDEN_START_CHARS: usize = 6;
+
+/// `message` with `***` for each `secret` in it and for each start of `secret` of at least
+/// `HIDDEN_START_CHARS` characters.
+fn hide(message: &str, secret: &str) -> String {
+    let whole = secret.chars().count();
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(first) = rest.chars().next() {
+        let same = rest
+            .chars()
+            .zip(secret.chars())
+            .take_while(|(here, there)| here == there);
+        let (chars, bytes) = same.fold((0, 0), |(chars, bytes), (c, _)| {
+            (chars + 1, bytes + c.len_utf8())
+        });
+        if chars == whole || chars >= HIDDEN_START_CHARS {
+            out.push_str("***");
+            rest = &rest[bytes..];
+        } else {
+            out.push(first);
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    out
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -534,8 +577,8 @@ pub(crate) fn run<S: Source, W: Write>(
         "info",
         &format!(
             "Jira {} ({})",
-            item::first(&info.version, item::MAX_NAME_CHARS),
-            item::first(&info.deployment, item::MAX_NAME_CHARS)
+            shown(&info.version),
+            shown(&info.deployment)
         ),
     )?;
     if resume == Resume::Foreign {

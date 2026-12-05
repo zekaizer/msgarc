@@ -6,7 +6,7 @@ use crate::config::{BaseUrl, Config};
 use crate::fetch::{Failure, Query, Source};
 use crate::jira::{
     CommentPage, IssueId, Page, ServerInfo, http_date, parse_comments, parse_search,
-    parse_server_info,
+    parse_server_info, shown,
 };
 
 /// A request, its body included, ends within this.
@@ -119,6 +119,14 @@ impl Http {
         })
     }
 
+    /// The token, for the one place that keeps it out of what the plugin writes.
+    pub(crate) fn token(&self) -> Option<String> {
+        match &self.auth {
+            Auth::Anonymous => None,
+            Auth::Bearer { token, .. } => Some(token.0.clone()),
+        }
+    }
+
     /// The body of a 2xx answer to `GET path`, and its `Date` header.
     fn get(
         &self,
@@ -223,27 +231,28 @@ impl Source for Http {
 /// A request that got no status: a lookup, a connection or an answer that broke may pass, a
 /// certificate or a body that is not UTF-8 does not.
 fn transport(error: ureq::Error, what: &str) -> Failure {
+    let text = shown(&error.to_string());
     match error {
         // rustls reports a certificate it does not trust, and std a body that is not UTF-8, as
         // InvalidData.
         ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData => {
-            Failure::Fatal(format!("{what}: {error}"))
+            Failure::Fatal(format!("{what}: {text}"))
         }
         // A page of many issues with long changelogs may take longer than the timeout.
         ureq::Error::Timeout(_) if what.ends_with(SEARCH) => Failure::Transient(format!(
-            "{what}: {error}; if this keeps happening, lower page_size"
+            "{what}: {text}; if this keeps happening, lower page_size"
         )),
         ureq::Error::Timeout(_)
         | ureq::Error::Io(_)
         | ureq::Error::ConnectionFailed
         | ureq::Error::HostNotFound
         | ureq::Error::Protocol(_)
-        | ureq::Error::BodyStalled => Failure::Transient(format!("{what}: {error}")),
+        | ureq::Error::BodyStalled => Failure::Transient(format!("{what}: {text}")),
         ureq::Error::BodyExceedsLimit(limit) => Failure::Fatal(format!(
             "{what}: the answer is larger than {} MiB; lower page_size",
             limit >> 20
         )),
-        error => Failure::Fatal(format!("{what}: {error}")),
+        _ => Failure::Fatal(format!("{what}: {text}")),
     }
 }
 
@@ -262,12 +271,12 @@ pub(crate) fn judge(
             Some(kind) if kind.to_ascii_lowercase().contains("json") => Ok(()),
             kind => fatal(format!(
                 "the answer is not Jira's JSON (content-type {}); base_url may lead to a login page or a proxy",
-                kind.as_deref().unwrap_or("none")
+                shown(kind.as_deref().unwrap_or("none"))
             )),
         },
         300..=399 => {
             let target = hints.location.as_deref().unwrap_or("nowhere");
-            let target = target.split(['?', '#']).next().unwrap_or_default();
+            let target = shown(target.split(['?', '#']).next().unwrap_or_default());
             fatal(format!(
                 "the server redirects to {target}; set base_url to the final address (a redirect would drop the token, so the plugin does not follow it)"
             ))
@@ -283,7 +292,7 @@ pub(crate) fn judge(
             hints
                 .login_reason
                 .as_deref()
-                .map(|reason| format!(" ({reason})"))
+                .map(|reason| format!(" ({})", shown(reason)))
                 .unwrap_or_default(),
             jira_message(body)
         )),
@@ -327,8 +336,7 @@ fn jira_message(body: &str) -> String {
     if messages.is_empty() {
         return String::new();
     }
-    let text: String = messages.join("; ").chars().take(1000).collect();
-    format!(": {text}")
+    format!(": {}", shown(&messages.join("; ")))
 }
 
 /// `now` is the local clock, which counts a dated `Retry-After` when the answer has no `Date`.
@@ -463,6 +471,35 @@ mod tests {
             );
         }
         assert!(fatal(judge(418, &Hints::default(), "", &bearer(), PATH)).contains("418"));
+    }
+
+    #[test]
+    fn a_long_text_of_the_server_is_cut_in_the_message() {
+        let huge = "K".repeat(5_000_000);
+        let short = |result: Result<(), Failure>| {
+            let message = fatal(result);
+            assert!(message.len() < 800, "{} bytes", message.len());
+            assert!(message.contains(&"K".repeat(200)) && !message.contains(&"K".repeat(301)));
+        };
+        let html = Hints {
+            content_type: Some(huge.clone()),
+            ..Hints::default()
+        };
+        short(judge(200, &html, "", &bearer(), PATH));
+        let moved = Hints {
+            location: Some(huge.clone()),
+            ..Hints::default()
+        };
+        short(judge(302, &moved, "", &bearer(), PATH));
+        let denied = Hints {
+            login_reason: Some(huge.clone()),
+            ..json_hints()
+        };
+        short(judge(403, &denied, "{}", &bearer(), PATH));
+        let errors = json!({"errorMessages": [huge]}).to_string();
+        for status in [400, 403, 404] {
+            short(judge(status, &json_hints(), &errors, &bearer(), PATH));
+        }
     }
 
     #[test]
