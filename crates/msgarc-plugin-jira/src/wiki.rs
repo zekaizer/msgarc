@@ -83,34 +83,44 @@ fn quotes(segment: &Segment) -> Vec<(usize, usize)> {
         let mut whole = None;
         let mut i = 0;
         while i < line.len() {
-            let next = line.get(i + 1);
-            i += match line[i] {
-                '\\' if next.is_some_and(|n| *n == '\\' || ESCAPABLE.contains(*n)) => 2,
-                '[' => link(&line[i..]).map_or(1, |(_, used)| used),
-                '{' if next == Some(&'{') => {
-                    span(line, i + 2, ['}', '}']).map_or(1, |close| close + 2 - i)
+            if let Some(used) = literal(line, i) {
+                i += used;
+                continue;
+            }
+            i += match macro_at(&line[i..]) {
+                Some(("quote", used)) => {
+                    let whole = *whole.get_or_insert_with(|| {
+                        let text: String = line.iter().collect();
+                        !matches!(shape(text.trim()), Shape::Plain)
+                    });
+                    found.push(match whole {
+                        true => (end, end),
+                        false => (start + i, start + i + used),
+                    });
+                    used
                 }
-                '{' => match macro_at(&line[i..]) {
-                    Some(("quote", used)) => {
-                        let whole = *whole.get_or_insert_with(|| {
-                            let text: String = line.iter().collect();
-                            !matches!(shape(text.trim()), Shape::Plain)
-                        });
-                        found.push(match whole {
-                            true => (end, end),
-                            false => (start + i, start + i + used),
-                        });
-                        used
-                    }
-                    Some((_, used)) => used,
-                    None => 1,
-                },
-                _ => 1,
+                Some((_, used)) => used,
+                None => 1,
             };
         }
         start = end + 1;
     }
     found
+}
+
+/// How many characters at `line[i]` `inline` reads as text or as a link whatever macro they
+/// hold: an escaped character or a line break, a link, `{{...}}` or a `{{` without its closer.
+/// None when `inline` may read a macro there.
+fn literal(line: &[char], i: usize) -> Option<usize> {
+    let next = line.get(i + 1);
+    match line[i] {
+        '\\' if next.is_some_and(|n| *n == '\\' || ESCAPABLE.contains(*n)) => Some(2),
+        '[' => link(&line[i..]).map(|(_, used)| used),
+        '{' if next == Some(&'{') => {
+            Some(span(line, i + 2, ['}', '}']).map_or(1, |close| close + 2 - i))
+        }
+        _ => None,
+    }
 }
 
 /// How far an inline closer, a link or an image may lie from its opener: bounds the work per
@@ -139,43 +149,57 @@ enum Segment {
     },
 }
 
-/// `{code}` and `{noformat}` blocks and the prose around them. An opener without its closer is
-/// prose.
+/// `{code}` and `{noformat}` blocks and the prose around them. A block runs from such a macro to
+/// the next one of its name, and one without that closer is prose. A macro that `inline` reads
+/// as text or inside a link is neither: after a `\`, inside `{{...}}` or a link.
 fn segments(chars: &[char]) -> Vec<Segment> {
-    let mut out = vec![];
-    let mut prose = vec![];
-    let mut i = 0;
-    while i < chars.len() {
-        if let Some((name, used)) = macro_at(&chars[i..])
-            && (name == "code" || name == "noformat")
-            && let Some((body, after)) = closing(chars, i + used, name)
-        {
-            if !prose.is_empty() {
-                out.push(Segment::Prose(std::mem::take(&mut prose)));
-            }
-            out.push(Segment::Verbatim {
-                title: title(&chars[i..i + used]),
-                body,
-            });
-            i = after;
-            continue;
+    // The start, the length and the name of each block macro. One pass reads the whole text as
+    // prose, so a macro is a block macro or not whichever block is open: the cost stays linear.
+    let mut found: Vec<(usize, usize, &str)> = vec![];
+    let mut start: usize = 0;
+    // A macro may end after its line.
+    let mut next: usize = 0;
+    for line in chars.split(|c| *c == '\n') {
+        let mut i = next.saturating_sub(start);
+        while i < line.len() {
+            i += match literal(line, i) {
+                Some(used) => used,
+                None => match macro_at(&chars[start + i..]) {
+                    Some((name @ ("code" | "noformat"), used)) => {
+                        found.push((start + i, used, name));
+                        used
+                    }
+                    _ => 1,
+                },
+            };
         }
-        prose.push(chars[i]);
-        i += 1;
+        next = start + i;
+        start += line.len() + 1;
     }
-    if !prose.is_empty() {
-        out.push(Segment::Prose(prose));
+    let mut out = vec![];
+    let mut prose = 0;
+    let mut k = 0;
+    while k < found.len() {
+        let (open, used, name) = found[k];
+        // A search that fails is the last one for its name: no later macro has it.
+        let Some(close) = (k + 1..found.len()).find(|j| found[*j].2 == name) else {
+            k += 1;
+            continue;
+        };
+        if open > prose {
+            out.push(Segment::Prose(chars[prose..open].to_vec()));
+        }
+        out.push(Segment::Verbatim {
+            title: title(&chars[open..open + used]),
+            body: chars[open + used..found[close].0].iter().collect(),
+        });
+        prose = found[close].0 + found[close].1;
+        k = close + 1;
+    }
+    if prose < chars.len() {
+        out.push(Segment::Prose(chars[prose..].to_vec()));
     }
     out
-}
-
-/// The text up to the next `{name}` from `from`, and the index after that macro.
-fn closing(chars: &[char], from: usize, name: &str) -> Option<(String, usize)> {
-    (from..chars.len()).find_map(|j| {
-        look(true);
-        let (found, used) = macro_at(&chars[j..])?;
-        (found == name).then(|| (chars[from..j].iter().collect(), j + used))
-    })
 }
 
 /// `{name}` or `{name:parameters}` of a known name at the start of `s`: the name and the
@@ -894,6 +918,68 @@ mod tests {
     }
 
     #[test]
+    fn an_escaped_code_or_noformat_macro_is_text_and_opens_or_closes_no_block() {
+        for (wiki, text) in [
+            ("Type \\{code} then {code}x{code}", "Type {code} then\nx"),
+            (
+                "Write \\{code:zebra} then {code}x{code}",
+                "Write {code:zebra} then\nx",
+            ),
+            (
+                "Use \\{noformat} here, then {noformat}raw *x*{noformat}",
+                "Use {noformat} here, then\nraw *x*",
+            ),
+            (
+                "Use \\{noformat} and \\{noformat} as written.",
+                "Use {noformat} and {noformat} as written.",
+            ),
+            (
+                "{quote}\nI typed \\{code} here.\n{quote}\nMy answer: use {code}x{code}",
+                "> I typed {code} here.\nMy answer: use\nx",
+            ),
+            (
+                "Set \\{code:java} first.\n{quote}\nquoted words\n{quote}\nthen {code}y{code}",
+                "Set {code:java} first.\n> quoted words\nthen\ny",
+            ),
+            (
+                "|a|\\{code}|b|\n|c|{code}|d|",
+                "a | {code} | b\nc | {code} | d",
+            ),
+            ("{code}a \\{code} b{code}", "a \\{code} b"),
+            ("zebra\\\\{code}x{code}", "zebra\nx"),
+            ("zebra\\\\\\{code}x{code}", "zebra\n{code}x{code}"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_code_or_noformat_macro_in_monospace_or_in_a_link_is_text_and_opens_or_closes_no_block() {
+        for (wiki, text) in [
+            (
+                "see {{\\{code}}} then {code}x{code}",
+                "see \\{code} then\nx",
+            ),
+            ("see {{{code}}} and {{{code}}}", "see {code} and {code}"),
+            ("{{code}} or {code}x{code}", "code or\nx"),
+            (
+                "see [a{code}b|https://example.com] and {code}x{code}",
+                "see a{code}b (https://example.com) and\nx",
+            ),
+            (
+                "{noformat}a {{{noformat}}} b{noformat}",
+                "a {{{noformat}}} b",
+            ),
+            (
+                "{code}see [a{code}b|https://example.com]{code}",
+                "see [a{code}b|https://example.com]",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn a_quote_macro_breaks_no_list_item_heading_table_row_or_link() {
         for (wiki, text) in [
             ("* {quote}alpha{quote}", "- alpha"),
@@ -1132,6 +1218,27 @@ mod tests {
         values
     }
 
+    /// The parameters of each `{code:...}` and `{noformat:...}` that no `\` escapes: the only
+    /// words a block may drop.
+    fn block_parameters(text: &str) -> String {
+        let mut words = String::new();
+        for open in ["{code:", "{noformat:"] {
+            for (at, _) in text.match_indices(open) {
+                let escapes = text[..at].chars().rev().take_while(|c| *c == '\\').count();
+                if escapes % 2 == 0 {
+                    words.push_str(
+                        text[at + open.len()..]
+                            .split('}')
+                            .next()
+                            .unwrap_or_default(),
+                    );
+                    words.push(' ');
+                }
+            }
+        }
+        words
+    }
+
     #[test]
     fn punctuation_around_words_takes_none_of_them() {
         const WORDS: [&str; 6] = ["zebra", "quokka", "numbat", "wombat", "dingo", "koala"];
@@ -1172,6 +1279,8 @@ mod tests {
             "{??}",
             "{{{}",
             "{}}}",
+            "{code}",
+            "{noformat}",
         ];
         const AROUND: [&str; 7] = ["", "/", ".", ":", "$", "(", ")"];
         const EMPHASIS: [&str; 3] = ["*", "_", "??"];
@@ -1193,7 +1302,14 @@ mod tests {
                 let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
                 let token = match next(&mut state) % 15 {
                     0..=2 => word.to_string(),
-                    14 => "\\{quote}".to_string(),
+                    14 => match next(&mut state) % 6 {
+                        0 => "\\{quote}".to_string(),
+                        1 => "\\{code}".to_string(),
+                        2 => format!("\\{{code:{word}}}"),
+                        3 => "\\{noformat}".to_string(),
+                        4 => format!("\\{{noformat:{word}}}"),
+                        _ => "{{{code}}}".to_string(),
+                    },
                     13 => {
                         let mark = ["*", "_"][(next(&mut state) % 2) as usize];
                         format!("{mark}{{{mark}}}{word} {other}{{{mark}}}{mark}")
@@ -1222,24 +1338,26 @@ mod tests {
                 wiki.push_str(&token);
             }
             let text = plain(&wiki);
-            let tips = tooltips(&wiki) + &image_values(&wiki);
+            let tips = tooltips(&wiki) + &image_values(&wiki) + &block_parameters(&wiki);
             for word in WORDS {
                 assert!(
                     count(&text, word) + count(&tips, word) >= count(&wiki, word),
                     "{word} lost: {wiki:?} gave {text:?}"
                 );
             }
-            // A `{quote}` after an odd count of `\` is escaped: its name is text.
-            let escaped = wiki
-                .match_indices("{quote}")
-                .filter(|(at, _)| {
-                    wiki[..*at].chars().rev().take_while(|c| *c == '\\').count() % 2 == 1
-                })
-                .count();
-            assert!(
-                count(&text, "quote") + count(&tips, "quote") >= escaped,
-                "an escaped {{quote}} lost: {wiki:?} gave {text:?}"
-            );
+            // A macro after an odd count of `\` is escaped: its name is text.
+            for name in ["quote", "code", "noformat"] {
+                let escaped = wiki
+                    .match_indices(&format!("{{{name}"))
+                    .filter(|(at, _)| {
+                        wiki[..*at].chars().rev().take_while(|c| *c == '\\').count() % 2 == 1
+                    })
+                    .count();
+                assert!(
+                    count(&text, name) + count(&tips, name) >= escaped,
+                    "an escaped {{{name}}} lost: {wiki:?} gave {text:?}"
+                );
+            }
         }
     }
 
@@ -1259,6 +1377,14 @@ mod tests {
             format!("{{*}}{}", "a ".repeat(300)).repeat(100),
             "{*}{_}{-}{+}{^}{~}{??}".repeat(3_000),
             "{{{}".repeat(20_000),
+            "\\{code}".repeat(8_000),
+            "{{{code}}} ".repeat(5_000),
+            "[a{code}b|https://example.com] ".repeat(2_000),
+            format!("{{code}}{}", "\\{code}".repeat(8_000)),
+            format!("{{code}}{}", "[".repeat(50_000)),
+            format!("{{code}}{}", "{{".repeat(20_000)),
+            format!("{{noformat}}{}", "{code}x".repeat(8_000)),
+            "{code:[}".repeat(6_000),
         ] {
             LOOKED.with(|looked| looked.set(0));
             plain(&run);
