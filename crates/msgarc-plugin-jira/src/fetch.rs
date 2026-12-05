@@ -246,11 +246,19 @@ struct Seen {
     ids: BTreeSet<IssueId>,
 }
 
+/// A line for the log about the page a plan advanced over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Note {
+    Info(&'static str),
+    /// The run leaves issues unread that a later run reads.
+    Warn(&'static str),
+}
+
 #[derive(Debug)]
 pub(crate) struct Advance {
     pub emit: Vec<Issue>,
     pub next: Plan,
-    pub note: Option<&'static str>,
+    pub note: Option<Note>,
     /// How long to wait before the next search.
     pub wait: Duration,
 }
@@ -385,9 +393,9 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
         return Ok(Advance {
             emit: page.issues,
             next: Plan::Done { frontier: from },
-            note: Some(
+            note: Some(Note::Warn(
                 "a full page holds only issues edited within index_lag_seconds of the end of the run; a later run reads on once they are older",
-            ),
+            )),
             wait: Duration::ZERO,
         });
     }
@@ -457,7 +465,7 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
             seen: None,
             restarts: 0,
         }),
-        note: Some(note),
+        note: Some(Note::Info(note)),
         wait: Duration::ZERO,
     })
 }
@@ -495,7 +503,9 @@ impl Sweep {
                     restarts: self.restarts + 1,
                     ..self
                 }),
-                note: Some("the issues of that window changed while being read; reading it again"),
+                note: Some(Note::Info(
+                    "the issues of that window changed while being read; reading it again",
+                )),
                 wait: Duration::from_secs(1 << self.restarts),
             });
         }
@@ -616,8 +626,10 @@ pub(crate) fn run<S: Source, W: Write>(
             note,
             wait,
         } = plan.advance(page, horizon, config.page_size)?;
-        if let Some(note) = note {
-            out.log("info", note)?;
+        match note {
+            Some(Note::Info(note)) => out.log("info", note)?,
+            Some(Note::Warn(note)) => out.log("warn", note)?,
+            None => {}
         }
         for mut issue in emit {
             complete(source, sleeper, out, &mut issue)?;

@@ -313,7 +313,7 @@ fn a_full_page_of_issues_updated_during_the_run_ends_it_where_it_was() {
         .unwrap();
     assert_eq!(ids(&advance.emit), [1, 2]);
     assert_eq!(advance.next, done(Some(T)));
-    assert!(advance.note.is_some());
+    assert!(matches!(advance.note, Some(Note::Warn(_))));
 }
 
 #[test]
@@ -1754,11 +1754,12 @@ fn a_run_without_a_position_leaves_a_cursor_when_its_first_page_moves_nothing() 
     assert_eq!(run.ids(), ["i:1", "i:2"]);
     assert_eq!(run.cursors(), [0], "a cursor that claims nothing");
     assert_eq!(run.lines.last().unwrap(), &json!({"type": "done"}));
-    let logs = run.logs();
-    assert!(
-        logs.iter()
-            .any(|log| log.contains("index_lag_seconds") && log.contains("a later run reads on")),
-        "{logs:?}"
+    // The source lacks issues until a later run: a warning, not a note.
+    assert_eq!(
+        warnings(&run),
+        [
+            "a full page holds only issues edited within index_lag_seconds of the end of the run; a later run reads on once they are older"
+        ]
     );
     host.fetch(&mut model, &config, None);
     assert_eq!(model.searches.last().unwrap().from, None);
