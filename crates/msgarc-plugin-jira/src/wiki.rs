@@ -350,10 +350,15 @@ fn opener(s: &[char], i: usize, width: usize, edge: usize) -> bool {
             .is_some_and(|c| !c.is_whitespace() && *c != s[i] && *c != ')')
 }
 
-/// The closer of the one-character opener at `i`: after a non-space, at the edge of a word.
+/// The closer of the one-character opener at `i`: after a non-space, at the edge of a word, and
+/// not the mark of a brace form, so that `*{*}words{*}*` closes at its last `*`.
 fn closer(s: &[char], i: usize) -> Option<usize> {
-    (i + 2..s.len().min(i + SPAN))
-        .find(|&j| look(s[j] == s[i]) && !s[j - 1].is_whitespace() && closes(s, j + 1))
+    (i + 2..s.len().min(i + SPAN)).find(|&j| {
+        look(s[j] == s[i])
+            && !s[j - 1].is_whitespace()
+            && !(s[j - 1] == '{' && s.get(j + 1) == Some(&'}'))
+            && closes(s, j + 1)
+    })
 }
 
 /// Whether emphasis may close before `s[at..]`.
@@ -729,6 +734,25 @@ mod tests {
     }
 
     #[test]
+    fn a_brace_form_inside_the_mark_it_repeats_gives_its_words() {
+        for (wiki, text) in [
+            ("*{*}Summary:{*}*", "Summary:"),
+            (
+                "holds three *{*}separately{*}* optional lists",
+                "holds three separately optional lists",
+            ),
+            ("a *{*}bold{*}* b *{*}more{*}* c", "a bold b more c"),
+            ("_{_}slanted words{_}_ here", "slanted words here"),
+            ("a _{_}one{_}_ b _{_}two{_}_ c", "a one b two c"),
+            ("*{*}bold{*}* and _{_}slanted{_}_", "bold and slanted"),
+            ("(*{*}bold{*}*)", "(bold)"),
+            ("*a {*}b{*} c*", "a b c"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn a_brace_form_without_its_pair_on_the_line_stays_as_written() {
         for wiki in [
             "{*}x",
@@ -1047,8 +1071,12 @@ mod tests {
             for _ in 0..1 + next(&mut state) % 30 {
                 let word = WORDS[(next(&mut state) as usize) % WORDS.len()];
                 let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
-                let token = match next(&mut state) % 13 {
+                let token = match next(&mut state) % 14 {
                     0..=2 => word.to_string(),
+                    13 => {
+                        let mark = ["*", "_"][(next(&mut state) % 2) as usize];
+                        format!("{mark}{{{mark}}}{word} {other}{{{mark}}}{mark}")
+                    }
                     12 => {
                         let (open, close) = BRACES[(next(&mut state) as usize) % BRACES.len()];
                         format!("{open}{word} {other}{close}")
