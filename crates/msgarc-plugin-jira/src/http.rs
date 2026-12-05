@@ -291,9 +291,12 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
                 && io.kind() == ErrorKind::InvalidData
                 && text.contains("InvalidContentType") =>
         {
-            Failure::Fatal(format!(
-                "{what}: {text}; the server did not answer with TLS: is base_url an http address?"
-            ))
+            let who = if route.proxied {
+                "the peer behind the proxy that the environment names did not answer with TLS"
+            } else {
+                "the server did not answer with TLS: is base_url an http address?"
+            };
+            Failure::Fatal(format!("{what}: {text}; {who}"))
         }
         // rustls reports a certificate it does not trust, and std a body that is not UTF-8, as
         // InvalidData.
@@ -327,6 +330,25 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
             "{what}: the answer is larger than {} MiB; lower page_size",
             limit >> 20
         )),
+        ureq::Error::ConnectProxyFailed(ref reason) => {
+            // ureq gives the proxy's answer to `CONNECT` as this text only.
+            let status = reason
+                .strip_prefix("proxy server responded ")
+                .and_then(|answer| answer.split('/').next()?.parse::<u16>().ok());
+            const PROXY: &str = "the proxy that the environment names";
+            match status {
+                Some(status @ 502..=504) => {
+                    Failure::Transient(format!("{what}: {PROXY} answered {status} to CONNECT"))
+                }
+                Some(407) => Failure::Fatal(format!(
+                    "{what}: {PROXY} wants credentials (407); they go in the proxy's address in the environment, as http://user:password@host:port"
+                )),
+                Some(status) => Failure::Fatal(format!(
+                    "{what}: {PROXY} refused the connection to the host of base_url ({status})"
+                )),
+                None => Failure::Fatal(format!("{what}: {text}{}", route.way())),
+            }
+        }
         _ => Failure::Fatal(format!("{what}: {text}")),
     }
 }
@@ -790,6 +812,10 @@ mod tests {
         tls: false,
         proxied: false,
     };
+    const THROUGH: Route = Route {
+        tls: true,
+        proxied: true,
+    };
 
     #[test]
     fn a_connection_that_fails_says_whether_a_proxy_was_used() {
@@ -941,6 +967,54 @@ mod tests {
         assert!(
             matches!(&failure, Failure::Fatal(m) if !m.contains("base_url")),
             "{failure:?}"
+        );
+        // Through a proxy, the one that did not answer with TLS may be the proxy's peer.
+        let failure = transport(garbled(), PATH, THROUGH);
+        assert!(
+            matches!(
+                &failure,
+                Failure::Fatal(m) if !m.contains("base_url") && m.ends_with(
+                    "; the peer behind the proxy that the environment names did not answer with TLS"
+                )
+            ),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_of_the_proxy_names_the_proxy() {
+        let answered = |status: u16| {
+            let reason = format!("proxy server responded {status}/{status}");
+            transport(ureq::Error::ConnectProxyFailed(reason), PATH, THROUGH)
+        };
+        for status in [502, 503, 504] {
+            assert_eq!(
+                answered(status),
+                Failure::Transient(format!(
+                    "{PATH}: the proxy that the environment names answered {status} to CONNECT"
+                ))
+            );
+        }
+        assert_eq!(
+            answered(407),
+            Failure::Fatal(format!(
+                "{PATH}: the proxy that the environment names wants credentials (407); they go in the proxy's address in the environment, as http://user:password@host:port"
+            ))
+        );
+        for status in [400, 403, 404, 500] {
+            assert_eq!(
+                answered(status),
+                Failure::Fatal(format!(
+                    "{PATH}: the proxy that the environment names refused the connection to the host of base_url ({status})"
+                ))
+            );
+        }
+        let silent = ureq::Error::ConnectProxyFailed("proxy server did not respond".to_string());
+        assert_eq!(
+            transport(silent, PATH, THROUGH),
+            Failure::Fatal(format!(
+                "{PATH}: CONNECT proxy failed: proxy server did not respond, through the proxy that the environment names"
+            ))
         );
     }
 

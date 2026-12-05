@@ -6,6 +6,9 @@ use common::{
     FakeIssue, FakeJira, NOW, ORDER, T, TOKEN, TOKEN_ENV, fetch, issue, jira_time, plugin, user,
 };
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 
 fn moved_issue() -> FakeIssue {
     FakeIssue {
@@ -645,6 +648,111 @@ fn a_proxy_in_the_environment_is_not_used_for_a_loopback_server() {
     let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &env, &[]);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.ids(), ["i:1"]);
+}
+
+/// A proxy on a loopback port that answers the nth `CONNECT` with the nth status and closes.
+/// After a 200 it reads the first TLS record of the client whole and writes `plain`. Its address
+/// with a user and a password, and the `CONNECT` lines it got.
+fn fake_proxy(statuses: Vec<u16>, plain: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://ada-example:s3cr3t@{}",
+        listener.local_addr().unwrap()
+    );
+    let connects = Arc::new(Mutex::new(vec![]));
+    let record = connects.clone();
+    std::thread::spawn(move || {
+        for status in statuses {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            record.lock().unwrap().push(first.trim_end().to_string());
+            let answer = format!("HTTP/1.1 {status} X\r\n\r\n");
+            reader.get_mut().write_all(answer.as_bytes()).unwrap();
+            if status == 200 {
+                let mut head = [0; 5];
+                reader.read_exact(&mut head).unwrap();
+                let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+                reader.read_exact(&mut hello).unwrap();
+                reader.get_mut().write_all(plain.as_bytes()).unwrap();
+            }
+        }
+    });
+    (url, connects)
+}
+
+/// A fetch of `https://jira.example.com` through `proxy`. No name is looked up: the proxy gets
+/// the host as it is written.
+fn fetch_through(proxy: &str) -> common::Run {
+    let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
+    let env = [(TOKEN_ENV, TOKEN), ("ALL_PROXY", proxy)];
+    plugin("fetch", &config, &Value::Null, &env, &[])
+}
+
+#[test]
+fn a_proxy_that_fails_is_tried_again_and_one_that_wants_credentials_is_named() {
+    let (proxy, connects) = fake_proxy(vec![502, 407], "");
+    let run = fetch_through(&proxy);
+    assert!(!run.success);
+    assert_eq!(
+        *connects.lock().unwrap(),
+        ["CONNECT jira.example.com:443 HTTP/1.1"; 2]
+    );
+    assert_eq!(
+        run.logs()[0],
+        "GET /rest/api/2/serverInfo: the proxy that the environment names answered 502 to CONNECT; trying again in 1 s"
+    );
+    assert!(
+        run.stderr.contains(
+            "the proxy that the environment names wants credentials (407); they go in the proxy's address in the environment"
+        ),
+        "{}",
+        run.stderr
+    );
+    for output in [&run.stdout, &run.stderr] {
+        assert!(
+            !output.contains("s3cr3t") && !output.contains(TOKEN),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn a_proxy_that_refuses_the_host_is_named() {
+    let (proxy, connects) = fake_proxy(vec![403], "");
+    let run = fetch_through(&proxy);
+    assert!(!run.success);
+    assert_eq!(connects.lock().unwrap().len(), 1);
+    assert!(
+        run.stderr.contains(
+            "the proxy that the environment names refused the connection to the host of base_url (403)"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+}
+
+#[test]
+fn an_answer_that_is_not_tls_through_a_proxy_does_not_blame_base_url() {
+    let plain = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+    let (proxy, _) = fake_proxy(vec![200], plain);
+    let run = fetch_through(&proxy);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains(
+            "the peer behind the proxy that the environment names did not answer with TLS"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("is base_url"), "{}", run.stderr);
+    assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
 }
 
 #[test]
