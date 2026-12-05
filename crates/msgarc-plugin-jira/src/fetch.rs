@@ -379,11 +379,18 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
                 .map(|from| Ms(from.0 - from.0.rem_euclid(SECOND_MS)))
                 .expect("a time before `from` implies a `from`");
             // A wide window ends where issues are settled, so that one whose index catches up
-            // while the window is read leaves it and changes its count.
+            // while the window is read leaves it and changes its count. Past that, one window
+            // reaches `until`: the next run reads that stretch again, and a window of a second
+            // there would cost a search for each second of the lag.
             let room = horizon.settled_before() - at.0;
             (
                 at,
-                width.min(room).max(SECOND_MS),
+                if room > 0 {
+                    width.min(room)
+                } else {
+                    horizon.until.0 - at.0
+                }
+                .max(SECOND_MS),
                 "a full page held only issues that answer with a time before the search; reading the window after it by offset",
             )
         }

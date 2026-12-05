@@ -49,13 +49,20 @@ const H: Horizon = Horizon {
 const LAG: Duration = Duration::from_secs(300);
 
 fn config(page_size: u32) -> Config {
-    Config::parse(json!({
+    config_with_lag(page_size, Some(LAG.as_secs()))
+}
+
+/// Without `lag`, the configuration leaves `index_lag_seconds` out.
+fn config_with_lag(page_size: u32, lag: Option<u64>) -> Config {
+    let mut config = json!({
         "base_url": "https://jira.example.com",
         "jql": "project = DEMO",
         "page_size": page_size,
-        "index_lag_seconds": LAG.as_secs(),
-    }))
-    .unwrap()
+    });
+    if let Some(lag) = lag {
+        config["index_lag_seconds"] = json!(lag);
+    }
+    Config::parse(config).unwrap()
 }
 
 fn ids(issues: &[Issue]) -> Vec<u64> {
@@ -340,8 +347,12 @@ fn a_window_without_a_usable_time_makes_the_next_one_twice_as_wide() {
         (query.from, query.until),
         (Some(Ms(T + 2000)), Ms(T + 6000))
     );
-    // A wide window ends 5 minutes before `until`; with no room left the sweep reads a second.
-    for (from, width) in [(U - 302_000, 2000), (U - 300_000, 1000), (U - 9000, 1000)] {
+    // A wide window ends 5 minutes before `until`; one that starts later ends at `until`.
+    for (from, width) in [
+        (U - 302_000, 2000),
+        (U - 300_000, 300_000),
+        (U - 9000, 9000),
+    ] {
         let advance = widened(climb(Some(from)), 8000, false)
             .advance(stray.clone(), H, 50)
             .unwrap();
@@ -1420,6 +1431,46 @@ fn a_gap_after_pages_of_strays_costs_searches_of_its_logarithm() {
         host.missing(&model)
     );
     assert_eq!(host.cursors.last(), Some(&model.until));
+}
+
+#[test]
+fn strays_within_the_index_lag_cost_searches_by_their_pages_not_by_the_seconds_of_the_lag() {
+    for lag in [3_600, 86_400] {
+        // 12 issues sort inside the last `lag` seconds by their index and answer with a time two
+        // days before. The run resumes at `until`, so its first search starts `lag` before it.
+        let zone = lag as i64 * 1000;
+        let entries = (1..=12)
+            .map(|id| Entry {
+                db: U - 2 * 86_400_000,
+                ..Entry::new(id, U - zone + id as i64 * zone / 13)
+            })
+            .collect();
+        let mut model = Model::new(entries);
+        let config = config_with_lag(2, Some(lag));
+        let mut host = Host {
+            cursor: Some(json!({"v": 1, "scope": config.scope(), "since": U})),
+            ..Host::default()
+        };
+        let run = host.fetch(&mut model, &config, None);
+        assert_eq!(run.result, Ok(()), "lag {lag}");
+        let windows: Vec<(Option<i64>, i64, u32)> = model
+            .searches
+            .iter()
+            .map(|s| (s.from, s.until, s.start_at))
+            .collect();
+        // The search that finds the strays, the 6 pages of one window up to `until`, and the
+        // search that finds no more.
+        let mut expected = vec![(Some(U - zone), U, 0)];
+        expected.extend((0..6).map(|page| (Some(U - zone), U, page * 2)));
+        expected.push((Some(U), U, 0));
+        assert_eq!(windows, expected, "lag {lag}");
+        assert!(
+            host.missing(&model).is_empty(),
+            "lag {lag}: {:?}",
+            host.missing(&model)
+        );
+        assert_eq!(host.cursors.last(), Some(&U), "lag {lag}");
+    }
 }
 
 #[test]
