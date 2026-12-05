@@ -57,6 +57,8 @@ fn ids(issues: &[Issue]) -> Vec<u64> {
 fn sweep(at: i64, start_at: u32, seen: Option<(u32, &[u64])>, restarts: u8) -> Plan {
     Plan::Sweep(Sweep {
         at: Ms(at),
+        width: 1000,
+        found: false,
         start_at,
         seen: seen.map(|(total, ids)| Seen {
             total,
@@ -67,7 +69,23 @@ fn sweep(at: i64, start_at: u32, seen: Option<(u32, &[u64])>, restarts: u8) -> P
 }
 
 fn climb(from: Option<i64>) -> Plan {
-    Plan::Climb { from: from.map(Ms) }
+    Plan::Climb {
+        from: from.map(Ms),
+        width: 1000,
+    }
+}
+
+/// `plan`, a sweep, with its window `width` ms wide and `found` set.
+fn widened(plan: Plan, width: i64, found: bool) -> Plan {
+    match plan {
+        Plan::Sweep(sweep) => Plan::Sweep(Sweep {
+            width,
+            found,
+            ..sweep
+        }),
+        Plan::Climb { from, .. } => Plan::Climb { from, width },
+        plan => plan,
+    }
 }
 
 fn done(frontier: Option<i64>) -> Plan {
@@ -250,7 +268,10 @@ fn a_second_is_read_page_by_page_and_then_the_climb_goes_on() {
         .advance(page(5, &[(1, T), (2, T)]), Ms(U))
         .unwrap();
     assert_eq!(ids(&advance.emit), [1, 2]);
-    assert_eq!(advance.next, sweep(T, 2, Some((5, &[1, 2])), 0));
+    assert_eq!(
+        advance.next,
+        widened(sweep(T, 2, Some((5, &[1, 2])), 0), 1000, true)
+    );
     assert_eq!(advance.next.frontier(), Some(Ms(T)));
 
     let advance = sweep(T, 2, Some((5, &[1, 2])), 1)
@@ -258,6 +279,76 @@ fn a_second_is_read_page_by_page_and_then_the_climb_goes_on() {
         .unwrap();
     assert_eq!(ids(&advance.emit), [3, 4, 5]);
     assert_eq!(advance.next, climb(Some(T + 1000)));
+}
+
+#[test]
+fn a_window_without_a_usable_time_makes_the_next_one_twice_as_wide() {
+    // Issues 1 and 2 answer with times before the search: their place in the index is unknown.
+    let stray = page(9, &[(1, T - 9000), (2, T - 8000)]);
+    let advance = widened(climb(Some(T + 2500)), 4000, false)
+        .advance(stray.clone(), Ms(U))
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [1, 2]);
+    assert_eq!(
+        advance.next,
+        widened(sweep(T + 2000, 0, None, 0), 4000, false)
+    );
+    let config = config(2);
+    let query = advance.next.query(&config.jql, 2, Ms(U)).unwrap().unwrap();
+    assert_eq!(
+        (query.from, query.until),
+        (Some(Ms(T + 2000)), Ms(T + 6000))
+    );
+
+    let wide = |width: i64| widened(sweep(T, 0, None, 0), width, false);
+    for (width, next) in [(1000, 2000), (4000, 8000), (64_000_000, 86_400_000)] {
+        let advance = wide(width)
+            .advance(
+                page(2, &[(1, T - 9000), (2, T - 8000)]),
+                Ms(U + 86_400_000 * 2),
+            )
+            .unwrap();
+        assert_eq!(ids(&advance.emit), [1, 2]);
+        assert_eq!(
+            advance.next,
+            widened(climb(Some(T + width)), next, false),
+            "{width}"
+        );
+    }
+    let advance = wide(1000).advance(page(0, &[]), Ms(U)).unwrap();
+    assert_eq!(advance.next, widened(climb(Some(T + 1000)), 2000, false));
+    let advance = widened(sweep(T, 2, Some((3, &[1, 2])), 0), 1000, true)
+        .advance(page(3, &[(3, T - 9000)]), Ms(U))
+        .unwrap();
+    assert_eq!(
+        advance.next,
+        climb(Some(T + 1000)),
+        "a page before held a usable time"
+    );
+}
+
+#[test]
+fn a_usable_time_in_a_wide_window_climbs_on_from_it() {
+    let advance = widened(sweep(T, 0, None, 0), 8000, false)
+        .advance(
+            page(
+                9,
+                &[(1, T - 9000), (2, T + 3000), (3, T + 5000), (4, T + 8000)],
+            ),
+            Ms(U),
+        )
+        .unwrap();
+    assert_eq!(ids(&advance.emit), [1, 2, 3, 4]);
+    assert_eq!(advance.next, climb(Some(T + 5000)));
+    assert_eq!(advance.next.frontier(), Some(Ms(T + 5000)));
+    // Not settled: it moves nothing.
+    let advance = widened(sweep(T, 0, None, 0), 8000, false)
+        .advance(page(9, &[(1, T - 9000), (2, U - 1000)]), Ms(U))
+        .unwrap();
+    assert_eq!(
+        advance.next,
+        widened(sweep(T, 2, Some((9, &[1, 2])), 0), 8000, false)
+    );
 }
 
 #[test]
@@ -287,7 +378,7 @@ fn an_issue_whose_returned_time_lies_outside_the_second_belongs_to_it() {
         assert_eq!(ids(&advance.emit), [3, 4], "{outside}");
         assert_eq!(
             advance.next,
-            sweep(T, 4, Some((5, &[1, 2, 3, 4])), 0),
+            widened(sweep(T, 4, Some((5, &[1, 2, 3, 4])), 0), 1000, true),
             "{outside}"
         );
     }
@@ -1164,6 +1255,40 @@ fn an_issue_whose_database_time_is_before_its_index_time_ends_the_run_and_is_wri
         host.missing(&model)
     );
     assert!(model.searches.len() < 20, "{:?}", model.searches);
+}
+
+#[test]
+fn a_gap_after_pages_of_strays_costs_searches_of_its_logarithm() {
+    // Issues 3 to 5 sort a day after the others by their index and answer with T from their
+    // database: each full page from issue 2 on holds no time that may move the search.
+    const DAY: i64 = 86_400_000;
+    let mut model = Model::of(&[
+        (1, T),
+        (2, T + 1000),
+        (3, T + DAY),
+        (4, T + DAY),
+        (5, T + DAY),
+        (6, T + DAY + 5000),
+        (7, T + DAY + 9000),
+    ]);
+    for entry in &mut model.entries[2..5] {
+        entry.db = T;
+    }
+    model.now = T + 2 * DAY;
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert!(
+        model.searches.len() < 50,
+        "{} searches",
+        model.searches.len()
+    );
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    assert_eq!(host.cursors.last(), Some(&model.until));
 }
 
 #[test]

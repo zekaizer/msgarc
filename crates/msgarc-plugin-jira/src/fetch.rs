@@ -17,6 +17,8 @@ use crate::jira::{CommentPage, Issue, IssueId, Ms, Page, ServerInfo};
 /// with when the previous run ended.
 const OVERLAP: Duration = Duration::from_secs(300);
 const SECOND_MS: i64 = 1000;
+/// The widest window a sweep reads: one that follows sweeps that found no usable time doubles.
+const MAX_WIDTH_MS: i64 = 86_400_000;
 /// How many times a read whose offsets moved starts again: a second of issues, then fails the
 /// run; the comments of an issue, then keeps what was read.
 const MAX_RESTARTS: u8 = 3;
@@ -175,8 +177,10 @@ pub(crate) enum Plan {
     /// Read from `updated >= from` at `startAt` 0; the next page starts at the last issue's time.
     Climb {
         from: Option<Ms>,
+        /// The width of the sweep a page without a usable time starts, in milliseconds.
+        width: i64,
     },
-    /// A full page held one second only: read that second by offset.
+    /// A full page held one second only, or no usable time: read a window by offset.
     Sweep(Sweep),
     Done {
         frontier: Option<Ms>,
@@ -186,6 +190,10 @@ pub(crate) enum Plan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sweep {
     at: Ms,
+    /// The window is `[at, at + width)`, in milliseconds.
+    width: i64,
+    /// Whether a page of this window held a usable time.
+    found: bool,
     start_at: u32,
     /// The count and the ids of this pass; None before its first page.
     seen: Option<Seen>,
@@ -215,7 +223,10 @@ impl Plan {
             }
             Resume::Fresh | Resume::Foreign => None,
         };
-        Plan::Climb { from }
+        Plan::Climb {
+            from,
+            width: SECOND_MS,
+        }
     }
 
     pub(crate) fn query<'a>(
@@ -225,12 +236,12 @@ impl Plan {
         until: Ms,
     ) -> Result<Option<Query<'a>>, String> {
         let (from, until, start_at) = match self {
-            Plan::Climb { from } => (*from, until, 0),
+            Plan::Climb { from, .. } => (*from, until, 0),
             Plan::Sweep(sweep) if sweep.start_at + max_results > MAX_OFFSET => {
-                return Err(
-                    "more than 10,000 issues share one second; Jira 11.2 and later cannot page past that"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "more than 10,000 issues lie in one window of {} s read by offset; Jira 11.2 and later cannot page past that",
+                    sweep.width / SECOND_MS
+                ));
             }
             Plan::Sweep(sweep) => (Some(sweep.at), sweep.end(until), sweep.start_at),
             Plan::Done { .. } => return Ok(None),
@@ -247,7 +258,7 @@ impl Plan {
     /// What a cursor may claim after the page that led here.
     pub(crate) fn frontier(&self) -> Option<Ms> {
         match self {
-            Plan::Climb { from } => *from,
+            Plan::Climb { from, .. } => *from,
             Plan::Sweep(sweep) => Some(sweep.at),
             Plan::Done { frontier } => *frontier,
         }
@@ -257,7 +268,7 @@ impl Plan {
     pub(crate) fn advance(self, page: Page, until: Ms) -> Result<Advance, String> {
         match self {
             Plan::Done { .. } => Err("a finished plan asks for no page".to_string()),
-            Plan::Climb { from } => climb(from, page, until),
+            Plan::Climb { from, width } => climb(from, width, page, until),
             Plan::Sweep(sweep) => sweep.advance(page, until),
         }
     }
@@ -271,7 +282,7 @@ fn settled(issue: &Issue, until: Ms) -> bool {
     issue.updated.ms.0 < until.0 - OVERLAP.as_millis() as i64
 }
 
-fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
+fn climb(from: Option<Ms>, width: i64, page: Page, until: Ms) -> Result<Advance, String> {
     let got = page.issues.len() as u32;
     if got == 0 {
         return if page.total == 0 {
@@ -325,19 +336,33 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
     {
         return Ok(Advance {
             emit: page.issues,
-            next: Plan::Climb { from: Some(last) },
+            next: Plan::Climb {
+                from: Some(last),
+                width: SECOND_MS,
+            },
             note: None,
             wait: Duration::ZERO,
         });
     }
     // Asking `updated >= last` again would return this page again. The sweep reads that second
     // from its start, so this page is not written now, except the issues whose place in the
-    // index is unknown and may lie before that second.
-    let at = usable
-        .last()
-        .map(|issue| issue.updated.ms)
-        .or(from.map(|from| Ms(from.0 - from.0.rem_euclid(SECOND_MS))))
-        .expect("a time before `from` implies a `from`");
+    // index is unknown and may lie before that second. Without a usable time, the place of the
+    // page is unknown: the sweep reads the window after the start of this search, wider after
+    // each sweep that found no usable time either, so a long run of such issues costs searches
+    // of the logarithm of its length.
+    let (at, width, note) = match usable.last() {
+        Some(last) => (
+            last.updated.ms,
+            SECOND_MS,
+            "more issues than one page share one second; reading that second by offset",
+        ),
+        None => (
+            from.map(|from| Ms(from.0 - from.0.rem_euclid(SECOND_MS)))
+                .expect("a time before `from` implies a `from`"),
+            width,
+            "a full page held only issues that answer with a time before the search; reading the window after it by offset",
+        ),
+    };
     let stray: BTreeSet<IssueId> = stray.iter().map(|issue| issue.id).collect();
     Ok(Advance {
         emit: page
@@ -347,31 +372,33 @@ fn climb(from: Option<Ms>, page: Page, until: Ms) -> Result<Advance, String> {
             .collect(),
         next: Plan::Sweep(Sweep {
             at,
+            width,
+            found: false,
             start_at: 0,
             seen: None,
             restarts: 0,
         }),
-        note: Some("more issues than one page share one second; reading that second by offset"),
+        note: Some(note),
         wait: Duration::ZERO,
     })
 }
 
 impl Sweep {
     fn end(&self, until: Ms) -> Ms {
-        Ms((self.at.0 + SECOND_MS).min(until.0))
+        Ms((self.at.0 + self.width).min(until.0))
     }
 
     fn advance(mut self, page: Page, until: Ms) -> Result<Advance, String> {
         let end = self.end(until);
-        // The second moved under the offset: its count changed or an id came twice. An issue
-        // whose returned time lies outside the second is in it by its index time.
+        // The window moved under the offset: its count changed or an id came twice. An issue
+        // whose returned time lies outside the window is in it by its index time.
         let moved = self.seen.as_ref().is_some_and(|seen| {
             seen.total != page.total || page.issues.iter().any(|issue| seen.ids.contains(&issue.id))
         });
         if moved {
             if self.restarts >= MAX_RESTARTS {
                 return Err(format!(
-                    "the issues updated in one second changed {} times while being read",
+                    "the issues of one window changed {} times while being read",
                     MAX_RESTARTS + 1
                 ));
             }
@@ -379,19 +406,19 @@ impl Sweep {
             return Ok(Advance {
                 emit: vec![],
                 next: Plan::Sweep(Sweep {
-                    at: self.at,
                     start_at: 0,
                     seen: None,
                     restarts: self.restarts + 1,
+                    ..self
                 }),
-                note: Some("the issues of that second changed while being read; reading it again"),
+                note: Some("the issues of that window changed while being read; reading it again"),
                 wait: Duration::from_secs(1 << self.restarts),
             });
         }
         let got = page.issues.len() as u32;
         if got == 0 && self.start_at < page.total {
             return Err(
-                "the search returned an empty page inside one second although its count says more"
+                "the search returned an empty page inside one window although its count says more"
                     .to_string(),
             );
         }
@@ -400,12 +427,36 @@ impl Sweep {
             ids: BTreeSet::new(),
         });
         seen.ids.extend(page.issues.iter().map(|issue| issue.id));
+        let usable = page
+            .issues
+            .iter()
+            .filter(|issue| settled(issue, until) && (self.at..end).contains(&issue.updated.ms))
+            .map(|issue| issue.updated.ms)
+            .max();
         let reached = self.start_at + got;
-        let next = if reached >= page.total {
-            Plan::Climb { from: Some(end) }
+        let next = if let Some(last) = usable
+            && self.width > SECOND_MS
+        {
+            // The window was wide only because no usable time was known; every issue before
+            // this one has been read.
+            Plan::Climb {
+                from: Some(last),
+                width: SECOND_MS,
+            }
+        } else if reached >= page.total {
+            let found = self.found || usable.is_some();
+            Plan::Climb {
+                from: Some(end),
+                width: if found {
+                    SECOND_MS
+                } else {
+                    (self.width * 2).min(MAX_WIDTH_MS)
+                },
+            }
         } else {
             Plan::Sweep(Sweep {
                 start_at: reached,
+                found: self.found || usable.is_some(),
                 ..self
             })
         };
