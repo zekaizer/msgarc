@@ -265,11 +265,16 @@ impl Plan {
     }
 
     /// Pure: the plan and the page it asked for give the issues to write and the next plan.
-    pub(crate) fn advance(self, page: Page, until: Ms) -> Result<Advance, String> {
+    pub(crate) fn advance(
+        self,
+        page: Page,
+        until: Ms,
+        max_results: u32,
+    ) -> Result<Advance, String> {
         match self {
             Plan::Done { .. } => Err("a finished plan asks for no page".to_string()),
             Plan::Climb { from, width } => climb(from, width, page, until),
-            Plan::Sweep(sweep) => sweep.advance(page, until),
+            Plan::Sweep(sweep) => sweep.advance(page, until, max_results),
         }
     }
 }
@@ -388,7 +393,7 @@ impl Sweep {
         Ms((self.at.0 + self.width).min(until.0))
     }
 
-    fn advance(mut self, page: Page, until: Ms) -> Result<Advance, String> {
+    fn advance(mut self, page: Page, until: Ms, max_results: u32) -> Result<Advance, String> {
         let end = self.end(until);
         // The window moved under the offset: its count changed or an id came twice. An issue
         // whose returned time lies outside the window is in it by its index time.
@@ -453,6 +458,14 @@ impl Sweep {
                     (self.width * 2).min(MAX_WIDTH_MS)
                 },
             }
+        } else if self.width > SECOND_MS && page.total - 1 + max_results > MAX_OFFSET {
+            // The last page may start at the window's last issue, past what Jira answers.
+            Plan::Sweep(Sweep {
+                width: (self.width / 2).max(SECOND_MS),
+                start_at: 0,
+                seen: None,
+                ..self
+            })
         } else {
             Plan::Sweep(Sweep {
                 start_at: reached,
@@ -510,7 +523,7 @@ pub(crate) fn run<S: Source, W: Write>(
             next,
             note,
             wait,
-        } = plan.advance(page, info.until)?;
+        } = plan.advance(page, info.until, config.page_size)?;
         if let Some(note) = note {
             out.log("info", note)?;
         }
