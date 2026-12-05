@@ -623,6 +623,7 @@ struct Model {
     requests: usize,
     /// The `until` of the last run.
     until: i64,
+    version: String,
 }
 
 impl Model {
@@ -642,6 +643,7 @@ impl Model {
             failures: VecDeque::new(),
             requests: 0,
             until: 0,
+            version: "10.3.26".to_string(),
         }
     }
 
@@ -686,7 +688,7 @@ impl Source for Model {
         self.tick("serverInfo")?;
         self.until = self.now - self.now.rem_euclid(1000);
         Ok(ServerInfo {
-            version: "10.3.26".to_string(),
+            version: self.version.clone(),
             deployment: "Server".to_string(),
             until: Ms(self.until),
         })
@@ -917,6 +919,18 @@ fn the_next_run_reads_again_five_minutes_and_never_moves_the_cursor_back() {
         run.cursors(),
         [U + 5000],
         "a server clock behind the cursor"
+    );
+}
+
+#[test]
+fn a_long_version_is_cut_in_the_log() {
+    let mut model = Model::of(&[]);
+    model.version = "9".repeat(5_000);
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(
+        run.logs()[0],
+        format!("Jira {} (Server)", "9".repeat(1_000))
     );
 }
 

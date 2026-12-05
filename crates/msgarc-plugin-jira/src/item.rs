@@ -11,7 +11,7 @@ use crate::wiki::plain;
 pub(crate) const ANNOTATOR: &str = "jira-1";
 pub(crate) const MAX_TEXT_CHARS: usize = 1_000_000;
 /// Keys, summaries, names, and the values in `extra`.
-const MAX_NAME_CHARS: usize = 1_000;
+pub(crate) const MAX_NAME_CHARS: usize = 1_000;
 /// One side of a change line.
 const MAX_VALUE_CHARS: usize = 10_000;
 /// A character takes at most 6 bytes in JSON (`\u0001`). The text and at most 24 bounded strings
@@ -232,7 +232,7 @@ fn sender(person: Option<&Person>) -> Sender {
 }
 
 /// The first `chars` characters of `text`.
-fn first(text: &str, chars: usize) -> String {
+pub(crate) fn first(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
 }
 

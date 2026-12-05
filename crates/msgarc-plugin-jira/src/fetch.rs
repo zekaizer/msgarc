@@ -408,7 +408,11 @@ pub(crate) fn run<S: Source, W: Write>(
     })?;
     out.log(
         "info",
-        &format!("Jira {} ({})", info.version, info.deployment),
+        &format!(
+            "Jira {} ({})",
+            item::first(&info.version, item::MAX_NAME_CHARS),
+            item::first(&info.deployment, item::MAX_NAME_CHARS)
+        ),
     )?;
     if resume == Resume::Foreign {
         out.log(
