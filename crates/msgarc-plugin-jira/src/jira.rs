@@ -178,16 +178,27 @@ pub(crate) fn parse_comments(body: &str) -> Result<CommentPage, String> {
     })
 }
 
-/// `date` is the `Date` header of the answer.
+/// `date` is the `Date` header of the answer. `serverTime` is Jira's own clock; a proxy may write
+/// `Date` by another.
 pub(crate) fn parse_server_info(body: &str, date: Option<&str>) -> Result<ServerInfo, String> {
     let wire: wire::ServerInfo = json(body, "serverInfo")?;
-    let date = date.ok_or(
-        "the answer to serverInfo has no Date header, which gives the end of the run".to_string(),
-    )?;
-    let at = jiff::fmt::rfc2822::DateTimeParser::new()
-        .parse_timestamp(date)
-        .map_err(|e| format!("the Date header of serverInfo, {date:?}, is not a time: {e}"))?;
-    let seconds = at.as_second();
+    let seconds = match (wire.server_time, date) {
+        (Some(time), _) => Stamp::parse(&time)
+            .map_err(|e| format!("the serverTime of serverInfo: {e}"))?
+            .ms
+            .0
+            .div_euclid(1000),
+        (None, Some(date)) => jiff::fmt::rfc2822::DateTimeParser::new()
+            .parse_timestamp(date)
+            .map_err(|e| format!("the Date header of serverInfo, {date:?}, is not a time: {e}"))?
+            .as_second(),
+        (None, None) => {
+            return Err(
+                "the answer to serverInfo has neither serverTime nor a Date header, which give the end of the run"
+                    .to_string(),
+            );
+        }
+    };
     Ok(ServerInfo {
         version: wire.version.unwrap_or_else(|| "(no version)".to_string()),
         deployment: wire
@@ -401,6 +412,7 @@ mod wire {
     pub(super) struct ServerInfo {
         pub version: Option<String>,
         pub deployment_type: Option<String>,
+        pub server_time: Option<String>,
     }
 }
 
@@ -628,5 +640,20 @@ pub(crate) mod tests {
         assert!(error.contains("Date"), "{error}");
         assert!(parse_server_info(&body, Some("tomorrow")).is_err());
         assert!(parse_server_info("[]", Some("Tue, 01 Dec 2026 03:00:20 GMT")).is_err());
+    }
+
+    #[test]
+    fn server_time_wins_over_the_date_header() {
+        // A proxy in front of Jira may write its own Date, by its own clock.
+        let body = json!({"version": "10.3.26", "deploymentType": "Server",
+            "serverTime": "2026-12-01T12:00:20.789+0900"})
+        .to_string();
+        for date in [Some("Tue, 01 Dec 2026 03:10:00 GMT"), None] {
+            let info = parse_server_info(&body, date).unwrap();
+            assert_eq!(info.until, Ms(1_796_094_020_000), "{date:?}");
+        }
+        let body = json!({"version": "10.3.26", "serverTime": "soon"}).to_string();
+        let error = parse_server_info(&body, Some("Tue, 01 Dec 2026 03:00:20 GMT")).unwrap_err();
+        assert!(error.contains("serverTime"), "{error}");
     }
 }
