@@ -772,6 +772,10 @@ mod tests {
                 "[x|https://example.com|tip|more]",
             ),
             ("see a[b ||c d[#x] end", "see a[b ||c dx end"),
+            (
+                "see [a [b|https://example.com] c",
+                "see [a b (https://example.com) c",
+            ),
             ("[~] [^] [#] [|]", "[~] [^] [#] [|]"),
             (
                 "[ops|#Setup] [log|^run.txt] [ask|~ada]",
@@ -888,6 +892,10 @@ mod tests {
             ("{*}{_}both{_}{*} {*}one{*} {*}two{*}", "both one two"),
             ("{*}a{*}*b*", "ab"),
             ("|{*}head{*}|{{{}a|b{}}}|", "head | a|b"),
+            // The words of monospace stay as written, in this form too.
+            ("run {{{}*args*{}}} now", "run *args* now"),
+            // `{{...}}` whose words start with `{}`.
+            ("{{{}x}}", "{}x"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
@@ -949,6 +957,9 @@ mod tests {
             ("{quote}{code}a  \n\n  b{code}{quote}", "> a  \n>\n>   b"),
             ("{quote}{quote}", ""),
             ("{code}{quote}x{quote}{code}", "{quote}x{quote}"),
+            // Block markup right after the `{quote}` that opens is read.
+            ("{quote}* one{quote}", "> - one"),
+            ("{quote}h2. Title{quote} after", "> Title\nafter"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
@@ -989,6 +1000,11 @@ mod tests {
             ("zebra\\\\{quote}quokka{quote}", "zebra\n> quokka"),
             ("zebra\\\\\\{quote}quokka", "zebra\n{quote}quokka"),
             ("{{a {quote} b}} {quote}c{quote}", "a {quote} b\n> c"),
+            // Inside the braces of another macro, `{quote` is that macro's.
+            (
+                "{panel:title=a{quote}b}body{panel} {quote}said{quote} after",
+                "a{quote\nb}body\n> said\nafter",
+            ),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
@@ -1123,6 +1139,19 @@ mod tests {
     }
 
     #[test]
+    fn an_image_opens_only_at_the_start_or_after_what_is_no_letter_or_digit() {
+        for (wiki, text) in [
+            ("Hello!world! and v2!beta!", "Hello!world! and v2!beta!"),
+            (
+                "!shot.png! (!a.png!) and:!b.png!",
+                "[image: shot.png] ([image: a.png]) and:[image: b.png]",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn emphasis_opens_and_closes_only_at_the_edge_of_a_word() {
         for (wiki, text) in [
             ("/var/log/_app_/x.log", "/var/log/_app_/x.log"),
@@ -1148,6 +1177,9 @@ mod tests {
             ),
             ("*Steps:*\\\\_first_\\\\??last??", "Steps:\nfirst\nlast"),
             ("*a* *b*", "a b"),
+            // A macro is an edge, a brace before the start of its name is not.
+            ("*bold*{color:red}x{color}", "boldx"),
+            ("*bold*{colorful} x", "*bold*{colorful} x"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
