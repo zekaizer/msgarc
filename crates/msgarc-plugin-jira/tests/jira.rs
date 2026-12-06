@@ -790,33 +790,45 @@ fn an_answer_that_is_not_tls_through_a_proxy_does_not_blame_base_url() {
 
 #[test]
 fn an_https_proxy_that_answers_with_plain_http_is_named() {
-    // A proxy that speaks plain HTTP, written with an https address.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = format!(
-        "https://ada-example:s3cr3t@{}",
-        listener.local_addr().unwrap()
-    );
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut head = [0; 5];
-        stream.read_exact(&mut head).unwrap();
-        let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
-        stream.read_exact(&mut hello).unwrap();
-        stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-            .unwrap();
-    });
-    let run = fetch_through(&proxy);
-    server.join().unwrap();
-    assert!(!run.success);
-    assert!(
-        run.stderr.trim_end().ends_with(
-            "; the proxy did not answer with TLS: is the proxy's address an http address?"
+    // A proxy that speaks plain HTTP, written with an https address. Behind it, only a server
+    // with an https address speaks TLS too and may be the one that did not.
+    for (base_url, says) in [
+        (
+            "http://jira.example.com",
+            "; the proxy did not answer with TLS: is the proxy's address an http address?",
         ),
-        "{}",
-        run.stderr
-    );
-    assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+        (
+            "https://jira.example.com",
+            "; the proxy or the server behind it did not answer with TLS: is the proxy's address or base_url an http address?",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!(
+            "https://ada-example:s3cr3t@{}",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0; 5];
+            stream.read_exact(&mut head).unwrap();
+            let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+            stream.read_exact(&mut hello).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let config = json!({"base_url": base_url, "jql": "project = DEMO"});
+        let env = [("ALL_PROXY", proxy.as_str())];
+        let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+        server.join().unwrap();
+        assert!(!run.success, "{base_url}");
+        assert!(
+            run.stderr.trim_end().ends_with(says),
+            "{base_url}: {}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+    }
 }
 
 #[test]

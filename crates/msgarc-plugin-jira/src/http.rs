@@ -385,26 +385,40 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
     };
     match error {
         // What rustls says of a first record that is no TLS: a peer that speaks plain HTTP. The
-        // first TLS of a request through an `https://` proxy is the proxy's own.
+        // first TLS of a request through an `https://` proxy is the proxy's own; the server
+        // behind it speaks TLS too when `base_url` is an https address, and ureq gives the fault
+        // of either handshake as the same error.
         ureq::Error::Io(ref io)
             if (route.tls || route.via == Via::TlsProxy)
                 && io.kind() == ErrorKind::InvalidData
                 && text.contains("InvalidContentType") =>
         {
-            let who = match route.via {
-                Via::TlsProxy => {
+            let who = match (route.via, route.tls) {
+                (Via::TlsProxy, true) => {
+                    "the proxy or the server behind it did not answer with TLS: is the proxy's address or base_url an http address?"
+                }
+                (Via::TlsProxy, false) => {
                     "the proxy did not answer with TLS: is the proxy's address an http address?"
                 }
-                Via::Proxy => {
+                (Via::Proxy, _) => {
                     "the peer behind the proxy that the environment names did not answer with TLS"
                 }
-                Via::Direct => "the server did not answer with TLS: is base_url an http address?",
+                (Via::Direct, _) => {
+                    "the server did not answer with TLS: is base_url an http address?"
+                }
             };
             Failure::Fatal(format!("{what}: {text}; {who}"))
         }
         // rustls reports a certificate it does not trust as InvalidData.
         ureq::Error::Io(ref io) if io.kind() == ErrorKind::InvalidData => {
-            Failure::Fatal(format!("{what}: {text}{}", certificate_advice(&text)))
+            let advice = certificate_advice(&text);
+            // ureq does not say whose certificate it was either.
+            let whose = if !advice.is_empty() && route.via == Via::TlsProxy {
+                "; the certificate may be the proxy's: the CA that signed the proxy's certificate goes in the same ca_file"
+            } else {
+                ""
+            };
+            Failure::Fatal(format!("{what}: {text}{advice}{whose}"))
         }
         // No connection was made: a dead proxy and a dead Jira fail alike, so the message says
         // which way the request went.
@@ -1358,16 +1372,22 @@ mod tests {
             ),
             "{failure:?}"
         );
-        // The first TLS of a request through an `https://` proxy is the proxy's own.
-        for tls in [true, false] {
-            let via = Via::TlsProxy;
-            assert_eq!(
-                transport(garbled(), PATH, Route { tls, via }),
-                Failure::Fatal(format!(
-                    "{PATH}: io: received corrupt message of type InvalidContentType; the proxy did not answer with TLS: is the proxy's address an http address?"
-                ))
-            );
-        }
+        // The first TLS of a request through an `https://` proxy is the proxy's own, and the
+        // only one when `base_url` is an http address. With an https `base_url` the server
+        // behind the proxy speaks TLS too, and ureq does not say whose record it was.
+        let via = Via::TlsProxy;
+        assert_eq!(
+            transport(garbled(), PATH, Route { tls: false, via }),
+            Failure::Fatal(format!(
+                "{PATH}: io: received corrupt message of type InvalidContentType; the proxy did not answer with TLS: is the proxy's address an http address?"
+            ))
+        );
+        assert_eq!(
+            transport(garbled(), PATH, Route { tls: true, via }),
+            Failure::Fatal(format!(
+                "{PATH}: io: received corrupt message of type InvalidContentType; the proxy or the server behind it did not answer with TLS: is the proxy's address or base_url an http address?"
+            ))
+        );
     }
 
     #[test]
@@ -1410,16 +1430,36 @@ mod tests {
 
     #[test]
     fn a_certificate_that_is_refused_says_what_to_do() {
-        let refused = |fault: &str| {
+        let refused_on = |fault: &str, route: Route| {
             let error = ureq::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("invalid peer certificate: {fault}"),
             ));
-            match transport(error, PATH, DIRECT) {
+            match transport(error, PATH, route) {
                 Failure::Fatal(message) => message,
                 other => panic!("{other:?}"),
             }
         };
+        let refused = |fault: &str| refused_on(fault, DIRECT);
+        // Through an `https://` proxy the certificate may be the proxy's own.
+        const PROXYS: &str = "; the certificate may be the proxy's: the CA that signed the proxy's certificate goes in the same ca_file";
+        for tls in [true, false] {
+            let route = Route {
+                tls,
+                via: Via::TlsProxy,
+            };
+            for fault in ["UnknownIssuer", "Other(OtherError(CaUsedAsEndEntity))"] {
+                assert_eq!(
+                    refused_on(fault, route),
+                    format!("{}{PROXYS}", refused(fault)),
+                    "{fault}"
+                );
+            }
+            assert_eq!(refused_on("Expired", route), refused("Expired"));
+        }
+        for fault in ["UnknownIssuer", "Other(OtherError(CaUsedAsEndEntity))"] {
+            assert_eq!(refused_on(fault, THROUGH), refused(fault), "{fault}");
+        }
         assert_eq!(
             refused("UnknownIssuer"),
             format!(
