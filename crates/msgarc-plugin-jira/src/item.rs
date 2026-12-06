@@ -494,6 +494,45 @@ mod tests {
     }
 
     #[test]
+    fn a_side_of_a_change_line_has_no_line_break_and_no_padding_and_an_empty_one_is_none() {
+        let mut edited = issue(search_answer());
+        edited.comments.list.clear();
+        edited.history = vec![
+            history(
+                1,
+                "2026-11-02T09:16:00Z",
+                &[
+                    ("assignee", "jira", Some("  Ada Example "), Some("   ")),
+                    ("summary", "jira", Some("two\r\nlines\rhere"), Some("x")),
+                ],
+            ),
+            history(
+                2,
+                "2026-11-02T09:17:00Z",
+                &[("Description", "jira", Some("old"), Some("*new* text"))],
+            ),
+            history(
+                3,
+                "2026-11-02T09:18:00Z",
+                &[("description", "jira", Some("old"), Some("  "))],
+            ),
+        ];
+        let built = items(&edited, &kept(None));
+        let texts: Vec<&str> = built.items[1..]
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "assignee: Ada Example → (none)\nsummary: two  lines here → x",
+                "Description: new text",
+                "description: (none)",
+            ]
+        );
+    }
+
+    #[test]
     fn the_lines_of_a_change_do_not_depend_on_jiras_order() {
         let mut edited = issue(search_answer());
         edited.comments.list.clear();
