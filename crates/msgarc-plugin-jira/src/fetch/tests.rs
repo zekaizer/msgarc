@@ -886,7 +886,8 @@ enum Embedded {
 }
 
 type Hook = Box<dyn FnMut(&SearchCall, &mut Vec<Entry>, i64)>;
-type CommentEdit = Box<dyn FnOnce(&mut Vec<Comment>)>;
+/// Changes an issue at the time given.
+type CommentEdit = Box<dyn FnOnce(&mut Entry, i64)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SearchCall {
@@ -916,8 +917,12 @@ struct Model {
     timeline: Timeline,
     searches: Vec<SearchCall>,
     comment_calls: Vec<(u64, u32)>,
-    /// Each comment request first applies the next of these to the issue's comments.
+    /// Each comment request first applies the next of these to its issue.
     comment_edits: VecDeque<CommentEdit>,
+    /// The issue whose last comment request found another count of comments than the one before.
+    recounted: Option<u64>,
+    /// Counts the comment pagings that started again from offset 0 after such a request.
+    comment_restarts: Rc<Cell<usize>>,
     /// Issues whose comment requests find them gone.
     gone: Vec<u64>,
     /// Runs before a search selects its issues.
@@ -953,6 +958,8 @@ impl Model {
             searches: vec![],
             comment_calls: vec![],
             comment_edits: VecDeque::new(),
+            recounted: None,
+            comment_restarts: Rc::default(),
             gone: vec![],
             before: None,
             during: None,
@@ -1098,12 +1105,19 @@ impl Source for Model {
     fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<Option<CommentPage>, Failure> {
         self.tick("comments")?;
         self.comment_calls.push((issue.0, start_at));
+        if self.recounted.take() == Some(issue.0) && start_at == 0 {
+            self.comment_restarts.set(self.comment_restarts.get() + 1);
+        }
         if self.gone.contains(&issue.0) {
             return Ok(None);
         }
         let entry = self.entries.iter_mut().find(|e| e.id == issue.0).unwrap();
         if let Some(edit) = self.comment_edits.pop_front() {
-            edit(&mut entry.comments);
+            let count = entry.comments.len();
+            edit(entry, self.now);
+            if entry.comments.len() != count {
+                self.recounted = Some(issue.0);
+            }
         }
         let page = CommentPage {
             total: entry.comments.len() as u32,
@@ -1916,12 +1930,12 @@ fn comments_whose_count_changes_while_paged_are_read_again_from_the_start() {
         .collect();
     model.embed = 2;
     model.comment_page = 2;
-    model
-        .comment_edits
-        .push_back(Box::new(|comments: &mut Vec<Comment>| {
-            comments.remove(0);
-            comments.extend([6, 7].map(|id| comment(id, T - 10_000 + id as i64)));
-        }));
+    model.comment_edits.push_back(Box::new(|entry, _| {
+        entry.comments.remove(0);
+        entry
+            .comments
+            .extend([6, 7].map(|id| comment(id, T - 10_000 + id as i64)));
+    }));
     let run = Host::default().fetch(&mut model, &config(10), None);
     assert_eq!(run.result, Ok(()));
     assert_eq!(model.comment_calls, [(1, 0), (1, 0), (1, 2), (1, 4)]);
@@ -1929,6 +1943,28 @@ fn comments_whose_count_changes_while_paged_are_read_again_from_the_start() {
         run.ids(),
         ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5", "c:6", "c:7"]
     );
+}
+
+#[test]
+fn a_comment_deleted_between_two_later_pages_starts_the_paging_again_from_offset_0() {
+    // The first comment page holds comments 1 and 2 of 5. Before the second page, comment 1 is
+    // deleted: offset 2 now starts at comment 4, and comment 3 lies before it.
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=5)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 2;
+    model.comment_page = 2;
+    model.comment_edits.push_back(Box::new(|_, _| {}));
+    model.comment_edits.push_back(Box::new(|entry, _| {
+        entry.comments.remove(0);
+    }));
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 0), (1, 2), (1, 0), (1, 2)]);
+    assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5"]);
+    assert_eq!(warnings(&run), [""; 0]);
+    assert_eq!(model.comment_restarts.get(), 1);
 }
 
 #[test]
@@ -1940,11 +1976,9 @@ fn comments_whose_count_keeps_changing_are_kept_as_read() {
     model.embed = 1;
     model.comment_page = 1;
     for id in 10..20 {
-        model
-            .comment_edits
-            .push_back(Box::new(move |comments: &mut Vec<Comment>| {
-                comments.push(comment(id, T - 5_000 + id as i64));
-            }));
+        model.comment_edits.push_back(Box::new(move |entry, _| {
+            entry.comments.push(comment(id, T - 5_000 + id as i64));
+        }));
     }
     let run = Host::default().fetch(&mut model, &config(10), None);
     assert_eq!(run.result, Ok(()));
@@ -2119,6 +2153,9 @@ enum Disorder {
     Strays,
     /// As `None`, and the plugin cannot read one issue in four.
     Unreadable,
+    /// As `None`, with comments on every second issue, and a comment is added or deleted before
+    /// some of the first comment requests. Each such change is an edit of its issue.
+    Comments,
 }
 
 /// A world of clustered seconds where issues are edited between pages and while a page is read,
@@ -2145,8 +2182,9 @@ fn world(seed: u64, disorder: Disorder, lag: Duration) -> (Model, u32) {
     // Comments beyond what the search answer and one comment page hold.
     model.embed = 2;
     model.comment_page = 2;
+    let commented = if disorder == Disorder::Comments { 2 } else { 6 };
     for entry in &mut model.entries {
-        if next(&mut rng).is_multiple_of(6) {
+        if next(&mut rng).is_multiple_of(commented) {
             entry.comments = (1..=3 + next(&mut rng) % 3)
                 .map(|k| comment(entry.id * 100 + k, T - 10_000 + k as i64))
                 .collect();
@@ -2194,6 +2232,23 @@ fn world(seed: u64, disorder: Disorder, lag: Duration) -> (Model, u32) {
             .filter(|_| next(&mut rng).is_multiple_of(4))
             .collect();
     }
+    if disorder == Disorder::Comments {
+        for change in 0..next(&mut rng) % 16 {
+            let (kind, pick) = (next(&mut rng) % 3, next(&mut rng) as usize);
+            let lag = (next(&mut rng).is_multiple_of(2) && max_lag > 0)
+                .then(|| 1000 + (next(&mut rng) % max_lag) as i64);
+            model.comment_edits.push_back(Box::new(move |entry, now| {
+                match kind {
+                    0 => entry.comments.push(comment(1_000_000 + change, now)),
+                    1 if !entry.comments.is_empty() => {
+                        entry.comments.remove(pick % entry.comments.len());
+                    }
+                    _ => return,
+                }
+                entry.edit(now, lag);
+            }));
+        }
+    }
     let edits = Rc::new(RefCell::new(next(&mut rng) % 6));
     let state = Rc::new(RefCell::new(rng));
     let roll = {
@@ -2235,6 +2290,8 @@ struct Seeded {
     wide: usize,
     /// The most requests one world took until it was at rest.
     most_requests: usize,
+    /// The comment pagings that started again after a count that changed.
+    comment_restarts: usize,
 }
 
 fn seeded_runs_end(disorder: Disorder, exact: bool, seeds: u64) -> usize {
@@ -2243,12 +2300,14 @@ fn seeded_runs_end(disorder: Disorder, exact: bool, seeds: u64) -> usize {
 
 fn seeded_runs_end_with_lag(disorder: Disorder, lag: Duration, exact: bool, seeds: u64) -> Seeded {
     let wide = Rc::new(Cell::new(0));
+    let comment_restarts = Rc::new(Cell::new(0));
     let mut most_requests = 0;
     for seed in 1..=seeds {
         let (_, page_size) = world(seed, disorder, lag);
         let make = || {
             let (mut model, _) = world(seed, disorder, lag);
             model.wide = wide.clone();
+            model.comment_restarts = comment_restarts.clone();
             model
         };
         let label = format!("seed {seed}, lag {} s, exact {exact}", lag.as_secs());
@@ -2259,6 +2318,7 @@ fn seeded_runs_end_with_lag(disorder: Disorder, lag: Duration, exact: bool, seed
     Seeded {
         wide: wide.get(),
         most_requests,
+        comment_restarts: comment_restarts.get(),
     }
 }
 
@@ -2280,6 +2340,16 @@ fn seeded_runs_leave_out_unreadable_issues_and_lose_no_other() {
         .sum();
     assert!(unreadable > 200, "{unreadable} unreadable issues");
     seeded_runs_end(Disorder::Unreadable, true, 100);
+}
+
+#[test]
+fn seeded_runs_with_comments_added_and_deleted_between_pages_lose_none() {
+    let seeded = seeded_runs_end_with_lag(Disorder::Comments, LAG, true, 60);
+    assert!(
+        seeded.comment_restarts > 10_000,
+        "{} comment pagings started again",
+        seeded.comment_restarts
+    );
 }
 
 #[test]
