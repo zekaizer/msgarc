@@ -1506,7 +1506,8 @@ mod tests {
             );
             let out = plain(&text);
             assert!(
-                out.starts_with("zebra quokka\n") && out.ends_with("numbat wombat"),
+                out.starts_with("zebra quokka\n")
+                    && (out.ends_with("\nnumbat wombat") || out.ends_with(" numbat wombat")),
                 "{text:?} gave {out:?}"
             );
             // `[^f]` gives `[attachment: f]`: 12 characters, the most an opener adds.
