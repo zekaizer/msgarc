@@ -115,17 +115,20 @@ impl Http {
     /// The only place a token or a CA file is read. `env` reads a variable.
     pub(crate) fn connect(
         config: &Config,
-        env: impl Fn(&str) -> Option<String>,
+        env: impl Fn(&str) -> Result<String, std::env::VarError>,
     ) -> Result<Http, String> {
         let auth = match &config.token_env {
             None => Auth::Anonymous,
             Some(name) => {
                 // The host passes a variable of its own environment, and only one that `env`
                 // names.
-                let value = env(name).ok_or_else(|| {
-                    format!(
+                let value = env(name).map_err(|e| match e {
+                    std::env::VarError::NotPresent => format!(
                         "the token variable {name} is not set in the environment the plugin was started with: the daemon must be started with it set, and the source's env list must name it"
-                    )
+                    ),
+                    std::env::VarError::NotUnicode(_) => {
+                        format!("the token variable {name} is set, but its value is not UTF-8")
+                    }
                 })?;
                 let token = value.trim();
                 if token.is_empty() {
@@ -799,7 +802,10 @@ mod tests {
     fn connect(extra: serde_json::Value, token: Option<&str>) -> Result<Http, String> {
         let token = token.map(str::to_string);
         Http::connect(&config(extra), move |name| {
-            (name == "JIRA_TOKEN").then(|| token.clone()).flatten()
+            (name == "JIRA_TOKEN")
+                .then(|| token.clone())
+                .flatten()
+                .ok_or(std::env::VarError::NotPresent)
         })
     }
 
@@ -877,6 +883,14 @@ mod tests {
                 "the token variable JIRA_TOKEN is empty"
             );
         }
+        // A variable that is set to a value that is no UTF-8 is not one that is missing.
+        let not_unicode = Http::connect(&config(json!({"token_env": "JIRA_TOKEN"})), |_| {
+            Err(std::env::VarError::NotUnicode("t0ken".into()))
+        });
+        assert_eq!(
+            not_unicode.err().unwrap(),
+            "the token variable JIRA_TOKEN is set, but its value is not UTF-8"
+        );
     }
 
     #[test]
@@ -954,7 +968,7 @@ mod tests {
             let _ = reader.into_inner().write_all(&raw);
         });
         let config = config(json!({"base_url": format!("http://{address}")}));
-        let mut http = Http::connect(&config, |_| None).unwrap();
+        let mut http = Http::connect(&config, |_| Err(std::env::VarError::NotPresent)).unwrap();
         http.max_body = max_body;
         let result = ask(&mut http, &config);
         server.join().unwrap();
@@ -1337,7 +1351,7 @@ mod tests {
                 .unwrap();
         });
         let config = config(json!({"base_url": format!("https://{address}")}));
-        let mut http = Http::connect(&config, |_| None).unwrap();
+        let mut http = Http::connect(&config, |_| Err(std::env::VarError::NotPresent)).unwrap();
         let result = http.search(&search_of(&config, 100));
         server.join().unwrap();
         match result {

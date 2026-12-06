@@ -29,7 +29,7 @@ pub fn serve(
         Op::Describe => write(&mut output, &describe(&config)),
         Op::Fetch => {
             let resume = fetch::resume(request.cursor, &config.scope())?;
-            let mut jira = http::Http::connect(&config, |name| std::env::var(name).ok())?;
+            let mut jira = http::Http::connect(&config, |name| std::env::var(name))?;
             // A server may send the token back: no `log` record and no error message holds it.
             let mut out = fetch::Out::new(output).hiding(jira.token());
             fetch::run(
