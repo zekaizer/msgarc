@@ -59,7 +59,7 @@ pub fn ingest_source(
         Err(_) => JobStatus::Failed,
     };
     let error = outcome.err().map(|error| error.to_string());
-    store.finish_job(id, status, committed, error.as_deref(), clock.now_ms())?;
+    store.finish_job(id, status, committed, 0, error.as_deref(), clock.now_ms())?;
     Ok(IngestReport {
         items: committed,
         error,

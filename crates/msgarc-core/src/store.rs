@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v4.sql"),
     include_str!("store/schema_v5.sql"),
     include_str!("store/schema_v6.sql"),
+    include_str!("store/schema_v7.sql"),
 ];
 
 /// `restrictions.id` is a bit position, and SQLite integers are signed.
@@ -176,6 +177,8 @@ pub struct LastRun {
     pub trigger: String,
     pub finished_at: i64,
     pub items: Option<i64>,
+    /// The `log` records of level `warn` that the plugin of the run wrote.
+    pub warnings: i64,
     pub error: Option<String>,
 }
 
@@ -406,12 +409,13 @@ impl Store {
         id: i64,
         status: JobStatus,
         items_in: i64,
+        warnings: i64,
         error: Option<&str>,
         now_ms: i64,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE job_runs SET status = ?2, items_in = ?3, error = ?4, finished_at = ?5 WHERE id = ?1",
-            params![id, status.as_str(), items_in, error, now_ms],
+            "UPDATE job_runs SET status = ?2, items_in = ?3, warnings = ?4, error = ?5, finished_at = ?6 WHERE id = ?1",
+            params![id, status.as_str(), items_in, warnings, error, now_ms],
         )?;
         Ok(())
     }
@@ -453,7 +457,7 @@ impl Store {
     /// The latest finished run of every stage and source, ordered by stage name and source name.
     pub fn last_runs(&self) -> Result<Vec<LastRun>> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT j.stage, s.name, j.status, j.trigger, j.finished_at, j.items_in, j.error
+            "SELECT j.stage, s.name, j.status, j.trigger, j.finished_at, j.items_in, j.warnings, j.error
              FROM job_runs j LEFT JOIN sources s ON s.id = j.source_id
              WHERE j.id IN (SELECT max(id) FROM job_runs WHERE status != 'running' GROUP BY stage, source_id)
              ORDER BY j.stage, s.name",
@@ -466,7 +470,8 @@ impl Store {
                 trigger: row.get(3)?,
                 finished_at: row.get(4)?,
                 items: row.get(5)?,
-                error: row.get(6)?,
+                warnings: row.get(6)?,
+                error: row.get(7)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1264,7 +1269,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -1551,7 +1556,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -1629,7 +1634,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
         assert_eq!(
             attachment_rows(&store),
             [
@@ -2532,7 +2537,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
         assert_eq!(category_of(&store, "m1"), (None, None));
         assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
         assert_eq!(
@@ -2562,7 +2567,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 6);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
         assert_eq!(store.source("s").unwrap().unwrap().restriction_mask, 1);
         assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 2);
         let tx = store.begin().unwrap();
@@ -2573,6 +2578,41 @@ mod tests {
             "the names keep their bits"
         );
         assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
+    }
+
+    #[test]
+    fn an_archive_of_schema_6_keeps_its_runs_with_no_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for schema in &MIGRATIONS[..6] {
+                conn.execute_batch(schema).unwrap();
+            }
+            conn.execute_batch(
+                "PRAGMA user_version = 6;
+                 INSERT INTO sources (id, name, kind, plugin, created_at) VALUES (1, 's', 'chat', 'jsonl', 1);
+                 INSERT INTO job_runs (stage, source_id, trigger, started_at, finished_at, status, items_in)
+                 VALUES ('ingest', 1, 'cli', 10, 11, 'ok', 4);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
+        let last = store.last_runs().unwrap();
+        assert_eq!(
+            (last[0].source.as_deref(), last[0].items, last[0].warnings),
+            (Some("s"), Some(4), 0)
+        );
+        let run = store.start_job(Stage::Index, None, "cli", 20).unwrap();
+        assert_eq!(
+            one::<i64>(
+                &store,
+                &format!("SELECT warnings FROM job_runs WHERE id = {run}")
+            ),
+            0,
+            "a run that has not finished has none"
+        );
     }
 
     #[test]
@@ -2689,7 +2729,7 @@ mod tests {
             .unwrap();
         let killed = store.start_job(Stage::Index, None, "cli", 110).unwrap();
         store
-            .finish_job(done, JobStatus::Failed, 7, Some("broken line"), 120)
+            .finish_job(done, JobStatus::Failed, 7, 0, Some("broken line"), 120)
             .unwrap();
         assert_eq!(store.fail_interrupted_jobs(130).unwrap(), 1);
         let status = |id: i64| -> (String, Option<i64>, Option<String>) {
@@ -2886,17 +2926,17 @@ mod tests {
             .start_job(Stage::Ingest, Some(source), "schedule", 10)
             .unwrap();
         store
-            .finish_job(first, JobStatus::Failed, 1, Some("broken"), 11)
+            .finish_job(first, JobStatus::Failed, 1, 3, Some("broken"), 11)
             .unwrap();
         let second = store
             .start_job(Stage::Ingest, Some(source), "cli", 20)
             .unwrap();
         store
-            .finish_job(second, JobStatus::Ok, 4, None, 21)
+            .finish_job(second, JobStatus::Ok, 4, 2, None, 21)
             .unwrap();
         let index = store.start_job(Stage::Index, None, "cli", 30).unwrap();
         store
-            .finish_job(index, JobStatus::Cancelled, 0, None, 31)
+            .finish_job(index, JobStatus::Cancelled, 0, 0, None, 31)
             .unwrap();
         store.start_job(Stage::Index, None, "cli", 40).unwrap();
         let last = store.last_runs().unwrap();
@@ -2906,17 +2946,19 @@ mod tests {
                 last[1].stage.as_str(),
                 last[1].source.as_deref(),
                 last[1].status.as_str(),
-                last[1].items
+                last[1].items,
+                last[1].warnings
             ),
-            ("ingest", Some("chat-main"), "ok", Some(4))
+            ("ingest", Some("chat-main"), "ok", Some(4), 2)
         );
         assert_eq!(
             (
                 last[0].stage.as_str(),
                 last[0].status.as_str(),
-                last[0].finished_at
+                last[0].finished_at,
+                last[0].warnings
             ),
-            ("index", "cancelled", 31)
+            ("index", "cancelled", 31, 0)
         );
     }
 }

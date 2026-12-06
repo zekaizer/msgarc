@@ -87,6 +87,7 @@ pub fn embed(
         id,
         status,
         report.embedded,
+        0,
         error.as_deref(),
         clock.now_ms(),
     )?;

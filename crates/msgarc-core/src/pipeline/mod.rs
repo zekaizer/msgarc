@@ -176,7 +176,7 @@ pub fn run_stages(
                     let known = store.source(&source.name)?.map(|row| row.id);
                     let run = store.start_job(Stage::Ingest, known, job.trigger, clock.now_ms())?;
                     let error = error.to_string();
-                    store.finish_job(run, JobStatus::Failed, 0, Some(&error), clock.now_ms())?;
+                    store.finish_job(run, JobStatus::Failed, 0, 0, Some(&error), clock.now_ms())?;
                     IngestReport {
                         items: 0,
                         error: Some(error),
