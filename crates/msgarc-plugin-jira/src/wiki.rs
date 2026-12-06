@@ -360,7 +360,12 @@ fn line(text: &str) -> String {
             if cells.last().is_some_and(String::is_empty) {
                 cells.pop();
             }
-            let cells: Vec<String> = cells.iter().map(|cell| inline(cell.trim())).collect();
+            // The row stays one line whatever a cell gives: the alias of a link may hold a
+            // `\\`, and the title of a panel ends its line.
+            let cells: Vec<String> = cells
+                .iter()
+                .map(|cell| inline(cell.trim()).replace('\n', " "))
+                .collect();
             cells.join(" | ").trim().to_string()
         }
         Shape::Plain => inline(text),
@@ -861,7 +866,7 @@ mod tests {
             ("|a[|b|", "a[ | b"),
             ("|a\\|b|c|", "a|b | c"),
             ("|a[0|b|c]|d|", "a[0 | b | c] | d"),
-            ("|{panel:title=A|bgColor=red}text|b|", "A\ntext | b"),
+            ("|{panel:title=A|bgColor=red}text|b|", "A text | b"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
@@ -908,6 +913,26 @@ mod tests {
             ("|a\\\\\\|b|c|", "a |b | c"),
             // The words of monospace stay as written, in a row too.
             ("|{{a\\\\b}}|c|", "a\\\\b | c"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_that_the_content_of_a_cell_gives_is_a_space() {
+        for (wiki, text) in [
+            (
+                "||Name||Steps||Owner||\n|deploy|[build\\\\push|https://example.com/y]|ops|",
+                "Name | Steps | Owner\ndeploy | build push (https://example.com/y) | ops",
+            ),
+            (
+                "|[first\\\\second|^run.txt]|x|",
+                "first second (^run.txt) | x",
+            ),
+            (
+                "|deploy|{panel:title=Note}build, then push|ops|",
+                "deploy | Note build, then push | ops",
+            ),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
@@ -1671,6 +1696,10 @@ mod tests {
             format!("|{{quote}}{}\n", "[".repeat(450)).repeat(40),
             format!("|{}", "{{{}".repeat(5_000)),
             format!("|[{}|https://example.com] ", "{".repeat(470)).repeat(40),
+            // Cells whose content gives line breaks.
+            "|[a\\\\b|https://example.com] ".repeat(2_000),
+            format!("|[{}|https://example.com]\n", "\\\\".repeat(230)).repeat(40),
+            "|{panel:title=T}x".repeat(4_000),
         ] {
             LOOKED.with(|looked| looked.set(0));
             plain(&run);
