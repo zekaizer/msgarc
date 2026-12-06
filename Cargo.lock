@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-plugin-jira"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "blake3",
  "jiff",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-plugin-mail"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-plugin-teams"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "crc32c",
  "jiff",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "msgarc-protocol"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde",
  "serde_json",

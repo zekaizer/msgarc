@@ -4,6 +4,8 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-06
+
 ### Added
 
 - A run of a source shows how many warnings its plugin wrote. A warning is a `log` record of level `warn`, which a plugin writes when it passes over or cuts something and goes on. `msgarc run --wait` adds the number to the line of the source with the name of the plugin's log file, as in `ingest mail: 259 items, 2 warnings (see plugin-mail.log in logs in the data folder)`, and `msgarc status` adds it to the `last:` line of the source. A run without warnings prints what it printed before. `msgarc status --json` has the number `warnings` in every entry of `last`, 0 for a run without any. A run that fails after its plugin warned keeps the count. The text of a warning stays in the log file of the source and goes nowhere else.
@@ -150,6 +152,7 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.8]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.8
 [0.0.7]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.7
 [0.0.6]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.6
 [0.0.5]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.5
