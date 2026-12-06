@@ -1193,6 +1193,39 @@ mod tests {
     }
 
     #[test]
+    fn a_double_brace_without_its_closer_hides_no_macro_right_after_its_first_brace() {
+        for (wiki, text) in [
+            (
+                "Remove the {noformat}if (x) {{noformat} check, then *stop*.",
+                "Remove the\nif (x) {\ncheck, then stop.",
+            ),
+            ("{code}fn f() {{code} done *now*", "fn f() {\ndone now"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_closes_at_the_next_macro_of_its_own_name_and_holds_the_other_as_written() {
+        for (wiki, text) in [
+            (
+                "{code}\n{noformat}\nlog *line* one\n{noformat}\n{code}",
+                "{noformat}\nlog *line* one\n{noformat}",
+            ),
+            (
+                "{noformat}\n{code:java}\nint *x*;\n{code}\n{noformat}",
+                "{code:java}\nint *x*;\n{code}",
+            ),
+            (
+                "{code}see {noformat} *here*{code} and {noformat}raw *x*{noformat}",
+                "see {noformat} *here*\nand\nraw *x*",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn a_quote_macro_breaks_no_list_item_heading_table_row_or_link() {
         for (wiki, text) in [
             ("* {quote}alpha{quote}", "- alpha"),
@@ -1447,22 +1480,36 @@ mod tests {
         values
     }
 
-    /// The parameters of each `{code:...}` and `{noformat:...}` that no `\` escapes: the only
-    /// words a block may drop.
+    /// The parameters of each `{code:...}` and `{noformat:...}` that is a macro: after no `\`,
+    /// outside `{{...}}` and outside a link. The only words a block may drop. It reads the text
+    /// by itself and not through `segments`, whose losses it must not excuse.
     fn block_parameters(text: &str) -> String {
         let mut words = String::new();
-        for open in ["{code:", "{noformat:"] {
-            for (at, _) in text.match_indices(open) {
-                let escapes = text[..at].chars().rev().take_while(|c| *c == '\\').count();
-                if escapes % 2 == 0 {
-                    words.push_str(
-                        text[at + open.len()..]
-                            .split('}')
-                            .next()
-                            .unwrap_or_default(),
-                    );
+        for line in text.split('\n') {
+            let line: Vec<char> = line.chars().collect();
+            let mut i = 0;
+            while i < line.len() {
+                let rest = &line[i..];
+                let starts = |with: &str| rest.iter().copied().take(with.len()).eq(with.chars());
+                let closed =
+                    || (2..rest.len().min(2 + SPAN)).find(|j| rest[*j..].starts_with(&['}', '}']));
+                i += if rest[0] == '\\' {
+                    2
+                } else if starts("{{") {
+                    closed().map_or(1, |close| close + 2)
+                } else if rest[0] == '[' {
+                    link(rest).map_or(1, |(_, used)| used)
+                } else if let Some(open) = ["{code:", "{noformat:"]
+                    .into_iter()
+                    .find(|open| starts(open))
+                {
+                    let parameters = rest[open.len()..].iter().take_while(|c| **c != '}');
+                    words.extend(parameters);
                     words.push(' ');
-                }
+                    open.len()
+                } else {
+                    1
+                };
             }
         }
         words
@@ -1531,12 +1578,15 @@ mod tests {
                 let other = WORDS[(next(&mut state) as usize) % WORDS.len()];
                 let token = match next(&mut state) % 15 {
                     0..=2 => word.to_string(),
-                    14 => match next(&mut state) % 6 {
+                    14 => match next(&mut state) % 9 {
                         0 => "\\{quote}".to_string(),
                         1 => "\\{code}".to_string(),
                         2 => format!("\\{{code:{word}}}"),
                         3 => "\\{noformat}".to_string(),
                         4 => format!("\\{{noformat:{word}}}"),
+                        5 => format!("{{{{{{code:{word}}}}}}}"),
+                        6 => format!("[{other}{{code:{word}}}|https://example.com/p]"),
+                        7 => format!("{{noformat:{word}}}"),
                         _ => "{{{code}}}".to_string(),
                     },
                     13 => {
