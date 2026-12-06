@@ -3,9 +3,13 @@
 mod common;
 
 use common::{
-    FakeIssue, FakeJira, NOW, ORDER, T, TOKEN, TOKEN_ENV, fetch, issue, jira_time, plugin, user,
+    FakeIssue, FakeJira, NOW, ORDER, PROXY_VARIABLES, T, TOKEN, TOKEN_ENV, fetch, issue, jira_time,
+    plugin, user,
 };
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 
 fn moved_issue() -> FakeIssue {
     FakeIssue {
@@ -207,7 +211,9 @@ fn a_missing_token_variable_fails_before_any_request() {
     let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &[], &[]);
     assert!(!run.success);
     assert!(
-        run.stderr.contains(TOKEN_ENV) && run.stderr.contains("env list"),
+        run.stderr.contains(&format!(
+            "the token variable {TOKEN_ENV} is not set in the environment the plugin was started with: the daemon must be started with it set, and the source's env list must name it"
+        )),
         "{}",
         run.stderr
     );
@@ -216,7 +222,17 @@ fn a_missing_token_variable_fails_before_any_request() {
 
 #[test]
 fn a_token_a_header_cannot_carry_fails_before_any_request() {
-    for token in ["pat-tokén", "pat\u{7f}x", "pat\u{1}x", "pat x", "pat\tx"] {
+    for (token, says) in [
+        ("pat-tokén", "holds a character a header cannot carry"),
+        ("pat\u{7f}x", "holds a character a header cannot carry"),
+        ("pat\u{1}x", "holds a character a header cannot carry"),
+        ("pat x", "holds whitespace; a token is one word"),
+        ("pat\tx", "holds whitespace; a token is one word"),
+        (
+            "Bearer pat-x",
+            "starts with the word Bearer; give the token alone",
+        ),
+    ] {
         let jira = FakeJira::start();
         let run = plugin(
             "fetch",
@@ -227,9 +243,8 @@ fn a_token_a_header_cannot_carry_fails_before_any_request() {
         );
         assert!(!run.success, "{token:?}");
         assert!(
-            run.stderr.contains(&format!(
-                "the token in {TOKEN_ENV} holds a character a header cannot carry"
-            )),
+            run.stderr
+                .contains(&format!("the token in {TOKEN_ENV} {says}")),
             "{token:?}: {}",
             run.stderr
         );
@@ -275,6 +290,10 @@ fn a_bad_configuration_or_cursor_fails_before_any_request() {
     let jira = FakeJira::start();
     for (op, config) in [
         ("describe", jira.config(json!({"overlap_seconds": 60}))),
+        (
+            "describe",
+            jira.config(json!({"restrictions": ["Corp Only"]})),
+        ),
         (
             "fetch",
             jira.config(json!({"jql": "project = DEMO ORDER BY key"})),
@@ -459,10 +478,7 @@ fn comments_beyond_the_search_answer_are_paged() {
         .collect();
     assert_eq!(
         pages,
-        [
-            ("/rest/api/2/issue/1/comment".to_string(), 2),
-            ("/rest/api/2/issue/1/comment".to_string(), 4)
-        ]
+        [0, 2, 4].map(|at| ("/rest/api/2/issue/1/comment".to_string(), at))
     );
     assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5"]);
 }
@@ -557,6 +573,74 @@ fn a_503_with_a_dated_retry_after_is_waited_out_as_a_rate_limit() {
     );
 }
 
+/// A maintenance page of a gateway in EUC-KR, which is no UTF-8.
+const EUC_KR_PAGE: &[u8] = b"<html>\xbc\xad\xba\xf1\xbd\xba \xc1\xa1\xb0\xcb \xc1\xdf</html>";
+const EUC_KR_HTML: &str = "Content-Type: text/html; charset=euc-kr\r\n";
+
+#[test]
+fn a_503_whose_page_is_not_utf8_is_tried_again() {
+    let jira = FakeJira::start();
+    jira.add(issue(1, T));
+    jira.reply("/rest/api/2/search", 503, EUC_KR_HTML, EUC_KR_PAGE);
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(jira.searches().len(), 2);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("the server answered 503; trying again in 1 s")),
+        "{:?}",
+        run.logs()
+    );
+    assert_eq!(run.ids(), ["i:1"]);
+}
+
+#[test]
+fn a_429_whose_page_is_not_utf8_is_waited_out() {
+    let jira = FakeJira::start();
+    jira.add(issue(1, T));
+    let headers = format!("Retry-After: 0\r\n{EUC_KR_HTML}");
+    jira.reply("/rest/api/2/search", 429, &headers, EUC_KR_PAGE);
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(jira.searches().len(), 2);
+    assert!(
+        run.logs()
+            .iter()
+            .any(|log| log.contains("limits the rate; waiting 0 s")),
+        "{:?}",
+        run.logs()
+    );
+}
+
+#[test]
+fn a_401_whose_page_is_not_utf8_names_the_token_variable() {
+    let jira = FakeJira::start();
+    jira.reply("/rest/api/2/serverInfo", 401, EUC_KR_HTML, EUC_KR_PAGE);
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains(&format!("401: the server refused the token in {TOKEN_ENV}")),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(jira.requests().len(), 1);
+
+    let jira = FakeJira::start();
+    jira.reply("/rest/api/2/serverInfo", 401, EUC_KR_HTML, EUC_KR_PAGE);
+    let mut config = jira.config(json!({}));
+    config.as_object_mut().unwrap().remove("token_env");
+    let run = plugin("fetch", &config, &Value::Null, &[], &[]);
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("401: the server wants a token; set token_env"),
+        "{}",
+        run.stderr
+    );
+}
+
 #[test]
 fn a_proxy_in_the_environment_is_not_used_for_a_loopback_server() {
     let jira = FakeJira::start();
@@ -572,6 +656,253 @@ fn a_proxy_in_the_environment_is_not_used_for_a_loopback_server() {
     let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &env, &[]);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.ids(), ["i:1"]);
+
+    let env = [(TOKEN_ENV, TOKEN), ("ALL_PROXY", "socks5h://127.0.0.1:1")];
+    let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &env, &[]);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["i:1"]);
+}
+
+/// A proxy on a loopback port that answers the nth `CONNECT` with the nth status and closes, or
+/// closes without an answer when that status is 0. After a 200 it reads the first TLS record of
+/// the client whole and writes `plain`. Its address with a user and a password, and the `CONNECT`
+/// lines it got.
+fn fake_proxy(statuses: Vec<u16>, plain: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://ada-example:s3cr3t@{}",
+        listener.local_addr().unwrap()
+    );
+    let connects = Arc::new(Mutex::new(vec![]));
+    let record = connects.clone();
+    std::thread::spawn(move || {
+        for status in statuses {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            record.lock().unwrap().push(first.trim_end().to_string());
+            if status == 0 {
+                continue;
+            }
+            let answer = format!("HTTP/1.1 {status} X\r\n\r\n");
+            reader.get_mut().write_all(answer.as_bytes()).unwrap();
+            if status == 200 {
+                let mut head = [0; 5];
+                reader.read_exact(&mut head).unwrap();
+                let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+                reader.read_exact(&mut hello).unwrap();
+                reader.get_mut().write_all(plain.as_bytes()).unwrap();
+            }
+        }
+    });
+    (url, connects)
+}
+
+/// A fetch of `https://jira.example.com` through `proxy`. No name is looked up: the proxy gets
+/// the host as it is written.
+fn fetch_through(proxy: &str) -> common::Run {
+    let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
+    let env = [(TOKEN_ENV, TOKEN), ("ALL_PROXY", proxy)];
+    plugin("fetch", &config, &Value::Null, &env, &[])
+}
+
+#[test]
+fn the_proxy_is_that_of_the_first_proxy_variable_that_holds_an_address() {
+    let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
+    for (at, first) in PROXY_VARIABLES.iter().enumerate() {
+        let (taken, connects) = fake_proxy(vec![403], "");
+        let (passed, unused) = fake_proxy(vec![403], "");
+        // The variables before `first` hold no address and the ones after it another proxy.
+        // `first` is set last: where names differ by case only, as `ALL_PROXY` and `all_proxy`
+        // on Windows, the two are one variable, which then holds the address of `first`.
+        let mut env = vec![(TOKEN_ENV, TOKEN)];
+        env.extend(PROXY_VARIABLES[..at].iter().map(|name| (*name, "")));
+        let after = PROXY_VARIABLES[at + 1..].iter();
+        env.extend(after.map(|name| (*name, passed.as_str())));
+        env.push((first, taken.as_str()));
+        let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+        assert!(!run.success, "{first}");
+        assert!(
+            run.stderr
+                .contains("refused the connection to the host of base_url (403)"),
+            "{first}: {}",
+            run.stderr
+        );
+        assert_eq!(
+            *connects.lock().unwrap(),
+            ["CONNECT jira.example.com:443 HTTP/1.1"],
+            "{first}"
+        );
+        assert_eq!(*unused.lock().unwrap(), [""; 0], "{first}");
+    }
+}
+
+#[test]
+fn a_no_proxy_entry_with_a_port_or_after_a_comma_and_a_space_excepts_no_host() {
+    let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
+    let (proxy, connects) = fake_proxy(vec![403], "");
+    let env = [
+        (TOKEN_ENV, TOKEN),
+        ("ALL_PROXY", proxy.as_str()),
+        ("NO_PROXY", "jira.example.com:443, jira.example.com"),
+    ];
+    let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+    assert!(!run.success);
+    assert_eq!(
+        *connects.lock().unwrap(),
+        ["CONNECT jira.example.com:443 HTTP/1.1"]
+    );
+}
+
+#[test]
+fn a_proxy_that_fails_is_tried_again_and_one_that_wants_credentials_is_named() {
+    let (proxy, connects) = fake_proxy(vec![502, 407], "");
+    let run = fetch_through(&proxy);
+    assert!(!run.success);
+    assert_eq!(
+        *connects.lock().unwrap(),
+        ["CONNECT jira.example.com:443 HTTP/1.1"; 2]
+    );
+    assert_eq!(
+        run.logs()[0],
+        "GET /rest/api/2/serverInfo: the proxy that the environment names answered 502 to CONNECT; trying again in 1 s"
+    );
+    assert!(
+        run.stderr.contains(
+            "the proxy that the environment names wants credentials (407); they go in the proxy's address in the environment"
+        ),
+        "{}",
+        run.stderr
+    );
+    for output in [&run.stdout, &run.stderr] {
+        assert!(
+            !output.contains("s3cr3t") && !output.contains(TOKEN),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn a_proxy_that_closes_without_an_answer_is_tried_again() {
+    let (proxy, connects) = fake_proxy(vec![0, 407], "");
+    let run = fetch_through(&proxy);
+    assert!(!run.success);
+    assert_eq!(connects.lock().unwrap().len(), 2);
+    assert_eq!(
+        run.logs()[0],
+        "GET /rest/api/2/serverInfo: CONNECT proxy failed: proxy server did not respond, through the proxy that the environment names; trying again in 1 s"
+    );
+    assert!(
+        run.stderr.contains("wants credentials (407)"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_proxy_that_refuses_the_host_is_named() {
+    let (proxy, connects) = fake_proxy(vec![403], "");
+    let run = fetch_through(&proxy);
+    assert!(!run.success);
+    assert_eq!(connects.lock().unwrap().len(), 1);
+    assert!(
+        run.stderr.contains(
+            "the proxy that the environment names refused the connection to the host of base_url (403)"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+}
+
+#[test]
+fn an_answer_that_is_not_tls_through_a_proxy_does_not_blame_base_url() {
+    let plain = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+    let (proxy, _) = fake_proxy(vec![200], plain);
+    let run = fetch_through(&proxy);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains(
+            "the peer behind the proxy that the environment names did not answer with TLS"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("is base_url"), "{}", run.stderr);
+    assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+}
+
+#[test]
+fn an_https_proxy_that_answers_with_plain_http_is_named() {
+    // A proxy that speaks plain HTTP, written with an https address. Behind it, only a server
+    // with an https address speaks TLS too and may be the one that did not.
+    for (base_url, says) in [
+        (
+            "http://jira.example.com",
+            "; the proxy did not answer with TLS: is the proxy's address an http address?",
+        ),
+        (
+            "https://jira.example.com",
+            "; the proxy or the server behind it did not answer with TLS: is the proxy's address or base_url an http address?",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!(
+            "https://ada-example:s3cr3t@{}",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0; 5];
+            stream.read_exact(&mut head).unwrap();
+            let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+            stream.read_exact(&mut hello).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let config = json!({"base_url": base_url, "jql": "project = DEMO"});
+        let env = [("ALL_PROXY", proxy.as_str())];
+        let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+        server.join().unwrap();
+        assert!(!run.success, "{base_url}");
+        assert!(
+            run.stderr.trim_end().ends_with(says),
+            "{base_url}: {}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn a_socks_proxy_in_the_environment_fails_the_run() {
+    let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO"});
+    for scheme in ["socks4", "socks4a", "socks5", "socks5h"] {
+        let proxy = format!("{scheme}://ada-example:s3cr3t@127.0.0.1:1");
+        let run = plugin(
+            "fetch",
+            &config,
+            &Value::Null,
+            &[("ALL_PROXY", &proxy)],
+            &[],
+        );
+        assert!(!run.success, "{scheme}");
+        assert!(
+            run.stderr.contains(
+                "the proxy that the environment names is a SOCKS proxy; this plugin speaks through http:// and https:// proxies only"
+            ),
+            "{scheme}: {}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("s3cr3t"), "{}", run.stderr);
+        assert!(run.records.is_empty(), "{scheme}: {}", run.stdout);
+    }
 }
 
 #[test]
@@ -590,6 +921,29 @@ fn an_answer_that_is_not_jiras_json_fails() {
 }
 
 #[test]
+fn a_login_page_that_is_not_utf8_is_named_a_login_page() {
+    for kind in ["text/html; charset=euc-kr", "application/xhtml+xml"] {
+        let jira = FakeJira::start();
+        jira.reply(
+            "/rest/api/2/serverInfo",
+            200,
+            &format!("Content-Type: {kind}\r\n"),
+            EUC_KR_PAGE,
+        );
+        let run = fetch(&jira.config(json!({})), &Value::Null);
+        assert!(!run.success, "{kind}");
+        assert!(
+            run.stderr.contains(&format!(
+                "the answer is not Jira's JSON (content-type {kind}); base_url may lead to a login page or a proxy"
+            )),
+            "{kind}: {}",
+            run.stderr
+        );
+        assert_eq!(jira.requests().len(), 1, "{kind}");
+    }
+}
+
+#[test]
 fn a_jql_error_shows_the_servers_message() {
     let jira = FakeJira::start();
     let error = json!({"errorMessages": ["The value 'NOPE' does not exist for the field 'project'."], "errors": {}});
@@ -600,6 +954,30 @@ fn a_jql_error_shows_the_servers_message() {
         run.stderr.contains("The value 'NOPE' does not exist"),
         "{}",
         run.stderr
+    );
+}
+
+#[test]
+fn control_characters_of_a_servers_text_reach_neither_stderr_nor_a_log_record() {
+    let jira = FakeJira::start();
+    let info = json!({"version": "10.3\u{1b}[31m.26", "deploymentType": "Server\r\n"});
+    jira.reply("/rest/api/2/serverInfo", 200, "", &info.to_string());
+    // A title for the terminal, a color, and a line that looks like one of the log.
+    let error = json!({"errorMessages": ["\u{1b}]0;title\u{7}\u{1b}[31mFAKE\u{1b}[0m\n2026-12-06T00:00:00Z msgarc-plugin-jira: a forged line\u{2028}and another"], "errors": {}});
+    jira.reply("/rest/api/2/search", 400, "", &error.to_string());
+    let run = fetch(&jira.config(json!({})), &Value::Null);
+    assert!(!run.success);
+    assert_eq!(run.logs()[0], "Jira 10.3 [31m.26 (Server  )");
+    let message = run.stderr.strip_suffix('\n').unwrap_or(&run.stderr);
+    assert!(
+        message.ends_with(
+            "400:  ]0;title  [31mFAKE [0m 2026-12-06T00:00:00Z msgarc-plugin-jira: a forged line and another"
+        ),
+        "{message:?}"
+    );
+    assert!(
+        !message.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+        "{message:?}"
     );
 }
 

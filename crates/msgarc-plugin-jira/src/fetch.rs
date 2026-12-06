@@ -246,11 +246,19 @@ struct Seen {
     ids: BTreeSet<IssueId>,
 }
 
+/// A line for the log about the page a plan advanced over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Note {
+    Info(&'static str),
+    /// The run leaves issues unread that a later run reads.
+    Warn(&'static str),
+}
+
 #[derive(Debug)]
 pub(crate) struct Advance {
     pub emit: Vec<Issue>,
     pub next: Plan,
-    pub note: Option<&'static str>,
+    pub note: Option<Note>,
     /// How long to wait before the next search.
     pub wait: Duration,
 }
@@ -385,9 +393,9 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
         return Ok(Advance {
             emit: page.issues,
             next: Plan::Done { frontier: from },
-            note: Some(
+            note: Some(Note::Warn(
                 "a full page holds only issues edited within index_lag_seconds of the end of the run; a later run reads on once they are older",
-            ),
+            )),
             wait: Duration::ZERO,
         });
     }
@@ -457,7 +465,7 @@ fn climb(from: Option<Ms>, width: i64, page: Page, horizon: Horizon) -> Result<A
             seen: None,
             restarts: 0,
         }),
-        note: Some(note),
+        note: Some(Note::Info(note)),
         wait: Duration::ZERO,
     })
 }
@@ -495,7 +503,9 @@ impl Sweep {
                     restarts: self.restarts + 1,
                     ..self
                 }),
-                note: Some("the issues of that window changed while being read; reading it again"),
+                note: Some(Note::Info(
+                    "the issues of that window changed while being read; reading it again",
+                )),
                 wait: Duration::from_secs(1 << self.restarts),
             });
         }
@@ -616,8 +626,10 @@ pub(crate) fn run<S: Source, W: Write>(
             note,
             wait,
         } = plan.advance(page, horizon, config.page_size)?;
-        if let Some(note) = note {
-            out.log("info", note)?;
+        match note {
+            Some(Note::Info(note)) => out.log("info", note)?,
+            Some(Note::Warn(note)) => out.log("warn", note)?,
+            None => {}
         }
         for mut issue in emit {
             complete(source, sleeper, out, &mut issue)?;
@@ -659,10 +671,10 @@ pub(crate) fn run<S: Source, W: Write>(
     Ok(())
 }
 
-/// Reads the comments that the search answer left out. A count that changes between pages
-/// moved the offsets, so the paging starts again from 0, up to `MAX_RESTARTS` times. A page that
-/// adds nothing to the first pass means the offsets moved with the count unchanged: the paging
-/// ends there, and the issue's edit brings it into a later run.
+/// Reads every comment of an issue whose search answer holds fewer than its count, from offset 0
+/// and merged by id: which of them that answer holds, and in which order, is not relied on. A
+/// count that changes between pages moved the offsets, so the paging starts again from 0, up to
+/// `MAX_RESTARTS` times.
 fn complete<S: Source, W: Write>(
     source: &mut S,
     sleeper: &mut impl Sleeper,
@@ -670,49 +682,50 @@ fn complete<S: Source, W: Write>(
     issue: &mut Issue,
 ) -> Result<(), String> {
     let id = issue.id;
+    if issue.comments.list.len() as u32 >= issue.comments.total {
+        return Ok(());
+    }
     let what = format!("GET /rest/api/2/issue/{}/comment", id.0);
-    let mut start_at = issue.comments.list.len() as u32;
+    let mut start_at = 0;
     let mut restarts = 0;
-    while start_at < issue.comments.total {
+    // Whether the paging ended before its offset reached the count.
+    let cut = loop {
+        if start_at >= issue.comments.total {
+            break false;
+        }
         let Some(page) = call(out, sleeper, &what, || source.comments(id, start_at))? else {
-            out.log(
+            return out.log(
                 "warn",
                 &format!(
                     "issue {} is gone or hidden since the search; the comments read so far are kept",
                     id.0
                 ),
-            )?;
-            break;
+            );
         };
         let got = page.comments.len() as u32;
         let moved = page.total != issue.comments.total;
-        let new = issue.comments.absorb(page);
-        if moved {
-            if restarts == MAX_RESTARTS {
-                out.log(
-                    "warn",
-                    &format!(
-                        "the comments of issue {} kept changing while being read; the ones read are kept",
-                        id.0
-                    ),
-                )?;
-                break;
-            }
+        issue.comments.absorb(page);
+        if moved && restarts < MAX_RESTARTS {
             restarts += 1;
             start_at = 0;
             continue;
         }
-        if got == 0 || (new == 0 && restarts == 0) {
-            out.log(
-                "warn",
-                &format!(
-                    "the comments of issue {} changed while being read; a later run reads them again",
-                    id.0
-                ),
-            )?;
-            break;
+        if moved || got == 0 {
+            break true;
         }
         start_at += got;
+    };
+    // The comments read may be as many as the last count and still lack some: a comment deleted
+    // after it was read is among them.
+    let read = issue.comments.list.len() as u32;
+    if cut || read < issue.comments.total {
+        out.log(
+            "warn",
+            &format!(
+                "the comments of issue {} may not all be read: the paging ended with {read} read and a count of {}; the ones read are kept",
+                id.0, issue.comments.total
+            ),
+        )?;
     }
     Ok(())
 }

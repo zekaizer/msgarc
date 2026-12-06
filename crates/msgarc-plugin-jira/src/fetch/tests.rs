@@ -219,6 +219,25 @@ fn a_second_is_not_read_past_the_ten_thousandth_issue() {
 }
 
 #[test]
+fn a_wide_window_is_halved_as_soon_as_its_last_page_could_start_past_the_limit() {
+    // A server that answers fewer issues than asked leaves the offsets anywhere: the last page
+    // of a window of 9,902 issues may start at 9,901, and 9,901 + 100 passes 10,000.
+    let wide = || widened(sweep(T, 0, None, 0), 8000, false);
+    let advance = wide()
+        .advance(page(9_902, &[(1, T - 9000)]), H, 100)
+        .unwrap();
+    assert_eq!(advance.next, widened(sweep(T, 0, None, 0), 4000, false));
+    assert_eq!(ids(&advance.emit), [1]);
+    let advance = wide()
+        .advance(page(9_901, &[(1, T - 9000)]), H, 100)
+        .unwrap();
+    assert_eq!(
+        advance.next,
+        widened(sweep(T, 1, Some((9_901, &[1])), 0), 8000, false)
+    );
+}
+
+#[test]
 fn an_empty_search_ends_the_run_at_until() {
     let advance = climb(Some(T)).advance(page(0, &[]), H, 50).unwrap();
     assert!(advance.emit.is_empty());
@@ -313,7 +332,7 @@ fn a_full_page_of_issues_updated_during_the_run_ends_it_where_it_was() {
         .unwrap();
     assert_eq!(ids(&advance.emit), [1, 2]);
     assert_eq!(advance.next, done(Some(T)));
-    assert!(advance.note.is_some());
+    assert!(matches!(advance.note, Some(Note::Warn(_))));
 }
 
 #[test]
@@ -415,7 +434,7 @@ fn a_usable_time_in_a_wide_window_climbs_on_from_it() {
     assert_eq!(ids(&advance.emit), [1, 2, 3, 4]);
     assert_eq!(advance.next, climb(Some(T + 5000)));
     assert_eq!(advance.next.frontier(), Some(Ms(T + 5000)));
-    // Not settled: it moves nothing.
+    // A time after the window moves nothing: the index put the issue there.
     let advance = widened(sweep(T, 0, None, 0), 8000, false)
         .advance(page(9, &[(1, T - 9000), (2, U - 1000)]), H, 50)
         .unwrap();
@@ -782,6 +801,18 @@ fn a_throttle_that_names_no_wait_still_backs_off() {
 
 #[test]
 fn a_throttle_too_long_or_too_often_fails_the_run_and_keeps_the_cursor() {
+    // Ten minutes are waited out, a second more is not.
+    let timeline = Timeline::default();
+    let ten_minutes = Err(Failure::Throttled(Some(Duration::from_secs(600))));
+    let got = call(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        scripted(&timeline, vec![ten_minutes, Ok(7)]),
+    );
+    assert_eq!(got, Ok(7));
+    assert_eq!(sleeps(&timeline), [60; 10]);
+
     let timeline = Timeline::default();
     let request = scripted(
         &timeline,
@@ -874,8 +905,20 @@ impl Entry {
     }
 }
 
+/// Which comments of an issue a search answer holds.
+#[derive(Debug, Clone, Copy)]
+enum Embedded {
+    Oldest,
+    Newest,
+    /// The ones from this offset on.
+    From(usize),
+    /// The second, the fifth and so on.
+    EveryThird,
+}
+
 type Hook = Box<dyn FnMut(&SearchCall, &mut Vec<Entry>, i64)>;
-type CommentEdit = Box<dyn FnOnce(&mut Vec<Comment>)>;
+/// Changes an issue at the time given.
+type CommentEdit = Box<dyn FnOnce(&mut Entry, i64)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SearchCall {
@@ -893,14 +936,24 @@ struct Model {
     /// How far the clock moves at each request.
     step: Box<dyn FnMut() -> i64>,
     cap: u32,
-    /// The comments a search answer embeds of an issue.
+    /// How many comments a search answer embeds of an issue, at most.
     embed: usize,
+    /// Which ones.
+    embedded: Embedded,
     comment_page: usize,
+    /// Whether a comment request gets the first page whatever its `startAt`.
+    ignores_start_at: bool,
+    /// The offset from which a comment page is empty, though the count says more.
+    empty_from: Option<usize>,
     timeline: Timeline,
     searches: Vec<SearchCall>,
     comment_calls: Vec<(u64, u32)>,
-    /// Each comment request first applies the next of these to the issue's comments.
+    /// Each comment request first applies the next of these to its issue.
     comment_edits: VecDeque<CommentEdit>,
+    /// The issue whose last comment request found another count of comments than the one before.
+    recounted: Option<u64>,
+    /// Counts the comment pagings that started again from offset 0 after such a request.
+    comment_restarts: Rc<Cell<usize>>,
     /// Issues whose comment requests find them gone.
     gone: Vec<u64>,
     /// Runs before a search selects its issues.
@@ -928,11 +981,16 @@ impl Model {
             step: Box::new(|| 0),
             cap: 1000,
             embed: 1000,
+            embedded: Embedded::Oldest,
             comment_page: 1000,
+            ignores_start_at: false,
+            empty_from: None,
             timeline: Timeline::default(),
             searches: vec![],
             comment_calls: vec![],
             comment_edits: VecDeque::new(),
+            recounted: None,
+            comment_restarts: Rc::default(),
             gone: vec![],
             before: None,
             during: None,
@@ -984,9 +1042,22 @@ impl Model {
     fn issue(&self, entry: &Entry) -> Issue {
         let mut issue = issue(entry.id, entry.db);
         issue.summary = format!("v{}", entry.version);
+        let (before, step) = match self.embedded {
+            Embedded::Oldest => (0, 1),
+            Embedded::Newest => (entry.comments.len().saturating_sub(self.embed), 1),
+            Embedded::From(offset) => (offset, 1),
+            Embedded::EveryThird => (1, 3),
+        };
         issue.comments = Comments {
             total: entry.comments.len() as u32,
-            list: entry.comments.iter().take(self.embed).cloned().collect(),
+            list: entry
+                .comments
+                .iter()
+                .skip(before)
+                .step_by(step)
+                .take(self.embed)
+                .cloned()
+                .collect(),
         };
         if let Some(dress) = self.dress {
             dress(&mut issue);
@@ -1065,20 +1136,33 @@ impl Source for Model {
     fn comments(&mut self, issue: IssueId, start_at: u32) -> Result<Option<CommentPage>, Failure> {
         self.tick("comments")?;
         self.comment_calls.push((issue.0, start_at));
+        if self.recounted.take() == Some(issue.0) && start_at == 0 {
+            self.comment_restarts.set(self.comment_restarts.get() + 1);
+        }
         if self.gone.contains(&issue.0) {
             return Ok(None);
         }
         let entry = self.entries.iter_mut().find(|e| e.id == issue.0).unwrap();
         if let Some(edit) = self.comment_edits.pop_front() {
-            edit(&mut entry.comments);
+            let count = entry.comments.len();
+            edit(entry, self.now);
+            if entry.comments.len() != count {
+                self.recounted = Some(issue.0);
+            }
         }
         let page = CommentPage {
             total: entry.comments.len() as u32,
             comments: entry
                 .comments
                 .iter()
-                .skip(start_at as usize)
-                .take(self.comment_page)
+                .skip(match self.ignores_start_at {
+                    true => 0,
+                    false => start_at as usize,
+                })
+                .take(match self.empty_from {
+                    Some(from) if start_at as usize >= from => 0,
+                    _ => self.comment_page,
+                })
                 .cloned()
                 .collect(),
         };
@@ -1605,6 +1689,74 @@ fn a_wide_window_of_more_than_ten_thousand_strays_is_narrowed_instead_of_paged_p
 }
 
 #[test]
+fn a_window_halved_four_times_is_read_without_a_restart() {
+    // 10,050 strays sort within 4 seconds, 64 s after the start of the search: the window that
+    // first holds them is 64 s wide and is halved 4 times, to 4 s. A halving is no change of
+    // the window, which the run would wait for and bear only 3 times.
+    let entries = (1..=10_050)
+        .map(|id| Entry {
+            db: T - 3_600_000,
+            ..Entry::new(id, T + 64_000 + (id as i64 * 4_000) / 10_051)
+        })
+        .collect();
+    let mut model = Model::new(entries);
+    model.now = T + 86_400_000;
+    let config = config(100);
+    let mut host = Host {
+        cursor: Some(json!({"v": 1, "scope": config.scope(), "since": T + 300_000})),
+        ..Host::default()
+    };
+    let run = host.fetch(&mut model, &config, None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(sleeps(&model.timeline), [0; 0]);
+    let widths: BTreeSet<i64> = model
+        .searches
+        .iter()
+        .filter(|s| s.until < model.until && s.total > 9_900)
+        .map(|s| s.until - s.from.unwrap())
+        .collect();
+    assert_eq!(widths, BTreeSet::from([64_000, 32_000, 16_000, 8_000]));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    assert!(model.searches.len() < 200, "{}", model.searches.len());
+}
+
+#[test]
+fn one_second_of_ten_thousand_issues_is_read_and_one_of_more_fails_the_run() {
+    // The last page of 10,000 issues starts at 9,900 and ends at the limit, which Jira answers.
+    // One issue more and the paging would pass it: the run fails instead of searching on. A
+    // run that does not end is stopped by the model, at 10,000 requests.
+    for (count, ends) in [(10_000, true), (10_001, false)] {
+        let mut model = Model::new((1..=count).map(|id| Entry::new(id, T)).collect());
+        let run = Host::default().fetch(&mut model, &config(100), None);
+        match ends {
+            true => {
+                assert_eq!(run.result, Ok(()), "{count}");
+                assert_eq!(run.ids().len() as u64, count);
+            }
+            false => {
+                let error = run.result.clone().unwrap_err();
+                assert!(
+                    error.starts_with("more than 10,000 issues lie in one window of 1 s"),
+                    "{count}: {error}"
+                );
+                assert_eq!(run.cursors().last(), Some(&T), "{count}");
+            }
+        }
+        let reach = model.searches.iter().map(|s| s.start_at + s.max_results);
+        assert_eq!(reach.max(), Some(10_000), "{count}");
+        assert!(
+            model.searches.len() <= 102,
+            "{count}: {}",
+            model.searches.len()
+        );
+    }
+}
+
+#[test]
 fn an_issue_whose_index_catches_up_while_a_wide_window_is_read_shifts_no_other_out() {
     // From 1,000 s before `until`, pages of two strays at 0, 1, 3, ..., 255 s widen the windows
     // to 512 s from 511 s. Issue 20 sorts at 511 s by an index that lags its edit 60 s before
@@ -1715,11 +1867,12 @@ fn a_run_without_a_position_leaves_a_cursor_when_its_first_page_moves_nothing() 
     assert_eq!(run.ids(), ["i:1", "i:2"]);
     assert_eq!(run.cursors(), [0], "a cursor that claims nothing");
     assert_eq!(run.lines.last().unwrap(), &json!({"type": "done"}));
-    let logs = run.logs();
-    assert!(
-        logs.iter()
-            .any(|log| log.contains("index_lag_seconds") && log.contains("a later run reads on")),
-        "{logs:?}"
+    // The source lacks issues until a later run: a warning, not a note.
+    assert_eq!(
+        warnings(&run),
+        [
+            "a full page holds only issues edited within index_lag_seconds of the end of the run; a later run reads on once they are older"
+        ]
     );
     host.fetch(&mut model, &config, None);
     assert_eq!(model.searches.last().unwrap().from, None);
@@ -1757,29 +1910,116 @@ fn comments_beyond_the_search_answer_are_paged() {
     model.comment_page = 2;
     let run = Host::default().fetch(&mut model, &config(10), None);
     assert_eq!(run.result, Ok(()));
-    assert_eq!(model.comment_calls, [(1, 2), (1, 4)]);
+    assert_eq!(model.comment_calls, [(1, 0), (1, 2), (1, 4)]);
     assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5"]);
     assert_lively(&model.timeline);
 }
 
+/// The lines of a run that warn.
+fn warnings(run: &Fetched) -> Vec<String> {
+    run.lines
+        .iter()
+        .filter(|line| line["type"] == "log" && line["level"] == "warn")
+        .map(|line| line["msg"].as_str().unwrap().to_string())
+        .collect()
+}
+
 #[test]
-fn a_comment_list_that_shifts_ends_its_paging() {
-    // The page after the first two holds the first two again, as after comments were deleted
-    // and others added between the search and the comment request.
+fn every_comment_is_read_whichever_of_them_the_search_answer_holds() {
+    // Which comments a search answer holds of an issue with more than it embeds was not
+    // measured, and neither was their order.
+    for (count, embed, embedded, page) in [
+        (7, 2, Embedded::Newest, 5),
+        (2_500, 500, Embedded::Newest, 1_000),
+        (1_400, 500, Embedded::Newest, 1_000),
+        (2_000, 1_000, Embedded::From(500), 1_000),
+        (2_600, 1_000, Embedded::From(800), 1_000),
+        (2_500, 1_000, Embedded::Newest, 1_000),
+        (2_000, 1_000, Embedded::Newest, 1_000),
+        (1_001, 1_000, Embedded::Newest, 1_000),
+        (3_001, 1_000, Embedded::Newest, 1_000),
+        (3_001, 1_000, Embedded::Oldest, 1_000),
+        (3_001, 1_000, Embedded::EveryThird, 1_000),
+        (30, 4, Embedded::EveryThird, 7),
+        (5, 2, Embedded::Oldest, 1),
+    ] {
+        let mut model = Model::of(&[(1, T)]);
+        model.entries[0].comments = (1..=count)
+            .map(|id| comment(id, T - 10_000 + id as i64))
+            .collect();
+        model.embed = embed;
+        model.embedded = embedded;
+        model.comment_page = page;
+        let run = Host::default().fetch(&mut model, &config(10), None);
+        let shape = format!(
+            "{count} comments, {embed} in the search answer ({embedded:?}), pages of {page}"
+        );
+        assert_eq!(run.result, Ok(()), "{shape}");
+        let written: BTreeSet<String> = run.ids().into_iter().collect();
+        let missing: Vec<u64> = (1..=count)
+            .filter(|id| !written.contains(&format!("c:{id}")))
+            .collect();
+        assert!(missing.is_empty(), "{shape}: {missing:?} are missing");
+        assert_eq!(written.len() as u64, 1 + count, "{shape}");
+        let pages: Vec<(u64, u32)> = (0..count as u32).step_by(page).map(|at| (1, at)).collect();
+        assert_eq!(model.comment_calls, pages, "{shape}");
+        assert_eq!(warnings(&run), [""; 0], "{shape}");
+    }
+}
+
+#[test]
+fn a_search_answer_with_every_comment_asks_for_none() {
     let mut model = Model::of(&[(1, T)]);
-    model.entries[0].comments = [1, 2, 1, 2]
+    model.entries[0].comments = (1..=3)
         .map(|id| comment(id, T - 10_000 + id as i64))
-        .to_vec();
-    model.embed = 2;
-    model.comment_page = 2;
+        .collect();
     let run = Host::default().fetch(&mut model, &config(10), None);
     assert_eq!(run.result, Ok(()));
-    assert_eq!(model.comment_calls, [(1, 2)]);
-    assert_eq!(run.ids(), ["i:1", "c:1", "c:2"]);
-    assert!(
-        run.logs()
-            .iter()
-            .any(|log| log.contains("changed while being read"))
+    assert_eq!(model.comment_calls, []);
+    assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3"]);
+}
+
+#[test]
+fn a_server_that_ignores_start_at_is_asked_a_bounded_number_of_times_and_warned_of() {
+    // A proxy that caches the answer without its query does the same.
+    let mut model = Model::of(&[(1, T), (2, T + 1000)]);
+    model.entries[0].comments = (1..=5)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 2;
+    model.comment_page = 2;
+    model.ignores_start_at = true;
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 0), (1, 2), (1, 4)]);
+    assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "i:2"]);
+    assert_eq!(
+        warnings(&run),
+        [
+            "the comments of issue 1 may not all be read: the paging ended with 2 read and a count of 5; the ones read are kept"
+        ]
+    );
+}
+
+#[test]
+fn an_empty_comment_page_before_the_count_ends_the_paging_with_a_warning() {
+    // The count says three, and the page after the first holds none.
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=3)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 1;
+    model.comment_page = 1;
+    model.empty_from = Some(1);
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 0), (1, 1)]);
+    assert_eq!(run.ids(), ["i:1", "c:1"]);
+    assert_eq!(
+        warnings(&run),
+        [
+            "the comments of issue 1 may not all be read: the paging ended with 1 read and a count of 3; the ones read are kept"
+        ]
     );
 }
 
@@ -1793,19 +2033,41 @@ fn comments_whose_count_changes_while_paged_are_read_again_from_the_start() {
         .collect();
     model.embed = 2;
     model.comment_page = 2;
-    model
-        .comment_edits
-        .push_back(Box::new(|comments: &mut Vec<Comment>| {
-            comments.remove(0);
-            comments.extend([6, 7].map(|id| comment(id, T - 10_000 + id as i64)));
-        }));
+    model.comment_edits.push_back(Box::new(|entry, _| {
+        entry.comments.remove(0);
+        entry
+            .comments
+            .extend([6, 7].map(|id| comment(id, T - 10_000 + id as i64)));
+    }));
     let run = Host::default().fetch(&mut model, &config(10), None);
     assert_eq!(run.result, Ok(()));
-    assert_eq!(model.comment_calls, [(1, 2), (1, 0), (1, 2), (1, 4)]);
+    assert_eq!(model.comment_calls, [(1, 0), (1, 0), (1, 2), (1, 4)]);
     assert_eq!(
         run.ids(),
         ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5", "c:6", "c:7"]
     );
+}
+
+#[test]
+fn a_comment_deleted_between_two_later_pages_starts_the_paging_again_from_offset_0() {
+    // The first comment page holds comments 1 and 2 of 5. Before the second page, comment 1 is
+    // deleted: offset 2 now starts at comment 4, and comment 3 lies before it.
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=5)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 2;
+    model.comment_page = 2;
+    model.comment_edits.push_back(Box::new(|_, _| {}));
+    model.comment_edits.push_back(Box::new(|entry, _| {
+        entry.comments.remove(0);
+    }));
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 0), (1, 2), (1, 0), (1, 2)]);
+    assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5"]);
+    assert_eq!(warnings(&run), [""; 0]);
+    assert_eq!(model.comment_restarts.get(), 1);
 }
 
 #[test]
@@ -1817,23 +2079,48 @@ fn comments_whose_count_keeps_changing_are_kept_as_read() {
     model.embed = 1;
     model.comment_page = 1;
     for id in 10..20 {
-        model
-            .comment_edits
-            .push_back(Box::new(move |comments: &mut Vec<Comment>| {
-                comments.push(comment(id, T - 5_000 + id as i64));
-            }));
+        model.comment_edits.push_back(Box::new(move |entry, _| {
+            entry.comments.push(comment(id, T - 5_000 + id as i64));
+        }));
     }
     let run = Host::default().fetch(&mut model, &config(10), None);
     assert_eq!(run.result, Ok(()));
     assert_eq!(model.comment_calls.len(), 4, "{:?}", model.comment_calls);
-    assert!(
-        run.logs()
-            .iter()
-            .any(|log| log.contains("comments of issue 1") && log.contains("kept")),
-        "{:?}",
-        run.logs()
+    assert_eq!(
+        warnings(&run),
+        [
+            "the comments of issue 1 may not all be read: the paging ended with 1 read and a count of 7; the ones read are kept"
+        ]
     );
-    assert!(run.ids().contains(&"c:1".to_string()));
+    assert_eq!(run.ids(), ["i:1", "c:1"]);
+}
+
+#[test]
+fn a_count_whose_4th_change_is_a_deletion_ends_the_paging_with_a_warning() {
+    // Eight comments, 1 and 2 in the search answer, pages of two. The oldest comment is deleted
+    // before each of the first four requests. The comments read, the deleted ones among them,
+    // are then more than the last count, and comments 7 and 8 were never read.
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=8)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 2;
+    model.comment_page = 2;
+    for _ in 0..4 {
+        model.comment_edits.push_back(Box::new(|entry, _| {
+            entry.comments.remove(0);
+        }));
+    }
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 0); 4]);
+    assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5", "c:6"]);
+    assert_eq!(
+        warnings(&run),
+        [
+            "the comments of issue 1 may not all be read: the paging ended with 6 read and a count of 4; the ones read are kept"
+        ]
+    );
 }
 
 #[test]
@@ -1999,6 +2286,9 @@ enum Disorder {
     Strays,
     /// As `None`, and the plugin cannot read one issue in four.
     Unreadable,
+    /// As `None`, with comments on every second issue, and a comment is added or deleted before
+    /// some of the first comment requests. Each such change is an edit of its issue.
+    Comments,
 }
 
 /// A world of clustered seconds where issues are edited between pages and while a page is read,
@@ -2025,8 +2315,9 @@ fn world(seed: u64, disorder: Disorder, lag: Duration) -> (Model, u32) {
     // Comments beyond what the search answer and one comment page hold.
     model.embed = 2;
     model.comment_page = 2;
+    let commented = if disorder == Disorder::Comments { 2 } else { 6 };
     for entry in &mut model.entries {
-        if next(&mut rng).is_multiple_of(6) {
+        if next(&mut rng).is_multiple_of(commented) {
             entry.comments = (1..=3 + next(&mut rng) % 3)
                 .map(|k| comment(entry.id * 100 + k, T - 10_000 + k as i64))
                 .collect();
@@ -2074,6 +2365,23 @@ fn world(seed: u64, disorder: Disorder, lag: Duration) -> (Model, u32) {
             .filter(|_| next(&mut rng).is_multiple_of(4))
             .collect();
     }
+    if disorder == Disorder::Comments {
+        for change in 0..next(&mut rng) % 16 {
+            let (kind, pick) = (next(&mut rng) % 3, next(&mut rng) as usize);
+            let lag = (next(&mut rng).is_multiple_of(2) && max_lag > 0)
+                .then(|| 1000 + (next(&mut rng) % max_lag) as i64);
+            model.comment_edits.push_back(Box::new(move |entry, now| {
+                match kind {
+                    0 => entry.comments.push(comment(1_000_000 + change, now)),
+                    1 if !entry.comments.is_empty() => {
+                        entry.comments.remove(pick % entry.comments.len());
+                    }
+                    _ => return,
+                }
+                entry.edit(now, lag);
+            }));
+        }
+    }
     let edits = Rc::new(RefCell::new(next(&mut rng) % 6));
     let state = Rc::new(RefCell::new(rng));
     let roll = {
@@ -2115,6 +2423,8 @@ struct Seeded {
     wide: usize,
     /// The most requests one world took until it was at rest.
     most_requests: usize,
+    /// The comment pagings that started again after a count that changed.
+    comment_restarts: usize,
 }
 
 fn seeded_runs_end(disorder: Disorder, exact: bool, seeds: u64) -> usize {
@@ -2123,12 +2433,14 @@ fn seeded_runs_end(disorder: Disorder, exact: bool, seeds: u64) -> usize {
 
 fn seeded_runs_end_with_lag(disorder: Disorder, lag: Duration, exact: bool, seeds: u64) -> Seeded {
     let wide = Rc::new(Cell::new(0));
+    let comment_restarts = Rc::new(Cell::new(0));
     let mut most_requests = 0;
     for seed in 1..=seeds {
         let (_, page_size) = world(seed, disorder, lag);
         let make = || {
             let (mut model, _) = world(seed, disorder, lag);
             model.wide = wide.clone();
+            model.comment_restarts = comment_restarts.clone();
             model
         };
         let label = format!("seed {seed}, lag {} s, exact {exact}", lag.as_secs());
@@ -2139,6 +2451,7 @@ fn seeded_runs_end_with_lag(disorder: Disorder, lag: Duration, exact: bool, seed
     Seeded {
         wide: wide.get(),
         most_requests,
+        comment_restarts: comment_restarts.get(),
     }
 }
 
@@ -2160,6 +2473,16 @@ fn seeded_runs_leave_out_unreadable_issues_and_lose_no_other() {
         .sum();
     assert!(unreadable > 200, "{unreadable} unreadable issues");
     seeded_runs_end(Disorder::Unreadable, true, 100);
+}
+
+#[test]
+fn seeded_runs_with_comments_added_and_deleted_between_pages_lose_none() {
+    let seeded = seeded_runs_end_with_lag(Disorder::Comments, LAG, true, 60);
+    assert!(
+        seeded.comment_restarts > 10_000,
+        "{} comment pagings started again",
+        seeded.comment_restarts
+    );
 }
 
 #[test]

@@ -8,9 +8,18 @@ use serde_json::value::RawValue;
 const MAX_SHOWN_CHARS: usize = 300;
 
 /// A text that the server sent, as a message shows it. No message takes such a text another
-/// way: an answer may hold megabytes where a key or a time belongs.
+/// way: an answer may hold megabytes where a key or a time belongs, or control characters that
+/// would start a line of their own in the log or drive a terminal. Each C0 and C1 control, DEL
+/// and the line and paragraph separators is shown as a space.
 pub(crate) fn shown(text: &str) -> String {
-    text.chars().take(MAX_SHOWN_CHARS).collect()
+    text.chars()
+        .take(MAX_SHOWN_CHARS)
+        .map(|c| match c {
+            c if c.is_control() => ' ',
+            '\u{2028}' | '\u{2029}' => ' ',
+            c => c,
+        })
+        .collect()
 }
 
 /// Milliseconds since the Unix epoch, the unit of `updated` in JQL.
@@ -104,9 +113,8 @@ pub(crate) struct Comments {
 }
 
 impl Comments {
-    /// Adds the comments of `page` that are not here yet and returns how many were new.
-    pub(crate) fn absorb(&mut self, page: CommentPage) -> usize {
-        let before = self.list.len();
+    /// Adds the comments of `page` that are not here yet.
+    pub(crate) fn absorb(&mut self, page: CommentPage) {
         for comment in page.comments {
             if !self.list.iter().any(|known| known.id == comment.id) {
                 self.list.push(comment);
@@ -115,7 +123,6 @@ impl Comments {
         self.list
             .sort_by_key(|comment| (comment.created.ms, comment.id));
         self.total = page.total;
-        self.list.len() - before
     }
 }
 
@@ -592,6 +599,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_control_character_of_a_servers_text_is_shown_as_a_space() {
+        for control in [
+            '\0', '\u{1}', '\u{7}', '\u{8}', '\t', '\n', '\u{b}', '\u{c}', '\r', '\u{1b}',
+            '\u{1f}', '\u{7f}', '\u{80}', '\u{85}', '\u{9b}', '\u{9f}', '\u{2028}', '\u{2029}',
+        ] {
+            assert_eq!(shown(&format!("a{control}b")), "a b", "{control:?}");
+        }
+        let kept = "a b\u{a0}é 한글 😀 [31m";
+        assert_eq!(shown(kept), kept);
+        assert_eq!(
+            shown("\u{1b}]0;title\u{7}\u{1b}[31mFAKE\u{1b}[0m\nnext line"),
+            " ]0;title  [31mFAKE [0m next line"
+        );
+    }
+
+    #[test]
     fn a_jira_time_gives_milliseconds_and_rfc3339() {
         for (raw, ms, text) in [
             (
@@ -966,10 +989,12 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(page.total, 3);
         assert_eq!(page.comments.len(), 2);
-        assert_eq!(issue.comments.absorb(page.clone()), 1);
-        let ids: Vec<u64> = issue.comments.list.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [20003, 20001, 20002]);
-        assert_eq!(issue.comments.absorb(page), 0);
+        let ids =
+            |issue: &Issue| -> Vec<u64> { issue.comments.list.iter().map(|c| c.id).collect() };
+        issue.comments.absorb(page.clone());
+        assert_eq!(ids(&issue), [20003, 20001, 20002]);
+        issue.comments.absorb(page);
+        assert_eq!(ids(&issue), [20003, 20001, 20002]);
     }
 
     #[test]

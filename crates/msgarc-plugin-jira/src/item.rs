@@ -380,6 +380,23 @@ mod tests {
     }
 
     #[test]
+    fn the_first_values_come_from_the_earliest_change_whatever_its_id() {
+        // A history that was imported may carry a lower id than an earlier one.
+        let mut answer = search_answer();
+        answer["issues"][0]["changelog"]["histories"] = json!([
+            {"id": "1", "author": user("bob", "Bob Example"), "created": "2026-11-02T09:18:00.000+0000",
+             "items": [{"field": "Key", "fieldtype": "jira", "fromString": "DEMO-2", "toString": "OPS-7"}]},
+            {"id": "2", "author": user("ada", "Ada Example"), "created": "2026-11-02T09:16:00.000+0000",
+             "items": [{"field": "Key", "fieldtype": "jira", "fromString": "DEMO-1", "toString": "DEMO-2"}]},
+        ]);
+        let built = items(&issue(answer), &kept(None));
+        assert_eq!(
+            built.items[0].title.as_deref(),
+            Some("DEMO-1 Login page returns 500")
+        );
+    }
+
+    #[test]
     fn the_first_values_are_found_whatever_the_case_of_the_field() {
         let mut moved = issue(search_answer());
         moved.history = vec![history(
@@ -473,6 +490,45 @@ mod tests {
                 .items
                 .iter()
                 .any(|item| item.text.contains("deleted words"))
+        );
+    }
+
+    #[test]
+    fn a_side_of_a_change_line_has_no_line_break_and_no_padding_and_an_empty_one_is_none() {
+        let mut edited = issue(search_answer());
+        edited.comments.list.clear();
+        edited.history = vec![
+            history(
+                1,
+                "2026-11-02T09:16:00Z",
+                &[
+                    ("assignee", "jira", Some("  Ada Example "), Some("   ")),
+                    ("summary", "jira", Some("two\r\nlines\rhere"), Some("x")),
+                ],
+            ),
+            history(
+                2,
+                "2026-11-02T09:17:00Z",
+                &[("Description", "jira", Some("old"), Some("*new* text"))],
+            ),
+            history(
+                3,
+                "2026-11-02T09:18:00Z",
+                &[("description", "jira", Some("old"), Some("  "))],
+            ),
+        ];
+        let built = items(&edited, &kept(None));
+        let texts: Vec<&str> = built.items[1..]
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "assignee: Ada Example → (none)\nsummary: two  lines here → x",
+                "Description: new text",
+                "description: (none)",
+            ]
         );
     }
 
