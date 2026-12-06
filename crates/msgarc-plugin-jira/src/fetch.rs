@@ -688,7 +688,11 @@ fn complete<S: Source, W: Write>(
     let what = format!("GET /rest/api/2/issue/{}/comment", id.0);
     let mut start_at = 0;
     let mut restarts = 0;
-    while start_at < issue.comments.total {
+    // Whether the paging ended before its offset reached the count.
+    let cut = loop {
+        if start_at >= issue.comments.total {
+            break false;
+        }
         let Some(page) = call(out, sleeper, &what, || source.comments(id, start_at))? else {
             return out.log(
                 "warn",
@@ -707,16 +711,18 @@ fn complete<S: Source, W: Write>(
             continue;
         }
         if moved || got == 0 {
-            break;
+            break true;
         }
         start_at += got;
-    }
+    };
+    // The comments read may be as many as the last count and still lack some: a comment deleted
+    // after it was read is among them.
     let read = issue.comments.list.len() as u32;
-    if read < issue.comments.total {
+    if cut || read < issue.comments.total {
         out.log(
             "warn",
             &format!(
-                "the paging of the comments of issue {} ended at {read} of {}; the ones read are kept",
+                "the comments of issue {} may not all be read: the paging ended with {read} read and a count of {}; the ones read are kept",
                 id.0, issue.comments.total
             ),
         )?;

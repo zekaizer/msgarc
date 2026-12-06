@@ -1995,7 +1995,9 @@ fn a_server_that_ignores_start_at_is_asked_a_bounded_number_of_times_and_warned_
     assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "i:2"]);
     assert_eq!(
         warnings(&run),
-        ["the paging of the comments of issue 1 ended at 2 of 5; the ones read are kept"]
+        [
+            "the comments of issue 1 may not all be read: the paging ended with 2 read and a count of 5; the ones read are kept"
+        ]
     );
 }
 
@@ -2015,7 +2017,9 @@ fn an_empty_comment_page_before_the_count_ends_the_paging_with_a_warning() {
     assert_eq!(run.ids(), ["i:1", "c:1"]);
     assert_eq!(
         warnings(&run),
-        ["the paging of the comments of issue 1 ended at 1 of 3; the ones read are kept"]
+        [
+            "the comments of issue 1 may not all be read: the paging ended with 1 read and a count of 3; the ones read are kept"
+        ]
     );
 }
 
@@ -2084,9 +2088,39 @@ fn comments_whose_count_keeps_changing_are_kept_as_read() {
     assert_eq!(model.comment_calls.len(), 4, "{:?}", model.comment_calls);
     assert_eq!(
         warnings(&run),
-        ["the paging of the comments of issue 1 ended at 1 of 7; the ones read are kept"]
+        [
+            "the comments of issue 1 may not all be read: the paging ended with 1 read and a count of 7; the ones read are kept"
+        ]
     );
     assert_eq!(run.ids(), ["i:1", "c:1"]);
+}
+
+#[test]
+fn a_count_whose_4th_change_is_a_deletion_ends_the_paging_with_a_warning() {
+    // Eight comments, 1 and 2 in the search answer, pages of two. The oldest comment is deleted
+    // before each of the first four requests. The comments read, the deleted ones among them,
+    // are then more than the last count, and comments 7 and 8 were never read.
+    let mut model = Model::of(&[(1, T)]);
+    model.entries[0].comments = (1..=8)
+        .map(|id| comment(id, T - 10_000 + id as i64))
+        .collect();
+    model.embed = 2;
+    model.comment_page = 2;
+    for _ in 0..4 {
+        model.comment_edits.push_back(Box::new(|entry, _| {
+            entry.comments.remove(0);
+        }));
+    }
+    let run = Host::default().fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(model.comment_calls, [(1, 0); 4]);
+    assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3", "c:4", "c:5", "c:6"]);
+    assert_eq!(
+        warnings(&run),
+        [
+            "the comments of issue 1 may not all be read: the paging ended with 6 read and a count of 4; the ones read are kept"
+        ]
+    );
 }
 
 #[test]
