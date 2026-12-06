@@ -434,7 +434,7 @@ fn a_usable_time_in_a_wide_window_climbs_on_from_it() {
     assert_eq!(ids(&advance.emit), [1, 2, 3, 4]);
     assert_eq!(advance.next, climb(Some(T + 5000)));
     assert_eq!(advance.next.frontier(), Some(Ms(T + 5000)));
-    // Not settled: it moves nothing.
+    // A time after the window moves nothing: the index put the issue there.
     let advance = widened(sweep(T, 0, None, 0), 8000, false)
         .advance(page(9, &[(1, T - 9000), (2, U - 1000)]), H, 50)
         .unwrap();
