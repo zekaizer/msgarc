@@ -801,6 +801,18 @@ fn a_throttle_that_names_no_wait_still_backs_off() {
 
 #[test]
 fn a_throttle_too_long_or_too_often_fails_the_run_and_keeps_the_cursor() {
+    // Ten minutes are waited out, a second more is not.
+    let timeline = Timeline::default();
+    let ten_minutes = Err(Failure::Throttled(Some(Duration::from_secs(600))));
+    let got = call(
+        &mut out(&timeline, None),
+        &mut Recorder(timeline.clone()),
+        "GET /x",
+        scripted(&timeline, vec![ten_minutes, Ok(7)]),
+    );
+    assert_eq!(got, Ok(7));
+    assert_eq!(sleeps(&timeline), [60; 10]);
+
     let timeline = Timeline::default();
     let request = scripted(
         &timeline,
