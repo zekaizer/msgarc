@@ -372,11 +372,15 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         ureq::Error::Timeout(_) => format!("no answer within {} s", REQUEST_TIMEOUT.as_secs()),
         _ => shown(&error.to_string()),
     };
-    // A lookup that gave no address, or one that failed: ureq passes on the io error of std,
-    // which has this text on Unix and a kind that only std can name.
+    // A lookup that gave no address, or one that failed: ureq passes on the io error of std. On
+    // Unix it has this text and a kind that only std can name. On Windows it is the socket error
+    // of the lookup, 11001 (WSAHOST_NOT_FOUND) to 11004 (WSANO_DATA), which no Unix has.
     let name_not_found = match error {
         ureq::Error::HostNotFound => true,
-        ureq::Error::Io(_) => text.contains("failed to lookup address information"),
+        ureq::Error::Io(ref io) => {
+            text.contains("failed to lookup address information")
+                || matches!(io.raw_os_error(), Some(11001..=11004))
+        }
         _ => false,
     };
     match error {
@@ -1201,6 +1205,26 @@ mod tests {
                 transport(empty(), PATH, route),
                 Failure::Transient(format!("{PATH}: host not found{says}"))
             );
+            // What std passes on from the lookup of Windows: the socket error as it is, whose
+            // text is the system's.
+            for code in 11001..=11004 {
+                let failed = || ureq::Error::Io(std::io::Error::from_raw_os_error(code));
+                let shown = failed().to_string();
+                assert_eq!(
+                    transport(failed(), PATH, route),
+                    Failure::Transient(format!("{PATH}: {shown}{says}")),
+                    "{code}"
+                );
+            }
+            for code in [11000, 11005] {
+                let other = ureq::Error::Io(std::io::Error::from_raw_os_error(code));
+                let shown = other.to_string();
+                assert_eq!(
+                    transport(other, PATH, route),
+                    Failure::Transient(format!("{PATH}: {shown}")),
+                    "{code}"
+                );
+            }
         }
     }
 
