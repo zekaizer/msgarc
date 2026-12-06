@@ -102,10 +102,34 @@ impl Lines {
 /// empty lines is one. The empty lines at its start and at its end go, but for one where a block
 /// stands: the stretch lies `after` a block, `before` one or both. There only what is left of
 /// the line of the block's macro goes, when it holds nothing.
+///
+/// A table row that does not end with a `|` and the lines that continue it are one row, as Jira
+/// reads them, with a space for each line break. A line continues such a row when it is not
+/// empty and starts with neither a `|` nor block markup.
 fn prose(chars: &[char], after: bool, before: bool) -> Vec<String> {
     let text: String = chars.iter().collect();
+    let mut rows: Vec<String> = vec![];
+    // Whether the last of `rows` is a table row that does not end with a `|`.
+    let mut open = false;
+    for text in text.split('\n').map(str::trim) {
+        let shape = shape(text);
+        let continues =
+            open && !text.is_empty() && !text.starts_with('|') && matches!(shape, Shape::Plain);
+        match rows.last_mut() {
+            Some(row) if continues => {
+                row.push(' ');
+                row.push_str(text);
+            }
+            _ => rows.push(text.to_string()),
+        }
+        open = (continues || matches!(shape, Shape::Row(_))) && !text.ends_with('|');
+    }
     // A line of wiki text may give several: `\\` is a line break.
-    let text = text.split('\n').map(line).collect::<Vec<_>>().join("\n");
+    let text = rows
+        .iter()
+        .map(|row| line(row))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut lines: Vec<&str> = text.split('\n').map(str::trim_end).collect();
     let blank = |line: Option<&&str>| line == Some(&"");
     if after && blank(lines.first()) {
@@ -939,6 +963,53 @@ mod tests {
     }
 
     #[test]
+    fn a_table_row_runs_on_over_the_lines_that_continue_it() {
+        for (wiki, text) in [
+            (
+                "||Name||Steps||\n|deploy|build\npush|\n|test|run|",
+                "Name | Steps\ndeploy | build push\ntest | run",
+            ),
+            // A line that continues a row splits into cells as the row does.
+            (
+                "||Name||Steps (in\norder)||Owner||\n|deploy|build|ops|",
+                "Name | Steps (in order) | Owner\ndeploy | build | ops",
+            ),
+            ("|a|one\ntwo\nthree|b|", "a | one two three | b"),
+            ("|a|b  \n   c  |d|", "a | b c | d"),
+            ("|a|*b*\n_c_|d|", "a | b c | d"),
+            ("|a|b\nc\nd", "a | b c d"),
+            ("{quote}\n|a|b\nc|\n{quote}\nafter", "> a | b c\nafter"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_table_row_ends_at_a_closing_bar_an_empty_line_the_next_row_or_block_markup() {
+        for (wiki, text) in [
+            // The paragraph right after a table is no cell of its last row.
+            ("||h1||h2||\n|a|b|\nafter", "h1 | h2\na | b\nafter"),
+            ("|a|b|  \nafter", "a | b\nafter"),
+            ("|a|b\nc|\nafter", "a | b c\nafter"),
+            ("|a|b\n\nafter", "a | b\n\nafter"),
+            ("|a|b\n \t\nafter", "a | b\n\nafter"),
+            ("|a|b\n|c|d|", "a | b\nc | d"),
+            ("|a|b\n  |c|d", "a | b\nc | d"),
+            ("|a|b\n|\nc", "a | b\n|\nc"),
+            // Not measured on Jira: such a line stays a line of its own.
+            ("|a|b\n* c\nd", "a | b\n- c\nd"),
+            ("|a|b\nh2. c", "a | b\nc"),
+            ("|a|b\nbq. c", "a | b\n> c"),
+            ("|a|b\n----\nc", "a | b\n\nc"),
+            // Only a table row runs on.
+            ("x |a|b\nc", "x |a|b\nc"),
+            ("* |a|b\nc", "- |a|b\nc"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
     fn the_brace_forms_of_the_visual_editor_give_their_words() {
         for (wiki, text) in [
             (
@@ -1427,14 +1498,15 @@ mod tests {
                 let prefix: String = chars[..cut].iter().collect();
                 plain(&prefix);
             }
-            // Damage before or after a line of plain words takes none of them.
+            // Damage before or after a line of plain words takes none of them. A damaged line
+            // that is a table row without its last `|` holds the line after it in its last cell.
             let text = format!(
                 "zebra quokka\n{}\nnumbat wombat",
                 chars.iter().collect::<String>()
             );
             let out = plain(&text);
             assert!(
-                out.starts_with("zebra quokka\n") && out.ends_with("\nnumbat wombat"),
+                out.starts_with("zebra quokka\n") && out.ends_with("numbat wombat"),
                 "{text:?} gave {out:?}"
             );
             // `[^f]` gives `[attachment: f]`: 12 characters, the most an opener adds.
@@ -1700,6 +1772,14 @@ mod tests {
             "|[a\\\\b|https://example.com] ".repeat(2_000),
             format!("|[{}|https://example.com]\n", "\\\\".repeat(230)).repeat(40),
             "|{panel:title=T}x".repeat(4_000),
+            // A row that every line after it continues.
+            format!("|a{}", "\nb [".repeat(10_000)),
+            format!("|a{}", "\n[".repeat(25_000)),
+            format!("|a{}", "\n{".repeat(10_000)),
+            format!("|{{quote}}{}", "\n{{{}".repeat(5_000)),
+            format!("|[{}\nx|https://example.com] ", "{".repeat(470)).repeat(40),
+            format!("|a{}", format!("\n*_??{}??_* ", "[".repeat(480)).repeat(40)),
+            "|a\n*b\n".repeat(10_000),
         ] {
             LOOKED.with(|looked| looked.set(0));
             plain(&run);
@@ -1707,7 +1787,8 @@ mod tests {
             let chars = run.chars().count();
             // `segments`, `quotes`, `pieces` and `inline` each read a character once and start
             // at most one scan of SPAN characters there. `inline` starts a second at a `{{{}`
-            // without its closer, whose last two characters start none.
+            // without its closer, whose last two characters start none. A row and the lines
+            // that continue it are one line to `pieces` and `inline`, joined without a scan.
             assert!(
                 looked <= 4 * chars * SPAN,
                 "{looked} looks for {chars} characters of {:?}",
