@@ -369,7 +369,8 @@ fn line(text: &str) -> String {
 }
 
 /// A table row split at each separator, `|` or the `||` of a header row, that is not escaped and
-/// lies outside a link, a macro's braces and `{{...}}`.
+/// lies outside a link, a macro's braces and `{{...}}`. A forced line break `\\` outside those is
+/// a space: the row stays one line.
 fn pieces(row: &[char]) -> Vec<String> {
     let mut pieces = vec![];
     let mut piece = String::new();
@@ -379,6 +380,11 @@ fn pieces(row: &[char]) -> Vec<String> {
             '|' => {
                 pieces.push(std::mem::take(&mut piece));
                 i += if row.get(i + 1) == Some(&'|') { 2 } else { 1 };
+                continue;
+            }
+            '\\' if row.get(i + 1) == Some(&'\\') => {
+                piece.push(' ');
+                i += 2;
                 continue;
             }
             '\\' if i + 1 < row.len() => Some(1),
@@ -885,6 +891,24 @@ mod tests {
             ("x\n| | |\ny", "x\n|\ny"),
             ("x\n| | | |\ny", "x\n|  |\ny"),
             ("|a|b", "a | b"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_forced_line_break_in_a_table_row_is_a_space() {
+        for (wiki, text) in [
+            (
+                "||Name||Steps||Owner||\n|deploy|build\\\\push|ops|",
+                "Name | Steps | Owner\ndeploy | build push | ops",
+            ),
+            ("|*Steps:*\\\\_first_|x|", "Steps: first | x"),
+            ("|{*}a\\\\b{*}|c|", "a b | c"),
+            ("|a\\\\|b|", "a | b"),
+            ("|a\\\\\\|b|c|", "a |b | c"),
+            // The words of monospace stay as written, in a row too.
+            ("|{{a\\\\b}}|c|", "a\\\\b | c"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
         }
