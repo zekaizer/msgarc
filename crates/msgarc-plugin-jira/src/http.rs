@@ -277,8 +277,8 @@ impl Http {
                     return Err(Failure::Fatal(too_large(&what, limit, issues)));
                 }
                 // The status and the headers arrived: they decide, with the part of the body
-                // that was read. Only a 2xx is nothing without its body.
-                _ if !(200..300).contains(&status) => {}
+                // that was read. Only Jira's answer is nothing without its body.
+                _ if !jiras => {}
                 e => return Err(transport(e, &what, self.route)),
             }
         }
@@ -372,8 +372,8 @@ fn too_large(what: &str, limit: u64, issues: Option<u32>) -> String {
     }
 }
 
-/// A request that got no status, or a 2xx whose body broke: a lookup, a connection or an answer
-/// that broke may pass, a certificate does not.
+/// A request that got no status, or an answer of Jira whose body broke: a lookup, a connection or
+/// an answer that broke may pass, a certificate does not.
 fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
     use std::io::ErrorKind;
     let text = match error {
@@ -1174,6 +1174,34 @@ mod tests {
             http.comments(IssueId(7), 0)
         });
         assert_eq!(comments, Ok(None));
+    }
+
+    #[test]
+    fn a_2xx_page_that_is_not_json_is_named_a_login_page_when_its_body_breaks() {
+        let page = |head: &str, body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n{head}\r\n{body}"
+            )
+            .into_bytes()
+        };
+        for (why, raw) in [
+            (
+                "a short body",
+                page("Content-Length: 1000\r\n", "<html><bo"),
+            ),
+            (
+                "a chunk size that is not one",
+                page("Transfer-Encoding: chunked\r\n", "zz\r\n<html>"),
+            ),
+        ] {
+            assert_eq!(
+                search_answered_with(raw, MAX_BODY).err(),
+                Some(Failure::Fatal(format!(
+                    "{PATH}: the answer is not Jira's JSON (content-type text/html); base_url may lead to a login page or a proxy"
+                ))),
+                "{why}"
+            );
+        }
     }
 
     const DIRECT: Route = Route {
