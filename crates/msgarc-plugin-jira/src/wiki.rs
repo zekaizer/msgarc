@@ -299,8 +299,8 @@ enum Shape<'a> {
         level: usize,
         text: &'a str,
     },
-    /// The cells of a table row.
-    Row(Vec<String>),
+    /// A table row: it starts with a separator and holds a cell.
+    Row(&'a str),
     Plain,
 }
 
@@ -330,18 +330,9 @@ fn shape(text: &str) -> Shape<'_> {
             text: text[marks + 1..].trim_start(),
         };
     }
-    if text.starts_with('|') {
-        let mut pieces = pieces(&text.chars().collect::<Vec<_>>());
-        // The row starts with a separator and may end with one. Every piece between two
-        // separators is a cell, an empty one too: dropping it would shift the cells after it
-        // under the wrong header.
-        pieces.remove(0);
-        if pieces.last().is_some_and(String::is_empty) {
-            pieces.pop();
-        }
-        if !pieces.is_empty() {
-            return Shape::Row(pieces);
-        }
+    // Decided without a scan of the row: `quotes` asks for the shape of a line too.
+    if text.starts_with('|') && !matches!(text, "|" | "||") {
+        return Shape::Row(text);
     }
     Shape::Plain
 }
@@ -360,7 +351,15 @@ fn line(text: &str) -> String {
             lines.join("\n")
         }
         Shape::Item { level, text } => format!("{}- {}", "  ".repeat(level - 1), inline(text)),
-        Shape::Row(cells) => {
+        Shape::Row(row) => {
+            let mut cells = pieces(&row.chars().collect::<Vec<_>>());
+            // The row starts with a separator and may end with one. Every piece between two
+            // separators is a cell, an empty one too: dropping it would shift the cells after it
+            // under the wrong header.
+            cells.remove(0);
+            if cells.last().is_some_and(String::is_empty) {
+                cells.pop();
+            }
             let cells: Vec<String> = cells.iter().map(|cell| inline(cell.trim())).collect();
             cells.join(" | ").trim().to_string()
         }
@@ -1336,7 +1335,7 @@ mod tests {
     #[test]
     fn a_lone_markup_character_stays() {
         for wiki in [
-            "-", "*", "_", "[", "]", "!", "{", "{{", "??", "|", "\\", "h1.", "bq.",
+            "-", "*", "_", "[", "]", "!", "{", "{{", "??", "|", "||", "\\", "h1.", "bq.",
         ] {
             assert_eq!(plain(wiki), wiki, "{wiki:?}");
         }
@@ -1615,13 +1614,21 @@ mod tests {
             format!("{{code}}{}", "{{".repeat(20_000)),
             format!("{{noformat}}{}", "{code}x".repeat(8_000)),
             "{code:[}".repeat(6_000),
+            // A row that holds a `{quote}`: `quotes` asks for the shape of its line.
+            format!("|{{quote}}{}", "[".repeat(20_000)),
+            format!("|{{QUOTE}}{}", "{".repeat(20_000)),
+            format!("|{{quote}}{}", "{{{}".repeat(5_000)),
+            format!("|{{quote}}{}\n", "[".repeat(450)).repeat(40),
+            format!("|{}", "{{{}".repeat(5_000)),
+            format!("|[{}|https://example.com] ", "{".repeat(470)).repeat(40),
         ] {
             LOOKED.with(|looked| looked.set(0));
             plain(&run);
             let looked = LOOKED.with(Cell::get);
             let chars = run.chars().count();
-            // A character starts a few scans, each of at most SPAN characters; without the
-            // bound a run of openers costs the square of its length.
+            // `segments`, `quotes`, `pieces` and `inline` each read a character once and start
+            // at most one scan of SPAN characters there. `inline` starts a second at a `{{{}`
+            // without its closer, whose last two characters start none.
             assert!(
                 looked <= 4 * chars * SPAN,
                 "{looked} looks for {chars} characters of {:?}",
