@@ -69,7 +69,7 @@ One record per line, in any number, with `done` as the last line.
 | `item` | see below | One message, mail or other item |
 | `delete` | `id` | The item with this `id` was deleted at the source |
 | `cursor` | `value` | The ingest position up to this line. `value` is any JSON value |
-| `log` | `level`, `msg` | A diagnostic line for the log file |
+| `log` | `level`, `msg` | A diagnostic line for the log file. The host counts the records of a `fetch` whose `level` is `warn` and shows the count with the result of the run |
 | `done` | | The answer is complete |
 
 The fields of `item`:
