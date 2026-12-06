@@ -157,9 +157,10 @@ impl Http {
         let mut tls = ureq::tls::TlsConfig::builder();
         if let Some(path) = &config.ca_file {
             let pem = std::fs::read(path).map_err(|e| {
-                // The host starts the plugin in the state folder of the source.
+                // Which folder that is depends on the source: its state folder, the data folder
+                // with an explicit `state_dir`, the home of the remote user over SSH.
                 let relative = if path.is_relative() {
-                    "; a relative path is read from the plugin's state folder: give an absolute path"
+                    "; a relative path is read from the folder the plugin runs in: give an absolute path"
                 } else {
                     ""
                 };
@@ -941,7 +942,7 @@ mod tests {
         assert!(
             error.starts_with("reading ca_file certs/missing-ca.crt: ")
                 && error.ends_with(
-                    "; a relative path is read from the plugin's state folder: give an absolute path"
+                    "; a relative path is read from the folder the plugin runs in: give an absolute path"
                 ),
             "{error}"
         );
