@@ -7,7 +7,7 @@
 /// `{code}` and `{noformat}` stays as written but for the line breaks right after the opener and
 /// right before the closer, on lines of its own after the block's title. Outside such a block a
 /// run of empty lines is one empty line, and no empty line starts or ends the text. Every line
-/// between a `{quote}` and the next one starts with `> `, and so does a `bq. ` line.
+/// between a `{quote}` and the next one starts with `> `, and so does a `bq.` line.
 pub(crate) fn plain(wiki: &str) -> String {
     let text = wiki.replace("\r\n", "\n").replace('\r', "\n");
     let chars: Vec<char> = text.chars().collect();
@@ -282,7 +282,7 @@ enum Shape<'a> {
     /// A `----` line.
     Rule,
     Heading(&'a str),
-    /// A `bq. ` line.
+    /// A `bq.` line.
     Quoted(&'a str),
     Item {
         /// 1 for the outermost list.
@@ -304,7 +304,10 @@ fn shape(text: &str) -> Shape<'_> {
             return Shape::Heading(rest);
         }
     }
-    if let Some(rest) = text.strip_prefix("bq. ") {
+    // Jira quotes the line whatever follows the mark, a letter as well as a space.
+    if let Some(rest) = text.strip_prefix("bq.").map(str::trim_start)
+        && !rest.is_empty()
+    {
         return Shape::Quoted(rest);
     }
     let marks = text
@@ -962,6 +965,38 @@ mod tests {
             ("{quote}h2. Title{quote} after", "> Title\nafter"),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_starts_with_bq_and_a_full_stop_is_quoted_whatever_follows() {
+        for (wiki, text) in [
+            ("bq.Why not sooner?", "> Why not sooner?"),
+            ("bq.but why", "> but why"),
+            (
+                "bq.\u{a0} It works on my machine.",
+                "> It works on my machine.",
+            ),
+            ("bq.   said *it*", "> said it"),
+            ("bq.. and so on", "> . and so on"),
+            ("bq.{{run.sh}} fails", "> run.sh fails"),
+            ("bq.{quote}x{quote}", "> x"),
+            (
+                "I disagree.\nbq.It works.\nNot here.",
+                "I disagree.\n> It works.\nNot here.",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+        for wiki in [
+            "bqx is no mark",
+            "bq is no mark",
+            "bq,Text",
+            "see abq.Text",
+            "a bq.b c",
+            "bq.",
+        ] {
+            assert_eq!(plain(wiki), wiki, "{wiki:?}");
         }
     }
 
