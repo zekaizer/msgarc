@@ -8,10 +8,18 @@ use msgarc_core::{Error, query};
 
 pub(crate) fn print_report(report: &Report) -> Result<(), Error> {
     for line in &report.ingest {
+        let warnings = if line.warnings > 0 {
+            format!(
+                ", {} warnings (see plugin-{}.log in logs in the data folder)",
+                line.warnings, line.source
+            )
+        } else {
+            String::new()
+        };
         match &line.error {
-            None => out!("ingest {}: {} items", line.source, line.items),
+            None => out!("ingest {}: {} items{warnings}", line.source, line.items),
             Some(error) => out!(
-                "ingest {}: failed, {} items kept: {error}",
+                "ingest {}: failed, {} items kept{warnings}: {error}",
                 line.source,
                 line.items
             ),

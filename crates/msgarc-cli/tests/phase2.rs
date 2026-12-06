@@ -168,6 +168,103 @@ fn r14_run_returns_at_once_and_the_job_is_recorded() {
     assert_eq!(world.items(), 2);
 }
 
+/// The line of `status` for the last run of `what`, a stage with its source.
+#[track_caller]
+fn last_line<'a>(status: &'a str, what: &str) -> &'a str {
+    let start = format!("last: {what} ");
+    status
+        .lines()
+        .find(|line| line.starts_with(&start))
+        .unwrap_or_else(|| panic!("no line of the last {what}: {status}"))
+}
+
+const WARNED: &str = "(see plugin-chat-main.log in logs in the data folder)";
+
+#[test]
+fn r13_r14_a_run_whose_plugin_warned_shows_the_count_and_a_clean_run_shows_none() {
+    let world = World::new();
+    world.write(
+        "a.jsonl",
+        &[
+            item("1", "하나"),
+            log("warn", "첨부 하나를 건너뜀"),
+            item("2", "둘"),
+            log("info", "읽는 중"),
+            log("warn", "줄 하나를 건너뜀"),
+        ],
+    );
+    let run = world.msgarc(&["run"]).ok();
+    let line = format!("ingest chat-main: 2 items, 2 warnings {WARNED}");
+    assert!(run.stdout.lines().any(|l| l == line), "{}", run.stdout);
+    let status = world.msgarc(&["status"]).ok().stdout;
+    assert!(
+        last_line(&status, "ingest chat-main").ends_with(", 2 items, 2 warnings"),
+        "{status}"
+    );
+    assert!(
+        !last_line(&status, "index").contains("warnings"),
+        "{status}"
+    );
+    for shown in [&run.stdout, &run.stderr, &status] {
+        assert!(!shown.contains("건너뜀"), "the text of a warning: {shown}");
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&world.msgarc(&["status", "--json"]).ok().stdout).unwrap();
+    let counts: Vec<_> = json["last"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no last runs: {json}"))
+        .iter()
+        .map(|last| (last["stage"].as_str(), last["warnings"].as_i64()))
+        .collect();
+    assert_eq!(
+        counts,
+        [(Some("index"), Some(0)), (Some("ingest"), Some(2))],
+        "{json}"
+    );
+
+    world.append("a.jsonl", &[item("3", "셋")]);
+    let clean = world.msgarc(&["run"]).ok();
+    assert!(
+        clean
+            .stdout
+            .lines()
+            .any(|l| l == "ingest chat-main: 1 items"),
+        "{}",
+        clean.stdout
+    );
+    let status = world.msgarc(&["status"]).ok().stdout;
+    assert!(
+        last_line(&status, "ingest chat-main").ends_with(", 1 items"),
+        "{status}"
+    );
+}
+
+#[test]
+fn r13_r14_a_run_that_fails_after_its_plugin_warned_shows_the_count_with_the_failure() {
+    let world = World::new();
+    world.configure("", "fail_after_records = 2");
+    world.write(
+        "a.jsonl",
+        &[
+            item("1", "하나"),
+            log("warn", "첨부 하나를 건너뜀"),
+            item("2", "둘"),
+        ],
+    );
+    let run = world.msgarc(&["run", "ingest"]).failed();
+    let start = format!("ingest chat-main: failed, 0 items kept, 1 warnings {WARNED}: ");
+    assert!(
+        run.stdout.lines().any(|l| l.starts_with(&start)),
+        "{}",
+        run.stdout
+    );
+    let status = world.msgarc(&["status"]).ok().stdout;
+    assert!(
+        last_line(&status, "ingest chat-main").contains(", 0 items, 1 warnings: "),
+        "{status}"
+    );
+}
+
 #[test]
 fn r15_stop_ends_the_job_at_its_last_commit_and_a_rerun_completes_it() {
     let world = World::new();
