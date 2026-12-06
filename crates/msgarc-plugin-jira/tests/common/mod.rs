@@ -17,6 +17,15 @@ pub const T: i64 = 1_796_094_020_000;
 pub const NOW: i64 = T + 3_600_000;
 /// What every search asks after the user's JQL.
 pub const ORDER: &str = " ORDER BY updated ASC, id ASC";
+/// The proxy variables in the order `docs/design/plugins.md` gives, which is ureq's.
+pub const PROXY_VARIABLES: [&str; 6] = [
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
 
 /// Jira's way of writing a time: milliseconds and an offset without a colon.
 pub fn jira_time(ms: i64) -> String {
@@ -465,7 +474,8 @@ impl Run {
 }
 
 /// Runs `msgarc-plugin-jira` with `op`, the stored `items` after the request line, and `env` on
-/// top of the test's environment without the token variable.
+/// top of the test's environment without the token variable and without the variables that name
+/// a proxy or except a host from one: no test depends on the shell that runs it.
 pub fn plugin(
     op: &str,
     config: &Value,
@@ -476,6 +486,9 @@ pub fn plugin(
     let state = tempfile::tempdir().unwrap();
     let request = json!({"protocol": 2, "op": op, "source": "jira", "cursor": cursor, "state_dir": state.path(), "config": config});
     let mut command = Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-jira"));
+    for name in PROXY_VARIABLES.iter().chain(&["NO_PROXY", "no_proxy"]) {
+        command.env_remove(name);
+    }
     command
         .env_remove(TOKEN_ENV)
         .stdin(Stdio::piped())

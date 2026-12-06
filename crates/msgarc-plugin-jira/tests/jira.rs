@@ -3,7 +3,8 @@
 mod common;
 
 use common::{
-    FakeIssue, FakeJira, NOW, ORDER, T, TOKEN, TOKEN_ENV, fetch, issue, jira_time, plugin, user,
+    FakeIssue, FakeJira, NOW, ORDER, PROXY_VARIABLES, T, TOKEN, TOKEN_ENV, fetch, issue, jira_time,
+    plugin, user,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -710,16 +711,6 @@ fn fetch_through(proxy: &str) -> common::Run {
     plugin("fetch", &config, &Value::Null, &env, &[])
 }
 
-/// The proxy variables in the order `docs/design/plugins.md` gives, which is ureq's.
-const PROXY_VARIABLES: [&str; 6] = [
-    "ALL_PROXY",
-    "all_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "HTTP_PROXY",
-    "http_proxy",
-];
-
 #[test]
 fn the_proxy_is_that_of_the_first_proxy_variable_that_holds_an_address() {
     let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
@@ -729,7 +720,7 @@ fn the_proxy_is_that_of_the_first_proxy_variable_that_holds_an_address() {
         // The variables before `first` hold no address and the ones after it another proxy.
         // `first` is set last: where names differ by case only, as `ALL_PROXY` and `all_proxy`
         // on Windows, the two are one variable, which then holds the address of `first`.
-        let mut env = vec![(TOKEN_ENV, TOKEN), ("NO_PROXY", "")];
+        let mut env = vec![(TOKEN_ENV, TOKEN)];
         env.extend(PROXY_VARIABLES[..at].iter().map(|name| (*name, "")));
         let after = PROXY_VARIABLES[at + 1..].iter();
         env.extend(after.map(|name| (*name, passed.as_str())));

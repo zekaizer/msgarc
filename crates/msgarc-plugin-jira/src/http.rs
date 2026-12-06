@@ -112,10 +112,12 @@ impl Hints {
 }
 
 impl Http {
-    /// The only place a token or a CA file is read. `env` reads a variable.
+    /// The only place a token or a CA file is read. `env` reads a variable, and `proxy` is the
+    /// one that the environment names.
     pub(crate) fn connect(
         config: &Config,
         env: impl Fn(&str) -> Result<String, std::env::VarError>,
+        proxy: Option<ureq::Proxy>,
     ) -> Result<Http, String> {
         let auth = match &config.token_env {
             None => Auth::Anonymous,
@@ -186,11 +188,7 @@ impl Http {
             )));
         }
         // A loopback server is reached directly, whatever proxy the environment names.
-        let proxy = if config.base_url.is_loopback() {
-            None
-        } else {
-            ureq::Proxy::try_from_env()
-        };
+        let proxy = proxy.filter(|_| !config.base_url.is_loopback());
         let route = Route::of(&config.base_url, proxy.as_ref())?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -811,12 +809,13 @@ mod tests {
 
     fn connect(extra: serde_json::Value, token: Option<&str>) -> Result<Http, String> {
         let token = token.map(str::to_string);
-        Http::connect(&config(extra), move |name| {
+        let env = move |name: &str| {
             (name == "JIRA_TOKEN")
                 .then(|| token.clone())
                 .flatten()
                 .ok_or(std::env::VarError::NotPresent)
-        })
+        };
+        Http::connect(&config(extra), env, None)
     }
 
     #[test]
@@ -894,9 +893,11 @@ mod tests {
             );
         }
         // A variable that is set to a value that is no UTF-8 is not one that is missing.
-        let not_unicode = Http::connect(&config(json!({"token_env": "JIRA_TOKEN"})), |_| {
-            Err(std::env::VarError::NotUnicode("t0ken".into()))
-        });
+        let not_unicode = Http::connect(
+            &config(json!({"token_env": "JIRA_TOKEN"})),
+            |_| Err(std::env::VarError::NotUnicode("t0ken".into())),
+            None,
+        );
         assert_eq!(
             not_unicode.err().unwrap(),
             "the token variable JIRA_TOKEN is set, but its value is not UTF-8"
@@ -978,7 +979,8 @@ mod tests {
             let _ = reader.into_inner().write_all(&raw);
         });
         let config = config(json!({"base_url": format!("http://{address}")}));
-        let mut http = Http::connect(&config, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        let mut http =
+            Http::connect(&config, |_| Err(std::env::VarError::NotPresent), None).unwrap();
         http.max_body = max_body;
         let result = ask(&mut http, &config);
         server.join().unwrap();
@@ -1345,6 +1347,43 @@ mod tests {
     }
 
     #[test]
+    fn the_proxy_that_connect_is_given_is_the_way_except_to_a_loopback_server() {
+        let via = |url: &str, proxy: &str| {
+            Http::connect(
+                &config(json!({"base_url": url})),
+                |_| Err(std::env::VarError::NotPresent),
+                Some(ureq::Proxy::new(proxy).unwrap()),
+            )
+            .map(|http| http.route.via)
+        };
+        const JIRA: &str = "https://jira.example.com/jira";
+        assert_eq!(via(JIRA, "http://proxy.example.com:3128"), Ok(Via::Proxy));
+        assert_eq!(
+            via(JIRA, "https://proxy.example.com:3129"),
+            Ok(Via::TlsProxy)
+        );
+        assert_eq!(
+            via(JIRA, "socks5://proxy.example.com:1080"),
+            Err(
+                "the proxy that the environment names is a SOCKS proxy; this plugin speaks through http:// and https:// proxies only"
+                    .to_string()
+            )
+        );
+        for loopback in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080/jira",
+            "https://[::1]:8443",
+        ] {
+            for proxy in [
+                "http://proxy.example.com:3128",
+                "socks5://proxy.example.com:1080",
+            ] {
+                assert_eq!(via(loopback, proxy), Ok(Via::Direct), "{loopback} {proxy}");
+            }
+        }
+    }
+
+    #[test]
     fn no_proxy_excepts_a_host_by_its_name_its_end_or_its_start_and_by_nothing_else() {
         // What `docs/design/plugins.md` says of `NO_PROXY`, which ureq reads: an entry as ureq
         // takes it from the variable, and whether a request to the host goes past the proxy.
@@ -1436,7 +1475,8 @@ mod tests {
                 .unwrap();
         });
         let config = config(json!({"base_url": format!("https://{address}")}));
-        let mut http = Http::connect(&config, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        let mut http =
+            Http::connect(&config, |_| Err(std::env::VarError::NotPresent), None).unwrap();
         let result = http.search(&search_of(&config, 100));
         server.join().unwrap();
         match result {
