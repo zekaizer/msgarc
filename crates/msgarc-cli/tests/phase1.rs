@@ -855,6 +855,48 @@ fn stderr_and_log_records_go_to_the_log_file_of_the_source() {
 }
 
 #[test]
+fn the_warn_records_of_a_run_are_counted_in_its_job_run_and_their_text_stays_in_the_log_file() {
+    let world = World::new();
+    world.write(
+        "a.jsonl",
+        &[
+            item("1", "하나"),
+            log("warn", "첨부 하나를 건너뜀"),
+            log("info", "읽는 중"),
+            item("2", "둘"),
+            log("warn", "줄 하나를 건너뜀"),
+        ],
+    );
+    world.msgarc(&["run"]).ok();
+    assert_eq!(world.items(), 2);
+    assert_eq!(
+        world.count("SELECT warnings FROM job_runs WHERE stage = 'ingest'"),
+        2
+    );
+    assert_eq!(
+        world.count("SELECT warnings FROM job_runs WHERE stage = 'index'"),
+        0
+    );
+    let said = std::fs::read_to_string(world.data().join("logs/plugin-chat-main.log")).unwrap();
+    for line in [
+        "[warn] 첨부 하나를 건너뜀",
+        "[info] 읽는 중",
+        "[warn] 줄 하나를 건너뜀",
+    ] {
+        assert!(said.contains(line), "{said}");
+    }
+
+    world.append("a.jsonl", &[item("3", "셋")]);
+    world.msgarc(&["run", "ingest"]).ok();
+    assert_eq!(
+        world
+            .count("SELECT warnings FROM job_runs WHERE stage = 'ingest' ORDER BY id DESC LIMIT 1"),
+        0,
+        "the next run of the source wrote none"
+    );
+}
+
+#[test]
 fn the_state_folder_is_created_and_is_the_working_directory_unless_the_configuration_names_one() {
     let world = World::new();
     let body = r#"if request["op"] == "describe":

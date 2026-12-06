@@ -179,6 +179,7 @@ pub fn run_stages(
                     store.finish_job(run, JobStatus::Failed, 0, 0, Some(&error), clock.now_ms())?;
                     IngestReport {
                         items: 0,
+                        warnings: 0,
                         error: Some(error),
                     }
                 }
