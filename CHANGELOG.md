@@ -4,6 +4,10 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- A run of a source shows how many warnings its plugin wrote. A warning is a `log` record of level `warn`, which a plugin writes when it passes over or cuts something and goes on. `msgarc run --wait` adds the number to the line of the source with the name of the plugin's log file, as in `ingest mail: 259 items, 2 warnings (see plugin-mail.log in logs in the data folder)`, and `msgarc status` adds it to the `last:` line of the source. A run without warnings prints what it printed before. `msgarc status --json` has the number `warnings` in every entry of `last`, 0 for a run without any. A run that fails after its plugin warned keeps the count. The text of a warning stays in the log file of the source and goes nowhere else.
+
 ### Changed
 
 - **Breaking**: `msgarc-plugin-jira` fails a run whose way to `base_url` leads through a SOCKS proxy of the environment, before any request. It does not speak SOCKS. With a `socks://`, `socks4://` or `socks5://` address, such a run went to Jira directly, past the proxy, and could succeed: a source that ran so fails until the proxy variable leaves the source's `env` or `NO_PROXY` names the host of `base_url`. With a `socks4a://` or `socks5h://` address, the run failed before as well, after 4 tries and with a misleading message, that the connection through the proxy was refused. It now fails at once and names the SOCKS proxy.
@@ -15,6 +19,7 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 - `msgarc-plugin-jira` keeps a table row on one line in two more cases, with the same effect on a stored item. A cell that spans lines of the source is one cell, as Jira draws it: a row that does not end with a `|` runs on over the lines after it, with a space for each line break, up to a line that ends with a `|`, an empty line, a line that starts with a `|` or a line that starts with a list mark, a heading mark, `bq.` or `----`. The rest of such a cell stood on a line of its own with its `|` as written, and the cells after it left their columns. A line break that the content of a cell gives is a space too: a `\\` in the alias of a link and the title of a panel ended the line of the row.
 - `msgarc-plugin-jira` refuses a name in `restrictions` that the host would refuse, one that is not at most 32 lowercase letters, digits, `-` and `_`, when it reads the configuration. Such a name passed `msgarc plugin check` and failed the first run.
 - `msgarc-plugin-jira` writes a warning to the source's log, where it wrote a note, when a run ends at a full page of issues all edited within `index_lag_seconds`: the issues after that page wait for a later run.
+- The database schema is version 7. `job_runs` gains `warnings`, which is 0 for the runs recorded before. The migration runs when the daemon starts and cannot be undone.
 
 ### Fixed
 

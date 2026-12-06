@@ -159,7 +159,8 @@ CREATE TABLE job_runs (
   finished_at INTEGER,
   status      TEXT NOT NULL,         -- 'running' | 'ok' | 'failed' | 'cancelled'
   items_in    INTEGER,
-  error       TEXT
+  error       TEXT,
+  warnings    INTEGER NOT NULL DEFAULT 0  -- `log` records of level 'warn' that the plugin of the run wrote
 );
 
 CREATE TABLE schedule_state (
@@ -201,6 +202,7 @@ WHERE i.deleted_at IS NULL;
 - `items.reply_to`: the `src_item_id` of the parent item. If the parent is not in the archive, the link is left broken. Child lookups use the `items_reply` index.
 - `items.fts_version`: NULL means not indexed. A value different from the current tokenizer version means the item is due for re-indexing.
 - `items_fts`: contentless, so it does not store the body. Its rowid is `items.id`. Its `body` column indexes the text and the attachment names of the item ([What is indexed](indexing.md#what-is-indexed)).
+- `job_runs.warnings`: how many `log` records of level `warn` the plugin of an ingest run wrote, also in a part of the run that the host discarded. A run that failed or was cancelled keeps the count it had reached. Only the count is stored: the text may quote a message, and it stays in the log file of the source ([Host processing rules](plugins.md#host-processing-rules)). The value is 0 for the index and embed stages, for a run whose plugin could not be started, and for every run recorded before schema 7.
 - `vecs` is keyed by `text_hash` rather than `chunk_id` because chunks with identical content reuse their vector even after re-chunking.
 
 ## Connections and concurrency
@@ -213,7 +215,7 @@ WHERE i.deleted_at IS NULL;
 
 ## Migrations
 
-- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts.
+- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 7.
 - Derived index versions are kept in `meta`: `tokenizer_version`, and `chunk_fingerprint`, which holds the chunker version with the chunk settings. If one differs from what the code and the configuration give, only that index is rebuilt.
 
 ## Querying with the sqlite3 CLI (R9, IC1)

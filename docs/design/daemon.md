@@ -28,6 +28,7 @@
 - Only one job runs at a time. A request whose stages, source and flags equal those of a queued or running job joins that job and gets its result. Stages are idempotent, so the result is the same.
 - Each stage finds its own unprocessed rows, so re-running is the recovery wherever a run was interrupted (R10).
 - A source whose ingest fails fails only its own run, also when its plugin cannot be started at all, for example because its state folder cannot be made. `job_runs` and `status` show that run with the reason, the other sources and the later stages still run, and the job ends as failed.
+- The ingest of a source counts the `log` records of level `warn` that its plugin writes ([Host processing rules](plugins.md#host-processing-rules)). The count is recorded with the run in `job_runs.warnings`, also when the run then fails or is cancelled. `status` shows it in the line of the last run, and `run --wait` in the line of the source with the name of the plugin's log file, both only when it is not 0. `status --json` carries it as `warnings` in every entry of `last`, 0 included.
 - Every run of a stage is recorded in `job_runs`. This is the verification evidence for R11 and R14. `prune` and `compact` are jobs without a row there: they leave lines in the daemon log, and `prune` in the audit log.
 - The ingest of a source ends with the replay of its stored items when the rules of its plugin changed, or when the run has `--reannotate` ([Categories](plugins.md#categories)). The replay belongs to the run of that source: when it fails, the run is recorded as failed, what was fetched stays, and the next run replays from the start.
 - On a stop request, the job runner sets a cancel flag. The ingest stage sees it between records and also while a plugin writes nothing; it ends the plugin and discards what came after the last cursor, which arrives again in the next run. The index stage sees it between batches. The run is recorded as `cancelled`, and the stages not yet started are skipped (R15). Queued jobs are dropped, and a client that waits for one gets the error "the daemon stopped before the job started". A client that waits for the running job gets its report, marked as cancelled. The daemon exits after the runner has stopped and the open connections have sent their answers, or after three seconds.
@@ -62,7 +63,7 @@
 
 ```json
 {"op": "status"}
-{"ok": true, "data": {"pid": 4242, "http": {"address": "127.0.0.1:7801"}, "embed": {"model_id": "qwen3-embedding-0.6b/1024/3f9a", "remaining": 4200, "per_minute": 36.0}, "running": {"stage": "embed", "done": 1200, "total": 5400}, "queued": 0, "last": [{"stage": "ingest", "trigger": "schedule", "status": "ok", "finished_at": "2026-11-27T02:31:10+09:00"}], "next": [{"entry": "nightly", "at": "2026-11-28T02:30:00+09:00"}]}}
+{"ok": true, "data": {"pid": 4242, "http": {"address": "127.0.0.1:7801"}, "embed": {"model_id": "qwen3-embedding-0.6b/1024/3f9a", "remaining": 4200, "per_minute": 36.0}, "running": {"stage": "embed", "done": 1200, "total": 5400}, "queued": 0, "last": [{"stage": "ingest", "source": "chat-main", "trigger": "schedule", "status": "ok", "finished_at": "2026-11-27T02:31:10+09:00", "items": 259, "warnings": 2}], "next": [{"entry": "nightly", "at": "2026-11-28T02:30:00+09:00"}]}}
 ```
 
 | op | Arguments | Purpose |

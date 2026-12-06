@@ -215,7 +215,7 @@ Then ingest the new source:
 msgarc run --source mail --wait
 ```
 
-The first run reads the whole account; later runs fetch only new mail. `msgarc status` shows the result of each source's last run.
+The first run reads the whole account; later runs fetch only new mail. `msgarc status` shows the result of each source's last run. A result that ends with a number of warnings means that the plugin passed over or cut something and went on, such as a mail the server refuses to send. [When something goes wrong](#when-something-goes-wrong) says where to read the warnings.
 
 Other mail sources work the same way: `msgarc-plugin-pop3` for a POP3 maildrop and `msgarc-plugin-pst` for archived Outlook PST files. Their keys are in [Mail plugins](design/plugins.md#mail-plugins). Messages of Microsoft Teams are read from the cache of the desktop client by `msgarc-plugin-teams`; its keys are in [Teams plugin](design/plugins.md#teams-plugin). Issues, comments and changes of a Jira Data Center server are read by `msgarc-plugin-jira`; its keys are in [Jira plugin](design/plugins.md#jira-plugin).
 
@@ -303,4 +303,5 @@ msgarc autostart enable
 
 - Exit code 3 means the daemon is not running. Start it with `msgarc start`.
 - The logs are in `logs` in the data folder: `~/.local/share/msgarc` on Linux, `%LOCALAPPDATA%\msgarc` on Windows. `daemon.log` records each run and whether it failed. When a whole job fails, its line `job failed: ...` gives the reason. When the plugin of one source fails, the job ends, and its line `job ended: ...` marks that source `failed` without the reason. That reason is in `msgarc status`, on the line of the source's last run, and in the output of `msgarc run --wait`. When that reason is "the plugin exited with code 1", the plugin's own message is in `plugin-<source name>.log`, such as a password variable that is not set or a folder that does not exist.
+- A run that ended with warnings prints their number, as in `ingest mail: 259 items, 2 warnings (see plugin-mail.log in logs in the data folder)`, and `msgarc status` shows the same number in the `last:` line of the source until its next run. Each warning is a line that starts with `[warn]` in `plugin-<source name>.log`. It says what the plugin passed over or cut. The file grows with every run, so the warnings of the last run are at its end.
 - `msgarc plugin list` shows the path each plugin resolved to, and `msgarc plugin check NAME` checks that a source's plugin answers. `msgarc plugin check NAME --fetch` also reads the source from the start up to the plugin's first cursor, such as the first batch of mail, and prints what it counted and how long it took; it stores nothing. The plugin runs with the environment of your shell, filtered as the daemon filters its own, so a source that works here and not in the daemon points at the daemon's environment.
