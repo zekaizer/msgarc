@@ -376,8 +376,12 @@ fn too_large(what: &str, limit: u64, issues: Option<u32>) -> String {
 fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
     use std::io::ErrorKind;
     let text = match error {
-        // The only timeout the agent sets; ureq calls it `timeout: global`.
-        ureq::Error::Timeout(_) => format!("no answer within {} s", REQUEST_TIMEOUT.as_secs()),
+        // The only timeout the agent sets, over a request and the whole of its answer; ureq
+        // calls it `timeout: global`.
+        ureq::Error::Timeout(_) => format!(
+            "the answer did not arrive within {} s",
+            REQUEST_TIMEOUT.as_secs()
+        ),
         _ => shown(&error.to_string()),
     };
     // A lookup that gave no address, or one that failed: ureq passes on the io error of std. On
@@ -1511,13 +1515,14 @@ mod tests {
         assert_eq!(
             transport(timeout(), PATH, DIRECT),
             Failure::Transient(format!(
-                "{PATH}: no answer within 120 s; if this keeps happening, lower page_size"
+                "{PATH}: the answer did not arrive within 120 s; if this keeps happening, lower page_size"
             ))
         );
         assert_eq!(
             transport(timeout(), "GET /rest/api/2/issue/1/comment", DIRECT),
             Failure::Transient(
-                "GET /rest/api/2/issue/1/comment: no answer within 120 s".to_string()
+                "GET /rest/api/2/issue/1/comment: the answer did not arrive within 120 s"
+                    .to_string()
             )
         );
     }
