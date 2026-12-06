@@ -352,7 +352,13 @@ fn line(text: &str) -> String {
     match shape(text) {
         Shape::Rule => String::new(),
         Shape::Heading(rest) => inline(rest),
-        Shape::Quoted(rest) => format!("> {}", inline(rest)),
+        Shape::Quoted(rest) => {
+            let lines: Vec<String> = inline(rest)
+                .split('\n')
+                .map(|line| format!("> {line}"))
+                .collect();
+            lines.join("\n")
+        }
         Shape::Item { level, text } => format!("{}- {}", "  ".repeat(level - 1), inline(text)),
         Shape::Row(cells) => {
             let cells: Vec<String> = cells.iter().map(|cell| inline(cell.trim())).collect();
@@ -1007,6 +1013,21 @@ mod tests {
             "bq.",
         ] {
             assert_eq!(plain(wiki), wiki, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn every_line_that_a_bq_line_gives_starts_with_a_mark() {
+        for (wiki, text) in [
+            (
+                "bq. first part\\\\second part",
+                "> first part\n> second part",
+            ),
+            ("bq.a\\\\\\\\b\nc", "> a\n>\n> b\nc"),
+            ("{quote}\nbq. a\\\\b\n{quote}\nc", "> > a\n> > b\nc"),
+            ("bq. {panel:title=Note}body{panel}", "> Note\n> body"),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
         }
     }
 
