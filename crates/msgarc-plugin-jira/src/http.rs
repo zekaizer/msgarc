@@ -58,8 +58,11 @@ impl Route {
     /// connects past it.
     fn of(base: &BaseUrl, proxy: Option<&ureq::Proxy>) -> Result<Route, String> {
         use ureq::ProxyProtocol::{Socks4, Socks4A, Socks5, Socks5h};
-        let uri = base.endpoint("").parse::<ureq::http::Uri>().ok();
-        let proxy = proxy.filter(|proxy| uri.is_none_or(|uri| !proxy.is_no_proxy(&uri)));
+        let uri = base
+            .endpoint("")
+            .parse::<ureq::http::Uri>()
+            .map_err(|e| format!("base_url is not an address: {e}"))?;
+        let proxy = proxy.filter(|proxy| !proxy.is_no_proxy(&uri));
         if proxy
             .is_some_and(|proxy| matches!(proxy.protocol(), Socks4 | Socks4A | Socks5 | Socks5h))
         {
@@ -271,8 +274,19 @@ impl Http {
             .read_to_end(&mut bytes);
         if let Err(e) = read {
             match ureq::Error::from(e) {
+                // A search of several issues can ask for fewer. A search of one cannot, and no
+                // cursor passes that issue.
                 ureq::Error::BodyExceedsLimit(limit) => {
-                    return Err(Failure::Fatal(too_large(&what, limit, issues)));
+                    let mib = limit >> 20;
+                    return Err(Failure::Fatal(match issues {
+                        Some(1) => format!(
+                            "{what}: the answer for one issue is larger than {mib} MiB; the source cannot pass that issue until jql excludes it, and a changed jql starts the source from the beginning"
+                        ),
+                        Some(_) => {
+                            format!("{what}: the answer is larger than {mib} MiB; lower page_size")
+                        }
+                        None => format!("{what}: the answer is larger than {mib} MiB"),
+                    }));
                 }
                 // The status and the headers arrived: they decide, with the part of the body
                 // that was read. Only Jira's answer is nothing without its body.
@@ -357,19 +371,6 @@ impl Source for Http {
     }
 }
 
-/// The message of a 2xx answer of Jira over the limit. A search of several issues can ask for
-/// fewer. A search of one cannot, and no cursor passes that issue.
-fn too_large(what: &str, limit: u64, issues: Option<u32>) -> String {
-    let mib = limit >> 20;
-    match issues {
-        Some(1) => format!(
-            "{what}: the answer for one issue is larger than {mib} MiB; the source cannot pass that issue until jql excludes it, and a changed jql starts the source from the beginning"
-        ),
-        Some(_) => format!("{what}: the answer is larger than {mib} MiB; lower page_size"),
-        None => format!("{what}: the answer is larger than {mib} MiB"),
-    }
-}
-
 /// A request that got no status, or an answer of Jira whose body broke: a lookup, a connection or
 /// an answer that broke may pass, a certificate does not.
 fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
@@ -422,7 +423,15 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         }
         // rustls reports a certificate it does not trust as InvalidData.
         ureq::Error::Io(ref io) if io.kind() == ErrorKind::InvalidData => {
-            let advice = certificate_advice(&text);
+            // ureq passes the fault of a handshake on as an io error and exports no type of
+            // rustls, so the name in the text is what there is to match.
+            let advice = if text.contains("invalid peer certificate: UnknownIssuer") {
+                "; set ca_file to the PEM certificate of the CA that signed the server's certificate, with the intermediate certificates if the server does not send them"
+            } else if text.contains("CaUsedAsEndEntity") {
+                "; the server's certificate is marked as a CA, and rustls refuses such a certificate as a server certificate"
+            } else {
+                ""
+            };
             // ureq does not say whose certificate it was either.
             let whose = if !advice.is_empty() && route.via == Via::TlsProxy {
                 "; the certificate may be the proxy's: the CA that signed the proxy's certificate goes in the same ca_file"
@@ -482,19 +491,6 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
             }
         }
         _ => Failure::Fatal(format!("{what}: {text}")),
-    }
-}
-
-/// What to do about a certificate that rustls refused, after the fault that `text` names. ureq
-/// passes the fault of a handshake on as an io error and exports no type of rustls, so the name
-/// in the text is what there is to match.
-fn certificate_advice(text: &str) -> &'static str {
-    if text.contains("invalid peer certificate: UnknownIssuer") {
-        "; set ca_file to the PEM certificate of the CA that signed the server's certificate, with the intermediate certificates if the server does not send them"
-    } else if text.contains("CaUsedAsEndEntity") {
-        "; the server's certificate is marked as a CA, and rustls refuses such a certificate as a server certificate"
-    } else {
-        ""
     }
 }
 
