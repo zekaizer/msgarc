@@ -93,7 +93,7 @@ The fields of `item`:
 | `restrictions` | no | array of strings | Restrictions of this item, added to those of the source |
 | `category` | no | string | What the item is, as `class/name`; see [Categories](#categories). Absent: a message between people |
 
-A restriction name is made of lowercase ASCII letters, digits, `-` and `_`.
+A restriction name is made of 1 to 32 lowercase ASCII letters, digits, `-` and `_`, in `describe` and in an `item` alike.
 
 ```json
 {"type": "item", "id": "r1:8812", "container": {"id": "r1", "name": "가족방"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:35:00+09:00", "text": "주간회의 자료 공유합니다"}
@@ -191,7 +191,7 @@ The host sends `annotate` to give stored items their category again: when `annot
 - When the plugin wrote `done`, closed stdout and exited with code 0, it commits what came after the last cursor and keeps the last cursor.
 - On any failure it discards what came after the last commit. What was committed stays.
 
-A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` without an offset, a restriction name with other characters, a category of an unknown class), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
+A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` without an offset, a restriction name with other characters or more than 32 of them, a category of an unknown class), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
 
 **The cursor rule.** Before writing cursor C, write every item that a run started from C would not write. Then a run that dies at any line and starts again from the stored cursor loses nothing. Items committed after the last cursor arrive again in the next run; the host recognizes them, so nothing is stored twice. To avoid sending them again, write a cursor right before `done`.
 

@@ -154,7 +154,7 @@ impl Config {
             }
         }
         let restrictions = names(key!(raw.restrictions))?.unwrap_or_default();
-        // The host's rule (`PROTOCOL.md`): it refuses the answer to `describe` otherwise, at
+        // The rule of `PROTOCOL.md`. The host refuses an answer to `describe` that breaks it, at
         // the first run and not when the configuration is checked.
         let is_name = |name: &String| {
             (1..=32).contains(&name.len())
