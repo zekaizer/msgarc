@@ -1317,6 +1317,45 @@ mod tests {
     }
 
     #[test]
+    fn no_proxy_excepts_a_host_by_its_name_its_end_or_its_start_and_by_nothing_else() {
+        // What `docs/design/plugins.md` says of `NO_PROXY`, which ureq reads: an entry as ureq
+        // takes it from the variable, and whether a request to the host goes past the proxy.
+        let excepted = |entry: &str, host: &str| {
+            let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+                .host("proxy.example.com")
+                .port(3128)
+                .no_proxy(entry)
+                .build()
+                .unwrap();
+            let base = config(json!({"base_url": format!("https://{host}/jira")})).base_url;
+            Route::of(&base, Some(&proxy)).unwrap().via == Via::Direct
+        };
+        for (entry, host) in [
+            ("jira.example.com", "jira.example.com"),
+            (".example.com", "jira.example.com"),
+            ("*.example.com", "jira.example.com"),
+            ("10.1.*", "10.1.2.3"),
+            ("*", "jira.example.com"),
+            ("*", "10.1.2.3"),
+        ] {
+            assert!(excepted(entry, host), "{entry:?} excepts {host}");
+        }
+        for (entry, host) in [
+            ("jira.example.com", "sub.jira.example.com"),
+            ("jira.example.com", "jira.example.com.example.org"),
+            (".example.com", "example.com"),
+            ("*.example.com", "example.org"),
+            ("10.1.*", "10.2.0.1"),
+            ("10.0.0.0/8", "10.1.2.3"),
+            ("jira.example.com:443", "jira.example.com"),
+            // An entry after a comma and a space starts with the space.
+            (" jira.example.com", "jira.example.com"),
+        ] {
+            assert!(!excepted(entry, host), "{entry:?} does not except {host}");
+        }
+    }
+
+    #[test]
     fn a_socks_proxy_on_the_way_is_refused() {
         let jira = config(json!({"base_url": "https://jira.example.com/jira"})).base_url;
         for address in [

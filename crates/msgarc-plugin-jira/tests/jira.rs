@@ -710,6 +710,64 @@ fn fetch_through(proxy: &str) -> common::Run {
     plugin("fetch", &config, &Value::Null, &env, &[])
 }
 
+/// The proxy variables in the order `docs/design/plugins.md` gives, which is ureq's.
+const PROXY_VARIABLES: [&str; 6] = [
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+#[test]
+fn the_proxy_is_that_of_the_first_proxy_variable_that_holds_an_address() {
+    let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
+    for (at, first) in PROXY_VARIABLES.iter().enumerate() {
+        let (taken, connects) = fake_proxy(vec![403], "");
+        let (passed, unused) = fake_proxy(vec![403], "");
+        // The variables before `first` hold no address and the ones after it another proxy.
+        // `first` is set last: where names differ by case only, as `ALL_PROXY` and `all_proxy`
+        // on Windows, the two are one variable, which then holds the address of `first`.
+        let mut env = vec![(TOKEN_ENV, TOKEN), ("NO_PROXY", "")];
+        env.extend(PROXY_VARIABLES[..at].iter().map(|name| (*name, "")));
+        let after = PROXY_VARIABLES[at + 1..].iter();
+        env.extend(after.map(|name| (*name, passed.as_str())));
+        env.push((first, taken.as_str()));
+        let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+        assert!(!run.success, "{first}");
+        assert!(
+            run.stderr
+                .contains("refused the connection to the host of base_url (403)"),
+            "{first}: {}",
+            run.stderr
+        );
+        assert_eq!(
+            *connects.lock().unwrap(),
+            ["CONNECT jira.example.com:443 HTTP/1.1"],
+            "{first}"
+        );
+        assert_eq!(*unused.lock().unwrap(), [""; 0], "{first}");
+    }
+}
+
+#[test]
+fn a_no_proxy_entry_with_a_port_or_after_a_comma_and_a_space_excepts_no_host() {
+    let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
+    let (proxy, connects) = fake_proxy(vec![403], "");
+    let env = [
+        (TOKEN_ENV, TOKEN),
+        ("ALL_PROXY", proxy.as_str()),
+        ("NO_PROXY", "jira.example.com:443, jira.example.com"),
+    ];
+    let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+    assert!(!run.success);
+    assert_eq!(
+        *connects.lock().unwrap(),
+        ["CONNECT jira.example.com:443 HTTP/1.1"]
+    );
+}
+
 #[test]
 fn a_proxy_that_fails_is_tried_again_and_one_that_wants_credentials_is_named() {
     let (proxy, connects) = fake_proxy(vec![502, 407], "");
