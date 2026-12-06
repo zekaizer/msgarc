@@ -21,7 +21,7 @@ pub fn index(store: &Store, clock: &dyn Clock, job: &Job<'_>) -> Result<i64> {
         Err(_) => JobStatus::Failed,
     };
     let error = outcome.as_ref().err().map(|error| error.to_string());
-    store.finish_job(id, status, handled, error.as_deref(), clock.now_ms())?;
+    store.finish_job(id, status, handled, 0, error.as_deref(), clock.now_ms())?;
     outcome.map(|()| handled)
 }
 

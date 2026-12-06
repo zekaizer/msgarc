@@ -280,6 +280,9 @@ pub struct LastLine {
     pub finished_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<i64>,
+    /// The `log` records of level `warn` that the plugin of the run wrote.
+    #[serde(default)]
+    pub warnings: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -293,6 +296,7 @@ impl LastLine {
             trigger: run.trigger,
             finished_at: local_time(run.finished_at),
             items: run.items,
+            warnings: run.warnings,
             error: run.error,
         }
     }
@@ -334,6 +338,9 @@ pub struct EmbedLine {
 pub struct SourceLine {
     pub source: String,
     pub items: i64,
+    /// The `log` records of level `warn` that the plugin wrote in this run.
+    #[serde(default)]
+    pub warnings: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -355,6 +362,7 @@ impl From<&crate::pipeline::RunReport> for Report {
                 .map(|(source, outcome)| SourceLine {
                     source: source.clone(),
                     items: outcome.items,
+                    warnings: outcome.warnings,
                     error: outcome.error.clone(),
                 })
                 .collect(),

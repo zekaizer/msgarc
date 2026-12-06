@@ -104,6 +104,7 @@ fn status_prints_the_state_of_the_daemon_as_json() {
         .unwrap_or_else(|| panic!("no ingest run: {status}"));
     assert_eq!(ingest["status"], "ok", "{status}");
     assert_eq!(ingest["items"], 2, "{status}");
+    assert_eq!(ingest["warnings"], 0, "{status}");
 
     world.stop_daemon();
     let stopped = world.msgarc(&["status", "--json"]);

@@ -82,6 +82,7 @@ Items committed at `done` are outside the cursor, so they arrive again in the ne
 - **Per-source isolation**: if the ingest of one source fails, the ingest of the other sources and the later stages continue. The run is left as failed and the scheduler retries it.
 - **Termination and timeout**: the timeout measures the time without output, not the total run time (`idle_timeout_minutes`). This avoids killing a long initial ingest that is making progress. On daemon shutdown or timeout, the host terminates the plugin process tree. On Windows it binds the plugin to a Job Object so that children are cleaned up as well. On Linux it sends SIGTERM to the process group and, if the group does not end, SIGKILL.
 - **stderr**: sent to a per-plugin log file.
+- **Log records**: the host appends each `log` record to the same file as `[level] msg` and counts those of level `warn`. The count of a run is in `job_runs.warnings`, in `msgarc status` and in the result of `msgarc run --wait`, so that a run that left something out does not look like a clean run. A record counts when the host reads it, also when the items around it are discarded later, and a run that fails keeps its count. The host passes on the count and never the text, which may quote a message: the text is in the log file only. The answer to `annotate` has no `log` record, so the replay of stored items adds nothing to the count. No other level is counted.
 
 ## Plugin authoring rules
 

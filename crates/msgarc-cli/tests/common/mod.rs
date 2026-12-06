@@ -419,6 +419,11 @@ pub fn item(id: &str, text: &str) -> String {
     .to_string()
 }
 
+/// A `log` record as a line of an input file: the jsonl plugin passes it on as it is.
+pub fn log(level: &str, msg: &str) -> String {
+    serde_json::json!({"type": "log", "level": level, "msg": msg}).to_string()
+}
+
 pub fn numbered(range: std::ops::Range<usize>) -> Vec<String> {
     range
         .map(|i| item(&format!("m{i:05}"), &format!("메시지 번호{i}")))

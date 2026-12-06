@@ -66,7 +66,8 @@ impl fmt::Display for PluginError {
 pub trait Plugin {
     fn describe(&self) -> Result<Describe>;
 
-    /// Passes every `item`, `delete` and `cursor` record to `sink`, in the order the plugin wrote them.
+    /// Passes every `item`, `delete`, `cursor` and `log` record to `sink`, in the order the plugin
+    /// wrote them.
     ///
     /// Returns Ok only when the plugin finished normally: a `done` record as its last line and a
     /// successful exit. An error from `sink` ends the plugin and is returned unchanged.
@@ -450,13 +451,15 @@ impl Plugin for ProcessPlugin<'_> {
             })?;
             match record {
                 Record::Done => done = true,
-                Record::Log { level, msg } => {
-                    // The log is diagnostics; failing to write it does not fail the ingest.
-                    if let Ok(mut log) = self.open_log() {
-                        let _ = writeln!(log, "[{level}] {msg}");
+                record => {
+                    if let Record::Log { level, msg } = &record {
+                        // The log is diagnostics; failing to write it does not fail the ingest.
+                        if let Ok(mut log) = self.open_log() {
+                            let _ = writeln!(log, "[{level}] {msg}");
+                        }
                     }
+                    sink(record)?
                 }
-                record => sink(record)?,
             }
             Ok(())
         })?;

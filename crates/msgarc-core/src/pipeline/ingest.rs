@@ -18,10 +18,12 @@ pub struct IngestOptions {
 }
 
 /// How a run ended. A plugin failure is a result, not an error: it is recorded and other sources go on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestReport {
     /// Item records that were committed.
     pub items: i64,
+    /// The `log` records of level `warn` that the plugin wrote, also in a part that was discarded.
+    pub warnings: i64,
     /// Set when the run failed. Everything received after the last commit was discarded.
     pub error: Option<String>,
 }
@@ -42,7 +44,7 @@ pub fn ingest_source(
         job.trigger,
         clock.now_ms(),
     )?;
-    let mut committed = 0;
+    let mut report = IngestReport::default();
     let outcome = run(
         store,
         clock,
@@ -51,19 +53,23 @@ pub fn ingest_source(
         plugin,
         options,
         (id, job),
-        &mut committed,
+        &mut report,
     );
     let status = match &outcome {
         Ok(()) => JobStatus::Ok,
         Err(Error::Cancelled) => JobStatus::Cancelled,
         Err(_) => JobStatus::Failed,
     };
-    let error = outcome.err().map(|error| error.to_string());
-    store.finish_job(id, status, committed, error.as_deref(), clock.now_ms())?;
-    Ok(IngestReport {
-        items: committed,
-        error,
-    })
+    report.error = outcome.err().map(|error| error.to_string());
+    store.finish_job(
+        id,
+        status,
+        report.items,
+        report.warnings,
+        report.error.as_deref(),
+        clock.now_ms(),
+    )?;
+    Ok(report)
 }
 
 fn invalid(reason: String) -> Error {
@@ -79,7 +85,7 @@ fn run(
     plugin: &dyn Plugin,
     options: IngestOptions,
     (id, job): (i64, &Job<'_>),
-    committed: &mut i64,
+    report: &mut IngestReport,
 ) -> Result<()> {
     job.check()?;
     let describe = plugin.describe()?;
@@ -145,11 +151,12 @@ fn run(
             Record::Cursor { value } => {
                 open.set_cursor(source.id, &value.to_string())?;
                 tx.take().expect("checked above").commit()?;
-                *committed += pending;
+                report.items += pending;
                 pending = 0;
                 tx = Some(store.begin()?);
             }
-            // The plugin runner consumes these.
+            Record::Log { level, .. } if level == "warn" => report.warnings += 1,
+            // The other levels are for the log file only; the plugin runner consumes `done`.
             Record::Log { .. } | Record::Done => {}
         }
         Ok(())
@@ -157,7 +164,7 @@ fn run(
     tx.take()
         .expect("a transaction is open after the last record")
         .commit()?;
-    *committed += pending;
+    report.items += pending;
 
     // After the fetch, so that rules that fail on a stored item do not keep new items out.
     if options.reannotate && !describe.capabilities.annotate {
@@ -814,6 +821,7 @@ mod tests {
             ingest(&store, &first),
             IngestReport {
                 items: 3,
+                warnings: 0,
                 error: None
             }
         );
@@ -1027,6 +1035,7 @@ mod tests {
             ingest(&store, &resumed),
             IngestReport {
                 items: 1,
+                warnings: 0,
                 error: None
             }
         );
@@ -1457,5 +1466,49 @@ mod tests {
             (stage.as_str(), trigger.as_str(), started, finished),
             ("ingest", "cli", 1_000, 1_000)
         );
+    }
+
+    fn log(level: &str, msg: &str) -> Value {
+        json!({"type": "log", "level": level, "msg": msg})
+    }
+
+    #[test]
+    fn a_run_reports_and_records_the_warn_records_its_plugin_wrote() {
+        let store = Store::open_in_memory().unwrap();
+        let plugin = Fake::new(vec![
+            log("info", "reading the export"),
+            item("1", "하나"),
+            log("warn", "left a line out"),
+            cursor(1),
+            log("warn", "left a file out"),
+            item("2", "둘"),
+        ]);
+        assert_eq!(
+            ingest(&store, &plugin),
+            IngestReport {
+                items: 2,
+                warnings: 2,
+                error: None
+            }
+        );
+        assert_eq!(store.last_runs().unwrap()[0].warnings, 2);
+
+        ingest(&store, &Fake::new(vec![item("3", "셋")]));
+        assert_eq!(
+            store.last_runs().unwrap()[0].warnings,
+            0,
+            "a run counts its own warnings only"
+        );
+    }
+
+    #[test]
+    fn a_failed_run_keeps_the_warnings_it_counted() {
+        let store = Store::open_in_memory().unwrap();
+        let plugin = Fake::failing(vec![item("1", "하나"), log("warn", "left a line out")]);
+        let report = ingest(&store, &plugin);
+        assert_eq!((report.items, report.warnings), (0, 1), "{report:?}");
+        assert!(report.error.is_some(), "{report:?}");
+        let last = &store.last_runs().unwrap()[0];
+        assert_eq!((last.status.as_str(), last.warnings), ("failed", 1));
     }
 }

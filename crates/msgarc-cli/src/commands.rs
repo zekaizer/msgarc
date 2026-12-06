@@ -91,13 +91,18 @@ pub(crate) fn status(json: bool) -> Result<ExitCode, Error> {
                         .items
                         .map(|items| format!(", {items} {unit}"))
                         .unwrap_or_default();
+                    let warnings = if last.warnings > 0 {
+                        format!(", {} warnings", last.warnings)
+                    } else {
+                        String::new()
+                    };
                     let error = last
                         .error
                         .as_deref()
                         .map(|error| format!(": {error}"))
                         .unwrap_or_default();
                     out!(
-                        "last: {}{source} {} ({}) at {}{items}{error}",
+                        "last: {}{source} {} ({}) at {}{items}{warnings}{error}",
                         last.stage,
                         last.status,
                         last.trigger,
