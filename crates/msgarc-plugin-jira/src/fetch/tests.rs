@@ -219,6 +219,25 @@ fn a_second_is_not_read_past_the_ten_thousandth_issue() {
 }
 
 #[test]
+fn a_wide_window_is_halved_as_soon_as_its_last_page_could_start_past_the_limit() {
+    // A server that answers fewer issues than asked leaves the offsets anywhere: the last page
+    // of a window of 9,902 issues may start at 9,901, and 9,901 + 100 passes 10,000.
+    let wide = || widened(sweep(T, 0, None, 0), 8000, false);
+    let advance = wide()
+        .advance(page(9_902, &[(1, T - 9000)]), H, 100)
+        .unwrap();
+    assert_eq!(advance.next, widened(sweep(T, 0, None, 0), 4000, false));
+    assert_eq!(ids(&advance.emit), [1]);
+    let advance = wide()
+        .advance(page(9_901, &[(1, T - 9000)]), H, 100)
+        .unwrap();
+    assert_eq!(
+        advance.next,
+        widened(sweep(T, 1, Some((9_901, &[1])), 0), 8000, false)
+    );
+}
+
+#[test]
 fn an_empty_search_ends_the_run_at_until() {
     let advance = climb(Some(T)).advance(page(0, &[]), H, 50).unwrap();
     assert!(advance.emit.is_empty());
@@ -1655,6 +1674,74 @@ fn a_wide_window_of_more_than_ten_thousand_strays_is_narrowed_instead_of_paged_p
         host.missing(&model)
     );
     assert!(model.searches.len() < 400, "{}", model.searches.len());
+}
+
+#[test]
+fn a_window_halved_four_times_is_read_without_a_restart() {
+    // 10,050 strays sort within 4 seconds, 64 s after the start of the search: the window that
+    // first holds them is 64 s wide and is halved 4 times, to 4 s. A halving is no change of
+    // the window, which the run would wait for and bear only 3 times.
+    let entries = (1..=10_050)
+        .map(|id| Entry {
+            db: T - 3_600_000,
+            ..Entry::new(id, T + 64_000 + (id as i64 * 4_000) / 10_051)
+        })
+        .collect();
+    let mut model = Model::new(entries);
+    model.now = T + 86_400_000;
+    let config = config(100);
+    let mut host = Host {
+        cursor: Some(json!({"v": 1, "scope": config.scope(), "since": T + 300_000})),
+        ..Host::default()
+    };
+    let run = host.fetch(&mut model, &config, None);
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(sleeps(&model.timeline), [0; 0]);
+    let widths: BTreeSet<i64> = model
+        .searches
+        .iter()
+        .filter(|s| s.until < model.until && s.total > 9_900)
+        .map(|s| s.until - s.from.unwrap())
+        .collect();
+    assert_eq!(widths, BTreeSet::from([64_000, 32_000, 16_000, 8_000]));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    assert!(model.searches.len() < 200, "{}", model.searches.len());
+}
+
+#[test]
+fn one_second_of_ten_thousand_issues_is_read_and_one_of_more_fails_the_run() {
+    // The last page of 10,000 issues starts at 9,900 and ends at the limit, which Jira answers.
+    // One issue more and the paging would pass it: the run fails instead of searching on. A
+    // run that does not end is stopped by the model, at 10,000 requests.
+    for (count, ends) in [(10_000, true), (10_001, false)] {
+        let mut model = Model::new((1..=count).map(|id| Entry::new(id, T)).collect());
+        let run = Host::default().fetch(&mut model, &config(100), None);
+        match ends {
+            true => {
+                assert_eq!(run.result, Ok(()), "{count}");
+                assert_eq!(run.ids().len() as u64, count);
+            }
+            false => {
+                let error = run.result.clone().unwrap_err();
+                assert!(
+                    error.starts_with("more than 10,000 issues lie in one window of 1 s"),
+                    "{count}: {error}"
+                );
+                assert_eq!(run.cursors().last(), Some(&T), "{count}");
+            }
+        }
+        let reach = model.searches.iter().map(|s| s.start_at + s.max_results);
+        assert_eq!(reach.max(), Some(10_000), "{count}");
+        assert!(
+            model.searches.len() <= 102,
+            "{count}: {}",
+            model.searches.len()
+        );
+    }
 }
 
 #[test]
