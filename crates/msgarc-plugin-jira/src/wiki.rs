@@ -197,6 +197,8 @@ fn look(found: bool) -> bool {
 const MACROS: [&str; 9] = [
     "code", "noformat", "quote", "panel", "color", "anchor", "toc", "section", "column",
 ];
+/// The macros whose name counts in any letter case, as Jira reads `{CODE}` and `{NOFORMAT}`.
+const ANY_CASE: [&str; 3] = ["code", "noformat", "quote"];
 /// The characters that `\` makes literal.
 const ESCAPABLE: &str = "*_+-^~?{}[]|!#";
 
@@ -262,8 +264,8 @@ fn segments(chars: &[char]) -> Vec<Segment> {
     out
 }
 
-/// `{name}` or `{name:parameters}` of a known name at the start of `s`: the name and the
-/// characters it takes.
+/// `{name}` or `{name:parameters}` of a known name at the start of `s`: the name as `MACROS`
+/// writes it and the characters it takes.
 fn macro_at(s: &[char]) -> Option<(&'static str, usize)> {
     if s.first() != Some(&'{') {
         return None;
@@ -273,8 +275,16 @@ fn macro_at(s: &[char]) -> Option<(&'static str, usize)> {
     let name = inner.split(':').next().unwrap_or_default();
     MACROS
         .into_iter()
-        .find(|known| *known == name)
+        .find(|known| is_name(known, name.chars()))
         .map(|known| (known, end + 1))
+}
+
+/// Whether `written` is the name `known` of `MACROS`.
+fn is_name(known: &str, written: impl Iterator<Item = char>) -> bool {
+    let any_case = ANY_CASE.contains(&known);
+    written
+        .map(|c| if any_case { c.to_ascii_lowercase() } else { c })
+        .eq(known.chars())
 }
 
 /// A line of prose by the block markup at its start.
@@ -528,7 +538,7 @@ fn macro_starts(s: &[char]) -> bool {
         && MACROS.iter().any(|name| {
             let after = 1 + name.len();
             s.len() > after
-                && s[1..after].iter().copied().eq(name.chars())
+                && is_name(name, s[1..after].iter().copied())
                 && matches!(s[after], ':' | '}')
         })
 }
@@ -1101,6 +1111,37 @@ mod tests {
             (
                 "{code}see [a{code}b|https://example.com]{code}",
                 "see [a{code}b|https://example.com]",
+            ),
+        ] {
+            assert_eq!(plain(wiki), text, "{wiki:?}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_code_noformat_or_quote_macro_is_read_in_any_letter_case() {
+        for (wiki, text) in [
+            ("{CODE}\n  a_b_c *x* _y_\n{CODE}", "  a_b_c *x* _y_"),
+            ("{NoFormat}*raw*{NOFORMAT}", "*raw*"),
+            ("{code:java}x *y*{Code}", "x *y*"),
+            ("{CODE:title=run.sh|borderStyle=solid}x{code}", "run.sh\nx"),
+            ("{QUOTE}said it{quote}", "> said it"),
+            (
+                "{Quote}\nline one\nline two\n{QUOTE}\nafter",
+                "> line one\n> line two\nafter",
+            ),
+            // A block closes on its own name, in any case, and on no other.
+            (
+                "{CODE}\n{NOFORMAT}\n*x*\n{NoFormat}\n{code}",
+                "{NOFORMAT}\n*x*\n{NoFormat}",
+            ),
+            ("Type \\{CODE} then {Code}x{code}", "Type {CODE} then\nx"),
+            ("say {CODE} and no more", "say {CODE} and no more"),
+            // Emphasis closes before such a macro.
+            ("* *bold*{QUOTE}x{QUOTE}", "- boldx"),
+            // Not measured for the other macros: only the name as the converter knows it is one.
+            (
+                "{COLOR:red}warn{COLOR} {Panel}x{Panel}",
+                "{COLOR:red}warn{COLOR} {Panel}x{Panel}",
             ),
         ] {
             assert_eq!(plain(wiki), text, "{wiki:?}");
