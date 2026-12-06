@@ -282,6 +282,11 @@ impl Http {
             }
         }
         let body = if jiras {
+            // serde_json refuses a UTF-8 byte order mark, which a gateway may write before the
+            // JSON it passes on.
+            if bytes.starts_with(b"\xef\xbb\xbf") {
+                bytes.drain(..3);
+            }
             String::from_utf8(bytes)
                 .map_err(|_| Failure::Fatal(format!("{what}: the answer is not UTF-8")))?
         } else {
@@ -1099,6 +1104,14 @@ mod tests {
         );
         let ok = json_answer(&format!("Content-Length: {}\r\n", whole.len()), whole);
         assert!(search_answered_with(ok, MAX_BODY).is_ok());
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_jiras_json_is_passed_over() {
+        let marked = b"\xef\xbb\xbf{\"total\":3,\"issues\":[]}";
+        let head = format!("Content-Length: {}\r\n", marked.len());
+        let page = search_answered_with(json_answer(&head, marked), MAX_BODY);
+        assert_eq!(page.map(|page| page.total), Ok(3));
     }
 
     #[test]
