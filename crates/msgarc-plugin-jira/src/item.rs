@@ -380,6 +380,23 @@ mod tests {
     }
 
     #[test]
+    fn the_first_values_come_from_the_earliest_change_whatever_its_id() {
+        // A history that was imported may carry a lower id than an earlier one.
+        let mut answer = search_answer();
+        answer["issues"][0]["changelog"]["histories"] = json!([
+            {"id": "1", "author": user("bob", "Bob Example"), "created": "2026-11-02T09:18:00.000+0000",
+             "items": [{"field": "Key", "fieldtype": "jira", "fromString": "DEMO-2", "toString": "OPS-7"}]},
+            {"id": "2", "author": user("ada", "Ada Example"), "created": "2026-11-02T09:16:00.000+0000",
+             "items": [{"field": "Key", "fieldtype": "jira", "fromString": "DEMO-1", "toString": "DEMO-2"}]},
+        ]);
+        let built = items(&issue(answer), &kept(None));
+        assert_eq!(
+            built.items[0].title.as_deref(),
+            Some("DEMO-1 Login page returns 500")
+        );
+    }
+
+    #[test]
     fn the_first_values_are_found_whatever_the_case_of_the_field() {
         let mut moved = issue(search_answer());
         moved.history = vec![history(
