@@ -107,7 +107,7 @@ pub struct ProcessPlugin<'a> {
     working_dir: PathBuf,
     idle_timeout: Duration,
     extra_env: Vec<String>,
-    /// Names of the variables whose values go in the request of every op but `describe`.
+    /// Names of the variables whose values go in the request; see `secrets`.
     secrets: Vec<String>,
     /// Receives the plugin's stderr and its `log` records.
     log_file: PathBuf,
@@ -202,6 +202,41 @@ impl<'a> ProcessPlugin<'a> {
             .open(&self.log_file)
     }
 
+    /// The listed variables that the request of `op` carries, read from this process's environment
+    /// when the plugin runs. `fetch` needs every one and fails before the plugin starts, with a
+    /// message that names the variable only; the other ops but `describe` get the ones that are set
+    /// and valid UTF-8 (ADR 0018).
+    fn secrets(&self, op: Op) -> Result<Secrets> {
+        let read = |name: &String| {
+            let refused = |kind: ErrorKind, problem: &str| {
+                Error::Plugin(PluginError::Start(std::io::Error::new(
+                    kind,
+                    format!("the secret {name} of source {:?} {problem}", self.source),
+                )))
+            };
+            match std::env::var(name) {
+                Ok(value) => Ok((name.clone(), value)),
+                Err(VarError::NotPresent) => Err(refused(
+                    ErrorKind::NotFound,
+                    "is not set in the environment of msgarc",
+                )),
+                Err(VarError::NotUnicode(_)) => Err(refused(
+                    ErrorKind::InvalidData,
+                    "is set in the environment of msgarc, but its value is not UTF-8",
+                )),
+            }
+        };
+        match op {
+            Op::Describe => Ok(Secrets::default()),
+            Op::Fetch => self.secrets.iter().map(read).collect(),
+            Op::Attachment | Op::Discard | Op::Annotate => Ok(self
+                .secrets
+                .iter()
+                .filter_map(|name| read(name).ok())
+                .collect()),
+        }
+    }
+
     /// Starts the plugin, sends one request and passes each output line to `on_line`.
     /// Returns Ok after the output ended and the process exited successfully.
     fn exchange(
@@ -225,34 +260,7 @@ impl<'a> ProcessPlugin<'a> {
         input: Vec<u8>,
         on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
-        // Read when the plugin runs, so that `describe` and `plugin check` work without them;
-        // before anything starts, and the message names the variable only.
-        let secrets = if op == Op::Describe {
-            Secrets::default()
-        } else {
-            self.secrets
-                .iter()
-                .map(|name| {
-                    let refused = |kind: ErrorKind, problem: &str| {
-                        Error::Plugin(PluginError::Start(std::io::Error::new(
-                            kind,
-                            format!("the secret {name} of source {:?} {problem}", self.source),
-                        )))
-                    };
-                    match std::env::var(name) {
-                        Ok(value) => Ok((name.clone(), value)),
-                        Err(VarError::NotPresent) => Err(refused(
-                            ErrorKind::NotFound,
-                            "is not set in the environment of msgarc",
-                        )),
-                        Err(VarError::NotUnicode(_)) => Err(refused(
-                            ErrorKind::InvalidData,
-                            "is set in the environment of msgarc, but its value is not UTF-8",
-                        )),
-                    }
-                })
-                .collect::<Result<Secrets>>()?
-        };
+        let secrets = self.secrets(op)?;
         let request = Request {
             protocol: PROTOCOL_VERSION,
             op,

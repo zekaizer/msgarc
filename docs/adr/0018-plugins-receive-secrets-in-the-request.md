@@ -27,10 +27,10 @@ A plugin reads a password or a token from an environment variable that the sourc
 
 Chosen option: "a `secrets` object in the request line", because the request already crosses the ssh connection unchanged, so a remote plugin and a local one read the secret the same way, and nothing has to be set up on the remote machine.
 
-- `[[source]]` takes `secrets`, a list of variable names. When it runs the plugin, the host reads each name from its own environment and sends the values in the request as `"secrets": {"<name>": "<value>"}`. A name that is not set fails the run before the plugin starts, and the message gives the name only.
-- The host sends `secrets` with every operation except `describe`, which needs no secret.
-- A name listed in `secrets` is not passed as an environment variable, and a name may not be in both `env` and `secrets`.
-- A plugin looks a secret up in `secrets` first and in its environment second, so that it still runs under an older host. The keys `password_env` and `token_env` keep their names and now name a secret that may come from either place.
+- `[[source]]` takes `secrets`, a list of variable names. When it runs the plugin, the host reads each name from its own environment and sends the values in the request as `"secrets": {"<name>": "<value>"}`.
+- The host sends `secrets` with every operation except `describe`, which needs no secret. Only `fetch` must have them all: a name that is not set fails a `fetch` before the plugin starts, and the message gives the name only. The other operations get the names that are set and run without the others, because they work on what the archive and the state folder already hold, and the removal of owned originals must not wait for a password of a retired account.
+- A name listed in `secrets` is not passed as an environment variable. A name may not be in both `env` and `secrets`, nor twice in `secrets`, and letter case does not tell two names apart, as on Windows.
+- A plugin looks a secret up in `secrets` first and in its environment second, so that it still runs under an older host. In `secrets` it matches the name exactly, else without letter case. The keys `password_env` and `token_env` keep their names and now name a secret that may come from either place.
 - The field is optional, so the protocol number stays 2. A plugin that rejects unknown request fields breaks. The protocol already asks plugins to ignore them.
 
 ### Consequences
@@ -42,7 +42,7 @@ Chosen option: "a `secrets` object in the request line", because the request alr
 
 ### Confirmation
 
-Host tests check that a listed name reaches the plugin in the request and not in its environment, that `describe` carries no secret, and that an unset name fails before the plugin starts. The mail and Jira plugin tests pass the password or the token through the request.
+Host tests check that a listed name reaches the plugin in the request and not in its environment, that `describe` carries no secret, that an unset name fails a `fetch` before the plugin starts, and that the other operations run without it. The mail and Jira plugin tests pass the password or the token through the request.
 
 ## Pros and Cons of the Options
 

@@ -830,6 +830,72 @@ fn plugin_isolation_plugin_check_needs_a_secret_only_to_fetch() {
 }
 
 #[test]
+fn plugin_isolation_ops_other_than_fetch_run_without_an_unset_secret() {
+    let world = World::new();
+    let body = r#"with open(os.path.join(request["state_dir"], "secrets-" + request["op"]), "w") as seen:
+    seen.write(json.dumps(request.get("secrets", "no secrets key")))
+if request["op"] == "describe":
+    print(json.dumps({"protocol": 2, "name": "script", "kind": "chat", "capabilities": {"attachments": True}}))
+elif request["op"] == "fetch":
+    print(json.dumps({"type": "item", "id": "m1", "container": {"id": "c"}, "sender": {"name": "n"},
+                      "ts": "2026-11-27T19:35:00+09:00", "text": "t",
+                      "attachments": [{"name": "a.txt", "size": 2, "stored": "referenced", "ref": "a"}]}))
+    print(json.dumps({"type": "done"}))
+else:
+    print(json.dumps({"type": "data", "base64": "aGk="}))
+    print(json.dumps({"type": "done"}))
+"#;
+    let (Some(without), Some(with)) = (
+        python_source(&world, "scripted", body, ""),
+        python_source(
+            &world,
+            "scripted",
+            body,
+            "secrets = ['MSGARC_TEST_OPTIONAL_SECRET']",
+        ),
+    ) else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&without);
+    world.msgarc(&["run", "ingest"]).ok();
+    world.configure_raw(&with);
+    let seen = || {
+        std::fs::read_to_string(
+            world
+                .data()
+                .join("plugin-state/scripted/secrets-attachment"),
+        )
+        .unwrap()
+    };
+    let get = |folder: &str| {
+        let out = world.dir.path().join(folder);
+        std::fs::create_dir(&out).unwrap();
+        world.ensure_daemon();
+        world
+            .msgarc(&[
+                "attachment",
+                "get",
+                "1",
+                "0",
+                "--out",
+                out.to_str().unwrap(),
+            ])
+            .ok();
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hi");
+    };
+
+    get("unset");
+    assert_eq!(seen(), r#""no secrets key""#);
+    world.daemon_env("MSGARC_TEST_OPTIONAL_SECRET", "s3cret-6f1d0e");
+    get("set");
+    assert_eq!(
+        seen(),
+        r#"{"MSGARC_TEST_OPTIONAL_SECRET": "s3cret-6f1d0e"}"#
+    );
+}
+
+#[test]
 fn r21_a_script_becomes_a_source_through_configuration_alone() {
     let Some(python) = python() else {
         eprintln!("skipped: no Python interpreter in PATH");
