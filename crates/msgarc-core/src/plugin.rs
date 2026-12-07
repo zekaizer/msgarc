@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use msgarc_protocol::{Annotation, MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request};
+use msgarc_protocol::{Annotation, MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request, Secrets};
 
 use crate::config::{Config, SourceConfig};
 use crate::{Error, Result, platform};
@@ -230,6 +230,7 @@ impl<'a> ProcessPlugin<'a> {
             config: self.config.clone(),
             reference: reference.map(str::to_string),
             hashes: hashes.to_vec(),
+            secrets: Secrets::default(),
         };
         let mut request_line =
             serde_json::to_vec(&request).expect("a request has only string keys");

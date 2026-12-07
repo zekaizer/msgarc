@@ -36,6 +36,7 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 | `config` | The `[source.config]` table of the configuration, converted to JSON. The host does not interpret it |
 | `ref` | Only with `attachment`: the `ref` of the attachment whose original is asked for |
 | `hashes` | Only with `discard`: the hashes of the `owned` originals to delete |
+| `secrets` | With every op but `describe`, when the `secrets` list of the source names variables: an object of each name and the value the host read from its own environment, such as `{"MSGARC_IMAP_PASSWORD": "app-password"}`. Absent otherwise. See [Environment](#environment) |
 
 ## The answer to `describe`
 
@@ -213,7 +214,14 @@ A run fails on a line that breaks the rules above, a record the host cannot acce
 
 ## Environment
 
-The host starts the plugin with a short list of environment variables: the search path, the home and temporary folders, the locale, what the platform needs to start a process, and `PYTHONUTF8=1`. Further variables are passed only when the `env` list of the source names them. Do not put passwords or tokens in `[source.config]`, which is a plain text file; read them from a variable named in `env` or from the credential store of the operating system.
+The host starts the plugin with a short list of environment variables: the search path, the home and temporary folders, the locale, what the platform needs to start a process, and `PYTHONUTF8=1`. Further variables are passed only when the `env` list of the source names them.
+
+Do not put passwords or tokens in `[source.config]`, which is a plain text file. Let the configuration name the variable that holds one, and have the user list that variable in the `secrets` list of the source. The host then sends its value in the `secrets` field of the request and not in the environment. Look a secret up in `secrets` first and in the environment second: a host of an earlier release sends no `secrets`, and its users pass the variable through `env`. Match the name exactly: in the request, `IMAP_PASS` and `imap_pass` are two names, also on Windows. Never write a value to stdout, stderr or a `log` record, also not in an error message about it. The credential store of the operating system is another place to read a secret from.
+
+```python
+secrets = request.get("secrets", {})
+password = secrets[name] if name in secrets else os.environ[name]
+```
 
 ## Writing a plugin
 
@@ -228,7 +236,7 @@ The host starts the plugin with a short list of environment variables: the searc
 
 ## Running on another machine
 
-A plugin can run on another machine when the configured `plugin` is `ssh` and `args` hold the ssh options, the host and the remote command. The protocol does not change. Use `ssh -T`: a terminal alters the bytes. Environment variables set by the host do not reach the remote plugin, so it must set its own output encoding. `--full` and `--reset-restrictions` work the same way.
+A plugin can run on another machine when the configured `plugin` is `ssh` and `args` hold the ssh options, the host and the remote command. The protocol does not change. Use `ssh -T`: a terminal alters the bytes. Environment variables set by the host do not reach the remote plugin, so it must set its own output encoding. The values of `secrets` do reach it, inside the request line. `--full` and `--reset-restrictions` work the same way.
 
 ## Versions
 
