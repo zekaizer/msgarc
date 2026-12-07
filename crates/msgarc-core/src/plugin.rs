@@ -107,7 +107,6 @@ pub struct ProcessPlugin<'a> {
     working_dir: PathBuf,
     idle_timeout: Duration,
     extra_env: Vec<String>,
-    /// Names of the variables whose values go in the request; see `secrets`.
     secrets: Vec<String>,
     /// Receives the plugin's stderr and its `log` records.
     log_file: PathBuf,
@@ -202,10 +201,7 @@ impl<'a> ProcessPlugin<'a> {
             .open(&self.log_file)
     }
 
-    /// The listed variables that the request of `op` carries, read from this process's environment
-    /// when the plugin runs. `fetch` needs every one and fails before the plugin starts, with a
-    /// message that names the variable only; the other ops but `describe` get the ones that are set
-    /// and valid UTF-8 (ADR 0018).
+    /// Why only `fetch` needs every secret: ADR 0018.
     fn secrets(&self, op: Op) -> Result<Secrets> {
         let read = |name: &String| {
             let refused = |kind: ErrorKind, problem: &str| {

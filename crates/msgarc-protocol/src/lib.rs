@@ -130,7 +130,8 @@ pub enum SecretError {
 }
 
 impl fmt::Display for SecretError {
-    /// A clause that starts with the name, for the plugin to put after "the password variable ".
+    /// A clause that starts with the name, for the plugin to put after a noun such as "the token
+    /// variable ".
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SecretError::NotSet(name) => write!(

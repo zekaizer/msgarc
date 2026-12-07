@@ -674,9 +674,6 @@ else:
     );
 }
 
-/// A source named `name` whose plugin marks each op it starts with `started-<op>` in its state
-/// folder, exits with an error when `describe` carries `secrets`, and answers `fetch` with one item
-/// whose text holds the request's `secrets` and the names of its environment.
 fn secret_source(world: &World, name: &str, source_keys: &str) -> Option<String> {
     python_source(
         world,
@@ -708,7 +705,6 @@ fn started(world: &World, name: &str, op: &str) -> bool {
 #[test]
 fn plugin_isolation_a_secret_reaches_the_plugin_in_the_request_and_not_in_its_environment() {
     let world = World::new();
-    // `failing` exits with 1 only when it got the value, after a log record and stderr text.
     let (Some(scripted), Some(plain), Some(failing)) = (
         secret_source(&world, "scripted", "secrets = ['MSGARC_TEST_SECRET']"),
         secret_source(&world, "plain", ""),
