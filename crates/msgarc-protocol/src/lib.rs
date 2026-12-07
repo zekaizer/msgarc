@@ -63,10 +63,17 @@ pub struct Request<V> {
 pub struct Secrets(BTreeMap<String, String>);
 
 impl Secrets {
-    /// The value of the variable `name`: the request's, else the plugin's environment, where a host
-    /// that sends no `secrets` passes it.
+    /// The value of the variable `name`: the request's under this name, else under one that differs
+    /// in letter case only, else the plugin's environment, where a host that sends no `secrets`
+    /// passes it. Letter case does not tell two names apart in the host's configuration.
     pub fn var(&self, name: &str) -> Result<String, SecretError> {
-        if let Some(value) = self.0.get(name) {
+        let upper = name.to_uppercase();
+        let found = self.0.get(name).or_else(|| {
+            self.0
+                .iter()
+                .find_map(|(key, value)| (key.to_uppercase() == upper).then_some(value))
+        });
+        if let Some(value) = found {
             return Ok(value.clone());
         }
         std::env::var(name).map_err(|e| match e {
@@ -623,6 +630,23 @@ mod tests {
             SecretError::NotUnicode("A".to_string()).to_string(),
             "A is set in the environment, but its value is not UTF-8"
         );
+    }
+
+    #[test]
+    fn a_secret_in_the_request_matches_exactly_first_and_then_without_letter_case() {
+        let one: Secrets = [("IMAP_PASS".to_string(), "pw-upper".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(one.var("imap_pass"), Ok("pw-upper".to_string()));
+        assert_eq!(one.var("Imap_Pass"), Ok("pw-upper".to_string()));
+        let both: Secrets = [
+            ("IMAP_PASS".to_string(), "pw-upper".to_string()),
+            ("imap_pass".to_string(), "pw-lower".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(both.var("imap_pass"), Ok("pw-lower".to_string()));
+        assert_eq!(both.var("IMAP_PASS"), Ok("pw-upper".to_string()));
     }
 
     #[test]

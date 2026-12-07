@@ -397,12 +397,12 @@ fn self_names<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Refused while the file is read, so that the error names the line: a name `std::env::var` cannot
-/// look up, and one that every plugin receives in its environment anyway.
+/// look up, one that every plugin receives in its environment anyway, and one listed twice.
 fn secret_names<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Vec<String>, D::Error> {
     let names = Vec::<String>::deserialize(deserializer)?;
-    for name in &names {
+    for (at, name) in names.iter().enumerate() {
         if name.is_empty() || name.contains(['=', '\0']) {
             return Err(serde::de::Error::custom(format!(
                 "{name:?} in secrets is not a variable name (not empty, no = and no NUL character)"
@@ -414,6 +414,11 @@ fn secret_names<'de, D: serde::Deserializer<'de>>(
         {
             return Err(serde::de::Error::custom(format!(
                 "{name:?} in secrets is a variable that every plugin receives; it cannot be a secret"
+            )));
+        }
+        if let Some(first) = names[..at].iter().find(|first| same_variable(first, name)) {
+            return Err(serde::de::Error::custom(format!(
+                "{first:?} and {name:?} in secrets name the same variable; list it once"
             )));
         }
     }
@@ -1067,6 +1072,15 @@ nested = {{ on = true, names = ['a'] }}
                 format!(
                     "source \"s\": \"MSGARC_IMAP_PASSWORD\" in env and \"{secret}\" in secrets name the same variable; list a secret in secrets only"
                 )
+            );
+        }
+        for (names, first, second) in [("'A', 'a'", "A", "a"), ("'B', 'C', 'B'", "B", "B")] {
+            let message = config_error(&text(&format!("secrets = [{names}]")));
+            assert!(
+                message.contains(&format!(
+                    "{first:?} and {second:?} in secrets name the same variable; list it once"
+                )) && message.contains("line 6"),
+                "{names}: {message}"
             );
         }
         let source = &parse(&text("env = ['HTTPS_PROXY']\nsecrets = ['JIRA_TOKEN']"))

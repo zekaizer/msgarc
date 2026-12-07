@@ -684,6 +684,23 @@ fn the_password_in_the_request_comes_before_the_environment() {
 }
 
 #[test]
+fn password_env_finds_the_secret_whose_name_differs_in_letter_case_only() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    let mut config = server.config();
+    config["password_env"] = json!(PASSWORD_ENV.to_lowercase());
+    let run = plugin_with(
+        "fetch",
+        &config,
+        &Value::Null,
+        &[(PASSWORD_ENV, PASSWORD)],
+        &[],
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.items().len(), 1, "{:?}", run.records);
+}
+
+#[test]
 fn plain_text_is_refused_beyond_loopback() {
     let config = json!({"host": "imap.example.com", "tls": false, "user": USER, "password_env": PASSWORD_ENV});
     let run = plugin("fetch", &config, &Value::Null);
