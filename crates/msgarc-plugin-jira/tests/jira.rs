@@ -245,7 +245,9 @@ fn the_token_in_the_request_comes_before_the_environment() {
         let config = jira.config(json!({}));
         let run = plugin("fetch", &config, &Value::Null, &secrets, &env, &[]);
         assert!(run.success, "{secrets:?} {env:?}: {}", run.stderr);
-        for request in jira.requests() {
+        let requests = jira.requests();
+        assert!(!requests.is_empty(), "{secrets:?} {env:?}");
+        for request in requests {
             assert_eq!(
                 request.authorization,
                 Some(format!("Bearer {TOKEN}")),

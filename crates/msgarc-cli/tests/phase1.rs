@@ -708,16 +708,28 @@ fn started(world: &World, name: &str, op: &str) -> bool {
 #[test]
 fn plugin_isolation_a_secret_reaches_the_plugin_in_the_request_and_not_in_its_environment() {
     let world = World::new();
-    let (Some(scripted), Some(plain)) = (
+    // `failing` exits with 1 only when it got the value, after a log record and stderr text.
+    let (Some(scripted), Some(plain), Some(failing)) = (
         secret_source(&world, "scripted", "secrets = ['MSGARC_TEST_SECRET']"),
         secret_source(&world, "plain", ""),
+        python_source(
+            &world,
+            "failing",
+            &format!(
+                r#"{DESCRIBE}print(json.dumps({{"type": "log", "level": "error", "msg": "login refused"}}), flush=True)
+sys.stderr.write("could not log in\n")
+sys.exit(1 if request.get("secrets") == {{"MSGARC_TEST_SECRET": "s3cret-6f1d0e"}} else 2)
+"#
+            ),
+            "secrets = ['MSGARC_TEST_SECRET']",
+        ),
     ) else {
         eprintln!("skipped: no Python interpreter in PATH");
         return;
     };
     world.daemon_env("MSGARC_TEST_SECRET", "s3cret-6f1d0e");
-    world.configure_raw(&format!("{scripted}{plain}"));
-    world.msgarc(&["run", "ingest", "--full"]).ok();
+    world.configure_raw(&format!("{scripted}{plain}{failing}"));
+    world.msgarc(&["run", "ingest", "--full"]).failed();
     let seen = |source: &str| -> serde_json::Value {
         let text: String = world
             .db()
@@ -749,6 +761,22 @@ fn plugin_isolation_a_secret_reaches_the_plugin_in_the_request_and_not_in_its_en
         "a source without secrets sends no secrets field"
     );
 
+    let error: String = world
+        .db()
+        .query_row(
+            "SELECT j.error FROM job_runs j JOIN sources s ON s.id = j.source_id
+             WHERE s.name = 'failing' AND j.status = 'failed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(error, "the plugin exited with code 1");
+    let failing_log =
+        std::fs::read_to_string(world.data().join("logs/plugin-failing.log")).unwrap();
+    assert!(
+        failing_log.contains("login refused") && failing_log.contains("could not log in"),
+        "{failing_log}"
+    );
     for log in std::fs::read_dir(world.data().join("logs")).unwrap() {
         let path = log.unwrap().path();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -827,6 +855,39 @@ fn plugin_isolation_plugin_check_needs_a_secret_only_to_fetch() {
         "{}",
         fetched.stdout
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_isolation_a_secret_that_is_not_utf8_fails_a_fetch_before_the_plugin_starts() {
+    use std::os::unix::ffi::OsStrExt;
+    let world = World::new();
+    let Some(source) = secret_source(&world, "scripted", "secrets = ['MSGARC_TEST_BYTES_SECRET']")
+    else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    let refused = Run::from(
+        world
+            .command(&["plugin", "check", "scripted", "--fetch"])
+            .env(
+                "MSGARC_TEST_BYTES_SECRET",
+                std::ffi::OsStr::from_bytes(b"pw-\xff\xfe"),
+            )
+            .output()
+            .unwrap(),
+    )
+    .failed();
+    assert!(
+        refused.stderr.contains(
+            "the secret MSGARC_TEST_BYTES_SECRET of source \"scripted\" is set in the environment of msgarc, but its value is not UTF-8"
+        ),
+        "{}",
+        refused.stderr
+    );
+    assert!(started(&world, "scripted", "describe"));
+    assert!(!started(&world, "scripted", "fetch"));
 }
 
 #[test]

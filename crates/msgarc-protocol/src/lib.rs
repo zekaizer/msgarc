@@ -607,6 +607,25 @@ mod tests {
                 "{secrets}: {error}"
             );
         }
+        for (secrets, expected) in [
+            (r#"{"A": "pw-6f1d0e\q"}"#, "invalid escape at line 1 column"),
+            (
+                r#"{"A": "pw-6f1d0e" "B": "x"}"#,
+                "expected `,` or `}` at line 1 column",
+            ),
+        ] {
+            let line = format!(
+                r#"{{"protocol": 2, "op": "fetch", "source": "mail", "cursor": null, "state_dir": "s", "config": {{}}, "secrets": {secrets}}}"#
+            );
+            let error = serde_json::from_str::<Request<Value>>(&line)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(expected), "{secrets}: {error}");
+            assert!(
+                !error.contains("pw-") && !error.contains("6f1d0e"),
+                "{secrets}: {error}"
+            );
+        }
     }
 
     #[test]
