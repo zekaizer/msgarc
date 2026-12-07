@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     FakeIssue, FakeJira, NOW, ORDER, PROXY_VARIABLES, T, TOKEN, TOKEN_ENV, fetch, issue, jira_time,
-    plugin, user,
+    plugin, send, user,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -199,7 +199,14 @@ fn without_token_env_no_authorization_goes() {
     jira.add(issue(1, T));
     let mut config = jira.config(json!({}));
     config.as_object_mut().unwrap().remove("token_env");
-    let run = plugin("fetch", &config, &Value::Null, &[(TOKEN_ENV, TOKEN)], &[]);
+    let run = plugin(
+        "fetch",
+        &config,
+        &Value::Null,
+        &[(TOKEN_ENV, TOKEN)],
+        &[],
+        &[],
+    );
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.ids(), ["i:1"]);
     assert!(jira.requests().iter().all(|r| r.authorization.is_none()));
@@ -208,15 +215,69 @@ fn without_token_env_no_authorization_goes() {
 #[test]
 fn a_missing_token_variable_fails_before_any_request() {
     let jira = FakeJira::start();
-    let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &[], &[]);
+    let run = plugin(
+        "fetch",
+        &jira.config(json!({})),
+        &Value::Null,
+        &[],
+        &[],
+        &[],
+    );
     assert!(!run.success);
     assert!(
         run.stderr.contains(&format!(
-            "the token variable {TOKEN_ENV} is not set in the environment the plugin was started with: the daemon must be started with it set, and the source's env list must name it"
+            "the token variable {TOKEN_ENV} is set neither in the request's secrets nor in the environment: start the daemon with it set, and list it in the source's secrets"
         )),
         "{}",
         run.stderr
     );
+    assert!(jira.requests().is_empty());
+}
+
+#[test]
+fn the_token_in_the_request_comes_before_the_environment() {
+    for (secrets, env) in [
+        (vec![], vec![(TOKEN_ENV, TOKEN)]),
+        (vec![(TOKEN_ENV, TOKEN)], vec![(TOKEN_ENV, "pat-other")]),
+    ] {
+        let jira = FakeJira::start();
+        jira.add(issue(1, T));
+        let config = jira.config(json!({}));
+        let run = plugin("fetch", &config, &Value::Null, &secrets, &env, &[]);
+        assert!(run.success, "{secrets:?} {env:?}: {}", run.stderr);
+        for request in jira.requests() {
+            assert_eq!(
+                request.authorization,
+                Some(format!("Bearer {TOKEN}")),
+                "{secrets:?} {env:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_malformed_secrets_field_fails_the_request_without_quoting_it() {
+    let jira = FakeJira::start();
+    let mut not_a_string = serde_json::Map::new();
+    not_a_string.insert(TOKEN_ENV.to_string(), json!(616161));
+    for secrets in [json!(TOKEN), Value::Object(not_a_string)] {
+        let state = tempfile::tempdir().unwrap();
+        let mut request = json!({"protocol": 2, "op": "fetch", "source": "jira", "cursor": null, "state_dir": state.path(), "config": jira.config(json!({}))});
+        request["secrets"] = secrets.clone();
+        let run = send(&request, &[], &[]);
+        assert!(!run.success, "{secrets}");
+        assert!(
+            run.stderr.contains("the request is not valid: ") && run.stderr.contains("secret"),
+            "{secrets}: {}",
+            run.stderr
+        );
+        assert!(
+            !run.stderr.contains(TOKEN) && !run.stderr.contains("616161"),
+            "{}",
+            run.stderr
+        );
+        assert!(run.records.is_empty(), "{}", run.stdout);
+    }
     assert!(jira.requests().is_empty());
 }
 
@@ -240,6 +301,7 @@ fn a_token_a_header_cannot_carry_fails_before_any_request() {
             &Value::Null,
             &[(TOKEN_ENV, token)],
             &[],
+            &[],
         );
         assert!(!run.success, "{token:?}");
         assert!(
@@ -258,7 +320,7 @@ fn describe_and_annotate_need_no_server_no_token_and_no_ca_file() {
     let jira = FakeJira::start();
     let config =
         jira.config(json!({"ca_file": "/nonexistent/example-root.crt", "restrictions": ["corp"]}));
-    let run = plugin("describe", &config, &Value::Null, &[], &[]);
+    let run = plugin("describe", &config, &Value::Null, &[], &[], &[]);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(
         run.records,
@@ -271,7 +333,7 @@ fn describe_and_annotate_need_no_server_no_token_and_no_ca_file() {
 
     let stored = |id: &str| json!({"type": "item", "id": id, "container": {"id": "1"}, "sender": {"name": "Ada Example"}, "ts": "2026-12-01T03:00:20.000+00:00", "text": "x"});
     let items = [stored("i:1"), stored("c:2"), stored("h:3")];
-    let run = plugin("annotate", &config, &Value::Null, &[], &items);
+    let run = plugin("annotate", &config, &Value::Null, &[], &[], &items);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(
         run.records,
@@ -299,7 +361,7 @@ fn a_bad_configuration_or_cursor_fails_before_any_request() {
             jira.config(json!({"jql": "project = DEMO ORDER BY key"})),
         ),
     ] {
-        let run = plugin(op, &config, &Value::Null, &[(TOKEN_ENV, TOKEN)], &[]);
+        let run = plugin(op, &config, &Value::Null, &[(TOKEN_ENV, TOKEN)], &[], &[]);
         assert!(!run.success, "{op}");
         assert!(
             run.stderr.contains("[source.config] is not valid"),
@@ -314,6 +376,7 @@ fn a_bad_configuration_or_cursor_fails_before_any_request() {
         "attachment",
         &jira.config(json!({})),
         &Value::Null,
+        &[],
         &[],
         &[],
     );
@@ -631,7 +694,7 @@ fn a_401_whose_page_is_not_utf8_names_the_token_variable() {
     jira.reply("/rest/api/2/serverInfo", 401, EUC_KR_HTML, EUC_KR_PAGE);
     let mut config = jira.config(json!({}));
     config.as_object_mut().unwrap().remove("token_env");
-    let run = plugin("fetch", &config, &Value::Null, &[], &[]);
+    let run = plugin("fetch", &config, &Value::Null, &[], &[], &[]);
     assert!(!run.success);
     assert!(
         run.stderr
@@ -646,19 +709,20 @@ fn a_proxy_in_the_environment_is_not_used_for_a_loopback_server() {
     let jira = FakeJira::start();
     jira.add(issue(1, T));
     let closed = "http://127.0.0.1:1";
+    let config = jira.config(json!({}));
+    let secrets = [(TOKEN_ENV, TOKEN)];
     let env = [
-        (TOKEN_ENV, TOKEN),
         ("ALL_PROXY", closed),
         ("HTTPS_PROXY", closed),
         ("HTTP_PROXY", closed),
         ("http_proxy", closed),
     ];
-    let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &env, &[]);
+    let run = plugin("fetch", &config, &Value::Null, &secrets, &env, &[]);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.ids(), ["i:1"]);
 
-    let env = [(TOKEN_ENV, TOKEN), ("ALL_PROXY", "socks5h://127.0.0.1:1")];
-    let run = plugin("fetch", &jira.config(json!({})), &Value::Null, &env, &[]);
+    let env = [("ALL_PROXY", "socks5h://127.0.0.1:1")];
+    let run = plugin("fetch", &config, &Value::Null, &secrets, &env, &[]);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.ids(), ["i:1"]);
 }
@@ -707,8 +771,15 @@ fn fake_proxy(statuses: Vec<u16>, plain: &'static str) -> (String, Arc<Mutex<Vec
 /// the host as it is written.
 fn fetch_through(proxy: &str) -> common::Run {
     let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
-    let env = [(TOKEN_ENV, TOKEN), ("ALL_PROXY", proxy)];
-    plugin("fetch", &config, &Value::Null, &env, &[])
+    let env = [("ALL_PROXY", proxy)];
+    plugin(
+        "fetch",
+        &config,
+        &Value::Null,
+        &[(TOKEN_ENV, TOKEN)],
+        &env,
+        &[],
+    )
 }
 
 #[test]
@@ -720,12 +791,21 @@ fn the_proxy_is_that_of_the_first_proxy_variable_that_holds_an_address() {
         // The variables before `first` hold no address and the ones after it another proxy.
         // `first` is set last: where names differ by case only, as `ALL_PROXY` and `all_proxy`
         // on Windows, the two are one variable, which then holds the address of `first`.
-        let mut env = vec![(TOKEN_ENV, TOKEN)];
-        env.extend(PROXY_VARIABLES[..at].iter().map(|name| (*name, "")));
+        let mut env: Vec<_> = PROXY_VARIABLES[..at]
+            .iter()
+            .map(|name| (*name, ""))
+            .collect();
         let after = PROXY_VARIABLES[at + 1..].iter();
         env.extend(after.map(|name| (*name, passed.as_str())));
         env.push((first, taken.as_str()));
-        let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+        let run = plugin(
+            "fetch",
+            &config,
+            &Value::Null,
+            &[(TOKEN_ENV, TOKEN)],
+            &env,
+            &[],
+        );
         assert!(!run.success, "{first}");
         assert!(
             run.stderr
@@ -747,11 +827,17 @@ fn a_no_proxy_entry_with_a_port_or_after_a_comma_and_a_space_excepts_no_host() {
     let config = json!({"base_url": "https://jira.example.com", "jql": "project = DEMO", "token_env": TOKEN_ENV});
     let (proxy, connects) = fake_proxy(vec![403], "");
     let env = [
-        (TOKEN_ENV, TOKEN),
         ("ALL_PROXY", proxy.as_str()),
         ("NO_PROXY", "jira.example.com:443, jira.example.com"),
     ];
-    let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+    let run = plugin(
+        "fetch",
+        &config,
+        &Value::Null,
+        &[(TOKEN_ENV, TOKEN)],
+        &env,
+        &[],
+    );
     assert!(!run.success);
     assert_eq!(
         *connects.lock().unwrap(),
@@ -868,7 +954,7 @@ fn an_https_proxy_that_answers_with_plain_http_is_named() {
         });
         let config = json!({"base_url": base_url, "jql": "project = DEMO"});
         let env = [("ALL_PROXY", proxy.as_str())];
-        let run = plugin("fetch", &config, &Value::Null, &env, &[]);
+        let run = plugin("fetch", &config, &Value::Null, &[], &env, &[]);
         server.join().unwrap();
         assert!(!run.success, "{base_url}");
         assert!(
@@ -889,6 +975,7 @@ fn a_socks_proxy_in_the_environment_fails_the_run() {
             "fetch",
             &config,
             &Value::Null,
+            &[],
             &[("ALL_PROXY", &proxy)],
             &[],
         );
