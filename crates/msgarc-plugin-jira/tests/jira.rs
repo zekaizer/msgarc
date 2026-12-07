@@ -258,6 +258,27 @@ fn the_token_in_the_request_comes_before_the_environment() {
 }
 
 #[test]
+fn token_env_finds_the_secret_whose_name_differs_in_letter_case_only() {
+    let jira = FakeJira::start();
+    jira.add(issue(1, T));
+    let config = jira.config(json!({"token_env": TOKEN_ENV.to_lowercase()}));
+    let run = plugin(
+        "fetch",
+        &config,
+        &Value::Null,
+        &[(TOKEN_ENV, TOKEN)],
+        &[],
+        &[],
+    );
+    assert!(run.success, "{}", run.stderr);
+    let requests = jira.requests();
+    assert!(!requests.is_empty());
+    for request in requests {
+        assert_eq!(request.authorization, Some(format!("Bearer {TOKEN}")));
+    }
+}
+
+#[test]
 fn a_malformed_secrets_field_fails_the_request_without_quoting_it() {
     let jira = FakeJira::start();
     let mut not_a_string = serde_json::Map::new();
