@@ -36,7 +36,7 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 | `config` | The `[source.config]` table of the configuration, converted to JSON. The host does not interpret it |
 | `ref` | Only with `attachment`: the `ref` of the attachment whose original is asked for |
 | `hashes` | Only with `discard`: the hashes of the `owned` originals to delete |
-| `secrets` | With every op but `describe`, when the `secrets` list of the source names variables: an object of each name and the value the host read from its own environment, such as `{"MSGARC_IMAP_PASSWORD": "app-password"}`. `fetch` has every listed name: the host does not start it without one. The other ops have the names that are set where the host runs, and may have none. Absent when there are none. See [Environment](#environment) |
+| `secrets` | With every op but `describe`, when the `secrets` list of the source names variables: an object of each name and the value the host read from its own environment, such as `{"MSGARC_IMAP_PASSWORD": "app-password"}`. `fetch` has every listed name: the host does not start it when one is not set or its value is not UTF-8. `annotate` follows a `fetch` of the same run and has them too. `attachment` and `discard` have the names that the host can read, set and UTF-8, and may have none. Absent when there are none. See [Environment](#environment) |
 
 ## The answer to `describe`
 
