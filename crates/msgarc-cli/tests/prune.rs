@@ -435,7 +435,7 @@ fn originals_are_freed_without_a_secret_that_is_not_set() {
         std::fs::write(blobs.join(hash(bytes)), bytes).unwrap();
     }
     let body = format!(
-        r#"blobs = {blobs}
+        r#"blobs = r{blobs}
 with open(os.path.join(request["state_dir"], "secrets-" + request["op"]), "w") as seen:
     seen.write(json.dumps(request.get("secrets", "no secrets key")))
 if request["op"] == "describe":
