@@ -2,7 +2,7 @@
 
 All notable changes to msgarc are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as [docs/dev/versioning.md](docs/dev/versioning.md) describes. `0.0.z` releases are alpha: any of them may break any contract.
 
-## [Unreleased]
+## [0.0.9] - 2026-12-07
 
 ### Added
 
@@ -160,6 +160,7 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.9]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.9
 [0.0.8]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.8
 [0.0.7]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.7
 [0.0.6]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.6
