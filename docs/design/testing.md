@@ -69,7 +69,7 @@ The order is RED → GREEN. The clock and the embedder are injected through trai
 | R26, a source gone from the configuration | A source whose entry left the configuration is in no answer of the five tools for a scope with limited clearances, by keyword and by meaning, also where the scope allows the restriction its plugin declared; the CLI and a scope cleared for everything see it; a disabled source keeps the restrictions of its entry |
 | Authentication | An HTTP request without a token is refused even on loopback. If `anonymous_loopback_scope` is set, it is answered with that scope. The configuration file contains no token plaintext |
 | Control channel peer verification | On Linux, a connection from a different uid is refused. On Win11, if a pipe with the same name already exists the daemon does not start, and the CLI does not send requests to a pipe with a different owner |
-| Plugin isolation | The plugin process has no environment variables outside the allowlist. An executable that other users can write to is refused |
+| Plugin isolation | The plugin process has no environment variables outside the allowlist. A variable that the source lists in `secrets` reaches the plugin in the request of every op but `describe` and not in its environment, and an unset one fails the call before the plugin starts. An executable that other users can write to is refused |
 | Query injection | A query containing FTS5 syntax characters and operators causes no SQLite error, and the operators are searched as ordinary words |
 | Limits | A query, a response, and an HTTP body that exceed their limits each behave as the table in [Limits](security.md#limits) specifies |
 | Audit log | Each lookup and each authentication failure leaves one line, and the line contains neither an item body nor the query |
@@ -88,7 +88,7 @@ The whole suite passes on Linux and on Win11 (2026-11-28). The tests of `msgarc-
 | Cursor, Full re-ingest, Source identity, Synthetic id, Deletion | `cursor_...`, `full_reingest_...`, `source_identity_...`, `synthetic_ids_...`, `deletion_...` |
 | R17, NFR4 (storage and keyword search only) | `r17_...` |
 | R21 | `r21_...`, with a Python script as the plugin |
-| Plugin isolation (environment only) | `plugin_isolation_...` |
+| Plugin isolation (environment and secrets) | `plugin_isolation_...` in `phase1.rs`: `..._sees_only_the_allowed_environment`, `..._a_secret_reaches_the_plugin_in_the_request_and_not_in_its_environment` (a second source without `secrets` gets no field, and neither a log file nor `job_runs.error` holds the value), `..._an_unset_secret_fails_the_run_before_the_plugin_starts` (`describe` ran, `fetch` never started), `..._plugin_check_needs_a_secret_only_to_fetch`; `config::tests::a_secret_is_a_name_that_no_plugin_receives_in_its_environment`; in `msgarc-protocol`, `secrets_go_in_the_request_and_debug_shows_their_names_only`, `a_malformed_secrets_field_fails_without_quoting_a_value` and `a_secret_in_the_request_comes_before_the_environment` |
 | R22, process faults | `a_plugin_that_cannot_be_started_...`, `..._closes_its_output_...`, `..._ended_by_a_signal_...` (Unix), `a_describe_answer_...` |
 | R22, a plugin that cannot be prepared | `r22_a_source_whose_plugin_cannot_be_prepared_...`, `r22_a_job_whose_every_source_cannot_be_prepared_...`, `r22_originals_waiting_for_a_source_...` in `source_failures.rs` |
 | One writer per archive, merged requests | `a_second_daemon_is_refused_and_identical_requests_are_merged` |

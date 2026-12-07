@@ -1,7 +1,8 @@
 //! Running a source plugin and checking what it writes (`docs/design/plugins.md`).
 
+use std::env::VarError;
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -106,6 +107,8 @@ pub struct ProcessPlugin<'a> {
     working_dir: PathBuf,
     idle_timeout: Duration,
     extra_env: Vec<String>,
+    /// Names of the variables whose values go in the request of every op but `describe`.
+    secrets: Vec<String>,
     /// Receives the plugin's stderr and its `log` records.
     log_file: PathBuf,
     /// When set, the plugin is ended and the call fails with `Error::Cancelled`.
@@ -177,6 +180,7 @@ impl<'a> ProcessPlugin<'a> {
             working_dir,
             idle_timeout: source.idle_timeout,
             extra_env: source.env.clone(),
+            secrets: source.secrets.clone(),
             log_file: logs.join(format!("plugin-{}.log", source.name)),
             cancel: None,
         })
@@ -221,6 +225,34 @@ impl<'a> ProcessPlugin<'a> {
         input: Vec<u8>,
         on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
+        // Read when the plugin runs, so that `describe` and `plugin check` work without them;
+        // before anything starts, and the message names the variable only.
+        let secrets = if op == Op::Describe {
+            Secrets::default()
+        } else {
+            self.secrets
+                .iter()
+                .map(|name| {
+                    let refused = |kind: ErrorKind, problem: &str| {
+                        Error::Plugin(PluginError::Start(std::io::Error::new(
+                            kind,
+                            format!("the secret {name} of source {:?} {problem}", self.source),
+                        )))
+                    };
+                    match std::env::var(name) {
+                        Ok(value) => Ok((name.clone(), value)),
+                        Err(VarError::NotPresent) => Err(refused(
+                            ErrorKind::NotFound,
+                            "is not set in the environment of msgarc",
+                        )),
+                        Err(VarError::NotUnicode(_)) => Err(refused(
+                            ErrorKind::InvalidData,
+                            "is set in the environment of msgarc, but its value is not UTF-8",
+                        )),
+                    }
+                })
+                .collect::<Result<Secrets>>()?
+        };
         let request = Request {
             protocol: PROTOCOL_VERSION,
             op,
@@ -230,7 +262,7 @@ impl<'a> ProcessPlugin<'a> {
             config: self.config.clone(),
             reference: reference.map(str::to_string),
             hashes: hashes.to_vec(),
-            secrets: Secrets::default(),
+            secrets,
         };
         let mut request_line =
             serde_json::to_vec(&request).expect("a request has only string keys");

@@ -674,6 +674,161 @@ else:
     );
 }
 
+/// A source named `name` whose plugin marks each op it starts with `started-<op>` in its state
+/// folder, exits with an error when `describe` carries `secrets`, and answers `fetch` with one item
+/// whose text holds the request's `secrets` and the names of its environment.
+fn secret_source(world: &World, name: &str, source_keys: &str) -> Option<String> {
+    python_source(
+        world,
+        name,
+        r#"open(os.path.join(request["state_dir"], "started-" + request["op"]), "w").close()
+if request["op"] == "describe":
+    if "secrets" in request:
+        sys.exit("describe carried secrets")
+    print(json.dumps({"protocol": 2, "name": "secret-script", "kind": "chat"}))
+    sys.exit(0)
+seen = json.dumps({"secrets": request.get("secrets"), "env": sorted(os.environ)})
+print(json.dumps({"type": "item", "id": "seen", "container": {"id": "c"}, "sender": {"name": "n"},
+                  "ts": "2026-11-27T19:35:00+09:00", "text": seen}))
+print(json.dumps({"type": "done"}))
+"#,
+        source_keys,
+    )
+}
+
+fn started(world: &World, name: &str, op: &str) -> bool {
+    world
+        .data()
+        .join("plugin-state")
+        .join(name)
+        .join(format!("started-{op}"))
+        .exists()
+}
+
+#[test]
+fn plugin_isolation_a_secret_reaches_the_plugin_in_the_request_and_not_in_its_environment() {
+    let world = World::new();
+    let (Some(scripted), Some(plain)) = (
+        secret_source(&world, "scripted", "secrets = ['MSGARC_TEST_SECRET']"),
+        secret_source(&world, "plain", ""),
+    ) else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.daemon_env("MSGARC_TEST_SECRET", "s3cret-6f1d0e");
+    world.configure_raw(&format!("{scripted}{plain}"));
+    world.msgarc(&["run", "ingest", "--full"]).ok();
+    let seen = |source: &str| -> serde_json::Value {
+        let text: String = world
+            .db()
+            .query_row(
+                "SELECT i.text FROM items i JOIN sources s ON s.id = i.source_id WHERE s.name = ?1",
+                [source],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+
+    let scripted = seen("scripted");
+    assert_eq!(
+        scripted["secrets"],
+        serde_json::json!({"MSGARC_TEST_SECRET": "s3cret-6f1d0e"})
+    );
+    let names = scripted["env"].as_array().unwrap();
+    assert!(
+        !names.iter().any(|name| name
+            .as_str()
+            .unwrap()
+            .eq_ignore_ascii_case("MSGARC_TEST_SECRET")),
+        "{names:?}"
+    );
+    assert_eq!(
+        seen("plain")["secrets"],
+        serde_json::Value::Null,
+        "a source without secrets sends no secrets field"
+    );
+
+    for log in std::fs::read_dir(world.data().join("logs")).unwrap() {
+        let path = log.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("s3cret-6f1d0e"), "{}", path.display());
+    }
+    assert_eq!(
+        world.count("SELECT count(*) FROM job_runs WHERE error LIKE '%s3cret-6f1d0e%'"),
+        0
+    );
+}
+
+#[test]
+fn plugin_isolation_an_unset_secret_fails_the_run_before_the_plugin_starts() {
+    let world = World::new();
+    let Some(source) = secret_source(&world, "scripted", "secrets = ['MSGARC_TEST_UNSET_SECRET']")
+    else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    let run = world.msgarc(&["run", "ingest"]).failed();
+    assert!(
+        run.stdout.contains("ingest scripted: failed"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        world.last_ingest(),
+        (
+            "failed".to_string(),
+            "the plugin could not be started: the secret MSGARC_TEST_UNSET_SECRET of source \"scripted\" is not set in the environment of msgarc".to_string()
+        )
+    );
+    assert!(started(&world, "scripted", "describe"));
+    assert!(!started(&world, "scripted", "fetch"));
+}
+
+#[test]
+fn plugin_isolation_plugin_check_needs_a_secret_only_to_fetch() {
+    let world = World::new();
+    let Some(source) = secret_source(&world, "scripted", "secrets = ['MSGARC_TEST_UNSET_SECRET']")
+    else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    let check = |args: &[&str], value: Option<&str>| {
+        let mut command = world.command(args);
+        match value {
+            Some(value) => command.env("MSGARC_TEST_UNSET_SECRET", value),
+            None => command.env_remove("MSGARC_TEST_UNSET_SECRET"),
+        };
+        Run::from(command.output().unwrap())
+    };
+
+    let described = check(&["plugin", "check", "scripted"], None).ok();
+    assert!(
+        described
+            .stdout
+            .contains("plugin secret-script (protocol 2)"),
+        "{}",
+        described.stdout
+    );
+    let refused = check(&["plugin", "check", "scripted", "--fetch"], None).failed();
+    assert!(
+        refused.stderr.contains(
+            "the secret MSGARC_TEST_UNSET_SECRET of source \"scripted\" is not set in the environment of msgarc"
+        ),
+        "{}",
+        refused.stderr
+    );
+    assert!(!started(&world, "scripted", "fetch"));
+    let fetched = check(&["plugin", "check", "scripted", "--fetch"], Some("v")).ok();
+    assert!(
+        fetched.stdout.contains("fetch: 1 items"),
+        "{}",
+        fetched.stdout
+    );
+}
+
 #[test]
 fn r21_a_script_becomes_a_source_through_configuration_alone() {
     let Some(python) = python() else {

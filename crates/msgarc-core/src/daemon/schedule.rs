@@ -284,6 +284,7 @@ mod tests {
                 idle_timeout: Duration::from_secs(60),
                 state_dir: None,
                 env: vec![],
+                secrets: vec![],
                 config: serde_json::json!({}),
             }
         }
