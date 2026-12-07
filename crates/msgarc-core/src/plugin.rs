@@ -16,10 +16,6 @@ use crate::{Error, Result, platform};
 
 pub use msgarc_protocol::{Describe, Missing};
 
-/// Set to `1` for every plugin the host starts, besides the variables of `platform::PLUGIN_ENV`:
-/// Python on Windows writes the system code page to a pipe otherwise.
-pub(crate) const PYTHONUTF8: &str = "PYTHONUTF8";
-
 pub type Value = serde_json::Value;
 pub type Record = msgarc_protocol::Record<Value>;
 pub type Item = msgarc_protocol::Item<Value>;
@@ -293,7 +289,7 @@ impl<'a> ProcessPlugin<'a> {
                     .map_err(|e| Error::Io(format!("opening {}", self.log_file.display()), e))?,
             )
             .env_clear()
-            .env(PYTHONUTF8, "1");
+            .env(platform::PYTHONUTF8, "1");
         for name in platform::PLUGIN_ENV
             .iter()
             .copied()

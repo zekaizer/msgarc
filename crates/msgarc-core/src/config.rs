@@ -410,7 +410,7 @@ fn secret_names<'de, D: serde::Deserializer<'de>>(
         }
         if platform::PLUGIN_ENV
             .iter()
-            .chain([&crate::plugin::PYTHONUTF8])
+            .chain([&platform::PYTHONUTF8])
             .any(|every| same_variable(every, name))
         {
             return Err(serde::de::Error::custom(format!(
