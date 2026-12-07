@@ -171,8 +171,8 @@ pub struct SourceConfig {
     /// Names of additional environment variables the plugin receives.
     pub env: Vec<String>,
     /// Names of variables whose values the plugin receives in the request of every op but
-    /// `describe`, never in its environment. None of them is in `env` or `platform::PLUGIN_ENV`,
-    /// letter case aside.
+    /// `describe`, never in its environment. None of them is in `env`, `platform::PLUGIN_ENV` or
+    /// `PYTHONUTF8`, letter case aside.
     pub secrets: Vec<String>,
     /// Passed to the plugin verbatim.
     pub config: serde_json::Value,
@@ -410,6 +410,7 @@ fn secret_names<'de, D: serde::Deserializer<'de>>(
         }
         if platform::PLUGIN_ENV
             .iter()
+            .chain([&crate::plugin::PYTHONUTF8])
             .any(|every| same_variable(every, name))
         {
             return Err(serde::de::Error::custom(format!(
@@ -1054,7 +1055,7 @@ nested = {{ on = true, names = ['a'] }}
                 "{name}: {message}"
             );
         }
-        for name in ["'PATH'", "'path'"] {
+        for name in ["'PATH'", "'path'", "'PYTHONUTF8'", "'PythonUtf8'"] {
             let message = config_error(&text(&format!("secrets = [{name}]")));
             assert!(
                 message.contains(
