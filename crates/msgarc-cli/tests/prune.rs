@@ -425,3 +425,86 @@ fn a_request_too_large_for_the_daemon_is_refused_with_a_reason() {
     assert_eq!(archive.world.count("SELECT count(*) FROM v_items"), 3);
     archive.world.msgarc(&["status"]).ok();
 }
+
+#[test]
+fn originals_are_freed_without_a_secret_that_is_not_set() {
+    let world = World::new();
+    let blobs = world.dir.path().join("blobs");
+    std::fs::create_dir(&blobs).unwrap();
+    for bytes in [BANNER, COUPON] {
+        std::fs::write(blobs.join(hash(bytes)), bytes).unwrap();
+    }
+    let body = format!(
+        r#"blobs = r{blobs}
+with open(os.path.join(request["state_dir"], "secrets-" + request["op"]), "w") as seen:
+    seen.write(json.dumps(request.get("secrets", "no secrets key")))
+if request["op"] == "describe":
+    print(json.dumps({{"protocol": 2, "name": "script", "kind": "email",
+                      "capabilities": {{"attachments": True, "discard": True}}}}))
+elif request["op"] == "fetch":
+    for number, (digest, size) in enumerate([("{banner}", {banner_size}), ("{coupon}", {coupon_size})]):
+        print(json.dumps({{"type": "item", "id": f"m{{number}}", "container": {{"id": "c"}},
+                          "sender": {{"name": "n"}}, "ts": "2026-11-27T19:35:00+09:00", "text": "t",
+                          "attachments": [{{"name": "a.bin", "size": size, "stored": "owned",
+                                           "ref": digest, "hash": digest}}]}}))
+    print(json.dumps({{"type": "done"}}))
+elif request["op"] == "discard":
+    freed = 0
+    for digest in request["hashes"]:
+        path = os.path.join(blobs, digest)
+        if os.path.exists(path):
+            freed += os.path.getsize(path)
+            os.remove(path)
+    print(json.dumps({{"bytes": freed}}))
+"#,
+        blobs = literal(&blobs),
+        banner = hash(BANNER),
+        banner_size = BANNER.len(),
+        coupon = hash(COUPON),
+        coupon_size = COUPON.len(),
+    );
+    let (Some(without), Some(with)) = (
+        python_source(&world, "scripted", &body, ""),
+        python_source(
+            &world,
+            "scripted",
+            &body,
+            "secrets = ['MSGARC_TEST_RETIRED_PASSWORD']",
+        ),
+    ) else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&without);
+    world.msgarc(&["run", "ingest"]).ok();
+    world.configure_raw(&with);
+    let prune = |item: &str, bytes: usize| {
+        world.ensure_daemon();
+        let done = world
+            .msgarc(&[
+                "prune",
+                "attachments",
+                "--item",
+                item,
+                "--reason",
+                "retired",
+            ])
+            .ok();
+        assert!(
+            done.stdout.contains("removed: 0 items, 1 attachments")
+                && done.stdout.contains(&format!("freed: {bytes} bytes")),
+            "{}",
+            done.stdout
+        );
+        std::fs::read_to_string(world.data().join("plugin-state/scripted/secrets-discard")).unwrap()
+    };
+
+    assert_eq!(prune("1", BANNER.len()), r#""no secrets key""#);
+    assert!(!blobs.join(hash(BANNER)).exists());
+    world.daemon_env("MSGARC_TEST_RETIRED_PASSWORD", "s3cret-2b7c41");
+    assert_eq!(
+        prune("2", COUPON.len()),
+        r#"{"MSGARC_TEST_RETIRED_PASSWORD": "s3cret-2b7c41"}"#
+    );
+    assert!(!blobs.join(hash(COUPON)).exists());
+}

@@ -6,6 +6,8 @@
 //! interprets (the cursor, the source configuration, `extra`). [`request`], [`write`] and [`log`]
 //! are the plugin's side of the lines; the crate depends on serde and serde_json only.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Write;
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,100 @@ pub struct Request<V> {
     /// The hashes of the owned originals that `discard` deletes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hashes: Vec<String>,
+    /// Every op but `describe`: the variables that the source lists in `secrets`, with the values
+    /// the host read from its own environment.
+    #[serde(default, skip_serializing_if = "Secrets::is_empty")]
+    pub secrets: Secrets,
+}
+
+/// Variable names and their values. `Debug` shows the names only, and a malformed field fails
+/// without quoting a value.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Secrets(BTreeMap<String, String>);
+
+impl Secrets {
+    /// The value of the variable `name`: the request's under this name, else under one that differs
+    /// in letter case only, else the plugin's environment, where a host that sends no `secrets`
+    /// passes it. Letter case does not tell two names apart in the host's configuration.
+    pub fn var(&self, name: &str) -> Result<String, SecretError> {
+        let upper = name.to_uppercase();
+        let found = self.0.get(name).or_else(|| {
+            self.0
+                .iter()
+                .find_map(|(key, value)| (key.to_uppercase() == upper).then_some(value))
+        });
+        if let Some(value) = found {
+            return Ok(value.clone());
+        }
+        std::env::var(name).map_err(|e| match e {
+            std::env::VarError::NotPresent => SecretError::NotSet(name.to_string()),
+            std::env::VarError::NotUnicode(_) => SecretError::NotUnicode(name.to_string()),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<(String, String)> for Secrets {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+        Secrets(iter.into_iter().collect())
+    }
+}
+
+impl fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|name| (name, format_args!(".."))))
+            .finish()
+    }
+}
+
+impl<'de> Deserialize<'de> for Secrets {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Read as any JSON value first: serde's own type errors quote the value.
+        let Value::Object(map) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom(
+                "secrets must be an object of strings",
+            ));
+        };
+        map.into_iter()
+            .map(|(name, value)| match value {
+                Value::String(value) => Ok((name, value)),
+                _ => Err(serde::de::Error::custom(format!(
+                    "the secret {name} is not a string"
+                ))),
+            })
+            .collect()
+    }
+}
+
+/// Why [`Secrets::var`] has no value. Holds the name, never a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretError {
+    /// Neither the request nor the environment has the name.
+    NotSet(String),
+    /// The environment has the name, but its value is not UTF-8.
+    NotUnicode(String),
+}
+
+impl fmt::Display for SecretError {
+    /// A clause that starts with the name, for the plugin to put after a noun such as "the token
+    /// variable ".
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SecretError::NotSet(name) => write!(
+                f,
+                "{name} is set neither in the request's secrets nor in the environment"
+            ),
+            SecretError::NotUnicode(name) => write!(
+                f,
+                "{name} is set in the environment, but its value is not UTF-8"
+            ),
+        }
+    }
 }
 
 /// The request line on stdin; another protocol number fails.
@@ -448,6 +544,7 @@ mod tests {
             config: json!({"path": "/exports/chat"}),
             reference: None,
             hashes: vec![],
+            secrets: Secrets::default(),
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
@@ -456,6 +553,120 @@ mod tests {
         let back: Request<Value> =
             serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
         assert_eq!(back, request);
+    }
+
+    #[test]
+    fn secrets_go_in_the_request_and_debug_shows_their_names_only() {
+        let request = Request {
+            protocol: PROTOCOL_VERSION,
+            op: Op::Fetch,
+            source: "mail".to_string(),
+            cursor: None::<Value>,
+            state_dir: "/data/plugin-state/mail".to_string(),
+            config: json!({}),
+            reference: None,
+            hashes: vec![],
+            secrets: [("MSGARC_TEST_PASSWORD".to_string(), "pw-6f1d0e".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"protocol": 2, "op": "fetch", "source": "mail", "cursor": null, "state_dir": "/data/plugin-state/mail", "config": {}, "secrets": {"MSGARC_TEST_PASSWORD": "pw-6f1d0e"}})
+        );
+        let back: Request<Value> =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert_eq!(back, request);
+        for shown in [format!("{request:?}"), format!("{request:#?}")] {
+            assert!(shown.contains("\"MSGARC_TEST_PASSWORD\": .."), "{shown}");
+            assert!(!shown.contains("pw-6f1d0e"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_secrets_field_fails_without_quoting_a_value() {
+        let not_an_object = "secrets must be an object of strings at line 1 column";
+        let not_a_string = "the secret A is not a string at line 1 column";
+        for (secrets, expected) in [
+            (r#""pw-6f1d0e""#, not_an_object),
+            (r#"["pw-6f1d0e"]"#, not_an_object),
+            ("616161", not_an_object),
+            ("null", not_an_object),
+            (r#"{"A": 616161}"#, not_a_string),
+            (r#"{"A": ["pw-6f1d0e"]}"#, not_a_string),
+            (r#"{"A": {"k": "pw-6f1d0e"}}"#, not_a_string),
+        ] {
+            let line = format!(
+                r#"{{"protocol": 2, "op": "fetch", "source": "mail", "cursor": null, "state_dir": "s", "config": {{}}, "secrets": {secrets}}}"#
+            );
+            let error = serde_json::from_str::<Request<Value>>(&line)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(expected), "{secrets}: {error}");
+            assert!(
+                !error.contains("pw-6f1d0e") && !error.contains("616161"),
+                "{secrets}: {error}"
+            );
+        }
+        for (secrets, expected) in [
+            (r#"{"A": "pw-6f1d0e\q"}"#, "invalid escape at line 1 column"),
+            (
+                r#"{"A": "pw-6f1d0e" "B": "x"}"#,
+                "expected `,` or `}` at line 1 column",
+            ),
+        ] {
+            let line = format!(
+                r#"{{"protocol": 2, "op": "fetch", "source": "mail", "cursor": null, "state_dir": "s", "config": {{}}, "secrets": {secrets}}}"#
+            );
+            let error = serde_json::from_str::<Request<Value>>(&line)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(expected), "{secrets}: {error}");
+            assert!(
+                !error.contains("pw-") && !error.contains("6f1d0e"),
+                "{secrets}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_in_the_request_comes_before_the_environment() {
+        let secrets: Secrets = [("PATH".to_string(), "from-request".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(secrets.var("PATH"), Ok("from-request".to_string()));
+        let unset = Secrets::default().var("MSGARC_TEST_NEVER_SET_7F3A");
+        assert_eq!(
+            unset,
+            Err(SecretError::NotSet(
+                "MSGARC_TEST_NEVER_SET_7F3A".to_string()
+            ))
+        );
+        assert_eq!(
+            unset.unwrap_err().to_string(),
+            "MSGARC_TEST_NEVER_SET_7F3A is set neither in the request's secrets nor in the environment"
+        );
+        assert_eq!(
+            SecretError::NotUnicode("A".to_string()).to_string(),
+            "A is set in the environment, but its value is not UTF-8"
+        );
+    }
+
+    #[test]
+    fn a_secret_in_the_request_matches_exactly_first_and_then_without_letter_case() {
+        let one: Secrets = [("IMAP_PASS".to_string(), "pw-upper".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(one.var("imap_pass"), Ok("pw-upper".to_string()));
+        assert_eq!(one.var("Imap_Pass"), Ok("pw-upper".to_string()));
+        let both: Secrets = [
+            ("IMAP_PASS".to_string(), "pw-upper".to_string()),
+            ("imap_pass".to_string(), "pw-lower".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(both.var("imap_pass"), Ok("pw-lower".to_string()));
+        assert_eq!(both.var("IMAP_PASS"), Ok("pw-upper".to_string()));
     }
 
     #[test]
@@ -514,6 +725,7 @@ mod tests {
             config: json!({}),
             reference: Some("b3:ab".to_string()),
             hashes: vec![],
+            secrets: Secrets::default(),
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
@@ -554,6 +766,7 @@ mod tests {
             config: json!({}),
             reference: None,
             hashes: vec!["ab".repeat(32)],
+            secrets: Secrets::default(),
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),

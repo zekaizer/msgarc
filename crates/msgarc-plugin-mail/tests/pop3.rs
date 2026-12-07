@@ -175,14 +175,19 @@ fn a_mail_without_a_date_takes_the_time_it_was_received() {
 fn a_missing_or_wrong_password_and_a_foreign_cursor_fail_the_run() {
     let server = FakePop3::start();
     server.add(FIRST);
-    let missing = pop3_with_env("fetch", &server.config(), &Value::Null, &[]);
+    let missing = pop3_with("fetch", &server.config(), &Value::Null, &[], &[]);
     assert!(!missing.success);
-    assert!(missing.stderr.contains(PASSWORD_ENV), "{}", missing.stderr);
-    let wrong = pop3_with_env(
+    assert!(
+        missing.stderr.contains(&format!("the password variable {PASSWORD_ENV} is set neither in the request's secrets nor in the environment; list it in the source's secrets")),
+        "{}",
+        missing.stderr
+    );
+    let wrong = pop3_with(
         "fetch",
         &server.config(),
         &Value::Null,
         &[(PASSWORD_ENV, "not it")],
+        &[],
     );
     assert!(!wrong.success);
     assert!(wrong.stderr.contains("login"), "{}", wrong.stderr);
@@ -191,6 +196,41 @@ fn a_missing_or_wrong_password_and_a_foreign_cursor_fail_the_run() {
     let foreign = pop3("fetch", &server.config(), &json!({"v": 1, "mailboxes": {}}));
     assert!(!foreign.success);
     assert!(foreign.stderr.contains("--full"), "{}", foreign.stderr);
+}
+
+#[test]
+fn the_password_in_the_request_comes_before_the_environment() {
+    let server = FakePop3::start();
+    server.add(FIRST);
+    let older_host = pop3_with(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[],
+        &[(PASSWORD_ENV, PASSWORD)],
+    );
+    assert!(older_host.success, "{}", older_host.stderr);
+    let request_first = pop3_with(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[(PASSWORD_ENV, PASSWORD)],
+        &[(PASSWORD_ENV, "not it")],
+    );
+    assert!(request_first.success, "{}", request_first.stderr);
+    let request_wrong = pop3_with(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[(PASSWORD_ENV, "not it")],
+        &[(PASSWORD_ENV, PASSWORD)],
+    );
+    assert!(!request_wrong.success);
+    assert!(
+        request_wrong.stderr.contains("login"),
+        "{}",
+        request_wrong.stderr
+    );
 }
 
 #[test]
@@ -293,11 +333,12 @@ fn messages_the_server_refuses_are_not_asked_for_again() {
 fn a_line_break_in_the_credentials_never_reaches_the_server() {
     let server = FakePop3::start();
     server.add(FIRST);
-    let password = pop3_with_env(
+    let password = pop3_with(
         "fetch",
         &server.config(),
         &Value::Null,
         &[(PASSWORD_ENV, "x\r\nDELE 1")],
+        &[],
     );
     let mut config = server.config();
     config["user"] = json!("tester@example.com\r\nDELE 1");

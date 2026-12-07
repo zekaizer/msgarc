@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use msgarc_plugin_mail::category::{Rule, Rules};
 use msgarc_plugin_mail::{CURSOR_EVERY, Originals, Server, Stream, connect, mail, password};
-use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record, log, request, write};
+use msgarc_protocol::{
+    Capabilities, Describe, Op, PROTOCOL_VERSION, Record, Secrets, log, request, write,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -108,7 +110,7 @@ fn run() -> Result<(), String> {
                         "the cursor is not one this plugin wrote; run a full re-ingest (--full)",
                     )?,
             };
-            let mut session = Pop3::login(&config)?;
+            let mut session = Pop3::login(&config, &request.secrets)?;
             let keep = config.attachments.then_some(&originals);
             let result = fetch(&mut session, cursor, keep, &rules, &mut out);
             let _ = session.command("QUIT");
@@ -127,8 +129,8 @@ struct Pop3 {
 }
 
 impl Pop3 {
-    fn login(config: &Config) -> Result<Pop3, String> {
-        let password = password(&config.user, &config.password_env)?;
+    fn login(config: &Config, secrets: &Secrets) -> Result<Pop3, String> {
+        let password = password(&config.user, &config.password_env, secrets)?;
         let stream = connect(&Server {
             host: &config.host,
             port: config.port,

@@ -1,14 +1,15 @@
 //! Running a source plugin and checking what it writes (`docs/design/plugins.md`).
 
+use std::env::VarError;
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use msgarc_protocol::{Annotation, MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request};
+use msgarc_protocol::{Annotation, MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request, Secrets};
 
 use crate::config::{Config, SourceConfig};
 use crate::{Error, Result, platform};
@@ -106,6 +107,7 @@ pub struct ProcessPlugin<'a> {
     working_dir: PathBuf,
     idle_timeout: Duration,
     extra_env: Vec<String>,
+    secrets: Vec<String>,
     /// Receives the plugin's stderr and its `log` records.
     log_file: PathBuf,
     /// When set, the plugin is ended and the call fails with `Error::Cancelled`.
@@ -177,6 +179,7 @@ impl<'a> ProcessPlugin<'a> {
             working_dir,
             idle_timeout: source.idle_timeout,
             extra_env: source.env.clone(),
+            secrets: source.secrets.clone(),
             log_file: logs.join(format!("plugin-{}.log", source.name)),
             cancel: None,
         })
@@ -196,6 +199,38 @@ impl<'a> ProcessPlugin<'a> {
             .create(true)
             .append(true)
             .open(&self.log_file)
+    }
+
+    /// Why only `fetch` needs every secret: ADR 0018.
+    fn secrets(&self, op: Op) -> Result<Secrets> {
+        let read = |name: &String| {
+            let refused = |kind: ErrorKind, problem: &str| {
+                Error::Plugin(PluginError::Start(std::io::Error::new(
+                    kind,
+                    format!("the secret {name} of source {:?} {problem}", self.source),
+                )))
+            };
+            match std::env::var(name) {
+                Ok(value) => Ok((name.clone(), value)),
+                Err(VarError::NotPresent) => Err(refused(
+                    ErrorKind::NotFound,
+                    "is not set in the environment of msgarc",
+                )),
+                Err(VarError::NotUnicode(_)) => Err(refused(
+                    ErrorKind::InvalidData,
+                    "is set in the environment of msgarc, but its value is not UTF-8",
+                )),
+            }
+        };
+        match op {
+            Op::Describe => Ok(Secrets::default()),
+            Op::Fetch => self.secrets.iter().map(read).collect(),
+            Op::Attachment | Op::Discard | Op::Annotate => Ok(self
+                .secrets
+                .iter()
+                .filter_map(|name| read(name).ok())
+                .collect()),
+        }
     }
 
     /// Starts the plugin, sends one request and passes each output line to `on_line`.
@@ -221,6 +256,7 @@ impl<'a> ProcessPlugin<'a> {
         input: Vec<u8>,
         on_line: &mut dyn FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
+        let secrets = self.secrets(op)?;
         let request = Request {
             protocol: PROTOCOL_VERSION,
             op,
@@ -230,6 +266,7 @@ impl<'a> ProcessPlugin<'a> {
             config: self.config.clone(),
             reference: reference.map(str::to_string),
             hashes: hashes.to_vec(),
+            secrets,
         };
         let mut request_line =
             serde_json::to_vec(&request).expect("a request has only string keys");
@@ -248,7 +285,7 @@ impl<'a> ProcessPlugin<'a> {
                     .map_err(|e| Error::Io(format!("opening {}", self.log_file.display()), e))?,
             )
             .env_clear()
-            .env("PYTHONUTF8", "1");
+            .env(platform::PYTHONUTF8, "1");
         for name in platform::PLUGIN_ENV
             .iter()
             .copied()

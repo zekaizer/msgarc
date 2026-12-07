@@ -122,7 +122,7 @@ user = '$MAIL_USER'"
 [[source]]
 name = 'mail'
 plugin = '$plugin'
-env = ['$PASSWORD_ENV']
+secrets = ['$PASSWORD_ENV']
 [source.config]
 $server
 password_env = '$PASSWORD_ENV'
@@ -131,7 +131,7 @@ password_env = '$PASSWORD_ENV'
 name = 'bad-key'
 plugin = '$plugin'
 enabled = false
-env = ['$PASSWORD_ENV']
+secrets = ['$PASSWORD_ENV']
 [source.config]
 $server
 password_env = '$PASSWORD_ENV'
@@ -141,7 +141,7 @@ mailbox = 'INBOX'
 name = 'bad-plain'
 plugin = '$plugin'
 enabled = false
-env = ['$PASSWORD_ENV']
+secrets = ['$PASSWORD_ENV']
 [source.config]
 host = 'mail.example.com'
 tls = false
@@ -160,7 +160,7 @@ password_env = '$PASSWORD_ENV'
 name = 'bad-pass'
 plugin = '$plugin'
 enabled = false
-env = ['$WRONG_ENV']
+secrets = ['$WRONG_ENV']
 [source.config]
 $server
 password_env = '$WRONG_ENV'

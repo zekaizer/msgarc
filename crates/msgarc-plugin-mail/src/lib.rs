@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use msgarc_protocol::{Annotation, Discarded, Missing, Part, Record, write};
+use msgarc_protocol::{Annotation, Discarded, Missing, Part, Record, SecretError, Secrets, write};
 use serde_json::Value;
 
 /// A cursor follows at most this many mails.
@@ -173,11 +173,15 @@ pub fn annotate(rules: &category::Rules, out: &mut impl Write) -> Result<(), Str
     write(out, &Annotation::Done)
 }
 
-/// The password from the variable `password_env`, which the source's `env` list must name. Both
-/// the password and `user` go into a command line, so neither may hold a line break.
-pub fn password(user: &str, password_env: &str) -> Result<String, String> {
-    let password = std::env::var(password_env).map_err(|_| {
-        format!("the password variable {password_env} is not set; name it in the source's env list")
+/// The password of the variable `password_env`, from the request's secrets or, under a host that
+/// sends none, the environment. Both the password and `user` go into a command line, so neither
+/// may hold a line break.
+pub fn password(user: &str, password_env: &str, secrets: &Secrets) -> Result<String, String> {
+    let password = secrets.var(password_env).map_err(|e| match e {
+        SecretError::NotSet(_) => {
+            format!("the password variable {e}; list it in the source's secrets")
+        }
+        SecretError::NotUnicode(_) => format!("the password variable {e}"),
     })?;
     let breaks = |text: &str| text.contains(['\r', '\n', '\0']);
     if breaks(user) {

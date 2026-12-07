@@ -241,7 +241,7 @@ show_addresses = true                     # answers carry mail recipients' addre
 
 `self_names` lists the sender names under which the user writes in a source, as the source stores them. Each is a string with a character that a sender name can match; an empty or blank one is refused with its line. `sources` returns them with the source to a scope that sees it, each name that a visible item has as a sender, and a client passes one as the `sender` of `search` to find what the user wrote (R49, [ADR 0015](../adr/0015-a-source-names-the-users-own-senders-and-sources-tells-them.md)). `msgarc status` warns for a name that no item of the source has as a sender, compared as `sender` compares.
 
-The example is not exhaustive. The remaining `[embed]` keys are in [embedding.md](embedding.md#serving-only-c6-d3), the per-source `state_dir` in [plugins.md](plugins.md#execution-and-format-rules), the per-source `env` in [Plugin execution](security.md#plugin-execution), and `audit.log_queries` in [Audit log](security.md#audit-log).
+The example is not exhaustive. The remaining `[embed]` keys are in [embedding.md](embedding.md#serving-only-c6-d3), the per-source `state_dir` in [plugins.md](plugins.md#execution-and-format-rules), the per-source `env` and `secrets` in [Plugin execution](security.md#plugin-execution), and `audit.log_queries` in [Audit log](security.md#audit-log).
 
 A key or table that msgarc does not know, at the top level as in any table, makes the configuration fail with its name, so the daemon does not start. A misspelt `[[sources]]` therefore cannot leave every source out unnoticed. Only `[source.config]` takes any key, since the plugin reads it.
 

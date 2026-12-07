@@ -170,6 +170,10 @@ pub struct SourceConfig {
     pub state_dir: Option<String>,
     /// Names of additional environment variables the plugin receives.
     pub env: Vec<String>,
+    /// Names of variables whose values the plugin receives in the request of every op but
+    /// `describe`, never in its environment. None of them is in `env`, `platform::PLUGIN_ENV` or
+    /// `PYTHONUTF8`, letter case aside.
+    pub secrets: Vec<String>,
     /// Passed to the plugin verbatim.
     pub config: serde_json::Value,
 }
@@ -367,6 +371,8 @@ struct RawSource {
     state_dir: Option<String>,
     #[serde(default)]
     env: Vec<String>,
+    #[serde(default, deserialize_with = "secret_names")]
+    secrets: Vec<String>,
     #[serde(default)]
     config: toml::Table,
 }
@@ -388,6 +394,42 @@ fn self_names<'de, D: serde::Deserializer<'de>>(
         return Err(serde::de::Error::custom("a name in self_names is blank"));
     }
     Ok(names)
+}
+
+/// Refused while the file is read, so that the error names the line: a name `std::env::var` cannot
+/// look up, one that every plugin receives in its environment anyway, and one listed twice.
+fn secret_names<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    for (at, name) in names.iter().enumerate() {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return Err(serde::de::Error::custom(format!(
+                "{name:?} in secrets is not a variable name (not empty, no = and no NUL character)"
+            )));
+        }
+        if platform::PLUGIN_ENV
+            .iter()
+            .chain([&platform::PYTHONUTF8])
+            .any(|every| same_variable(every, name))
+        {
+            return Err(serde::de::Error::custom(format!(
+                "{name:?} in secrets is a variable that every plugin receives; it cannot be a secret"
+            )));
+        }
+        if let Some(first) = names[..at].iter().find(|first| same_variable(first, name)) {
+            return Err(serde::de::Error::custom(format!(
+                "{first:?} and {name:?} in secrets name the same variable; list it once"
+            )));
+        }
+    }
+    Ok(names)
+}
+
+/// Compares variable names without letter case on every platform: Windows ignores it, and a
+/// configuration has to mean the same on both.
+fn same_variable(a: &str, b: &str) -> bool {
+    a.to_uppercase() == b.to_uppercase()
 }
 
 fn default_idle_timeout_minutes() -> f64 {
@@ -484,6 +526,17 @@ impl Config {
                     "{restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _)"
                 )));
             }
+            if let Some((env, secret)) = source.env.iter().find_map(|env| {
+                source
+                    .secrets
+                    .iter()
+                    .find(|secret| same_variable(env, secret))
+                    .map(|secret| (env, secret))
+            }) {
+                return Err(fail(format!(
+                    "{env:?} in env and {secret:?} in secrets name the same variable; list a secret in secrets only"
+                )));
+            }
             let idle_timeout = Duration::try_from_secs_f64(source.idle_timeout_minutes * 60.0)
                 .ok()
                 .filter(|timeout| !timeout.is_zero())
@@ -506,6 +559,7 @@ impl Config {
                 idle_timeout,
                 state_dir: source.state_dir,
                 env: source.env,
+                secrets: source.secrets,
                 config: to_json(toml::Value::Table(source.config)),
                 name,
             });
@@ -887,6 +941,7 @@ pub(crate) mod tests {
             idle_timeout: Duration::from_secs(60),
             state_dir: None,
             env: vec![],
+            secrets: vec![],
             config: serde_json::json!({}),
         }
     }
@@ -951,6 +1006,7 @@ enabled = false
 idle_timeout_minutes = 0.5
 state_dir = 'C:\\Tools\\state'
 env = ['SSH_AUTH_SOCK']
+secrets = ['MSGARC_IMAP_PASSWORD']
 [source.config]
 path = '\\\\nas\\exports\\chat'
 depth = 3
@@ -967,6 +1023,7 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(source.idle_timeout, Duration::from_secs(30));
         assert_eq!(source.state_dir.as_deref(), Some(r"C:\Tools\state"));
         assert_eq!(source.env, ["SSH_AUTH_SOCK"]);
+        assert_eq!(source.secrets, ["MSGARC_IMAP_PASSWORD"]);
         assert_eq!(
             source.config,
             serde_json::json!({"path": r"\\nas\exports\chat", "depth": 3, "nested": {"on": true, "names": ["a"]}})
@@ -983,7 +1040,55 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(source.state_dir, None);
         assert_eq!(source.config, serde_json::json!({}));
         assert!(source.args.is_empty() && source.restrictions.is_empty() && source.env.is_empty());
-        assert!(source.self_names.is_empty());
+        assert!(source.self_names.is_empty() && source.secrets.is_empty());
+    }
+
+    #[test]
+    fn a_secret_is_a_name_that_no_plugin_receives_in_its_environment() {
+        let text = |lists: &str| format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\n{lists}\n");
+        for name in ["''", "'A=B'", "\"A\\u0000B\""] {
+            let message = config_error(&text(&format!("secrets = [{name}]")));
+            assert!(
+                message.contains(
+                    "in secrets is not a variable name (not empty, no = and no NUL character)"
+                ) && message.contains("line 6"),
+                "{name}: {message}"
+            );
+        }
+        for name in ["'PATH'", "'path'", "'PYTHONUTF8'", "'PythonUtf8'"] {
+            let message = config_error(&text(&format!("secrets = [{name}]")));
+            assert!(
+                message.contains(
+                    "in secrets is a variable that every plugin receives; it cannot be a secret"
+                ) && message.contains("line 6"),
+                "{name}: {message}"
+            );
+        }
+        for secret in ["MSGARC_IMAP_PASSWORD", "msgarc_imap_password"] {
+            let message = config_error(&text(&format!(
+                "env = ['MSGARC_IMAP_PASSWORD']\nsecrets = ['{secret}']"
+            )));
+            assert_eq!(
+                message,
+                format!(
+                    "source \"s\": \"MSGARC_IMAP_PASSWORD\" in env and \"{secret}\" in secrets name the same variable; list a secret in secrets only"
+                )
+            );
+        }
+        for (names, first, second) in [("'A', 'a'", "A", "a"), ("'B', 'C', 'B'", "B", "B")] {
+            let message = config_error(&text(&format!("secrets = [{names}]")));
+            assert!(
+                message.contains(&format!(
+                    "{first:?} and {second:?} in secrets name the same variable; list it once"
+                )) && message.contains("line 6"),
+                "{names}: {message}"
+            );
+        }
+        let source = &parse(&text("env = ['HTTPS_PROXY']\nsecrets = ['JIRA_TOKEN']"))
+            .unwrap()
+            .sources[0];
+        assert_eq!(source.env, ["HTTPS_PROXY"]);
+        assert_eq!(source.secrets, ["JIRA_TOKEN"]);
     }
 
     #[test]

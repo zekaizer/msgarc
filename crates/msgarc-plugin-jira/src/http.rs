@@ -3,6 +3,8 @@
 use std::io::Read;
 use std::time::Duration;
 
+use msgarc_protocol::SecretError;
+
 use crate::config::{BaseUrl, Config};
 use crate::fetch::{Failure, Query, Source};
 use crate::jira::{
@@ -115,25 +117,21 @@ impl Hints {
 }
 
 impl Http {
-    /// The only place a token or a CA file is read. `env` reads a variable, and `proxy` is the
-    /// one that the environment names.
+    /// The only place a token or a CA file is read. `secret` looks a variable up as
+    /// `Secrets::var` does, and `proxy` is the one that the environment names.
     pub(crate) fn connect(
         config: &Config,
-        env: impl Fn(&str) -> Result<String, std::env::VarError>,
+        secret: impl Fn(&str) -> Result<String, SecretError>,
         proxy: Option<ureq::Proxy>,
     ) -> Result<Http, String> {
         let auth = match &config.token_env {
             None => Auth::Anonymous,
             Some(name) => {
-                // The host passes a variable of its own environment, and only one that `env`
-                // names.
-                let value = env(name).map_err(|e| match e {
-                    std::env::VarError::NotPresent => format!(
-                        "the token variable {name} is not set in the environment the plugin was started with: the daemon must be started with it set, and the source's env list must name it"
+                let value = secret(name).map_err(|e| match e {
+                    SecretError::NotSet(_) => format!(
+                        "the token variable {e}: start the daemon with it set, and list it in the source's secrets"
                     ),
-                    std::env::VarError::NotUnicode(_) => {
-                        format!("the token variable {name} is set, but its value is not UTF-8")
-                    }
+                    SecretError::NotUnicode(_) => format!("the token variable {e}"),
                 })?;
                 let token = value.trim();
                 if token.is_empty() {
@@ -805,13 +803,13 @@ mod tests {
 
     fn connect(extra: serde_json::Value, token: Option<&str>) -> Result<Http, String> {
         let token = token.map(str::to_string);
-        let env = move |name: &str| {
+        let secret = move |name: &str| {
             (name == "JIRA_TOKEN")
                 .then(|| token.clone())
                 .flatten()
-                .ok_or(std::env::VarError::NotPresent)
+                .ok_or(SecretError::NotSet(name.to_string()))
         };
-        Http::connect(&config(extra), env, None)
+        Http::connect(&config(extra), secret, None)
     }
 
     #[test]
@@ -823,7 +821,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.contains("JIRA_TOKEN") && error.contains("env"),
+            error.contains("JIRA_TOKEN") && error.contains("secrets"),
             "{error}"
         );
         for bad in ["", "  ", "a\nb", "a\rb", "a\0b", "a b", "tokén", "a\u{7f}"] {
@@ -850,7 +848,7 @@ mod tests {
         };
         assert_eq!(
             refused(None),
-            "the token variable JIRA_TOKEN is not set in the environment the plugin was started with: the daemon must be started with it set, and the source's env list must name it"
+            "the token variable JIRA_TOKEN is set neither in the request's secrets nor in the environment: start the daemon with it set, and list it in the source's secrets"
         );
         for token in [
             "Bearer t0ken-value",
@@ -891,12 +889,12 @@ mod tests {
         // A variable that is set to a value that is no UTF-8 is not one that is missing.
         let not_unicode = Http::connect(
             &config(json!({"token_env": "JIRA_TOKEN"})),
-            |_| Err(std::env::VarError::NotUnicode("t0ken".into())),
+            |name| Err(SecretError::NotUnicode(name.to_string())),
             None,
         );
         assert_eq!(
             not_unicode.err().unwrap(),
-            "the token variable JIRA_TOKEN is set, but its value is not UTF-8"
+            "the token variable JIRA_TOKEN is set in the environment, but its value is not UTF-8"
         );
     }
 
@@ -975,8 +973,12 @@ mod tests {
             let _ = reader.into_inner().write_all(&raw);
         });
         let config = config(json!({"base_url": format!("http://{address}")}));
-        let mut http =
-            Http::connect(&config, |_| Err(std::env::VarError::NotPresent), None).unwrap();
+        let mut http = Http::connect(
+            &config,
+            |name| Err(SecretError::NotSet(name.to_string())),
+            None,
+        )
+        .unwrap();
         http.max_body = max_body;
         let result = ask(&mut http, &config);
         server.join().unwrap();
@@ -1347,7 +1349,7 @@ mod tests {
         let via = |url: &str, proxy: &str| {
             Http::connect(
                 &config(json!({"base_url": url})),
-                |_| Err(std::env::VarError::NotPresent),
+                |name| Err(SecretError::NotSet(name.to_string())),
                 Some(ureq::Proxy::new(proxy).unwrap()),
             )
             .map(|http| http.route.via)
@@ -1471,8 +1473,12 @@ mod tests {
                 .unwrap();
         });
         let config = config(json!({"base_url": format!("https://{address}")}));
-        let mut http =
-            Http::connect(&config, |_| Err(std::env::VarError::NotPresent), None).unwrap();
+        let mut http = Http::connect(
+            &config,
+            |name| Err(SecretError::NotSet(name.to_string())),
+            None,
+        )
+        .unwrap();
         let result = http.search(&search_of(&config, 100));
         server.join().unwrap();
         match result {

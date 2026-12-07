@@ -181,9 +181,9 @@ The examples of this file name a plugin as the [quickstart](../quickstart.md) in
 
 ```toml
 [[source]]
-name   = "mail"
-plugin = "plugins/msgarc-plugin-imap"
-env    = ["MSGARC_IMAP_PASSWORD"]   # the password reaches the plugin only through a named variable
+name    = "mail"
+plugin  = "plugins/msgarc-plugin-imap"
+secrets = ["MSGARC_IMAP_PASSWORD"]   # the value goes in the request, never in the plugin's environment
 
 [source.config]
 host         = "imap.example.com"
@@ -198,7 +198,7 @@ password_env = "MSGARC_IMAP_PASSWORD"
 | `tls` | `true` | TLS from the first byte (IMAPS, POP3S). `false` is accepted for a loopback `host` only, for tests and local bridges |
 | `ca_file` | none | A PEM file of certificates trusted in addition to the public roots |
 | `user` | required | The login name |
-| `password_env` | required | The name of the environment variable that holds the password; list it in the source's `env` |
+| `password_env` | required | The name of the variable that holds the password; list it in the source's `secrets`. The plugin looks the name up in the request's `secrets` first, letter case aside when no name matches exactly, and in its environment second, so a source that lists it in `env` keeps working |
 | `mailboxes` | `INBOX` and every mailbox the server marks `\Sent` | IMAP only. The mailboxes to read, in this order |
 | `restrictions` | `[]` | The restrictions that `describe` answers |
 | `timeout_seconds` | 60 | How long one read from the server may wait |
@@ -218,9 +218,9 @@ password_env = "MSGARC_IMAP_PASSWORD"
 
 ```toml
 [[source]]
-name   = "mail-pop"
-plugin = "plugins/msgarc-plugin-pop3"
-env    = ["MSGARC_POP3_PASSWORD"]
+name    = "mail-pop"
+plugin  = "plugins/msgarc-plugin-pop3"
+secrets = ["MSGARC_POP3_PASSWORD"]
 
 [source.config]
 host         = "pop.example.com"
@@ -446,9 +446,10 @@ Conversation and message types are Teams' own constants, such as `Chat` and `Ric
 
 ```toml
 [[source]]
-name   = "jira-work"
-plugin = "plugins/msgarc-plugin-jira"
-env    = ["JIRA_TOKEN", "HTTPS_PROXY", "NO_PROXY"]
+name    = "jira-work"
+plugin  = "plugins/msgarc-plugin-jira"
+env     = ["HTTPS_PROXY", "NO_PROXY"]
+secrets = ["JIRA_TOKEN"]
 
 [source.config]
 base_url     = "https://jira.example.com"
@@ -461,7 +462,7 @@ restrictions = ["corp"]
 |---|---|---|
 | `base_url` | required | The address of Jira with its context path, such as `https://jira.example.com/jira`. No user, query or fragment. A trailing `/` and the default port of the scheme (443 for https, 80 for http) are dropped. A port that is not a number from 1 to 65,535 is refused |
 | `jql` | required | The issues the source reads. It must not hold `ORDER BY` outside a quoted string, since the plugin orders the search itself. Parentheses and quotes must balance |
-| `token_env` | none | The name of the variable that holds a personal access token (Jira 8.14 and later): the token alone, without the word `Bearer`. The plugin sends it as `Authorization: Bearer`, and only over `https` or to a loopback address. List the variable in the source's `env`, and start the daemon with the variable set: the plugin gets it from the daemon's environment. Without the key the plugin reads anonymously |
+| `token_env` | none | The name of the variable that holds a personal access token (Jira 8.14 and later): the token alone, without the word `Bearer`. The plugin sends it as `Authorization: Bearer`, and only over `https` or to a loopback address. List the variable in the source's `secrets`, and start the daemon with the variable set: the host sends its value in the request. The plugin looks the name up in the request's `secrets` first, letter case aside when no name matches exactly, and in its environment second, so a source that lists it in `env` keeps working. Without the key the plugin reads anonymously |
 | `ca_file` | none | A PEM file of certificates (`-----BEGIN CERTIFICATE-----`): the certificate of the CA that signed the server's certificate, with the intermediate certificates if the server does not send them. With it, the plugin trusts only these certificates and no public root. A UTF-8 byte order mark at the start of the file is passed over. If a TLS proxy stands between the plugin and Jira, put the proxy's CA in the same file. Give an absolute path: the plugin reads a relative path from the folder it runs in, which is the source's state folder by default, the data folder when the source sets `state_dir`, and over SSH the folder that ssh starts the command in. The message of a relative path that cannot be read says that it is read from the folder the plugin runs in |
 | `fields` | `status`, `assignee`, `resolution`, `summary`, `description`, `Key`, `project`, `priority`, `issuetype`, `Fix Version` | The changelog fields whose changes become items, compared without regard to case. Custom fields never match. `Comment` is refused |
 | `page_size` | 100 | Issues asked for in one search, 1 to 1,000. A server that caps the page lower is followed |
@@ -471,7 +472,7 @@ restrictions = ["corp"]
 A key that is not in the table fails the run. A value of the wrong type fails with its key and what the key takes, such as `index_lag_seconds must be a whole number from 0 to 86400, not 1.5`. A message about `base_url` says what is wrong with it and does not show the address, which may hold a password.
 
 - One source reads one server. To read two servers, configure two sources, each with its own token variable.
-- The host passes only the variables that `env` names, so the proxy variables go there too, each in the spelling that is set: on Linux `HTTPS_PROXY` in `env` does not pass `https_proxy`. On Windows the names of variables ignore case, so the two are one variable. Over SSH ([Remote execution](#remote-execution-ssh)) no variable crosses, so the token and proxy variables must be set on the machine where the plugin runs.
+- The host passes only the variables that `env` names, so the proxy variables go there too, each in the spelling that is set: on Linux `HTTPS_PROXY` in `env` does not pass `https_proxy`. On Windows the names of variables ignore case, so the two are one variable. Over SSH ([Remote execution](#remote-execution-ssh)) no variable crosses, so the proxy variables must be set on the machine where the plugin runs. The token crosses in the request when the source lists its variable in `secrets`.
 - The plugin takes the proxy from the first of `ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` and `http_proxy` that holds an address it can read, and ignores them for a loopback `base_url`. `HTTP_PROXY` alone therefore also carries an `https` `base_url`. The proxy must be an `http://` or `https://` proxy. A run whose way to `base_url` leads through a SOCKS proxy (`socks4`, `socks4a`, `socks5`, `socks5h`) fails before any request: the plugin does not speak SOCKS. The order of the variables is ureq's, and a test holds it. Where two names differ by case only, as on Windows, they are one variable.
 - `NO_PROXY` matches host names only. An entry excepts a host by its whole name, by its end (`.example.com`, `*.example.com`) or by its start (`10.1.*`), and `*` excepts every host. An address range such as `10.0.0.0/8` and an entry with a port match nothing, and neither does an entry after a comma and a space. This is how ureq 3.5.2 reads the variable, and tests hold each of these forms.
 - On Windows the plugin uses neither the system proxy nor the certificate store: the proxy comes from the environment, and a private CA from `ca_file` as PEM. This follows from the features ureq is built with and was not run on Windows.
@@ -588,6 +589,7 @@ path = '\\nas\exports\chat'                     # resolved on the remote host
 
 - When `state_dir` is written in the configuration, the host puts that value into the request as is and does not create the folder. The folder is on the remote machine and the plugin creates it.
 - Environment variables set by the host do not cross SSH. A remote plugin must set the stdout encoding to UTF-8 in code.
+- The variables that the source lists in `secrets` do cross: the host reads them from its own environment and sends their values in the request, so a password or a token is set only where the daemon runs. A remote plugin of a release before secrets were sent ignores the field and reads its environment: update the plugin on the remote machine together with the host before moving a variable from `env` to `secrets`.
 - Authentication uses SSH keys. `BatchMode=yes` makes `ssh` fail instead of asking for a password. Without this option it hangs at the password prompt until the no-output timeout.
 - If the remote machine is off or the connection drops, `ssh` exits with a non-zero code. The host records only the ingest of that source as failed. The items received up to the last commit remain, and the next run continues from that cursor.
 - On timeout or daemon shutdown, the host terminates the local `ssh` process. The remote plugin must exit by itself when a write to stdout fails or stdin ends. The Windows OpenSSH server does not end a remote process that does neither: such a process was still alive 34 seconds after the connection ended.

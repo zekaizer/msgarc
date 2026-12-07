@@ -628,23 +628,76 @@ fn the_configured_mailboxes_are_read_in_their_order() {
 #[test]
 fn a_missing_or_wrong_password_fails_without_showing_it() {
     let server = server();
-    let missing = plugin_with_env("fetch", &server.config(), &Value::Null, &[]);
+    let missing = plugin_with("fetch", &server.config(), &Value::Null, &[], &[]);
     assert!(!missing.success);
     assert!(
-        missing.stderr.contains(PASSWORD_ENV) && missing.stderr.contains("env"),
+        missing.stderr.contains(&format!("the password variable {PASSWORD_ENV} is set neither in the request's secrets nor in the environment; list it in the source's secrets")),
         "{}",
         missing.stderr
     );
-    let wrong = plugin_with_env(
+    let wrong = plugin_with(
         "fetch",
         &server.config(),
         &Value::Null,
         &[(PASSWORD_ENV, "not it")],
+        &[],
     );
     assert!(!wrong.success);
     assert!(wrong.stderr.contains("login"), "{}", wrong.stderr);
     assert!(!wrong.stderr.contains("not it"), "{}", wrong.stderr);
     assert!(wrong.records.is_empty());
+}
+
+#[test]
+fn the_password_in_the_request_comes_before_the_environment() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    let older_host = plugin_with(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[],
+        &[(PASSWORD_ENV, PASSWORD)],
+    );
+    assert!(older_host.success, "{}", older_host.stderr);
+    let request_first = plugin_with(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[(PASSWORD_ENV, PASSWORD)],
+        &[(PASSWORD_ENV, "not it")],
+    );
+    assert!(request_first.success, "{}", request_first.stderr);
+    let request_wrong = plugin_with(
+        "fetch",
+        &server.config(),
+        &Value::Null,
+        &[(PASSWORD_ENV, "not it")],
+        &[(PASSWORD_ENV, PASSWORD)],
+    );
+    assert!(!request_wrong.success);
+    assert!(
+        request_wrong.stderr.contains("login"),
+        "{}",
+        request_wrong.stderr
+    );
+}
+
+#[test]
+fn password_env_finds_the_secret_whose_name_differs_in_letter_case_only() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    let mut config = server.config();
+    config["password_env"] = json!(PASSWORD_ENV.to_lowercase());
+    let run = plugin_with(
+        "fetch",
+        &config,
+        &Value::Null,
+        &[(PASSWORD_ENV, PASSWORD)],
+        &[],
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.items().len(), 1, "{:?}", run.records);
 }
 
 #[test]
@@ -689,11 +742,12 @@ fn a_foreign_cursor_a_missing_mailbox_and_an_unknown_key_fail_the_run() {
 #[test]
 fn a_line_break_in_the_credentials_never_reaches_the_server() {
     let server = server();
-    let run = plugin_with_env(
+    let run = plugin_with(
         "fetch",
         &server.config(),
         &Value::Null,
         &[(PASSWORD_ENV, "x\r\nA1 DELETE INBOX")],
+        &[],
     );
     assert!(!run.success);
     assert!(run.stderr.contains("line break"), "{}", run.stderr);

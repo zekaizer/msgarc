@@ -31,7 +31,7 @@ pub fn serve(
             let resume = fetch::resume(request.cursor, &config.scope())?;
             let mut jira = http::Http::connect(
                 &config,
-                |name| std::env::var(name),
+                |name| request.secrets.var(name),
                 ureq::Proxy::try_from_env(),
             )?;
             // A server may send the token back: no `log` record and no error message holds it.

@@ -516,17 +516,26 @@ impl Run {
     }
 }
 
-/// Runs the plugin once with `op`, `config` and `cursor`, with the password in its variable.
+/// Runs the plugin once with `op`, `config` and `cursor`, with the password in the request's
+/// secrets.
 pub fn plugin(op: &str, config: &Value, cursor: &Value) -> Run {
-    plugin_with_env(op, config, cursor, &[(PASSWORD_ENV, PASSWORD)])
+    plugin_with(op, config, cursor, &[(PASSWORD_ENV, PASSWORD)], &[])
 }
 
-pub fn plugin_with_env(op: &str, config: &Value, cursor: &Value, env: &[(&str, &str)]) -> Run {
+/// Runs the plugin with `secrets` in the request and `env` as variables of its environment.
+pub fn plugin_with(
+    op: &str,
+    config: &Value,
+    cursor: &Value,
+    secrets: &[(&str, &str)],
+    env: &[(&str, &str)],
+) -> Run {
     spawn(
         env!("CARGO_BIN_EXE_msgarc-plugin-imap"),
         op,
         config,
         cursor,
+        secrets,
         env,
     )
 }
@@ -538,6 +547,7 @@ pub fn pst(op: &str, config: &Value, cursor: &Value) -> Run {
         op,
         config,
         cursor,
+        &[],
         &[],
     )
 }
@@ -581,15 +591,23 @@ pub fn pst_file(path: &std::path::Path, folders: &[(&str, &[&str])]) {
 
 /// Runs the POP3 plugin once, as `plugin` runs the IMAP one.
 pub fn pop3(op: &str, config: &Value, cursor: &Value) -> Run {
-    pop3_with_env(op, config, cursor, &[(PASSWORD_ENV, PASSWORD)])
+    pop3_with(op, config, cursor, &[(PASSWORD_ENV, PASSWORD)], &[])
 }
 
-pub fn pop3_with_env(op: &str, config: &Value, cursor: &Value, env: &[(&str, &str)]) -> Run {
+/// Runs the POP3 plugin as `plugin_with` runs the IMAP one.
+pub fn pop3_with(
+    op: &str,
+    config: &Value,
+    cursor: &Value,
+    secrets: &[(&str, &str)],
+    env: &[(&str, &str)],
+) -> Run {
     spawn(
         env!("CARGO_BIN_EXE_msgarc-plugin-pop3"),
         op,
         config,
         cursor,
+        secrets,
         env,
     )
 }
@@ -604,8 +622,8 @@ pub fn plugin_in(
     reference: Option<&str>,
 ) -> Run {
     let exe = env!("CARGO_BIN_EXE_msgarc-plugin-imap");
-    let env = [(PASSWORD_ENV, PASSWORD)];
-    spawn_in(exe, state, op, config, cursor, reference, &env)
+    let secrets = [(PASSWORD_ENV, PASSWORD)];
+    spawn_in(exe, state, op, config, cursor, reference, &secrets, &[])
 }
 
 /// Runs the POP3 plugin as `plugin_in` runs the IMAP one.
@@ -617,8 +635,8 @@ pub fn pop3_in(
     reference: Option<&str>,
 ) -> Run {
     let exe = env!("CARGO_BIN_EXE_msgarc-plugin-pop3");
-    let env = [(PASSWORD_ENV, PASSWORD)];
-    spawn_in(exe, state, op, config, cursor, reference, &env)
+    let secrets = [(PASSWORD_ENV, PASSWORD)];
+    spawn_in(exe, state, op, config, cursor, reference, &secrets, &[])
 }
 
 /// The bytes that the `data` records of an `attachment` answer carry.
@@ -635,11 +653,19 @@ pub fn data(run: &Run) -> Vec<u8> {
         .collect()
 }
 
-fn spawn(exe: &str, op: &str, config: &Value, cursor: &Value, env: &[(&str, &str)]) -> Run {
+fn spawn(
+    exe: &str,
+    op: &str,
+    config: &Value,
+    cursor: &Value,
+    secrets: &[(&str, &str)],
+    env: &[(&str, &str)],
+) -> Run {
     let state = tempfile::tempdir().unwrap();
-    spawn_in(exe, state.path(), op, config, cursor, None, env)
+    spawn_in(exe, state.path(), op, config, cursor, None, secrets, env)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_in(
     exe: &str,
     state: &std::path::Path,
@@ -647,6 +673,7 @@ fn spawn_in(
     config: &Value,
     cursor: &Value,
     reference: Option<&str>,
+    secrets: &[(&str, &str)],
     env: &[(&str, &str)],
 ) -> Run {
     let mut request = json!({"protocol": 2, "op": op, "source": "mail", "cursor": cursor, "state_dir": state, "config": config});
@@ -657,6 +684,13 @@ fn spawn_in(
         } else {
             request["ref"] = json!(reference);
         }
+    }
+    if !secrets.is_empty() {
+        request["secrets"] = secrets
+            .iter()
+            .map(|(name, value)| (name.to_string(), json!(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
     }
     let mut command = Command::new(exe);
     command

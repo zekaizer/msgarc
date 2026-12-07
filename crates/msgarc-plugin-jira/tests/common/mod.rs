@@ -473,18 +473,32 @@ impl Run {
     }
 }
 
-/// Runs `msgarc-plugin-jira` with `op`, the stored `items` after the request line, and `env` on
-/// top of the test's environment without the token variable and without the variables that name
-/// a proxy or except a host from one: no test depends on the shell that runs it.
+/// Runs `msgarc-plugin-jira` with `op`, `secrets` in the request, the stored `items` after the
+/// request line, and `env` as `send` passes it.
 pub fn plugin(
     op: &str,
     config: &Value,
     cursor: &Value,
+    secrets: &[(&str, &str)],
     env: &[(&str, &str)],
     items: &[Value],
 ) -> Run {
     let state = tempfile::tempdir().unwrap();
-    let request = json!({"protocol": 2, "op": op, "source": "jira", "cursor": cursor, "state_dir": state.path(), "config": config});
+    let mut request = json!({"protocol": 2, "op": op, "source": "jira", "cursor": cursor, "state_dir": state.path(), "config": config});
+    if !secrets.is_empty() {
+        request["secrets"] = secrets
+            .iter()
+            .map(|(name, value)| (name.to_string(), json!(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    send(&request, env, items)
+}
+
+/// Runs `msgarc-plugin-jira` with the request line `request`, the stored `items` after it, and
+/// `env` on top of the test's environment without the token variable and without the variables
+/// that name a proxy or except a host from one: no test depends on the shell that runs it.
+pub fn send(request: &Value, env: &[(&str, &str)], items: &[Value]) -> Run {
     let mut command = Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-jira"));
     for name in PROXY_VARIABLES.iter().chain(&["NO_PROXY", "no_proxy"]) {
         command.env_remove(name);
@@ -517,7 +531,7 @@ pub fn plugin(
     }
 }
 
-/// A fetch with the token set.
+/// A fetch with the token in the request.
 pub fn fetch(config: &Value, cursor: &Value) -> Run {
-    plugin("fetch", config, cursor, &[(TOKEN_ENV, TOKEN)], &[])
+    plugin("fetch", config, cursor, &[(TOKEN_ENV, TOKEN)], &[], &[])
 }

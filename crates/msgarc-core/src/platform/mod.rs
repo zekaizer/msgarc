@@ -246,6 +246,10 @@ pub fn working_dir_too_long(path: &Path) -> bool {
 /// folders, the locale, and what the platform needs to start a process at all.
 pub const PLUGIN_ENV: &[&str] = imp::PLUGIN_ENV;
 
+/// Set to `1` for every plugin the host starts, besides the variables of [`PLUGIN_ENV`]: Python on
+/// Windows writes the system code page to a pipe otherwise.
+pub const PYTHONUTF8: &str = "PYTHONUTF8";
+
 /// The processes that a plugin started, so that they can be ended together.
 pub struct ProcessGroup(imp::ProcessGroup);
 

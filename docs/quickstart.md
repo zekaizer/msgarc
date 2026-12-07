@@ -177,9 +177,9 @@ Add the account to the configuration, next to the sample source. On Windows the 
 
 ```toml
 [[source]]
-name   = "mail"
-plugin = "plugins/msgarc-plugin-imap"
-env    = ["MSGARC_IMAP_PASSWORD"]
+name    = "mail"
+plugin  = "plugins/msgarc-plugin-imap"
+secrets = ["MSGARC_IMAP_PASSWORD"]
 
 [source.config]
 host         = "imap.example.com"
@@ -187,7 +187,7 @@ user         = "me@example.com"
 password_env = "MSGARC_IMAP_PASSWORD"
 ```
 
-The password never goes into the configuration. The plugin reads it from the environment variable named in `password_env`, and the daemon passes on only the variables listed in `env`, so the daemon itself must have the variable. Many providers require an app password for IMAP instead of the account password.
+The password never goes into the configuration. `password_env` names the environment variable that holds it, and `secrets` lists that variable: the daemon reads it from its own environment and hands the value to the plugin with each request, so the daemon itself must have the variable. Many providers require an app password for IMAP instead of the account password.
 
 The daemon reads the configuration only when it starts. Stop it, then start it again from a shell that holds the password. Each command below reads the password without echoing it or leaving it in the shell history.
 

@@ -4,6 +4,14 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- A source takes `secrets`, a list of the variables that hold its password or token ([ADR 0018](docs/adr/0018-plugins-receive-secrets-in-the-request.md)). Each time the plugin runs, msgarc reads the values from its own environment and sends them in the request, in the field `secrets`, with every op but `describe`. That is the environment of the daemon, except for `msgarc plugin check NAME --fetch`, which reads them from the environment of the shell that runs it. They never become variables of the plugin's environment, so a plugin that runs on another machine through `ssh` gets them over its connection, and nothing has to be set on that machine. Only `fetch` needs them all: a name that is not set, or whose value is not UTF-8, fails the run of that source before msgarc starts the plugin for `fetch`, and the message gives the name only. `annotate` follows a `fetch` of the same run. `msgarc attachment get` and the removal of owned originals run without the secrets that cannot be read, unset or not UTF-8, so they do not wait for the password of a retired account. `msgarc plugin check NAME` without `--fetch` needs none of them. A name in `secrets` may not also be in `env`, nor be a variable that every plugin receives, such as `PATH`, nor be listed twice; letter case does not tell two names apart for any of these rules. The protocol stays version 2: the field is optional.
+
+### Changed
+
+- `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-jira` look the variable of `password_env` or `token_env` up in the request's `secrets` first, under its exact name and then under one that differs in letter case only, and in their environment second. A source that still lists the variable in `env` works as before. To move it to `secrets` on a source that runs its plugin through `ssh`, update the plugin on the remote machine first: a plugin of an earlier release ignores `secrets` and finds no password. The message for a variable that is set in neither place says to list it in the source's `secrets`, and the one for a value that is not UTF-8 says that the value is in the environment.
+
 ## [0.0.8] - 2026-12-06
 
 ### Added
