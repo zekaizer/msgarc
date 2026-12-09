@@ -259,7 +259,37 @@ pub struct Item<V> {
     /// What the item is, as `class/name`. None: a message between people.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// When the source last edited the item, RFC 3339 with an offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_ts: Option<String>,
+    /// Every reaction the item has at the source. None: not known, and the stored ones stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<Vec<Reaction>>,
 }
+
+/// One person's reaction with one key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    /// 1 to [`MAX_REACTION_KEY_CHARS`] characters.
+    pub key: String,
+    /// At least one of `id` and `name`.
+    #[serde(default)]
+    pub sender: Reactor,
+    /// RFC 3339 with an offset; None when the source does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reactor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// The longest `key` of a reaction, in characters.
+pub const MAX_REACTION_KEY_CHARS: usize = 128;
 
 /// The classes of a category, which the host treats differently.
 pub const CATEGORY_CLASSES: [&str; 2] = ["noise", "auto"];
@@ -807,6 +837,8 @@ mod tests {
             extra: None::<Value>,
             restrictions: vec![],
             category: None,
+            edited_ts: None,
+            reactions: None,
         }));
         assert_eq!(
             serde_json::to_value(&item).unwrap(),
@@ -815,6 +847,58 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Record::<Value>::Done).unwrap(),
             json!({"type": "done"})
+        );
+    }
+
+    #[test]
+    fn reactions_tell_none_apart_from_not_known() {
+        let read = |line: Value| match serde_json::from_value::<Record<Value>>(line).unwrap() {
+            Record::Item(item) => *item,
+            other => panic!("not an item: {other:?}"),
+        };
+        let base = json!({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-01-01T00:00:00Z", "text": "t"});
+        assert_eq!(read(base.clone()).reactions, None);
+
+        let mut none = base.clone();
+        none["reactions"] = json!([]);
+        assert_eq!(read(none.clone()).reactions, Some(vec![]));
+        assert_eq!(
+            serde_json::to_value(Record::Item(Box::new(read(none.clone())))).unwrap(),
+            none
+        );
+
+        let mut some = base;
+        some["edited_ts"] = json!("2026-01-01T00:05:00Z");
+        some["reactions"] = json!([
+            {"key": "ok", "sender": {"id": "u7", "name": "Kim"}, "ts": "2026-01-01T00:01:00Z"},
+            {"key": "like", "sender": {"name": "Lee"}}
+        ]);
+        let item = read(some.clone());
+        assert_eq!(item.edited_ts.as_deref(), Some("2026-01-01T00:05:00Z"));
+        assert_eq!(
+            item.reactions,
+            Some(vec![
+                Reaction {
+                    key: "ok".into(),
+                    sender: Reactor {
+                        id: Some("u7".into()),
+                        name: Some("Kim".into())
+                    },
+                    ts: Some("2026-01-01T00:01:00Z".into()),
+                },
+                Reaction {
+                    key: "like".into(),
+                    sender: Reactor {
+                        id: None,
+                        name: Some("Lee".into())
+                    },
+                    ts: None,
+                },
+            ])
+        );
+        assert_eq!(
+            serde_json::to_value(Record::Item(Box::new(item))).unwrap(),
+            some
         );
     }
 }

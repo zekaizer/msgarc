@@ -4,7 +4,7 @@ use super::{Job, Progress};
 use crate::clock::Clock;
 use crate::config::is_restriction_name;
 use crate::plugin::{Describe, Item, Plugin, PluginError, Record, Value};
-use crate::store::{JobStatus, NewItem, SourceRow, Stage, Store, Tx, Upsert};
+use crate::store::{JobStatus, NewItem, NewReaction, SourceRow, Stage, Store, Tx, Upsert};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -264,12 +264,52 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
             item.id
         )));
     }
-    let ts: jiff::Timestamp = item.ts.parse().map_err(|_| {
-        invalid(format!(
-            "item {:?}: ts is not an RFC 3339 time with an offset",
-            item.id
-        ))
-    })?;
+    let time = |field: &str, text: &str| -> Result<i64> {
+        let ts: jiff::Timestamp = text.parse().map_err(|_| {
+            invalid(format!(
+                "item {:?}: {field} is not an RFC 3339 time with an offset",
+                item.id
+            ))
+        })?;
+        Ok(ts.as_millisecond())
+    };
+    let ts_ms = time("ts", &item.ts)?;
+    let edited_ms = item
+        .edited_ts
+        .as_deref()
+        .map(|text| time("edited_ts", text))
+        .transpose()?;
+    let mut reactions = None;
+    if let Some(stated) = item.reactions {
+        let mut kept = Vec::with_capacity(stated.len());
+        for reaction in stated {
+            let chars = reaction.key.chars().count();
+            if chars == 0 || chars > msgarc_protocol::MAX_REACTION_KEY_CHARS {
+                return Err(invalid(format!(
+                    "item {:?}: the key of a reaction has 1 to {} characters",
+                    item.id,
+                    msgarc_protocol::MAX_REACTION_KEY_CHARS
+                )));
+            }
+            if reaction.sender.id.is_none() && reaction.sender.name.is_none() {
+                return Err(invalid(format!(
+                    "item {:?}: a reaction needs a sender id or a sender name",
+                    item.id
+                )));
+            }
+            let ts_ms = match &reaction.ts {
+                Some(text) => Some(time("the ts of a reaction", text)?),
+                None => None,
+            };
+            kept.push(NewReaction {
+                key: reaction.key,
+                sender_id: reaction.sender.id,
+                sender_name: reaction.sender.name,
+                ts_ms,
+            });
+        }
+        reactions = Some(kept);
+    }
     // The queries sort an item without `seq` as this value; a real one would tie with it.
     if item.seq == Some(i64::MIN) {
         return Err(invalid(format!(
@@ -331,6 +371,8 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
     Ok(NewItem {
         restriction_mask: tx.restriction_mask(&item.restrictions)?,
         category: item.category,
+        edited_ms,
+        reactions,
         attachments,
         extra: item.extra.as_ref().map(|extra| extra.to_string()),
         recipients: item.recipients,
@@ -340,7 +382,7 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
         container_name: item.container.name,
         sender_id: item.sender.id,
         sender_name: item.sender.name,
-        ts_ms: ts.as_millisecond(),
+        ts_ms,
         seq: item.seq,
         title: item.title,
         text: item.text,
@@ -1212,6 +1254,128 @@ mod tests {
             assert_eq!(texts(&store), ["하나"], "{bad}");
             assert_eq!(last_job(&store).0, "failed");
         }
+    }
+
+    /// `(key, who, sender_id, sender_name, ts_ms, observed_ms)`.
+    type ReactionRow = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        i64,
+    );
+
+    /// Every reaction, in key order.
+    fn reactions(store: &Store) -> Vec<ReactionRow> {
+        let mut statement = store
+            .conn()
+            .prepare(
+                "SELECT key, who, sender_id, sender_name, ts_ms, observed_ms FROM item_reactions ORDER BY key, who",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn r52_reactions_and_the_edit_time_of_a_record_are_stored() {
+        let store = Store::open_in_memory().unwrap();
+        let mut record = item("1", "내일 10시 괜찮을까요?");
+        record["edited_ts"] = json!("2026-11-27T19:40:00+09:00");
+        record["reactions"] = json!([
+            {"key": "ok", "sender": {"id": "u7", "name": "김서연"}, "ts": "2026-11-27T19:36:00+09:00"},
+            {"key": "like", "sender": {"name": "이도윤"}},
+        ]);
+        assert_eq!(ingest(&store, &Fake::new(vec![record])).error, None);
+
+        assert_eq!(
+            count(&store, "SELECT edited_ms FROM items"),
+            1_795_776_000_000
+        );
+        assert_eq!(
+            reactions(&store),
+            [
+                (
+                    "like".into(),
+                    "n이도윤".into(),
+                    None,
+                    Some("이도윤".into()),
+                    None,
+                    1_000
+                ),
+                (
+                    "ok".into(),
+                    "iu7".into(),
+                    Some("u7".into()),
+                    Some("김서연".into()),
+                    Some(1_795_775_760_000),
+                    1_000
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn r52_reactions_or_an_edit_time_the_host_cannot_accept_fail_the_run() {
+        let with = |field: &str, value: Value| {
+            let mut record = item("2", "둘");
+            record[field] = value;
+            record
+        };
+        let bad_records = [
+            with("reactions", json!([{"key": "", "sender": {"name": "n"}}])),
+            with(
+                "reactions",
+                json!([{"key": "가".repeat(129), "sender": {"name": "n"}}]),
+            ),
+            with("reactions", json!([{"key": "ok", "sender": {}}])),
+            with("reactions", json!([{"key": "ok"}])),
+            with(
+                "reactions",
+                json!([{"key": "ok", "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00"}]),
+            ),
+            with("edited_ts", json!("yesterday")),
+            with("edited_ts", json!("2026-11-27T19:35:00")),
+        ];
+        for bad in bad_records {
+            let store = Store::open_in_memory().unwrap();
+            let report = ingest(
+                &store,
+                &Fake::new(vec![item("1", "하나"), cursor(1), bad.clone()]),
+            );
+            assert!(report.error.is_some(), "{bad}");
+            assert!(
+                report.error.as_ref().unwrap().contains("item \"2\""),
+                "{:?}",
+                report.error
+            );
+            assert_eq!(texts(&store), ["하나"], "{bad}");
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let key = "가".repeat(128);
+        let report = ingest(
+            &store,
+            &Fake::new(vec![with(
+                "reactions",
+                json!([{"key": key, "sender": {"name": "n"}}]),
+            )]),
+        );
+        assert_eq!(report.error, None);
+        assert_eq!(count(&store, "SELECT count(*) FROM item_reactions"), 1);
     }
 
     #[test]

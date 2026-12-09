@@ -103,10 +103,10 @@ const vectors = [
     expect: [
       { type: 'item', id: MEETING + '/1790000500001', container: { id: MEETING }, sender: { id: DANA, name: 'Dana in the token' },
         ts: new Date(1790000500001).toISOString(), text: '파일 두 개',
-        attachments: [{ name: 'notes.txt' }, { name: '주간보고.pptx' }], extra: { message_type: 'RichText/Html' } },
+        attachments: [{ name: 'notes.txt' }, { name: '주간보고.pptx' }], extra: { message_type: 'RichText/Html' }, reactions: [] },
       { type: 'item', id: MEETING + '/1790000500002', container: { id: MEETING }, sender: { id: DANA, name: 'Dana Example' },
         ts: new Date(1790000500002).toISOString(), text: 'No properties', reply_to: MEETING + '/1790000500001',
-        extra: { message_type: 'Text' } },
+        extra: { message_type: 'Text' }, reactions: [] },
       { type: 'delete', id: MEETING + '/1790000500003' },
     ] },
   // `v8.serialize` writes the typed array as a host object.

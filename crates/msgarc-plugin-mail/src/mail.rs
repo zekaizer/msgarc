@@ -344,6 +344,8 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         extra: Some(Value::Object(extra)),
         restrictions: Vec::new(),
         category: None,
+        edited_ts: None,
+        reactions: None,
     };
     // The body gives way until the line fits; the other fields are bounded above.
     while line_len(&item) >= msgarc_protocol::MAX_LINE_BYTES && !item.text.is_empty() {

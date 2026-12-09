@@ -43,6 +43,8 @@ fn item(id: &str, container: (&str, &str), at: &str, sender: &str, text: &str) -
         folder: None,
         restriction_mask: 0,
         category: None,
+        edited_ms: None,
+        reactions: None,
     }
 }
 
@@ -5314,4 +5316,180 @@ fn r26_a_scope_never_gets_the_sender_names_that_a_wider_scope_read() {
             );
         }
     }
+}
+
+fn reacted(
+    key: &str,
+    id: Option<&str>,
+    name: Option<&str>,
+    at: Option<&str>,
+) -> crate::store::NewReaction {
+    crate::store::NewReaction {
+        key: key.to_string(),
+        sender_id: id.map(str::to_string),
+        sender_name: name.map(str::to_string),
+        ts_ms: at.map(ms),
+    }
+}
+
+/// A chat whose question `m1` was edited and acknowledged; the run that stored it ran at
+/// 2026-11-28T10:00 KST.
+fn acknowledged(reactions: Vec<crate::store::NewReaction>) -> Fixture {
+    let mut f = Fixture::new();
+    f.source("chat", "chat", vec![], &[]);
+    let source = f.store.source("chat").unwrap().unwrap().id;
+    let mut question = item(
+        "m1",
+        ("r1", "팀방"),
+        "27T09:05",
+        "홍길동",
+        "내일 회의 괜찮을까요",
+    );
+    question.edited_ms = Some(ms("2026-11-27T09:10:00+09:00"));
+    question.reactions = Some(reactions);
+    let tx = f.store.begin().unwrap();
+    for message in [
+        question,
+        item(
+            "m2",
+            ("r1", "팀방"),
+            "27T09:20",
+            "김서연",
+            "회의 자료 올렸어요",
+        ),
+    ] {
+        tx.upsert_item(source, &message, ms("2026-11-28T10:00:00+09:00"), false)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    f
+}
+
+#[test]
+fn r52_every_line_shows_the_reactions_of_its_item_by_key_and_its_edit_time() {
+    let f = acknowledged(vec![
+        reacted("ok", Some("u7"), Some("김서연"), None),
+        reacted(
+            "like",
+            None,
+            Some("이도윤"),
+            Some("2026-11-27T09:06:00+09:00"),
+        ),
+        reacted("ok", Some("u9"), None, None),
+        // Stated after u7, so listed after them although its id sorts first.
+        reacted("ok", Some("u3"), Some("정민준"), None),
+        reacted("like", Some("u10"), Some("박지후"), None),
+    ]);
+    let shown = json!({
+        "edited_at": "2026-11-27T09:10:00+09:00",
+        "reactions": [
+            {"key": "like", "count": 2, "by": ["이도윤", "박지후"],
+             "at": "2026-11-27T09:06:00+09:00", "not_after": "2026-11-28T10:00:00+09:00"},
+            {"key": "ok", "count": 3, "by": ["김서연", "정민준"],
+             "not_after": "2026-11-28T10:00:00+09:00"},
+        ],
+    });
+    let id = f.id("m1");
+    let lines = [
+        answer(
+            &f,
+            Tool::Search,
+            json!({"query": "회의", "order": "oldest"}),
+        )
+        .unwrap()["hits"][0]["lines"]
+            .clone(),
+        answer(&f, Tool::Context, json!({"item_id": id})).unwrap()["items"].clone(),
+        answer(&f, Tool::Range, json!({"container_id": 1})).unwrap()["items"].clone(),
+    ];
+    for lines in lines {
+        let question = lines
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|line| line["source_item_id"] == "m1")
+            .unwrap();
+        assert_eq!(question["edited_at"], shown["edited_at"], "{lines}");
+        assert_eq!(question["reactions"], shown["reactions"], "{lines}");
+        assert_eq!(question.get("reactions_more"), None);
+        for line in lines.as_array().unwrap() {
+            if line["source_item_id"] == "m2" {
+                assert_eq!(line.get("edited_at"), None);
+                assert_eq!(line.get("reactions"), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn r52_keys_without_a_time_stand_in_the_order_the_record_states_them() {
+    let f = acknowledged(vec![
+        reacted("ok", Some("u7"), Some("김서연"), None),
+        reacted("heart", Some("u8"), Some("이도윤"), None),
+        reacted("ack", Some("u9"), Some("박지후"), None),
+    ]);
+    let context = answer(
+        &f,
+        Tool::Context,
+        json!({"item_id": f.id("m1"), "before": 0, "after": 0}),
+    )
+    .unwrap();
+    let keys: Vec<&str> = context["items"][0]["reactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["ok", "heart", "ack"]);
+}
+
+#[test]
+fn r52_a_line_shows_20_names_of_a_key_and_20_keys() {
+    let f = acknowledged(
+        (0..25)
+            .map(|n| {
+                reacted(
+                    "like",
+                    Some(&format!("u{n:02}")),
+                    Some(&format!("동료{n:02}")),
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let context = answer(
+        &f,
+        Tool::Context,
+        json!({"item_id": f.id("m1"), "before": 0, "after": 0}),
+    )
+    .unwrap();
+    let line = &context["items"][0];
+    let group = &line["reactions"][0];
+    assert_eq!(group["count"], 25);
+    let names = group["by"].as_array().unwrap();
+    assert_eq!(names.len(), 20);
+    assert_eq!(
+        (names[0].as_str(), names[19].as_str()),
+        (Some("동료00"), Some("동료19"))
+    );
+    assert_eq!(line.get("reactions_more"), None);
+
+    let f = acknowledged(
+        (0..25)
+            .map(|n| reacted(&format!("k{n:02}"), Some("u7"), Some("김서연"), None))
+            .collect(),
+    );
+    let context = answer(
+        &f,
+        Tool::Context,
+        json!({"item_id": f.id("m1"), "before": 0, "after": 0}),
+    )
+    .unwrap();
+    let line = &context["items"][0];
+    let keys = line["reactions"].as_array().unwrap();
+    assert_eq!(keys.len(), 20);
+    assert_eq!(
+        (keys[0]["key"].as_str(), keys[19]["key"].as_str()),
+        (Some("k00"), Some("k19"))
+    );
+    assert_eq!(line["reactions_more"], 5);
 }

@@ -2,6 +2,18 @@
 
 All notable changes to msgarc are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as [docs/dev/versioning.md](docs/dev/versioning.md) describes. `0.0.z` releases are alpha: any of them may break any contract.
 
+## [Unreleased]
+
+### Added
+
+- A plugin may write the reactions to an item and when its source last edited it ([ADR 0019](docs/adr/0019-items-carry-the-reactions-and-the-edit-time-their-source-shows.md)). An `item` record takes `edited_ts` and `reactions`, every reaction the item has at the source, each `{key, sender: {id, name}, ts}`. A record without `reactions` keeps the stored ones, and `[]` deletes them. msgarc keeps when it first stored each reaction. A change of reactions or of the edit time alone indexes and embeds nothing again. A reaction without a key, with a key of more than 128 characters, or with neither a sender id nor a sender name, and a time without an offset, fail the run. The protocol stays version 2: the fields are optional.
+- `msgarc-plugin-teams` writes the edit time of a message from `properties.edittime` and its reactions from `properties.emotions`, with the name of who reacted where the cache holds their profile. The shape of `emotions` was not seen in a cache of the current client: a message whose `emotions` do not read is written without reactions and with a warning, and `--stats` prints the lines `edited`, `with reactions`, `reactions` and `reactions that do not read`, so that a cache can be checked before its reactions are relied on.
+- A line of `search`, `context` and `range` shows `edited_at` and the reactions of its item by key, earliest first: `count` people reacted with the key, `by` names those the source named, `at` is the earliest time the source gave for one of them, and `not_after`, for reactions without a time, is when msgarc first stored the earliest of them, before which it was made. Reactions without a time stand in the order the plugin wrote them. A line lists 20 keys and 20 names of each, and counts the other keys in `reactions_more`.
+
+### Changed
+
+- The database schema is version 8. `items` gains `edited_ms`, and the table `item_reactions` is new. The migration runs when the daemon starts and cannot be undone.
+
 ## [0.0.9] - 2026-12-07
 
 ### Added

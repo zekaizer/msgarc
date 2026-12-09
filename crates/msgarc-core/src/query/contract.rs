@@ -13,6 +13,10 @@ pub const MAX_TEXT_CHARS: usize = 4000;
 /// Recipients a line shows at most; a line with more is marked truncated.
 pub const MAX_RECIPIENTS: usize = 50;
 
+/// The most keys of reactions a line lists, and the most names it lists of one key;
+/// `reactions_more` counts the keys left out, and `count` the people of a key.
+pub const MAX_REACTIONS: usize = 20;
+
 #[derive(Debug)]
 pub enum QueryError {
     /// An argument is malformed or out of range. The text is for the caller.
@@ -327,6 +331,15 @@ pub struct Line {
     /// The file names of the item's attachments; their content is not stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+    /// When the source last edited the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
+    /// The reactions to the item by key, earliest key first, at most `MAX_REACTIONS` keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<LineReaction>,
+    /// How many keys `reactions` leaves out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reactions_more: usize,
     /// The item matched the search terms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hit: bool,
@@ -337,6 +350,24 @@ pub struct Line {
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// The reactions of one key. At least one of `at` and `not_after` is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineReaction {
+    pub key: String,
+    /// How many people reacted with the key.
+    pub count: usize,
+    /// The names of the first `MAX_REACTIONS` of them that the source named, earliest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by: Vec<String>,
+    /// The earliest time the source gave for a reaction of the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// When the archive first stored the earliest stored reaction of the key that has no time of
+    /// its own: that reaction was made before then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
