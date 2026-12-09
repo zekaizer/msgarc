@@ -331,26 +331,34 @@ impl Archive<'_> {
         let mut cut_reactor = false;
         let mut all = 0;
         let mut statement = self.store.conn().prepare_cached(
-            "SELECT key, sender_name, ts_ms, observed_ms, count(*) OVER () FROM item_reactions
-             WHERE item_id = ?1 ORDER BY coalesce(ts_ms, observed_ms), key, who LIMIT ?2",
+            "SELECT key, count(*),
+                    json_group_array(sender_name ORDER BY coalesce(ts_ms, observed_ms), pos)
+                        FILTER (WHERE sender_name IS NOT NULL),
+                    min(ts_ms), min(observed_ms) FILTER (WHERE ts_ms IS NULL), count(*) OVER ()
+             FROM item_reactions WHERE item_id = ?1 GROUP BY key
+             ORDER BY min(coalesce(ts_ms, observed_ms)), min(pos) LIMIT ?2",
         )?;
         let reactions = statement
             .query_map(params![row.id, MAX_REACTIONS as i64], |r| {
-                let by = r.get::<_, Option<String>>(1)?.map(|name| {
-                    let (name, cut_name) = cut(&name);
-                    cut_reactor |= cut_name;
-                    name
-                });
-                let at: Option<i64> = r.get(2)?;
-                all = r.get::<_, i64>(4)? as usize;
+                let names: String = r.get(2)?;
+                let names: Vec<String> =
+                    serde_json::from_str(&names).expect("json_group_array gives an array of texts");
+                let by = names
+                    .iter()
+                    .take(MAX_REACTIONS)
+                    .map(|name| {
+                        let (name, cut_name) = cut(name);
+                        cut_reactor |= cut_name;
+                        name
+                    })
+                    .collect();
+                all = r.get::<_, i64>(5)? as usize;
                 Ok(LineReaction {
                     key: r.get(0)?,
+                    count: r.get::<_, i64>(1)? as usize,
                     by,
-                    at: at.map(|ms| self.ts(ms)),
-                    not_after: match at {
-                        Some(_) => None,
-                        None => Some(self.ts(r.get(3)?)),
-                    },
+                    at: r.get::<_, Option<i64>>(3)?.map(|ms| self.ts(ms)),
+                    not_after: r.get::<_, Option<i64>>(4)?.map(|ms| self.ts(ms)),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

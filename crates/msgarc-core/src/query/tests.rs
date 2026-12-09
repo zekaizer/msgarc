@@ -5366,7 +5366,7 @@ fn acknowledged(reactions: Vec<crate::store::NewReaction>) -> Fixture {
 }
 
 #[test]
-fn r52_every_line_shows_the_reactions_and_the_edit_time_of_its_item() {
+fn r52_every_line_shows_the_reactions_of_its_item_by_key_and_its_edit_time() {
     let f = acknowledged(vec![
         reacted("ok", Some("u7"), Some("김서연"), None),
         reacted(
@@ -5376,13 +5376,17 @@ fn r52_every_line_shows_the_reactions_and_the_edit_time_of_its_item() {
             Some("2026-11-27T09:06:00+09:00"),
         ),
         reacted("ok", Some("u9"), None, None),
+        // Stated after u7, so listed after them although its id sorts first.
+        reacted("ok", Some("u3"), Some("정민준"), None),
+        reacted("like", Some("u10"), Some("박지후"), None),
     ]);
     let shown = json!({
         "edited_at": "2026-11-27T09:10:00+09:00",
         "reactions": [
-            {"key": "like", "by": "이도윤", "at": "2026-11-27T09:06:00+09:00"},
-            {"key": "ok", "by": "김서연", "not_after": "2026-11-28T10:00:00+09:00"},
-            {"key": "ok", "not_after": "2026-11-28T10:00:00+09:00"},
+            {"key": "like", "count": 2, "by": ["이도윤", "박지후"],
+             "at": "2026-11-27T09:06:00+09:00", "not_after": "2026-11-28T10:00:00+09:00"},
+            {"key": "ok", "count": 3, "by": ["김서연", "정민준"],
+             "not_after": "2026-11-28T10:00:00+09:00"},
         ],
     });
     let id = f.id("m1");
@@ -5417,7 +5421,29 @@ fn r52_every_line_shows_the_reactions_and_the_edit_time_of_its_item() {
 }
 
 #[test]
-fn r52_a_line_shows_20_reactions_and_counts_the_others() {
+fn r52_keys_without_a_time_stand_in_the_order_the_record_states_them() {
+    let f = acknowledged(vec![
+        reacted("ok", Some("u7"), Some("김서연"), None),
+        reacted("heart", Some("u8"), Some("이도윤"), None),
+        reacted("ack", Some("u9"), Some("박지후"), None),
+    ]);
+    let context = answer(
+        &f,
+        Tool::Context,
+        json!({"item_id": f.id("m1"), "before": 0, "after": 0}),
+    )
+    .unwrap();
+    let keys: Vec<&str> = context["items"][0]["reactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["ok", "heart", "ack"]);
+}
+
+#[test]
+fn r52_a_line_shows_20_names_of_a_key_and_20_keys() {
     let f = acknowledged(
         (0..25)
             .map(|n| {
@@ -5437,14 +5463,33 @@ fn r52_a_line_shows_20_reactions_and_counts_the_others() {
     )
     .unwrap();
     let line = &context["items"][0];
-    let names: Vec<&str> = line["reactions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|reaction| reaction["by"].as_str().unwrap())
-        .collect();
+    let group = &line["reactions"][0];
+    assert_eq!(group["count"], 25);
+    let names = group["by"].as_array().unwrap();
     assert_eq!(names.len(), 20);
-    assert_eq!(names[0], "동료00");
-    assert_eq!(names[19], "동료19");
+    assert_eq!(
+        (names[0].as_str(), names[19].as_str()),
+        (Some("동료00"), Some("동료19"))
+    );
+    assert_eq!(line.get("reactions_more"), None);
+
+    let f = acknowledged(
+        (0..25)
+            .map(|n| reacted(&format!("k{n:02}"), Some("u7"), Some("김서연"), None))
+            .collect(),
+    );
+    let context = answer(
+        &f,
+        Tool::Context,
+        json!({"item_id": f.id("m1"), "before": 0, "after": 0}),
+    )
+    .unwrap();
+    let line = &context["items"][0];
+    let keys = line["reactions"].as_array().unwrap();
+    assert_eq!(keys.len(), 20);
+    assert_eq!(
+        (keys[0]["key"].as_str(), keys[19]["key"].as_str()),
+        (Some("k00"), Some("k19"))
+    );
     assert_eq!(line["reactions_more"], 5);
 }
