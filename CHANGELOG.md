@@ -2,6 +2,16 @@
 
 All notable changes to msgarc are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as [docs/dev/versioning.md](docs/dev/versioning.md) describes. `0.0.z` releases are alpha: any of them may break any contract.
 
+## [Unreleased]
+
+### Added
+
+- A plugin may write the reactions to an item and when its source last edited it ([ADR 0019](docs/adr/0019-items-carry-the-reactions-and-the-edit-time-their-source-shows.md)). An `item` record takes `edited_ts` and `reactions`, every reaction the item has at the source, each `{key, sender: {id, name}, ts}`. A record without `reactions` keeps the stored ones, and `[]` deletes them. msgarc keeps when it first stored each reaction. A change of reactions or of the edit time alone indexes and embeds nothing again. A reaction without a key, with a key of more than 128 characters, or with neither a sender id nor a sender name, and a time without an offset, fail the run. The protocol stays version 2: the fields are optional.
+
+### Changed
+
+- The database schema is version 8. `items` gains `edited_ms`, and the table `item_reactions` is new. The migration runs when the daemon starts and cannot be undone.
+
 ## [0.0.9] - 2026-12-07
 
 ### Added

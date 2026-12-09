@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v5.sql"),
     include_str!("store/schema_v6.sql"),
     include_str!("store/schema_v7.sql"),
+    include_str!("store/schema_v8.sql"),
 ];
 
 /// `restrictions.id` is a bit position, and SQLite integers are signed.
@@ -88,6 +89,19 @@ pub struct NewItem {
     pub restriction_mask: i64,
     /// `class/name`, already checked with `msgarc_protocol::category_parts`.
     pub category: Option<String>,
+    /// When the source last edited the item. None keeps the stored one.
+    pub edited_ms: Option<i64>,
+    /// Every reaction the item has at the source. None: not known, and the stored ones stay.
+    pub reactions: Option<Vec<NewReaction>>,
+}
+
+/// One person's reaction with one key; at least one of `sender_id` and `sender_name` is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewReaction {
+    pub key: String,
+    pub sender_id: Option<String>,
+    pub sender_name: Option<String>,
+    pub ts_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +115,8 @@ pub enum Upsert {
     Restricted,
     /// Only the attachments changed. The item is due for re-indexing when their names did.
     Reattached,
+    /// Only the reactions or the edit time changed. Nothing is due.
+    Amended,
     /// The user removed this item (ADR 0009); what the source sent was not stored.
     Removed,
     Unchanged,
@@ -678,6 +694,8 @@ impl Tx<'_> {
                     .query_map([row.get::<_, i64>(13)?], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?,
                 category: row.get(14)?,
+                edited_ts: None,
+                reactions: None,
             };
             let size = serde_json::to_string(&item)
                 .expect("an item has only string keys")
@@ -779,6 +797,7 @@ impl Tx<'_> {
             )?;
             let id = self.tx.last_insert_rowid();
             self.write_recipients(id, &item.recipients)?;
+            self.amend(id, item, now_ms)?;
             let attachments: Vec<_> = item
                 .attachments
                 .iter()
@@ -832,6 +851,7 @@ impl Tx<'_> {
             )?;
             self.write_recipients(id, &item.recipients)?;
             self.settle_attachments(source_id, id, &item.attachments)?;
+            self.amend(id, item, now_ms)?;
             // Chunks around the old position are stale as well as those around the new one.
             self.touch_container(old_container, old_ts)?;
             self.touch_container(container, item.ts_ms)?;
@@ -841,6 +861,7 @@ impl Tx<'_> {
             let reattached = self.settle_attachments(source_id, id, &item.attachments)?;
             let restricted = mask != old_mask;
             let recategorized = old_category != item.category;
+            let amended = self.amend(id, item, now_ms)?;
             if restricted || recategorized {
                 self.tx.execute(
                     "UPDATE items SET restriction_mask = ?2, category = ?3, category_name = ?4 WHERE id = ?1",
@@ -855,10 +876,66 @@ impl Tx<'_> {
                 Ok(Upsert::Restricted)
             } else if reattached {
                 Ok(Upsert::Reattached)
+            } else if amended {
+                Ok(Upsert::Amended)
             } else {
                 Ok(Upsert::Unchanged)
             }
         }
+    }
+
+    /// Stores the edit time and the reactions of `item` where it states them. A reaction stated
+    /// again keeps its `observed_ms`, a new one takes `now_ms`, and one no longer stated goes; of
+    /// one key and one person, the last counts. Returns whether anything changed.
+    fn amend(&self, id: i64, item: &NewItem, now_ms: i64) -> Result<bool> {
+        let mut changed = self
+            .tx
+            .prepare_cached("UPDATE items SET edited_ms = ?2 WHERE id = ?1 AND ?2 IS NOT NULL AND edited_ms IS NOT ?2")?
+            .execute(params![id, item.edited_ms])?;
+        let Some(reactions) = &item.reactions else {
+            return Ok(changed > 0);
+        };
+        let mut upsert = self.tx.prepare_cached(
+            "INSERT INTO item_reactions (item_id, key, who, sender_id, sender_name, ts_ms, observed_ms, pos)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (item_id, key, who) DO UPDATE SET
+                 sender_id = excluded.sender_id, sender_name = excluded.sender_name, ts_ms = excluded.ts_ms,
+                 pos = excluded.pos
+             WHERE sender_id IS NOT excluded.sender_id OR sender_name IS NOT excluded.sender_name
+                   OR ts_ms IS NOT excluded.ts_ms OR pos IS NOT excluded.pos",
+        )?;
+        let mut stated = Vec::with_capacity(reactions.len());
+        for (pos, reaction) in reactions.iter().enumerate() {
+            // The CHECK of the table refuses a reaction with neither.
+            let who = match (&reaction.sender_id, &reaction.sender_name) {
+                (Some(id), _) => format!("i{id}"),
+                (None, name) => format!("n{}", name.as_deref().unwrap_or_default()),
+            };
+            changed += upsert.execute(params![
+                id,
+                reaction.key,
+                who,
+                reaction.sender_id,
+                reaction.sender_name,
+                reaction.ts_ms,
+                now_ms,
+                pos as i64
+            ])?;
+            stated.push((reaction.key.as_str(), who));
+        }
+        changed += self
+            .tx
+            .prepare_cached(
+                // json_each has a column `key` of its own.
+                "DELETE FROM item_reactions WHERE item_id = ?1 AND NOT EXISTS
+                     (SELECT 1 FROM json_each(?2) s
+                      WHERE s.value ->> 0 = item_reactions.key AND s.value ->> 1 = item_reactions.who)",
+            )?
+            .execute(params![
+                id,
+                serde_json::to_string(&stated).expect("strings serialize")
+            ])?;
+        Ok(changed > 0)
     }
 
     /// Replaces the recipients of an item.
@@ -1042,9 +1119,11 @@ impl Tx<'_> {
                 .execute("DELETE FROM item_attachments WHERE item_id = ?1", [id])?;
             self.tx
                 .execute("DELETE FROM item_recipients WHERE item_id = ?1", [id])?;
+            self.tx
+                .execute("DELETE FROM item_reactions WHERE item_id = ?1", [id])?;
             self.tx.execute(
                 "UPDATE items SET text = '', title = NULL, sender_id = NULL, sender_name = NULL, reply_to = NULL,
-                                  extra = NULL, folder = NULL, category = NULL, category_name = NULL,
+                                  extra = NULL, folder = NULL, category = NULL, category_name = NULL, edited_ms = NULL,
                                   content_hash = x'',
                                   deleted_at = coalesce(deleted_at, ?2), removed_at = ?2, removed_reason = ?3,
                                   fts_version = NULL
@@ -1248,6 +1327,8 @@ mod tests {
             folder: None,
             restriction_mask: 0,
             category: None,
+            edited_ms: None,
+            reactions: None,
         }
     }
 
@@ -1269,7 +1350,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -1450,6 +1531,304 @@ mod tests {
         assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 2);
     }
 
+    fn reaction(
+        key: &str,
+        id: Option<&str>,
+        name: Option<&str>,
+        ts_ms: Option<i64>,
+    ) -> NewReaction {
+        NewReaction {
+            key: key.to_string(),
+            sender_id: id.map(str::to_string),
+            sender_name: name.map(str::to_string),
+            ts_ms,
+        }
+    }
+
+    /// `(key, who, sender_name, ts_ms, observed_ms)`.
+    type ReactionRow = (String, String, Option<String>, Option<i64>, i64);
+
+    /// Every reaction, in key order.
+    fn reactions_of(store: &Store) -> Vec<ReactionRow> {
+        let mut statement = store
+            .conn
+            .prepare("SELECT key, who, sender_name, ts_ms, observed_ms FROM item_reactions ORDER BY key, who")
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// Marks every item indexed and every container chunked, so that a test sees what an upsert asks for.
+    fn settled(tx: &Tx<'_>) {
+        tx.tx
+            .execute_batch(
+                "UPDATE items SET fts_version = 1; UPDATE containers SET dirty_from_ms = NULL;",
+            )
+            .unwrap();
+    }
+
+    fn asks_nothing_again(tx: &Tx<'_>) {
+        let (indexed, chunked): (Option<i64>, Option<i64>) = tx
+            .tx
+            .query_row(
+                "SELECT (SELECT min(fts_version) FROM items), (SELECT min(dirty_from_ms) FROM containers)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((indexed, chunked), (Some(1), None));
+    }
+
+    #[test]
+    fn r52_reactions_are_kept_when_not_stated_and_replaced_when_stated() {
+        let (store, source) = store_with_source();
+        let mut message = item("m1", 5_000, "내일 10시 괜찮을까요?");
+        message.reactions = Some(vec![
+            reaction("ok", Some("u7"), Some("김서연"), None),
+            reaction("like", None, Some("이도윤"), Some(5_500)),
+        ]);
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &message, 10, false).unwrap(),
+            Upsert::Inserted
+        );
+        settled(&tx);
+        let first = vec![
+            (
+                "like".to_string(),
+                "n이도윤".to_string(),
+                Some("이도윤".to_string()),
+                Some(5_500),
+                10,
+            ),
+            (
+                "ok".to_string(),
+                "iu7".to_string(),
+                Some("김서연".to_string()),
+                None,
+                10,
+            ),
+        ];
+        tx.commit().unwrap();
+        assert_eq!(reactions_of(&store), first);
+
+        let tx = store.begin().unwrap();
+        message.reactions = None;
+        assert_eq!(
+            tx.upsert_item(source, &message, 20, false).unwrap(),
+            Upsert::Unchanged
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            reactions_of(&store),
+            first,
+            "not known: the stored ones stay"
+        );
+
+        let tx = store.begin().unwrap();
+        // The same person renamed keeps the reaction, and its observation, by id.
+        message.reactions = Some(vec![
+            reaction("ok", Some("u7"), Some("김서연 (영업)"), None),
+            reaction("heart", Some("u8"), Some("박지후"), None),
+        ]);
+        assert_eq!(
+            tx.upsert_item(source, &message, 30, false).unwrap(),
+            Upsert::Amended
+        );
+        asks_nothing_again(&tx);
+        tx.commit().unwrap();
+        assert_eq!(
+            reactions_of(&store),
+            [
+                (
+                    "heart".to_string(),
+                    "iu8".to_string(),
+                    Some("박지후".to_string()),
+                    None,
+                    30
+                ),
+                (
+                    "ok".to_string(),
+                    "iu7".to_string(),
+                    Some("김서연 (영업)".to_string()),
+                    None,
+                    10
+                ),
+            ]
+        );
+
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &message, 40, false).unwrap(),
+            Upsert::Unchanged
+        );
+        message.reactions = Some(vec![]);
+        assert_eq!(
+            tx.upsert_item(source, &message, 50, false).unwrap(),
+            Upsert::Amended
+        );
+        tx.commit().unwrap();
+        assert_eq!(reactions_of(&store), []);
+    }
+
+    #[test]
+    fn r52_reactions_keep_the_order_the_record_states_them() {
+        let (store, source) = store_with_source();
+        let order = |store: &Store| -> Vec<(String, i64)> {
+            store
+                .conn
+                .prepare("SELECT who, pos FROM item_reactions ORDER BY pos")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let mut message = item("m1", 5_000, "회의 끝");
+        message.reactions = Some(vec![
+            reaction("ok", Some("u7"), None, None),
+            reaction("ok", Some("u3"), None, None),
+        ]);
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &message, 10, false).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            order(&store),
+            [("iu7".to_string(), 0), ("iu3".to_string(), 1)]
+        );
+
+        message.reactions.as_mut().unwrap().reverse();
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &message, 20, false).unwrap(),
+            Upsert::Amended
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            order(&store),
+            [("iu3".to_string(), 0), ("iu7".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn r52_the_same_person_with_the_same_key_twice_counts_once() {
+        let (store, source) = store_with_source();
+        let mut message = item("m1", 5_000, "회의 끝");
+        message.reactions = Some(vec![
+            reaction("ok", Some("u7"), Some("김서연"), None),
+            reaction("ok", Some("u7"), Some("김서연"), Some(5_100)),
+            reaction("ok", None, Some("u7"), None),
+        ]);
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &message, 10, false).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            reactions_of(&store),
+            [
+                (
+                    "ok".to_string(),
+                    "iu7".to_string(),
+                    Some("김서연".to_string()),
+                    Some(5_100),
+                    10
+                ),
+                (
+                    "ok".to_string(),
+                    "nu7".to_string(),
+                    Some("u7".to_string()),
+                    None,
+                    10
+                ),
+            ],
+            "an id and a name that read alike are two people"
+        );
+    }
+
+    #[test]
+    fn r52_an_edit_time_is_replaced_when_stated_and_kept_otherwise() {
+        let (store, source) = store_with_source();
+        let edited = |store: &Store| one::<Option<i64>>(store, "SELECT edited_ms FROM items");
+        let mut message = item("m1", 5_000, "first");
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &message, 10, false).unwrap();
+        settled(&tx);
+        message.edited_ms = Some(6_000);
+        assert_eq!(
+            tx.upsert_item(source, &message, 20, false).unwrap(),
+            Upsert::Amended
+        );
+        asks_nothing_again(&tx);
+        tx.commit().unwrap();
+        assert_eq!(edited(&store), Some(6_000));
+
+        let tx = store.begin().unwrap();
+        message.edited_ms = None;
+        assert_eq!(
+            tx.upsert_item(source, &message, 30, false).unwrap(),
+            Upsert::Unchanged
+        );
+        tx.commit().unwrap();
+        assert_eq!(edited(&store), Some(6_000));
+
+        let tx = store.begin().unwrap();
+        message.text = "second".to_string();
+        message.edited_ms = Some(7_000);
+        assert_eq!(
+            tx.upsert_item(source, &message, 40, false).unwrap(),
+            Upsert::Updated
+        );
+        tx.commit().unwrap();
+        assert_eq!(edited(&store), Some(7_000));
+    }
+
+    #[test]
+    fn r52_a_changed_text_alone_is_no_edit_time() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item("m1", 5_000, "first"), 10, false)
+            .unwrap();
+        tx.upsert_item(source, &item("m1", 5_000, "rendered otherwise"), 20, false)
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT edited_ms FROM items"),
+            None
+        );
+    }
+
+    #[test]
+    fn r52_a_removed_item_loses_its_reactions_and_edit_time() {
+        let (store, source) = store_with_source();
+        let mut message = item("m1", 5_000, "회의 끝");
+        message.edited_ms = Some(6_000);
+        message.reactions = Some(vec![reaction("ok", Some("u7"), Some("김서연"), None)]);
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &message, 10, false).unwrap();
+        let id = tx.tx.last_insert_rowid();
+        tx.remove_items(&[id], 20, "test").unwrap();
+        assert_eq!(
+            tx.upsert_item(source, &message, 30, false).unwrap(),
+            Upsert::Removed
+        );
+        tx.commit().unwrap();
+        assert_eq!(reactions_of(&store), []);
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT edited_ms FROM items"),
+            None
+        );
+    }
+
     #[test]
     fn a_title_change_is_an_edit() {
         let (store, source) = store_with_source();
@@ -1556,7 +1935,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -1634,7 +2013,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
         assert_eq!(
             attachment_rows(&store),
             [
@@ -2537,7 +2916,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
         assert_eq!(category_of(&store, "m1"), (None, None));
         assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
         assert_eq!(
@@ -2567,7 +2946,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
         assert_eq!(store.source("s").unwrap().unwrap().restriction_mask, 1);
         assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 2);
         let tx = store.begin().unwrap();
@@ -2598,7 +2977,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 7);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
         let last = store.last_runs().unwrap();
         assert_eq!(
             (last[0].source.as_deref(), last[0].items, last[0].warnings),

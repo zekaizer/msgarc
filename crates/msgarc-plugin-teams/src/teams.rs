@@ -298,6 +298,8 @@ impl Account {
                 .map(|kind| json!({"message_type": first(kind, MAX_NAME_CHARS)})),
             restrictions: Vec::new(),
             category: None,
+            edited_ts: None,
+            reactions: None,
         };
         item.category = category(&item);
         Mapped::Item {

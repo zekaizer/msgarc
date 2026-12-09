@@ -69,12 +69,27 @@ CREATE TABLE items (
   folder       TEXT,                 -- mail folder, such as 'Sent'; NULL for chat (schema 2)
   category      TEXT,                -- 'noise' | 'auto'; NULL = a message between people (schema 5)
   category_name TEXT,                -- the plugin's name within the class, such as 'gerrit'
+  edited_ms    INTEGER,              -- when the source last edited the item; NULL: not known (schema 8)
   UNIQUE (source_id, src_item_id)
 );
 CREATE INDEX items_container_ts ON items (container_id, ts_ms, seq, id);
 CREATE INDEX items_reply ON items (source_id, reply_to) WHERE reply_to IS NOT NULL;
 CREATE INDEX items_ts ON items (ts_ms);
 CREATE INDEX items_pending_fts ON items (id) WHERE fts_version IS NULL;
+
+-- Schema 8 (ADR 0019): the reactions to an item, as the plugin last stated them.
+CREATE TABLE item_reactions (
+  item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  key         TEXT NOT NULL,
+  who         TEXT NOT NULL,                -- 'i' || sender_id, else 'n' || sender_name: one per person
+  sender_id   TEXT,
+  sender_name TEXT,
+  ts_ms       INTEGER,                      -- when the source says they reacted; NULL: it does not say
+  observed_ms INTEGER NOT NULL,             -- when the host first stored the reaction
+  pos         INTEGER NOT NULL,             -- its place in the record that last stated it
+  CHECK (sender_id IS NOT NULL OR sender_name IS NOT NULL),
+  PRIMARY KEY (item_id, key, who)
+) WITHOUT ROWID;
 
 -- Schema 4 (ADR 0009): removal by the user.
 --   items.removed_at, items.removed_reason: set when the user removed the item
@@ -195,9 +210,10 @@ WHERE i.deleted_at IS NULL;
 - `containers.last_ts_ms`: the latest item timestamp seen in that container. When storing an item, the host only ever raises this value. The `containers` tool uses it to build a list ordered by recent activity.
 - `items.content_hash`: blake3 over the title (empty when there is none), one zero byte, and the text, followed by the recipients and the folder when the item has any. An item without them keeps the hash it had before schema 2, and a mail that gains them on an ingest with `--full` is rewritten. It detects content changes on re-ingest. An item whose hash is unchanged keeps every stored field, including sender and time.
 - `item_attachments`: one row per attachment. Before schema 3 the list was a JSON column of `items`; the migration turns it into rows, and drops a list that is not a JSON array and an element that is not an object, so that a damaged column cannot keep the archive from opening. The rows are not part of `content_hash`: an item that arrives again with the same text and another attachment list gets the new rows and is not chunked again. It is indexed again when the names of its attachments changed, since the index holds them ([What is indexed](indexing.md#what-is-indexed)). `ref` means something to the plugin of the source only.
-- `items.removed_at`: set when the user removed the item. The row then holds an empty `text`, no title, sender, folder, `extra` or `reply_to`, an empty `content_hash`, and `deleted_at`; its recipients and attachments are gone. What stays, `src_item_id`, the container and `ts_ms`, recognizes the item when its source sends it again, and it is then not stored. A `deleted_at` without `removed_at` is a deletion at the source, which a later `item` record undoes.
+- `items.removed_at`: set when the user removed the item. The row then holds an empty `text`, no title, sender, folder, `extra` or `reply_to`, an empty `content_hash`, and `deleted_at`; its recipients, attachments, reactions and `edited_ms` are gone. What stays, `src_item_id`, the container and `ts_ms`, recognizes the item when its source sends it again, and it is then not stored. A `deleted_at` without `removed_at` is a deletion at the source, which a later `item` record undoes.
 - `item_attachments.removed_at`: set when the user removed the original. `stored` and `ref` are then NULL and `hash` stays, so that the same file is recognized when the item arrives again; it stays removed.
 - `discards`: an owned original goes here in the transaction that removes its last attachment in the source, and leaves when the plugin answered `discard`. An attachment of an item deleted at the source still counts as one that needs the original.
+- `item_reactions` and `items.edited_ms` (R52): what the source shows of the reactions to an item and of its last edit. Neither is part of `content_hash`, the index or a chunk. A record with `reactions` replaces the rows of its item: a row stated again keeps its `observed_ms`, which is when the run that first stored it ran, so `observed_ms` bounds from above when the reaction was made. `pos` is the place of the reaction in the record that last stated it; a line orders reactions by `coalesce(ts_ms, observed_ms)` and then `pos`. A record with `edited_ts` replaces `edited_ms`. A removed item has neither.
 - `items.seq`: the order within one timestamp. The order within a container is always determined by `(ts_ms, seq, id)`. This avoids relying on insertion order for sources that give only minute-resolution timestamps.
 - `items.reply_to`: the `src_item_id` of the parent item. If the parent is not in the archive, the link is left broken. Child lookups use the `items_reply` index.
 - `items.fts_version`: NULL means not indexed. A value different from the current tokenizer version means the item is due for re-indexing.

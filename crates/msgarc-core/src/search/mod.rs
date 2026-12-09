@@ -538,6 +538,8 @@ mod tests {
             folder: None,
             restriction_mask: 0,
             category: None,
+            edited_ms: None,
+            reactions: None,
         }
     }
 

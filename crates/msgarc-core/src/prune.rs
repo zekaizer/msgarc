@@ -396,6 +396,8 @@ mod tests {
             folder: Some(folder.to_string()),
             restriction_mask: 0,
             category: None,
+            edited_ms: None,
+            reactions: None,
         }
     }
 

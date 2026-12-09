@@ -125,6 +125,8 @@ fn world(items: &[(&str, &str, bool, bool)]) -> World {
                 folder: None,
                 restriction_mask: if *restricted { corp } else { 0 },
                 category: None,
+                edited_ms: None,
+                reactions: None,
             },
             0,
             false,
@@ -663,6 +665,8 @@ fn a_fused_hit_that_an_earlier_hit_shows_is_folded_into_it() {
             folder: None,
             restriction_mask: 0,
             category: None,
+            edited_ms: None,
+            reactions: None,
         };
         tx.upsert_item(source, &late, 0, false).unwrap();
     }

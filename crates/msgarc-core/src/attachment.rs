@@ -684,6 +684,8 @@ mod tests {
             folder: Some(if id == "m3" { "Promotions" } else { "INBOX" }.to_string()),
             restriction_mask: 0,
             category: None,
+            edited_ms: None,
+            reactions: None,
         }
     }
 

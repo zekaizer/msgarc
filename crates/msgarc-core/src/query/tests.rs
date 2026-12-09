@@ -43,6 +43,8 @@ fn item(id: &str, container: (&str, &str), at: &str, sender: &str, text: &str) -
         folder: None,
         restriction_mask: 0,
         category: None,
+        edited_ms: None,
+        reactions: None,
     }
 }
 

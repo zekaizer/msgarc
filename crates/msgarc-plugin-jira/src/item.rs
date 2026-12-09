@@ -110,6 +110,8 @@ pub(crate) fn items(issue: &Issue, kept: &Kept) -> Built {
             extra: (!extra.is_empty()).then_some(Value::Object(extra)),
             restrictions: vec![],
             category: kind.category(),
+            edited_ts: None,
+            reactions: None,
         }
     };
 

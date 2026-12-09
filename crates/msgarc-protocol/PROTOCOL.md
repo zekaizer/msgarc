@@ -93,6 +93,8 @@ The fields of `item`:
 | `extra` | no | object | Anything else. The host stores it unchanged |
 | `restrictions` | no | array of strings | Restrictions of this item, added to those of the source |
 | `category` | no | string | What the item is, as `class/name`; see [Categories](#categories). Absent: a message between people |
+| `edited_ts` | no | RFC 3339 with an offset | When the item was last edited, where the source records it |
+| `reactions` | no | array of objects | Every reaction the item has at the source; see [Reactions](#reactions). Absent: not known |
 
 A restriction name is made of 1 to 32 lowercase ASCII letters, digits, `-` and `_`, in `describe` and in an `item` alike.
 
@@ -101,6 +103,27 @@ A restriction name is made of 1 to 32 lowercase ASCII letters, digits, `-` and `
 {"type": "cursor", "value": {"last_id": 8812}}
 {"type": "done"}
 ```
+
+## Reactions
+
+A reaction is a mark that someone set on an item, such as a "like" or an "OK". `reactions` states all of them, as the source shows them now:
+
+| Field | Required | Format | Meaning |
+|---|---|---|---|
+| `key` | yes | string of 1 to 128 characters | The reaction as the source names it, such as `like` or `👍` |
+| `sender.id` | no | string | Who reacted |
+| `sender.name` | no | string | Their display name. At least one of `id` and `name` is present |
+| `ts` | no | RFC 3339 with an offset | When they reacted. Leave it out when the source does not say |
+
+```json
+{"type": "item", "id": "r1:8813", "container": {"id": "r1"}, "sender": {"name": "홍길동"}, "ts": "2026-11-27T19:36:00+09:00", "text": "내일 10시 괜찮을까요?", "reactions": [{"key": "ok", "sender": {"id": "u7", "name": "김서연"}}]}
+```
+
+- Write `reactions` whenever you know the reactions of the item, and `[]` when it has none. Leave the field out when you do not know them, such as when the source answered without them: the stored ones then stay.
+- A reaction is one person's mark with one key: `sender.id`, else `sender.name`, tells the people apart. The same person with the same key twice counts once.
+- The host keeps, for each reaction without `ts`, when it first stored it, and shows that as the time before which the reaction was made. Do not write that time, or any other time the source did not give, as `ts`.
+- A reaction that `reactions` no longer states is gone: the host deletes it.
+- Write the reactions in the order the source shows them. The host orders reactions by their `ts`, and those without one, which a run stores together, in the order of the record.
 
 ## Attachments
 
@@ -162,7 +185,7 @@ A category says what an item is, where it is not a message that a person wrote t
 - The classes are the host's. A class it does not know fails the run.
 - The name is yours: at most 32 lowercase ASCII letters, digits, `-` and `_`. Use these names where they fit, so that sources agree: `noise/spam`, `noise/bounce`, `noise/autoreply`, `noise/bulk`, `noise/ci`, `noise/alert`, `noise/system`, `auto/gerrit`, `auto/ticket`, `auto/calendar`, `auto/bot`.
 - An item has one category or none.
-- **Derive the category from the item record alone**: from the fields you write in that `item`, `extra` included, and from the configuration. Never use anything else you saw at the source. Only then can a stored item get its category again when your rules change. A signal you may need later belongs in `extra`.
+- **Derive the category from the item record alone**: from the fields you write in that `item`, `extra` included but `reactions` and `edited_ts` left out, and from the configuration. Never use anything else you saw at the source. Only then can a stored item get its category again when your rules change. A signal you may need later belongs in `extra`.
 - The category you write replaces the stored one, also when you write none, and also when the content of the item did not change.
 
 ### The answer to `annotate`
@@ -180,7 +203,7 @@ The host sends `annotate` to give stored items their category again: when `annot
 | `category` | `id`, `category` | The category of the item `id`. Without `category`: none |
 | `done` | | Every item was answered |
 
-- An `item` line holds what the host stored of your record: `ts` is in UTC whatever offset you wrote, and an item the user removed is not sent.
+- An `item` line holds what the host stored of your record, without `reactions` and `edited_ts`: `ts` is in UTC whatever offset you wrote, and an item the user removed is not sent.
 - The host starts the plugin several times, with some of the items each time. Read stdin to its end.
 - Answer what `fetch` would write as the `category` of the same record. Do not connect to the source.
 
@@ -192,11 +215,11 @@ The host sends `annotate` to give stored items their category again: when `annot
 - When the plugin wrote `done`, closed stdout and exited with code 0, it commits what came after the last cursor and keeps the last cursor.
 - On any failure it discards what came after the last commit. What was committed stays.
 
-A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` without an offset, a restriction name with other characters or more than 32 of them, a category of an unknown class), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
+A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` or an `edited_ts` without an offset, a reaction without a key, with a key of more than 128 characters, or with neither a sender id nor a sender name, a restriction name with other characters or more than 32 of them, a category of an unknown class), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
 
 **The cursor rule.** Before writing cursor C, write every item that a run started from C would not write. Then a run that dies at any line and starts again from the stored cursor loses nothing. Items committed after the last cursor arrive again in the next run; the host recognizes them, so nothing is stored twice. To avoid sending them again, write a cursor right before `done`.
 
-**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title, text, recipients or folder changed. Otherwise the stored item stays as it is; only new restrictions are added and the category is replaced. Sending everything again is therefore safe, only slower.
+**The same `id` again.** An item whose `id` the source already has replaces the stored item when its title, text, recipients or folder changed. Otherwise the stored item stays as it is; only new restrictions are added and the category is replaced. In both cases `reactions`, where the record has it, replaces the stored reactions, and `edited_ts`, where the record has it, replaces the stored one. Sending everything again is therefore safe, only slower.
 
 **Restrictions are only added.** A restriction that a plugin stops declaring stays on the items that had it, until the user runs `msgarc run ingest --source NAME --reset-restrictions`. A plugin cannot make hidden items visible by dropping a restriction.
 
