@@ -388,6 +388,8 @@ A key that is not in the table fails the run.
 | `attachments` | The name of each file in `properties.files`, an array or the JSON text of one: its `fileName`, else its `title`, cut at 255 characters; at most 1,000 files. No type, size or original |
 | `category` | `noise/system` for a system message (below), none otherwise |
 | `extra` | `message_type`, Teams' `messageType` |
+| `edited_ts` | `properties.edittime`, read as `ts` is, when it reads and is later than 1970. Written in UTC |
+| `reactions` | `properties.emotions`, an array or the JSON text of one, each element a `key` with its `users`: one reaction per user, `key` cut at 128 characters, `sender.id` the user's `mri` cut at 1,000, `sender.name` the `displayName` of that MRI's profile when the cache holds one, and `ts` the user's `time`, read as `ts` is, when it reads. An element without a key and a user without an MRI are left out. Without `emotions`, `[]`. When `emotions` is not of that shape, the field is left out, so the stored reactions stay, with a `log` warning that counts such messages |
 
 `recipients`, `folder` and `seq` are not written.
 
@@ -429,7 +431,7 @@ A key that is not in the table fails the run.
 
 - The cache holds what the client synced on that PC, not the account's whole history. What the client never loaded is not there. How long the client keeps a message is not known, and a message it drops before a run is never read.
 - Attachments are described by name only, with no type, no size and no original. The plugin declares neither `attachments` nor `discard`.
-- The Teams schema has no contract. The fields the plugin reads come from third-party readers and one paper, not from Microsoft, and the committed test cache was written from the same description. A field the mapping needs that changes its type is damage and fails the fetch. A field that is renamed leaves messages out as empty or without a time, which the `log` warnings and `--stats` count. A store that is renamed is not read, and its messages are missing from the run.
+- The Teams schema has no contract. The fields the plugin reads come from third-party readers and one paper, not from Microsoft, and the committed test cache was written from the same description. The shape of `properties.emotions` comes from a reader of the classic client's cache and was not seen in a cache of the current client; the committed test cache holds none, and `--stats` counts the reactions that read and the messages whose reactions do not. A field the mapping needs that changes its type is damage and fails the fetch. A field that is renamed leaves messages out as empty or without a time, which the `log` warnings and `--stats` count. A store that is renamed is not read, and its messages are missing from the run.
 - Whether the real client moves large values into blob files, and whether it writes numbered stores such as `replychains-2`, is not known. The plugin reads both as Chromium writes them.
 
 ### Counts without content
@@ -437,7 +439,7 @@ A key that is not in the table fails the run.
 `msgarc-plugin-teams --stats PATH` reads the cache folder `PATH` as `fetch` does and prints counts only, one `name: value` per line, never a name, an id, a title or a text. It prints, in this order:
 
 - for the folder: the files and bytes read, the reads it took, the unfinished log records, and the count of each kind of damage in the table above, with the file and the reason of the first;
-- `accounts`, then for each account, as `account 1`, `account 2` in the order of their keys: its databases and display languages, conversations by type, reply chains, messages, messages by type, copies merged away, messages deleted, without a time, left out as empty and left out for their ids, sender names taken from a profile, the first and the last day, items by month, and the damage that touches it.
+- `accounts`, then for each account, as `account 1`, `account 2` in the order of their keys: its databases and display languages, conversations by type, reply chains, messages, messages by type, copies merged away, messages deleted, without a time, left out as empty and left out for their ids, sender names taken from a profile, items with an edit time, items with reactions, the reactions, items whose reactions do not read, the first and the last day, items by month, and the damage that touches it.
 
 Conversation and message types are Teams' own constants, such as `Chat` and `RichText/Html`. `messages` is the sum of `deleted`, `without a time`, `left out as empty`, `left out for their ids` and the months, and the days and months are those of the items, in UTC. Damage is counted and does not fail the command; only a folder that is not an IndexedDB does. Run it on the real cache before the first ingest, and compare its counts with those of another reader.
 

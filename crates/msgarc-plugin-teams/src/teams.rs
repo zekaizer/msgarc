@@ -9,7 +9,7 @@ use std::fmt;
 
 use jiff::Timestamp;
 use jiff::tz::Offset;
-use msgarc_protocol::{Attachment, Container, Item, Record, Sender};
+use msgarc_protocol::{Attachment, Container, Item, Reaction, Reactor, Record, Sender};
 use serde::de::{self, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -175,6 +175,7 @@ impl Account {
             }
             match mapped {
                 Mapped::Item { item, cut, .. } => {
+                    fetched.unread_reactions += u64::from(item.reactions.is_none());
                     fetched.records.push(Record::Item(item));
                     fetched.cut += u64::from(cut);
                 }
@@ -190,7 +191,8 @@ impl Account {
     /// The account's lines of `--stats`, one `key: value` per line: databases, display languages,
     /// conversations by type, reply chains, messages and messages by type, copies merged away,
     /// deleted, without a time, left out as empty, left out for their ids, sender names from a
-    /// profile, the first and the last day, and items by month.
+    /// profile, items edited, items with reactions, reactions, items whose reactions do not read,
+    /// the first and the last day, and items by month.
     ///
     /// `messages` is the sum of `deleted`, `without a time`, `left out as empty`, `left out for their
     /// ids` and the months:
@@ -254,10 +256,49 @@ impl Account {
             text.truncate(at);
         }
         let creator = present(&message.creator);
-        let profile = creator
-            .and_then(|mri| self.profiles.map.get(mri))
-            .map(|(_, name)| name.as_str())
-            .filter(|name| !blank(name));
+        let profile_of = |mri: &str| {
+            self.profiles
+                .map
+                .get(mri)
+                .map(|(_, name)| name.as_str())
+                .filter(|name| !blank(name))
+        };
+        let profile = creator.and_then(profile_of);
+        let reactions = match &properties.emotions {
+            Lenient::Absent => Some(Vec::new()),
+            Lenient::Read(Emotions(emotions)) => {
+                let mut reactions = Vec::new();
+                for emotion in emotions {
+                    let Some(key) = present(&emotion.key) else {
+                        continue;
+                    };
+                    let key = first(key, msgarc_protocol::MAX_REACTION_KEY_CHARS);
+                    for user in &emotion.users {
+                        let Some(mri) = present(&user.mri) else {
+                            continue;
+                        };
+                        reactions.push(Reaction {
+                            key: key.clone(),
+                            sender: Reactor {
+                                id: Some(first(mri, MAX_ID_CHARS)),
+                                name: profile_of(mri).map(|name| first(name, MAX_NAME_CHARS)),
+                            },
+                            ts: user
+                                .time
+                                .as_ref()
+                                .and_then(Instant::timestamp)
+                                .map(|time| time.to_string()),
+                        });
+                    }
+                }
+                Some(reactions)
+            }
+            Lenient::Unreadable => None,
+        };
+        let edited = match &properties.edittime {
+            Lenient::Read(edited) => edited.timestamp().filter(|time| time.as_millisecond() > 0),
+            Lenient::Absent | Lenient::Unreadable => None,
+        };
         let written =
             present(&message.im_display_name).or(present(&message.from_display_name_in_token));
         let replied = if posted.chain == key.message {
@@ -298,8 +339,8 @@ impl Account {
                 .map(|kind| json!({"message_type": first(kind, MAX_NAME_CHARS)})),
             restrictions: Vec::new(),
             category: None,
-            edited_ts: None,
-            reactions: None,
+            edited_ts: edited.map(|time| time.to_string()),
+            reactions,
         };
         item.category = category(&item);
         Mapped::Item {
@@ -348,6 +389,8 @@ pub(crate) struct Fetched {
     pub(crate) unnamed: u64,
     /// Messages left out because the guard holds a newer version of them than the cache does.
     pub(crate) older: u64,
+    /// Items written without reactions, since `properties.emotions` does not read.
+    pub(crate) unread_reactions: u64,
     /// The guard for the next run.
     pub(crate) guard: Guard,
 }
@@ -477,6 +520,75 @@ struct Properties {
     #[serde(rename = "hardDeleteTime")]
     hard_delete_time: Option<Text>,
     composetime: Option<Instant>,
+    /// When the message was last edited.
+    #[serde(default)]
+    edittime: Lenient<Instant>,
+    /// The reactions to the message, grouped by key.
+    #[serde(default)]
+    emotions: Lenient<Emotions>,
+}
+
+/// A field the mapping can do without: a value of another shape is `Unreadable` rather than a
+/// record of another shape, which would fail the run.
+#[derive(Default)]
+enum Lenient<T> {
+    /// Absent, `null` or `undefined`.
+    #[default]
+    Absent,
+    Read(T),
+    Unreadable,
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lenient<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Lenient<T>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written<T> {
+            Read(T),
+            Other(IgnoredAny),
+        }
+        Ok(match Option::<Written<T>>::deserialize(deserializer)? {
+            None => Lenient::Absent,
+            Some(Written::Read(value)) => Lenient::Read(value),
+            Some(Written::Other(_)) => Lenient::Unreadable,
+        })
+    }
+}
+
+/// `properties.emotions`: an array of reactions by key, or the same array as JSON text.
+#[derive(Default)]
+struct Emotions(Vec<Emotion>);
+
+impl<'de> Deserialize<'de> for Emotions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Emotions, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Array(Vec<Emotion>),
+            Json(String),
+        }
+        match Written::deserialize(deserializer)? {
+            Written::Array(emotions) => Ok(Emotions(emotions)),
+            Written::Json(text) if blank(&text) => Ok(Emotions::default()),
+            Written::Json(text) => serde_json::from_str(&text).map(Emotions).map_err(|_| {
+                de::Error::custom("properties.emotions is not the JSON text of an array")
+            }),
+        }
+    }
+}
+
+/// One key of `properties.emotions` with the people who reacted with it.
+#[derive(Deserialize)]
+struct Emotion {
+    key: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    users: Vec<EmotionUser>,
+}
+
+#[derive(Deserialize)]
+struct EmotionUser {
+    mri: Option<String>,
+    time: Option<Instant>,
 }
 
 /// `properties.files`: an array of file references, or the same array as JSON text.
@@ -649,14 +761,24 @@ impl fmt::Display for Stats<'_> {
         let mut months = BTreeMap::<_, u64>::new();
         let (mut deleted, mut without_time, mut empty, mut unnamed, mut named_by_profile) =
             (0, 0, 0, 0, 0);
+        let (mut edited, mut reacted, mut reactions, mut unread_reactions) = (0, 0, 0, 0);
         for (key, (_, posted)) in &account.messages.map {
             chains.insert((&key.conversation, &posted.chain));
             match account.record(key, posted) {
                 Mapped::Item {
+                    item,
                     sent,
                     named_by_profile: by_profile,
                     ..
                 } => {
+                    edited += u64::from(item.edited_ts.is_some());
+                    match &item.reactions {
+                        Some(stated) => {
+                            reacted += u64::from(!stated.is_empty());
+                            reactions += stated.len() as u64;
+                        }
+                        None => unread_reactions += 1,
+                    }
                     let day = Offset::UTC.to_datetime(sent).date();
                     days.insert(day);
                     *months.entry((day.year(), day.month())).or_default() += 1;
@@ -680,6 +802,10 @@ impl fmt::Display for Stats<'_> {
         writeln!(f, "left out as empty: {empty}")?;
         writeln!(f, "left out for their ids: {unnamed}")?;
         writeln!(f, "sender names from a profile: {named_by_profile}")?;
+        writeln!(f, "edited: {edited}")?;
+        writeln!(f, "with reactions: {reacted}")?;
+        writeln!(f, "reactions: {reactions}")?;
+        writeln!(f, "reactions that do not read: {unread_reactions}")?;
         if let (Some(first), Some(last)) = (days.first(), days.last()) {
             writeln!(f, "first day: {first}")?;
             writeln!(f, "last day: {last}")?;
@@ -806,6 +932,110 @@ mod tests {
 
     fn time(text: &str) -> Timestamp {
         text.parse().unwrap()
+    }
+
+    fn reaction(key: &str, mri: &str, name: Option<&str>, at: Option<&str>) -> Reaction {
+        Reaction {
+            key: key.to_string(),
+            sender: Reactor {
+                id: Some(mri.to_string()),
+                name: name.map(str::to_string),
+            },
+            ts: at.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn r52_the_edit_time_and_the_reactions_of_a_message_go_with_its_item() {
+        let emotions = json!([
+            {"key": "like", "users": [
+                {"mri": ANN, "time": 1790000200000u64, "value": "1"},
+                {"mri": DANA, "time": "1790000300000"},
+            ]},
+            {"key": "heart", "users": [{"mri": DANA}, {"mri": " "}, {"time": 1790000300000u64}]},
+            {"key": " ", "users": [{"mri": ANN}]},
+            {"key": "k".repeat(129), "users": [{"mri": ANN, "time": "soon"}]},
+        ]);
+        for emotions in [emotions.clone(), json!(emotions.to_string())] {
+            let mut account = posted(message(
+                "1790000100003",
+                json!({"properties": {"composetime": SENT, "edittime": "1790000900000", "emotions": emotions}}),
+            ));
+            account.offer_profile(1, profile(ANN, "Ann Example"));
+            let item = only_item(&account);
+            assert_eq!(item.edited_ts.as_deref(), Some("2026-09-21T14:28:20Z"));
+            assert_eq!(
+                item.reactions,
+                Some(vec![
+                    reaction(
+                        "like",
+                        ANN,
+                        Some("Ann Example"),
+                        Some("2026-09-21T14:16:40Z")
+                    ),
+                    reaction("like", DANA, None, Some("2026-09-21T14:18:20Z")),
+                    reaction("heart", DANA, None, None),
+                    reaction(&"k".repeat(128), ANN, Some("Ann Example"), None),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn r52_a_message_without_emotions_has_none_and_one_whose_emotions_do_not_read_has_them_unknown()
+    {
+        let reactions = |properties: Value| {
+            let account = posted(message("1790000100003", json!({"properties": properties})));
+            let fetched = account.fetch(&Guard::default());
+            let [Record::Item(item)] = <[Record<Value>; 1]>::try_from(fetched.records).unwrap()
+            else {
+                panic!("not an item")
+            };
+            (item.reactions, fetched.unread_reactions)
+        };
+        assert_eq!(reactions(json!({"composetime": SENT})), (Some(vec![]), 0));
+        assert_eq!(
+            reactions(json!({"composetime": SENT, "emotions": null})),
+            (Some(vec![]), 0)
+        );
+        assert_eq!(
+            reactions(json!({"composetime": SENT, "emotions": []})),
+            (Some(vec![]), 0)
+        );
+        assert_eq!(
+            reactions(json!({"composetime": SENT, "emotions": ""})),
+            (Some(vec![]), 0)
+        );
+        for unreadable in [
+            json!({"like": 1}),
+            json!("not json"),
+            json!([{"key": "like", "users": 3}]),
+            json!([{"key": 7, "users": []}]),
+        ] {
+            assert_eq!(
+                reactions(json!({"composetime": SENT, "emotions": unreadable})),
+                (None, 1),
+                "{unreadable}"
+            );
+        }
+    }
+
+    #[test]
+    fn r52_an_edit_time_of_0_or_that_does_not_read_is_none() {
+        for edittime in [
+            json!("0"),
+            json!(0),
+            json!(""),
+            json!("soon"),
+            json!({"at": 1}),
+            json!(null),
+        ] {
+            let item = only_item(&posted(message(
+                "1790000100003",
+                json!({"properties": {"composetime": SENT, "edittime": edittime}}),
+            )));
+            assert_eq!(item.edited_ts, None, "{edittime}");
+        }
     }
 
     #[test]
@@ -1968,6 +2198,10 @@ mod tests {
              left out as empty: 1\n\
              left out for their ids: 0\n\
              sender names from a profile: 1\n\
+             edited: 0\n\
+             with reactions: 0\n\
+             reactions: 0\n\
+             reactions that do not read: 0\n\
              first day: 2026-09-21\n\
              last day: 2026-10-31\n\
              month 2026-09: 1\n\
@@ -1988,7 +2222,11 @@ mod tests {
              without a time: 0\n\
              left out as empty: 0\n\
              left out for their ids: 0\n\
-             sender names from a profile: 0\n"
+             sender names from a profile: 0\n\
+             edited: 0\n\
+             with reactions: 0\n\
+             reactions: 0\n\
+             reactions that do not read: 0\n"
         );
     }
 }

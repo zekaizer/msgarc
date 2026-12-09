@@ -67,7 +67,7 @@ fn item(
     json!({
         "type": "item", "id": id(conversation, message), "container": container,
         "sender": {"id": sender.0, "name": sender.1}, "text": text,
-        "extra": {"message_type": kind},
+        "extra": {"message_type": kind}, "reactions": [],
     })
 }
 
@@ -225,18 +225,16 @@ fn messages_of_a_meeting_keep_their_file_their_time_and_their_last_text() {
         "2026-09-21T14:15:00.002Z",
         item(MEETING, "1790000100002", ANN, "RichText/Html", "Got it"),
     );
-    // `edited`, which replaced `toEdit`.
-    assert_item(
-        &run,
-        "2026-09-21T03:05:00.000Z",
-        item(
-            MEETING,
-            "1790000100003",
-            ANN,
-            "RichText/Html",
-            "The final version is ready",
-        ),
+    // `edited`, which replaced `toEdit`, with its `edittime`.
+    let mut edited = item(
+        MEETING,
+        "1790000100003",
+        ANN,
+        "RichText/Html",
+        "The final version is ready",
     );
+    edited["edited_ts"] = json!("2026-09-21T14:28:20Z");
+    assert_item(&run, "2026-09-21T03:05:00.000Z", edited);
     // `added`: what Teams wrote about the meeting, not what somebody wrote in it.
     let mut added = item(
         MEETING,
@@ -453,6 +451,7 @@ fn stats_count_the_cache_without_showing_any_of_it() {
          messages Event/Call: 1\nmessages RichText/Html: 17\nmessages Text: 1\n\
          messages ThreadActivity/AddMember: 1\ncopies merged away: 3\ndeleted: 1\n\
          without a time: 0\nleft out as empty: 1\nleft out for their ids: 0\nsender names from a profile: 0\n\
+         edited: 1\nwith reactions: 0\nreactions: 0\nreactions that do not read: 0\n\
          first day: 2026-09-21\nlast day: 2026-09-29\nmonth 2026-09: 18\ndamage touching it: 0\n"
     );
     // `B`: its notes conversation and `noteB`.
@@ -461,6 +460,7 @@ fn stats_count_the_cache_without_showing_any_of_it() {
         "databases: 2\ndisplay languages: 1\nconversations StreamOfNotes: 1\nreply chains: 1\n\
          messages: 1\nmessages RichText/Html: 1\ncopies merged away: 0\ndeleted: 0\n\
          without a time: 0\nleft out as empty: 0\nleft out for their ids: 0\nsender names from a profile: 0\n\
+         edited: 0\nwith reactions: 0\nreactions: 0\nreactions that do not read: 0\n\
          first day: 2026-09-23\nlast day: 2026-09-23\nmonth 2026-09: 1\ndamage touching it: 0\n"
     );
 

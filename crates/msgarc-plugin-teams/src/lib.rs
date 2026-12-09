@@ -173,6 +173,10 @@ impl Cache {
                 "messages kept as stored, since their newer copy left the cache",
                 fetched.older,
             ),
+            (
+                "messages written without their reactions, since properties.emotions does not read",
+                fetched.unread_reactions,
+            ),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
