@@ -253,8 +253,29 @@ pub(crate) fn print_line(line: &query::Line, container: &str) -> Result<(), Erro
         .as_ref()
         .map(|category| format!("({category}) "))
         .unwrap_or_default();
+    let edited = if line.edited_at.is_some() {
+        " (edited)"
+    } else {
+        ""
+    };
+    let mut keys: Vec<String> = line
+        .reactions
+        .iter()
+        .map(|reaction| match reaction.by.as_slice() {
+            [] => format!("{} {}", reaction.key, reaction.count),
+            by => format!("{} {}: {}", reaction.key, reaction.count, by.join(", ")),
+        })
+        .collect();
+    if line.reactions_more > 0 {
+        keys.push(format!("{} more keys", line.reactions_more));
+    }
+    let reactions = if keys.is_empty() {
+        String::new()
+    } else {
+        format!(" {{{}}}", one_line(&keys.join("; ")))
+    };
     out!(
-        "{} | {} | {container} | {} | {category}{title}{}",
+        "{} | {} | {container} | {} | {category}{title}{}{edited}{reactions}",
         line.item_id,
         line.ts,
         line.sender,

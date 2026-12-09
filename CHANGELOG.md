@@ -2,6 +2,12 @@
 
 All notable changes to msgarc are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as [docs/dev/versioning.md](docs/dev/versioning.md) describes. `0.0.z` releases are alpha: any of them may break any contract.
 
+## [Unreleased]
+
+### Added
+
+- The lines of `msgarc search` and `msgarc context` end with `(edited)` where the source edited the item, and with its reactions by key, earliest first, such as `{ok 3: 김서연, 정민준; like 1}`: each key with how many people reacted and the names the line has, and `N more keys` for the keys it leaves out. `--json` gives the times.
+
 ## [0.0.10] - 2026-12-09
 
 ### Added
