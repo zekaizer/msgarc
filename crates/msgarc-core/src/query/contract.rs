@@ -13,6 +13,9 @@ pub const MAX_TEXT_CHARS: usize = 4000;
 /// Recipients a line shows at most; a line with more is marked truncated.
 pub const MAX_RECIPIENTS: usize = 50;
 
+/// The most reactions a line lists; `reactions_more` counts the others.
+pub const MAX_REACTIONS: usize = 20;
+
 #[derive(Debug)]
 pub enum QueryError {
     /// An argument is malformed or out of range. The text is for the caller.
@@ -327,6 +330,15 @@ pub struct Line {
     /// The file names of the item's attachments; their content is not stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+    /// When the source last edited the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
+    /// The first `MAX_REACTIONS` reactions to the item, earliest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<LineReaction>,
+    /// How many reactions `reactions` leaves out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reactions_more: usize,
     /// The item matched the search terms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hit: bool,
@@ -337,6 +349,22 @@ pub struct Line {
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// One person's reaction. Exactly one of `at` and `not_after` is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineReaction {
+    pub key: String,
+    /// Who reacted, where the source gave a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// When they reacted, as the source gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// When the archive first stored the reaction, where the source gave no time: it was made
+    /// before then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

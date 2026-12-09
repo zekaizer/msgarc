@@ -36,9 +36,9 @@ pub use senders::unmatched_self_names;
 
 use budget::{budget, chars, fit, fitting};
 use contract::{
-    ContainerRef, ContainerSummary, ContainersResult, LineRecipient, MAX_RECIPIENTS,
-    MAX_TEXT_CHARS, Matched, QueryResult, RangeResult, SearchHit, Semantic, SourceSummary,
-    SourcesArgs, SourcesResult,
+    ContainerRef, ContainerSummary, ContainersResult, LineReaction, LineRecipient, MAX_REACTIONS,
+    MAX_RECIPIENTS, MAX_TEXT_CHARS, Matched, QueryResult, RangeResult, SearchHit, Semantic,
+    SourceSummary, SourcesArgs, SourcesResult,
 };
 use cursor::parse_cursor;
 use eval::{EvalScore, Ranking};
@@ -151,7 +151,7 @@ enum Unit {
 const ITEM: &str = concat!(
     "i.id, i.source_id, i.container_id, i.src_item_id, i.ts_ms, i.seq, i.sender_name, i.title, i.text, i.reply_to, ",
     crate::store::attachment_names_sql!(),
-    ", i.folder, i.category || '/' || i.category_name"
+    ", i.folder, i.category || '/' || i.category_name, i.edited_ms"
 );
 
 /// `seq` of an item that has none, as it sorts: before every number.
@@ -174,6 +174,7 @@ struct ItemRow {
     folder: Option<String>,
     /// `class/name`.
     category: Option<String>,
+    edited_ms: Option<i64>,
 }
 
 impl ItemRow {
@@ -192,6 +193,7 @@ impl ItemRow {
             attachments: crate::store::attachment_names(row, 10)?,
             folder: row.get(11)?,
             category: row.get(12)?,
+            edited_ms: row.get(13)?,
         })
     }
 
@@ -326,6 +328,33 @@ impl Archive<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let cut_recipients = recipients.len() > MAX_RECIPIENTS;
         recipients.truncate(MAX_RECIPIENTS);
+        let mut cut_reactor = false;
+        let mut all = 0;
+        let mut statement = self.store.conn().prepare_cached(
+            "SELECT key, sender_name, ts_ms, observed_ms, count(*) OVER () FROM item_reactions
+             WHERE item_id = ?1 ORDER BY coalesce(ts_ms, observed_ms), key, who LIMIT ?2",
+        )?;
+        let reactions = statement
+            .query_map(params![row.id, MAX_REACTIONS as i64], |r| {
+                let by = r.get::<_, Option<String>>(1)?.map(|name| {
+                    let (name, cut_name) = cut(&name);
+                    cut_reactor |= cut_name;
+                    name
+                });
+                let at: Option<i64> = r.get(2)?;
+                all = r.get::<_, i64>(4)? as usize;
+                Ok(LineReaction {
+                    key: r.get(0)?,
+                    by,
+                    at: at.map(|ms| self.ts(ms)),
+                    not_after: match at {
+                        Some(_) => None,
+                        None => Some(self.ts(r.get(3)?)),
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let reactions_more = all.saturating_sub(reactions.len());
         Ok(Line {
             item_id: row.id,
             source_item_id: row.src_item_id.clone(),
@@ -334,6 +363,7 @@ impl Archive<'_> {
             truncated: !whole
                 || cut_sender
                 || cut_recipients
+                || cut_reactor
                 || title.as_ref().is_some_and(|(_, cut)| *cut),
             title: title.map(|(title, _)| title),
             text,
@@ -344,6 +374,9 @@ impl Archive<'_> {
             folder: row.folder.clone(),
             category: row.category.clone(),
             attachments: row.attachments.clone(),
+            edited_at: row.edited_ms.map(|ms| self.ts(ms)),
+            reactions,
+            reactions_more,
             hit,
         })
     }

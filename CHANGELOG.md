@@ -7,6 +7,7 @@ All notable changes to msgarc are recorded here. The format follows [Keep a Chan
 ### Added
 
 - A plugin may write the reactions to an item and when its source last edited it ([ADR 0019](docs/adr/0019-items-carry-the-reactions-and-the-edit-time-their-source-shows.md)). An `item` record takes `edited_ts` and `reactions`, every reaction the item has at the source, each `{key, sender: {id, name}, ts}`. A record without `reactions` keeps the stored ones, and `[]` deletes them. msgarc keeps when it first stored each reaction. A change of reactions or of the edit time alone indexes and embeds nothing again. A reaction without a key, with a key of more than 128 characters, or with neither a sender id nor a sender name, and a time without an offset, fail the run. The protocol stays version 2: the fields are optional.
+- A line of `search`, `context` and `range` shows `edited_at` and the reactions of its item, earliest first, each with its `key`, `by` the name of who reacted where the source gave one, and `at` when they reacted. Where the source gave no time, `not_after` stands in its place: when msgarc first stored the reaction, before which it was made. A line lists 20 reactions and counts the others in `reactions_more`.
 
 ### Changed
 
