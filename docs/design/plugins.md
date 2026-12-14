@@ -96,7 +96,7 @@ An item has one category, `class/name`, or none ([ADR 0010](../adr/0010-items-ca
 - The classes are the host's, and each changes what the host does: `noise` is left out of a search that does not name it and goes into no chunk; `auto` is searched like everything else and can be left out or asked for alone. A class is added only when the host is to treat it differently; otherwise a name is enough.
 - The name is the plugin's. Restrictions and categories are two things: a restriction decides who may see an item and is added only; a category says what the item is and is replaced.
 - A plugin derives the category from the item record alone. The host stores what the record states, also when it states none, and also for an item whose content did not change.
-- **Replay.** After the fetch of a source, the host asks its plugin for the categories of the stored items again (`annotate`) when the plugin has the capability and the `annotator` of its `describe` differs from `sources.annotator`, or when the run has `--reannotate`. The first run of a source is not replayed: its items were just fetched with these rules.
+- **Replay.** After the fetch of a source, the host asks its plugin for the categories of the stored items again (`annotate`), and for the aliases of their containers, when the plugin has the capability and the `annotator` of its `describe` differs from `sources.annotator`, or when the run has `--reannotate`. The first run of a source is not replayed: its items were just fetched with these rules.
 - The stored items go to the plugin as `item` lines after the request line, in pages of 4 MB of records; the plugin starts once per page. Each page is one transaction, and the `annotator` is recorded after the last page, so an interrupted replay starts again with the next run. An item deleted at the source or removed by the user is not sent.
 - An answer for another item than the one that is due, too few or too many answers, a missing `done` or a category of an unknown class fails the run. What was fetched before stays.
 - A changed category marks the container for chunking ([Chunking](embedding.md#chunking)). The keyword index holds no category and is not rebuilt.
@@ -119,7 +119,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 
 | Relation | Representation | Lookup |
 |---|---|---|
-| Same chat room, same mail thread | Container | `context`, `range`, the `container_id` filter |
+| Same chat room, same mail thread | Container; containers that share an alias are one ([ADR 0020](../adr/0020-containers-carry-aliases-and-the-host-merges-those-that-share-one.md)) | `context`, `range`, the `container_id` filter |
 | Reply | `reply_to` | `thread` of `context` |
 | Thread inside a chat room (Slack style) | `reply_to` pointing at the first post of the thread | `thread` of `context` |
 | Mail folders | `folder` | the `folder` filter of `search` |
@@ -273,6 +273,7 @@ restrictions = ["corp"]
 |---|---|
 | `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, `From`, `Subject` and the first text part of its body. An id longer than 1,000 characters is replaced by `sha:` and its BLAKE3, here and in `container.id` and `reply_to` alike, so that a thread holds |
 | `container.id` | The thread root: the first id of `References`, else `In-Reply-To`, else the mail's own `id` |
+| `container.aliases` | What else names the thread, each once and at most 100: the mail's own `id`, the first id of `In-Reply-To`, `thread-index:` with the conversation of `Thread-Index` in hex, and the ids of `References` in their order. The id that is `container.id` is left out. See [The thread of a mail](#the-thread-of-a-mail) |
 | `container.name` | `Subject` without its leading reply and forward prefixes, however many: one of the words `Re`, `AW`, `SV`, `회신`, `답장`, `답변`, `Fw`, `Fwd`, `WG` and `전달` in any case, an optional count such as `[2]` or `(2)`, and a colon, also after a space and also the full-width `：`. A tag in brackets such as `[EXTERNAL]` is part of the name, and so is a prefix after it |
 | `reply_to` | The first id of `In-Reply-To` |
 | `sender` | `name`: the display name of `From`, else its address; `id`: the address in lower case |
@@ -294,6 +295,16 @@ restrictions = ["corp"]
 - Mail stored before the plugins sent `recipients` and `folder` ([ADR 0007](../adr/0007-mail-recipients-and-folder-as-protocol-fields.md)) gets them with `msgarc run --source NAME --full`. Each such mail is stored again and indexed again; its chunks keep their vectors, because the chunk text holds neither field.
 - Every other field is bounded, so that no mail makes a line the host refuses: subject and sender name 1,000 characters, an address 320, a recipient's name 200, at most 1,000 recipients in each of To and Cc, at most 1,000 attachments with names and MIME types of 255 characters, `extra.message_id` 1,000 characters.
 - A time is written only when the host reads it as RFC 3339: a `Date` such as the 31st of February falls back to the next time in the order above.
+
+### The thread of a mail
+
+A mail names its thread from its own headers, so the `container.id` of two mails of one thread differs wherever a client wrote less than the whole chain: a reply with `In-Reply-To` and no `References` names its parent, and a reply without either names itself. The aliases join what such mails say between them, and the host makes one container of the containers that share one ([ADR 0020](../adr/0020-containers-carry-aliases-and-the-host-merges-those-that-share-one.md)).
+
+- A thread holds through `In-Reply-To` alone, through a `References` that a gateway cut, and in whatever order its mails arrive: every mail names itself and the mails it answers.
+- `Thread-Index` is the conversation index of Outlook and Exchange, in base64: a header of 22 bytes that ends with the GUID of the conversation, and five bytes for every reply. The alias is that GUID, which a reply keeps also where its client wrote neither `In-Reply-To` nor `References`. A value shorter than the header, or one that is not base64, names nothing. The PST plugin takes the index from the property Outlook keeps (`PidTagConversationIndex`), which a sent mail has as well, else from the header block.
+- The subject names no thread: two mails with the same subject and none of these identifiers in common stay apart.
+- A merge is not undone. A mail that names another thread by mistake, such as one written by editing an old mail of another conversation, joins the two for good.
+- `annotate` answers the aliases of a stored mail from its record: its `id`, its `reply_to`, and `References` and `Thread-Index` of `extra.headers`. A change of these rules changes the `annotator`, so the next ingest groups the stored mail again, also mail that the server no longer has.
 
 ### Categories of a mail
 
@@ -338,7 +349,7 @@ folder   = "Junk"
 | `auto/calendar` | An attachment is `text/calendar` |
 
 - The built-in rules name only what these signs settle. A newsletter or a mailing list is not told from a mail between people: `List-Id` and `Precedence` are on the discussion of a list as well. Name those with rules of your own.
-- `describe` answers an `annotator` made of the version of the built-in rules and a hash of the configured ones. Another text makes the host replay the stored mail of the source.
+- `describe` answers an `annotator` made of the version of the built-in rules, the version of the rules for [aliases](#the-thread-of-a-mail) and a hash of the configured ones. Another text makes the host replay the stored mail of the source.
 - A PST archive holds the headers only of mail that came from the internet. A mail without them gets a category from `sender`, `subject` and `folder` rules alone.
 - The signs are those of the standards and of the systems named; they have not been checked against a real mailbox.
 

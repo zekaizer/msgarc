@@ -323,6 +323,39 @@ fn in_thread(id: &str, reply: &str) -> String {
 }
 
 #[test]
+fn r20_a_mail_states_the_aliases_of_its_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    let b = in_thread("b", "In-Reply-To: <a@example.com>\n");
+    let c = in_thread(
+        "c",
+        "In-Reply-To: <b@example.com>\nThread-Index: AdxeKhFAq6urq6urq6urq6urq6urqw==\n",
+    );
+    let d = in_thread(
+        "d",
+        "In-Reply-To: <c@example.com>\nReferences: <a@example.com> <b@example.com>\n <c@example.com>\n",
+    );
+    pst_file(&file, &[("Inbox", &[&b, &c, &d])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let container = |id: &str| item(&run, id)["container"].clone();
+    assert_eq!(
+        container("b@example.com"),
+        json!({"id": "a@example.com", "name": "일정", "aliases": ["b@example.com"]})
+    );
+    assert_eq!(
+        container("c@example.com"),
+        json!({"id": "b@example.com", "name": "일정", "aliases": [
+            "c@example.com", "thread-index:abababababababababababababababab"]})
+    );
+    assert_eq!(
+        container("d@example.com"),
+        json!({"id": "a@example.com", "name": "일정", "aliases": [
+            "d@example.com", "c@example.com", "b@example.com"]})
+    );
+}
+
+#[test]
 fn stats_count_the_replies_cut_off_from_their_thread_wherever_they_are() {
     let a = in_thread("a", "");
     let b = in_thread("b", "In-Reply-To: <a@example.com>\n");

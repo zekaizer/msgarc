@@ -71,11 +71,16 @@ impl Rules {
         Ok(Rules { rules, built_in })
     }
 
-    /// Names these rules for `describe`: another text whenever a mail may get another category.
+    /// Names these rules for `describe`: another text whenever a mail may get another category or
+    /// other aliases.
     pub fn annotator(&self) -> String {
         let rules = serde_json::to_string(&(&self.rules, self.built_in)).expect("rules serialize");
         let hash = blake3::hash(rules.as_bytes()).to_hex();
-        format!("mail-{BUILT_IN_VERSION}-{}", &hash[..16])
+        format!(
+            "mail-{BUILT_IN_VERSION}-{}-{}",
+            crate::mail::ALIASES_VERSION,
+            &hash[..16]
+        )
     }
 
     /// The category of the mail `item`, from its record alone.
@@ -338,6 +343,11 @@ mod tests {
         let spam = || rule("noise/spam", json!({"folder": "junk"}));
         let name = |rules: Vec<Rule>, built_in| Rules::new(rules, built_in).unwrap().annotator();
         assert_eq!(name(vec![spam()], true), name(vec![spam()], true));
+        let aliases = format!("mail-{BUILT_IN_VERSION}-{}-", crate::mail::ALIASES_VERSION);
+        assert!(
+            name(vec![], true).starts_with(&aliases),
+            "other aliases have the host ask again as well"
+        );
         assert_ne!(name(vec![spam()], true), name(vec![], true));
         assert_ne!(name(vec![spam()], true), name(vec![spam()], false));
         assert_ne!(
