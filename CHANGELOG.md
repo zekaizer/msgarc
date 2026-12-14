@@ -2,6 +2,18 @@
 
 All notable changes to msgarc are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as [docs/dev/versioning.md](docs/dev/versioning.md) describes. `0.0.z` releases are alpha: any of them may break any contract.
 
+## [0.0.12] - 2026-12-14
+
+### Added
+
+- A plugin may state other ids of the container of an item, and msgarc makes one container of those that share one ([ADR 0020](docs/adr/0020-containers-carry-aliases-and-the-host-merges-those-that-share-one.md)). An `item` record takes `container.aliases`, an array of strings, none empty, and so does a line of the answer to `annotate`, whose aliases are added to the container the stored item is in. Where the id and the aliases of an item name several containers of its source, the one stored first takes the items, ids and aliases of the others, in whatever order the items arrive. A merge is not undone, also when a later record states fewer aliases. An empty alias fails the run. The protocol stays version 2: the field is optional.
+- `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst` state as aliases what names the thread of a mail: its own id, `In-Reply-To`, every id of `References` and the conversation of `Thread-Index`, at most 100. A thread now holds where a reply names its parent alone, where `References` was cut, and where a client wrote neither header but kept the conversation index of Outlook. The subject names no thread. The `annotator` of the plugins carries the version of these rules, so the first ingest after the update groups the stored mail of a source again from the headers the archive keeps, also mail that the server no longer has. That happens after a fetch that succeeded.
+
+### Changed
+
+- The database schema is version 9. The table `container_keys` is new. The migration runs when the daemon starts and cannot be undone.
+- A container that took the items of another is chunked again as a whole, and with an embedding endpoint its chunks whose text changed are embedded again. The id of a container that was merged into another names nothing afterwards: `container_id` of `search` finds nothing for it.
+
 ## [0.0.11] - 2026-12-09
 
 ### Added
@@ -178,6 +190,7 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.12]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.12
 [0.0.11]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.11
 [0.0.10]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.10
 [0.0.9]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.9
