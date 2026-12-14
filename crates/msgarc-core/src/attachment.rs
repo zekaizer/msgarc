@@ -661,13 +661,17 @@ mod tests {
             unreachable!()
         }
 
-        fn annotate(&self, _items: &[crate::plugin::Item]) -> crate::Result<Vec<Option<String>>> {
+        fn annotate(
+            &self,
+            _items: &[crate::plugin::Item],
+        ) -> crate::Result<Vec<crate::plugin::Annotated>> {
             unreachable!("reading an original annotates nothing")
         }
     }
 
     fn mail(id: &str, ts_ms: i64, sender: &str, attachments: Vec<Attachment>) -> NewItem {
         NewItem {
+            container_aliases: Vec::new(),
             src_item_id: id.to_string(),
             container_id: format!("thread-{id}"),
             container_name: Some(format!("제목 {id}")),

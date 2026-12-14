@@ -106,6 +106,7 @@ fn annotate(out: &mut impl Write) -> Result<(), String> {
             out,
             &Annotation::Category {
                 id: item.id,
+                aliases: Vec::new(),
                 category,
             },
         )?;

@@ -92,8 +92,16 @@ pub trait Plugin {
     /// an original it no longer had counts as none.
     fn discard(&self, hashes: &[String]) -> Result<u64>;
 
-    /// The category the plugin gives each of `items` now, in their order; None for none.
-    fn annotate(&self, items: &[Item]) -> Result<Vec<Option<String>>>;
+    /// What the plugin says of each of `items` now, in their order.
+    fn annotate(&self, items: &[Item]) -> Result<Vec<Annotated>>;
+}
+
+/// What a plugin says of one stored item in its answer to `annotate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Annotated {
+    pub category: Option<String>,
+    /// Aliases to add to the container of the item (ADR 0020).
+    pub aliases: Vec<String>,
 }
 
 /// A plugin that is an executable, started once per call.
@@ -555,7 +563,7 @@ impl Plugin for ProcessPlugin<'_> {
         answer.ok_or_else(|| Error::Plugin(PluginError::Attachment("no answer to discard".into())))
     }
 
-    fn annotate(&self, items: &[Item]) -> Result<Vec<Option<String>>> {
+    fn annotate(&self, items: &[Item]) -> Result<Vec<Annotated>> {
         let mut input = Vec::new();
         for item in items {
             serde_json::to_writer(&mut input, &Record::Item(Box::new(item.clone())))
@@ -571,7 +579,11 @@ impl Plugin for ProcessPlugin<'_> {
             }
             match serde_json::from_str(line).map_err(|e| broken(e.to_string()))? {
                 Annotation::Done => done = true,
-                Annotation::Category { id, category } => {
+                Annotation::Category {
+                    id,
+                    category,
+                    aliases,
+                } => {
                     let asked = items.get(answers.len()).ok_or_else(|| {
                         broken("an answer for an item that was not asked about".to_string())
                     })?;
@@ -581,7 +593,7 @@ impl Plugin for ProcessPlugin<'_> {
                             asked.id
                         )));
                     }
-                    answers.push(category);
+                    answers.push(Annotated { category, aliases });
                 }
             }
             Ok(())

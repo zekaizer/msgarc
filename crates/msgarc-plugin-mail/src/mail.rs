@@ -85,8 +85,10 @@ const HEADER_LINES: usize = 5;
 pub struct Parts {
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
-    /// The first id of `References`: the thread root.
-    pub references_root: Option<String>,
+    /// The ids of `References` in their order: the thread root first.
+    pub references: Vec<String>,
+    /// The conversation index that Outlook keeps for the mail, as `Thread-Index` carries it.
+    pub thread_index: Option<Vec<u8>>,
     pub sender_name: Option<String>,
     pub sender_address: Option<String>,
     /// RFC 3339 that the host reads.
@@ -211,7 +213,11 @@ pub fn item(
     let parts = Parts {
         message_id: message.message_id().map(str::to_string),
         in_reply_to: first_id(message.in_reply_to()),
-        references_root: first_id(message.references()),
+        references: message
+            .references()
+            .map(|ids| ids.iter().map(str::to_string).collect())
+            .unwrap_or_default(),
+        thread_index: thread_index(&message),
         sender_name: from.and_then(|from| from.name()).map(str::to_string),
         sender_address: from.and_then(|from| from.address()).map(str::to_string),
         ts,
@@ -239,11 +245,25 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         .clone()
         .map(bounded_id)
         .unwrap_or_else(|| synthetic_id(&parts.fallback));
-    let references = present(parts.references_root).map(bounded_id);
-    let answers = references.is_some() || parent.is_some();
+    let references: Vec<String> = parts
+        .references
+        .into_iter()
+        .filter(|id| !id.is_empty())
+        .map(bounded_id)
+        .collect();
+    let answers = !references.is_empty() || parent.is_some();
     let root = references
+        .first()
+        .cloned()
         .or_else(|| parent.clone())
         .unwrap_or_else(|| id.clone());
+    let aliases = aliases(
+        &root,
+        &id,
+        parent.as_deref(),
+        &references,
+        parts.thread_index.as_deref(),
+    );
     let address = parts
         .sender_address
         .filter(|a| !a.is_empty())
@@ -330,6 +350,7 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         id,
         container: Container {
             id: root,
+            aliases,
             name: subject.as_deref().map(thread_name),
         },
         sender: Sender { id: address, name },
@@ -355,6 +376,100 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
     }
     (item, cut)
 }
+
+/// What names the thread of a mail besides `root`, each once: the mail itself, the mail it
+/// answers, the conversation of `thread_index`, and the mails of `references` (ADR 0020).
+fn aliases(
+    root: &str,
+    id: &str,
+    parent: Option<&str>,
+    references: &[String],
+    thread_index: Option<&[u8]>,
+) -> Vec<String> {
+    let conversation = thread_index.and_then(conversation);
+    let named = [id]
+        .into_iter()
+        .chain(parent)
+        .chain(conversation.as_deref())
+        .chain(references.iter().map(String::as_str));
+    let mut aliases: Vec<String> = Vec::new();
+    for name in named {
+        if aliases.len() == MAX_ALIASES {
+            break;
+        }
+        if name != root && !aliases.iter().any(|alias| alias == name) {
+            aliases.push(name.to_string());
+        }
+    }
+    aliases
+}
+
+/// The alias of the conversation of a `Thread-Index`: the GUID that ends its header of 22
+/// bytes, which Outlook and Exchange repeat in every mail of the conversation. None for fewer
+/// bytes.
+fn conversation(thread_index: &[u8]) -> Option<String> {
+    let guid = thread_index.get(6..22)?;
+    let hex: String = guid.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!("thread-index:{hex}"))
+}
+
+/// The aliases of the stored mail `item`, from its record alone: what `fetch` wrote of them, as
+/// far as the header block that the record keeps says it.
+pub fn stored_aliases(item: &Item<Value>) -> Vec<String> {
+    let block = item
+        .extra
+        .as_ref()
+        .and_then(|extra| extra["headers"].as_str())
+        .unwrap_or_default();
+    let message = MessageParser::default().parse(block.as_bytes());
+    let references: Vec<String> = message
+        .as_ref()
+        .and_then(|message| message.references())
+        .map(|ids| {
+            ids.iter()
+                .filter(|id| !id.is_empty())
+                .map(|id| bounded_id(id.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    aliases(
+        &item.container.id,
+        &item.id,
+        item.reply_to.as_deref(),
+        &references,
+        message.as_ref().and_then(thread_index).as_deref(),
+    )
+}
+
+/// The bytes of the `Thread-Index` in the header block `headers`.
+pub fn thread_index_in(headers: &[u8]) -> Option<Vec<u8>> {
+    let message = MessageParser::default().parse(headers)?;
+    thread_index(&message)
+}
+
+/// The bytes of `Thread-Index`, which is base64.
+fn thread_index(message: &Message) -> Option<Vec<u8>> {
+    let value = message.headers().get("Thread-Index")?.raw_value();
+    let value: Vec<u8> = value
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    BASE64.decode(value).ok()
+}
+
+/// Base64 with or without its padding.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// Changes whenever a stored mail may get other aliases, so that the host asks for them again.
+pub const ALIASES_VERSION: u32 = 1;
+
+/// The most aliases a mail states, so that its line stays bounded. A longer `References` loses
+/// its newest ids, which the mails between name in turn.
+const MAX_ALIASES: usize = 100;
 
 fn line_len(item: &Item<Value>) -> usize {
     serde_json::to_string(item).map_or(usize::MAX, |line| line.len()) + r#"{"type":"item",}"#.len()
@@ -458,10 +573,6 @@ fn iso_2022_kr_word(header: &[u8]) -> Option<(String, usize)> {
         return None;
     }
     // mail-parser reads a word of any other charset with or without the padding of base64.
-    const BASE64: GeneralPurpose = GeneralPurpose::new(
-        &base64::alphabet::STANDARD,
-        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
-    );
     let bytes = match encoding {
         b"B" | b"b" => BASE64.decode(encoded).ok()?,
         b"Q" | b"q" => q_decoded(encoded),
@@ -763,6 +874,130 @@ mod tests {
         assert!(found.id.starts_with("sha:"), "{}", found.id);
         assert_eq!(found.container.id, "t1@example.com");
         assert_eq!(found.reply_to, None);
+    }
+
+    /// A `Thread-Index` of Outlook: a header of 22 bytes that ends with the GUID of the
+    /// conversation, and five bytes more for every reply.
+    fn thread_index_header(guid: u8, replies: usize) -> String {
+        let mut bytes = vec![1, 0xDC, 0x5E, 0x2A, 0x11, 0x40];
+        bytes.extend([guid; 16]);
+        bytes.extend(std::iter::repeat_n(7, replies * 5));
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn threaded(headers: &str) -> Item<Value> {
+        let raw = format!(
+            "{headers}From: a@example.com\r\nDate: Fri, 27 Nov 2026 09:00:00 +0900\r\n\r\nbody\r\n"
+        );
+        let (found, _) = item(raw.as_bytes(), "INBOX", None, None).unwrap().unwrap();
+        acceptable(&found);
+        found
+    }
+
+    #[test]
+    fn a_mail_states_as_aliases_what_names_its_thread() {
+        let conversation = format!("thread-index:{}", "ab".repeat(16));
+        let reply = threaded(&format!(
+            "Message-ID: <m@example.com>\r\nIn-Reply-To: <p@example.com>\r\nReferences: <r@example.com>\r\n <q@example.com> <p@example.com>\r\nThread-Index: {}\r\n",
+            thread_index_header(0xAB, 2)
+        ));
+        assert_eq!(reply.container.id, "r@example.com");
+        assert_eq!(
+            reply.container.aliases,
+            [
+                "m@example.com",
+                "p@example.com",
+                conversation.as_str(),
+                "q@example.com"
+            ],
+            "each once, and without the id of the container"
+        );
+
+        // The first mail of a thread names itself as the container, and its conversation.
+        let first = threaded(&format!(
+            "Message-ID: <r@example.com>\r\nThread-Index: {}\r\n",
+            thread_index_header(0xAB, 0)
+        ));
+        assert_eq!(first.container.id, "r@example.com");
+        assert_eq!(first.container.aliases, [conversation.as_str()]);
+        let plain = threaded("Message-ID: <r@example.com>\r\n");
+        assert!(plain.container.aliases.is_empty(), "{plain:?}");
+    }
+
+    #[test]
+    fn a_reply_that_names_its_parent_alone_shares_a_name_with_it() {
+        let first = threaded("Message-ID: <a@example.com>\r\n");
+        let second = threaded("Message-ID: <b@example.com>\r\nIn-Reply-To: <a@example.com>\r\n");
+        let third = threaded("Message-ID: <c@example.com>\r\nIn-Reply-To: <b@example.com>\r\n");
+        assert_eq!(second.container.id, first.container.id);
+        assert_eq!(third.container.id, "b@example.com");
+        assert!(
+            second.container.aliases.contains(&third.container.id),
+            "the host merges on it: {second:?}"
+        );
+    }
+
+    #[test]
+    fn a_thread_index_that_is_not_one_names_no_conversation() {
+        for value in [
+            "",
+            "not base64 at all!",
+            // Shorter than the header of 22 bytes.
+            "AdxeKhFAq6urq6urq6urq6ur",
+        ] {
+            let found = threaded(&format!(
+                "Message-ID: <m@example.com>\r\nThread-Index: {value}\r\n"
+            ));
+            assert!(found.container.aliases.is_empty(), "{value:?}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_references_header_gives_a_bounded_number_of_aliases() {
+        let references: String = (0..500)
+            .map(|n| format!(" <r{n}@example.com>\r\n"))
+            .collect();
+        let found = threaded(&format!(
+            "Message-ID: <m@example.com>\r\nIn-Reply-To: <r499@example.com>\r\nReferences:{references}"
+        ));
+        assert_eq!(found.container.id, "r0@example.com");
+        assert_eq!(found.container.aliases.len(), MAX_ALIASES);
+        assert_eq!(
+            found.container.aliases[..3],
+            ["m@example.com", "r499@example.com", "r1@example.com"],
+            "the mail and its parent come before the oldest references"
+        );
+    }
+
+    #[test]
+    fn a_stored_mail_states_the_aliases_fetch_gave_it() {
+        let found = threaded(&format!(
+            "Message-ID: <m@example.com>\r\nIn-Reply-To: <p@example.com>\r\nReferences: <r@example.com>\r\n <q@example.com> <p@example.com>\r\nThread-Index: {}\r\nSubject: =?UTF-8?B?7ZqM7J2Y?=\r\n",
+            thread_index_header(0xAB, 1)
+        ));
+        assert_eq!(found.container.aliases.len(), 4);
+        // The host stores the record and hands it back as JSON.
+        let stored: Item<Value> =
+            serde_json::from_value(serde_json::to_value(&found).unwrap()).unwrap();
+        assert_eq!(stored_aliases(&stored), found.container.aliases);
+
+        // A mail the host merged into another thread still names its own.
+        let mut moved = stored.clone();
+        moved.container.id = "other@example.com".to_string();
+        assert_eq!(
+            stored_aliases(&moved),
+            [
+                "m@example.com",
+                "p@example.com",
+                found.container.aliases[2].as_str(),
+                "r@example.com",
+                "q@example.com"
+            ]
+        );
+        // A record without a header block names itself and its parent.
+        let mut bare = stored;
+        bare.extra = None;
+        assert_eq!(stored_aliases(&bare), ["m@example.com", "p@example.com"]);
     }
 
     #[test]

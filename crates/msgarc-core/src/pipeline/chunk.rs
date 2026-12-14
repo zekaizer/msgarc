@@ -576,6 +576,7 @@ mod tests {
 
     fn item(id: &str, minute: i64, text: &str) -> NewItem {
         NewItem {
+            container_aliases: Vec::new(),
             src_item_id: id.to_string(),
             container_id: "room".to_string(),
             container_name: Some("가족방".to_string()),

@@ -311,6 +311,7 @@ impl Account {
             id: key.id(),
             container: Container {
                 id: key.conversation.clone(),
+                aliases: Vec::new(),
                 name: self
                     .conversations
                     .map
@@ -1054,6 +1055,7 @@ mod tests {
             item.container,
             Container {
                 id: MEETING.to_string(),
+                aliases: Vec::new(),
                 name: Some("주간 동기화".to_string())
             }
         );
@@ -1084,6 +1086,7 @@ mod tests {
             item.container,
             Container {
                 id: MEETING.to_string(),
+                aliases: Vec::new(),
                 name: None
             }
         );

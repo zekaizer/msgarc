@@ -151,8 +151,8 @@ pub fn send(source: &mut impl Read, out: &mut impl Write) -> Result<(), String> 
     }
 }
 
-/// Answers `annotate`: the category of every stored item that follows the request line on stdin, by
-/// `rules`, in the order of the items, then `done`.
+/// Answers `annotate`: the category by `rules` and the aliases of every stored item that follows
+/// the request line on stdin, in the order of the items, then `done`.
 pub fn annotate(rules: &category::Rules, out: &mut impl Write) -> Result<(), String> {
     for line in std::io::stdin().lines() {
         let line = line.map_err(|e| format!("reading the stored items: {e}"))?;
@@ -162,10 +162,12 @@ pub fn annotate(rules: &category::Rules, out: &mut impl Write) -> Result<(), Str
             return Err("annotate takes item lines only".to_string());
         };
         let category = rules.category(&item);
+        let aliases = mail::stored_aliases(&item);
         write(
             out,
             &Annotation::Category {
                 id: item.id,
+                aliases,
                 category,
             },
         )?;

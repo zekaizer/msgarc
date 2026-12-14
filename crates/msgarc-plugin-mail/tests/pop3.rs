@@ -47,7 +47,8 @@ fn r20_the_maildrop_is_read_into_threads_with_the_shared_mapping() {
     let reply = item(&run, "t3@example.com");
     assert_eq!(
         reply["container"],
-        json!({"id": "t1@example.com", "name": "주간 회의 일정"})
+        json!({"id": "t1@example.com", "name": "주간 회의 일정",
+               "aliases": ["t3@example.com", "t2@example.com"]})
     );
     assert_eq!(reply["reply_to"], "t2@example.com");
     assert_eq!(reply["text"], "감사합니다.");
@@ -423,6 +424,10 @@ fn r42_annotate_states_the_category_of_a_stored_mail() {
         &[
             stored("m1", "From: a@example.com"),
             stored("m2", "X-Gerrit-MessageType: comment"),
+            stored(
+                "m3",
+                "References: <r@example.com>\n <p@example.com>\nThread-Index: AdxeKhFAq6urq6urq6urq6urq6urqw==",
+            ),
         ],
     );
     assert!(run.success, "{}", run.stderr);
@@ -431,6 +436,8 @@ fn r42_annotate_states_the_category_of_a_stored_mail() {
         [
             json!({"type": "category", "id": "m1"}),
             json!({"type": "category", "id": "m2", "category": "auto/gerrit"}),
+            json!({"type": "category", "id": "m3", "aliases": [
+                "thread-index:abababababababababababababababab", "r@example.com", "p@example.com"]}),
             json!({"type": "done"}),
         ]
     );

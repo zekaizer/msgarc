@@ -18,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v6.sql"),
     include_str!("store/schema_v7.sql"),
     include_str!("store/schema_v8.sql"),
+    include_str!("store/schema_v9.sql"),
 ];
 
 /// `restrictions.id` is a bit position, and SQLite integers are signed.
@@ -73,6 +74,8 @@ fn category_columns(category: Option<&str>) -> (Option<&str>, Option<&str>) {
 pub struct NewItem {
     pub src_item_id: String,
     pub container_id: String,
+    /// Other ids of the container: containers that share one become one (ADR 0020).
+    pub container_aliases: Vec<String>,
     pub container_name: Option<String>,
     pub sender_id: Option<String>,
     pub sender_name: String,
@@ -596,6 +599,116 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Adds `aliases` to the container of a stored item; the containers they name become one with
+    /// it (ADR 0020). An item that is not there changes nothing.
+    pub fn add_aliases(&self, source_id: i64, src_item_id: &str, aliases: &[String]) -> Result<()> {
+        let container: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT c.src_container_id FROM items i JOIN containers c ON c.id = i.container_id
+                 WHERE i.source_id = ?1 AND i.src_item_id = ?2",
+                params![source_id, src_item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(container) = container {
+            self.container(source_id, &container, aliases, None)?;
+        }
+        Ok(())
+    }
+
+    /// The container that `id` or one of `aliases` names, with `name` where one is given; a new
+    /// one with `id` when none does. The containers they name between them become the one stored
+    /// first, and every one of them names it from then on (ADR 0020).
+    fn container(
+        &self,
+        source_id: i64,
+        id: &str,
+        aliases: &[String],
+        name: Option<&str>,
+    ) -> Result<i64> {
+        let mut named = self.tx.prepare_cached(
+            "SELECT id FROM containers WHERE source_id = ?1 AND src_container_id = ?2
+             UNION ALL SELECT container_id FROM container_keys WHERE source_id = ?1 AND key = ?2",
+        )?;
+        let mut found = std::collections::BTreeSet::new();
+        let mut unknown = Vec::new();
+        for key in std::iter::once(id).chain(aliases.iter().map(String::as_str)) {
+            match named
+                .query_row(params![source_id, key], |row| row.get::<_, i64>(0))
+                .optional()?
+            {
+                Some(container) => {
+                    found.insert(container);
+                }
+                None => unknown.push(key),
+            }
+        }
+        let mut found = found.into_iter();
+        let container = match found.next() {
+            Some(first) => {
+                for other in found {
+                    self.merge_containers(first, other)?;
+                }
+                // The name is in every chunk's header: a new one chunks the whole container again.
+                self.tx.execute(
+                    "UPDATE containers SET name = coalesce(?2, name),
+                         dirty_from_ms = CASE WHEN ?2 IS NOT NULL AND ?2 IS NOT name
+                                              THEN -9223372036854775808 ELSE dirty_from_ms END
+                     WHERE id = ?1",
+                    params![first, name],
+                )?;
+                first
+            }
+            None => {
+                // The new container has `id` as its own, wherever else the record names it.
+                unknown.retain(|key| *key != id);
+                self.tx.query_row(
+                    "INSERT INTO containers (source_id, src_container_id, name) VALUES (?1, ?2, ?3) RETURNING id",
+                    params![source_id, id, name],
+                    |row| row.get(0),
+                )?
+            }
+        };
+        let mut add = self.tx.prepare_cached(
+            "INSERT INTO container_keys (source_id, key, container_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT (source_id, key) DO NOTHING",
+        )?;
+        for key in unknown {
+            add.execute(params![source_id, key, container])?;
+        }
+        Ok(container)
+    }
+
+    /// Gives `into` the items, ids and aliases of `from`, which goes. `into` is chunked again as a
+    /// whole: its chunks hold neither the items nor the order they now have.
+    fn merge_containers(&self, into: i64, from: i64) -> Result<()> {
+        self.tx.execute(
+            "UPDATE items SET container_id = ?1 WHERE container_id = ?2",
+            [into, from],
+        )?;
+        self.tx
+            .execute("DELETE FROM chunks WHERE container_id = ?1", [from])?;
+        self.tx.execute(
+            "UPDATE container_keys SET container_id = ?1 WHERE container_id = ?2",
+            [into, from],
+        )?;
+        self.tx.execute(
+            "INSERT INTO container_keys (source_id, key, container_id)
+             SELECT source_id, src_container_id, ?1 FROM containers WHERE id = ?2",
+            [into, from],
+        )?;
+        self.tx.execute(
+            "UPDATE containers SET dirty_from_ms = -9223372036854775808,
+                 last_ts_ms = (SELECT max(last_ts_ms) FROM containers WHERE id IN (?1, ?2))
+             WHERE id = ?1",
+            [into, from],
+        )?;
+        self.tx
+            .execute("DELETE FROM containers WHERE id = ?1", [from])?;
+        Ok(())
+    }
+
     /// Gives a stored item the category `class/name`, or none. Returns whether that changed it; a
     /// changed item marks its container for chunking. An item that is not there changes nothing.
     pub fn set_category(
@@ -659,6 +772,7 @@ impl Tx<'_> {
                 id: row.get(1)?,
                 container: msgarc_protocol::Container {
                     id: row.get(2)?,
+                    aliases: Vec::new(),
                     name: row.get(3)?,
                 },
                 sender: msgarc_protocol::Sender {
@@ -728,15 +842,11 @@ impl Tx<'_> {
         now_ms: i64,
         reset_restrictions: bool,
     ) -> Result<Upsert> {
-        let container: i64 = self.tx.query_row(
-            "INSERT INTO containers (source_id, src_container_id, name) VALUES (?1, ?2, ?3)
-             ON CONFLICT (source_id, src_container_id) DO UPDATE SET name = coalesce(excluded.name, containers.name),
-                 -- The name is in every chunk's header: a new one chunks the whole container again.
-                 dirty_from_ms = CASE WHEN excluded.name IS NOT NULL AND excluded.name IS NOT containers.name
-                                      THEN -9223372036854775808 ELSE containers.dirty_from_ms END
-             RETURNING id",
-            params![source_id, item.container_id, item.container_name],
-            |row| row.get(0),
+        let container = self.container(
+            source_id,
+            &item.container_id,
+            &item.container_aliases,
+            item.container_name.as_deref(),
         )?;
         let hash = content_hash(
             item.title.as_deref(),
@@ -1311,6 +1421,7 @@ mod tests {
 
     fn item(id: &str, ts_ms: i64, text: &str) -> NewItem {
         NewItem {
+            container_aliases: Vec::new(),
             src_item_id: id.to_string(),
             container_id: "room-1".to_string(),
             container_name: Some("가족방".to_string()),
@@ -1350,7 +1461,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -1935,7 +2046,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -2013,7 +2124,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
         assert_eq!(
             attachment_rows(&store),
             [
@@ -2916,7 +3027,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
         assert_eq!(category_of(&store, "m1"), (None, None));
         assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
         assert_eq!(
@@ -2946,7 +3057,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
         assert_eq!(store.source("s").unwrap().unwrap().restriction_mask, 1);
         assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 2);
         let tx = store.begin().unwrap();
@@ -2977,7 +3088,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 8);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
         let last = store.last_runs().unwrap();
         assert_eq!(
             (last[0].source.as_deref(), last[0].items, last[0].warnings),
@@ -3339,5 +3450,237 @@ mod tests {
             ),
             ("index", "cancelled", 31, 0)
         );
+    }
+
+    fn in_thread(id: &str, ts_ms: i64, container: &str, aliases: &[&str]) -> NewItem {
+        NewItem {
+            container_id: container.to_string(),
+            container_aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
+            container_name: None,
+            ..item(id, ts_ms, id)
+        }
+    }
+
+    /// The containers in the order they were stored, each with the ids of its items.
+    fn threads(store: &Store) -> Vec<(String, Vec<String>)> {
+        let mut containers = store
+            .conn
+            .prepare("SELECT id, source_id || ':' || src_container_id FROM containers ORDER BY id")
+            .unwrap();
+        let mut items = store
+            .conn
+            .prepare("SELECT src_item_id FROM items WHERE container_id = ?1 ORDER BY src_item_id")
+            .unwrap();
+        let found: Vec<(i64, String)> = containers
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        found
+            .into_iter()
+            .map(|(id, name)| {
+                let held = items
+                    .query_map([id], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                (name, held)
+            })
+            .collect()
+    }
+
+    fn thread(name: &str, items: &[&str]) -> (String, Vec<String>) {
+        (
+            name.to_string(),
+            items.iter().map(|id| id.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn containers_that_share_an_alias_become_the_one_stored_first() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &in_thread("a", 1_000, "a", &[]), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &in_thread("c", 3_000, "b", &["c"]), 1, false)
+            .unwrap();
+        tx.tx
+            .execute_batch(
+                "UPDATE containers SET dirty_from_ms = NULL;
+                 INSERT INTO chunks (container_id, ts_start, ts_end, text_hash, chunker_version)
+                 SELECT containers.id, ts_ms, ts_ms, x'00', 1 FROM containers JOIN items ON container_id = containers.id;",
+            )
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            threads(&store),
+            [thread("1:a", &["a"]), thread("1:b", &["c"])]
+        );
+
+        // The mail between them names both.
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &in_thread("b", 2_000, "a", &["b"]), 1, false)
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(threads(&store), [thread("1:a", &["a", "b", "c"])]);
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+            Some(i64::MIN),
+            "the whole container is chunked again"
+        );
+        assert_eq!(
+            one::<Option<i64>>(&store, "SELECT last_ts_ms FROM containers"),
+            Some(3_000)
+        );
+        assert_eq!(
+            one::<i64>(&store, "SELECT ts_start FROM chunks"),
+            1_000,
+            "the chunks of the container that went are gone"
+        );
+
+        // The id of the container that went, and an alias, name the one that stayed.
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &in_thread("d", 4_000, "b", &[]), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &in_thread("e", 5_000, "c", &["f"]), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &in_thread("g", 6_000, "f", &[]), 1, false)
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            threads(&store),
+            [thread("1:a", &["a", "b", "c", "d", "e", "g"])]
+        );
+    }
+
+    #[test]
+    fn a_chain_of_parents_becomes_one_container_in_every_order_of_arrival() {
+        // Each mail names its parent alone, as a reply with `In-Reply-To` and no `References` does.
+        let chain = [
+            ("a", "a", vec![]),
+            ("b", "a", vec!["b"]),
+            ("c", "b", vec!["c"]),
+            ("d", "c", vec!["d"]),
+        ];
+        let mut orders = vec![vec![]];
+        for _ in 0..chain.len() {
+            orders = orders
+                .into_iter()
+                .flat_map(|order: Vec<usize>| {
+                    (0..chain.len())
+                        .filter(|next| !order.contains(next))
+                        .map(|next| [order.clone(), vec![next]].concat())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        assert_eq!(orders.len(), 24);
+        for order in orders {
+            let (store, source) = store_with_source();
+            let tx = store.begin().unwrap();
+            for at in &order {
+                let (id, container, aliases) = &chain[*at];
+                tx.upsert_item(source, &in_thread(id, 1_000, container, aliases), 1, false)
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            let found = threads(&store);
+            assert_eq!(found.len(), 1, "{order:?}: {found:?}");
+            assert_eq!(found[0].1, ["a", "b", "c", "d"], "{order:?}");
+        }
+    }
+
+    #[test]
+    fn an_alias_names_a_container_of_its_source_alone_and_stated_again_changes_nothing() {
+        let (store, source) = store_with_source();
+        let other = store.create_source("other", "chat", "jsonl", 1).unwrap();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &in_thread("a", 1_000, "a", &["x"]), 1, false)
+            .unwrap();
+        tx.upsert_item(other.id, &in_thread("b", 1_000, "b", &["x", "a"]), 1, false)
+            .unwrap();
+        tx.tx
+            .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+            .unwrap();
+        assert_eq!(
+            tx.upsert_item(
+                source,
+                &in_thread("a", 1_000, "a", &["x", "a", "x"]),
+                1,
+                false
+            )
+            .unwrap(),
+            Upsert::Unchanged
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            threads(&store),
+            [thread("1:a", &["a"]), thread("2:b", &["b"])]
+        );
+        assert_eq!(
+            one::<i64>(
+                &store,
+                "SELECT count(*) FROM containers WHERE dirty_from_ms IS NOT NULL"
+            ),
+            0
+        );
+        assert_eq!(
+            one::<String>(
+                &store,
+                "SELECT group_concat(source_id || ':' || key, ' ') FROM container_keys"
+            ),
+            "1:x 2:a 2:x"
+        );
+    }
+
+    #[test]
+    fn a_container_keeps_its_name_through_a_merge_until_an_item_states_another() {
+        let (store, source) = store_with_source();
+        let named = |id: &str, container: &str, aliases: &[&str], name: Option<&str>| NewItem {
+            container_name: name.map(str::to_string),
+            ..in_thread(id, 1_000, container, aliases)
+        };
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &named("a", "a", &[], Some("주간 보고")), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &named("b", "b", &[], Some("다른 제목")), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &named("c", "b", &["a"], None), 1, false)
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<String>(&store, "SELECT name FROM containers"),
+            "주간 보고"
+        );
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &named("d", "b", &[], Some("새 제목")), 1, false)
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            one::<String>(&store, "SELECT name FROM containers"),
+            "새 제목"
+        );
+    }
+
+    #[test]
+    fn add_aliases_merges_the_container_of_a_stored_item() {
+        let (store, source) = store_with_source();
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &in_thread("a", 1_000, "a", &[]), 1, false)
+            .unwrap();
+        tx.upsert_item(source, &in_thread("b", 2_000, "b", &[]), 1, false)
+            .unwrap();
+        tx.add_aliases(source, "gone", &["a".to_string(), "b".to_string()])
+            .unwrap();
+        tx.add_aliases(source, "b", &[]).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(threads(&store).len(), 2);
+        let tx = store.begin().unwrap();
+        tx.add_aliases(source, "b", &["a".to_string(), "c".to_string()])
+            .unwrap();
+        tx.upsert_item(source, &in_thread("d", 3_000, "c", &[]), 1, false)
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(threads(&store), [thread("1:a", &["a", "b", "d"])]);
     }
 }

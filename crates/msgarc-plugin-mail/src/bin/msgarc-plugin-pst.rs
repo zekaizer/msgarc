@@ -36,6 +36,7 @@ mod tag {
     pub const CLIENT_SUBMIT_TIME: u16 = 0x0039;
     pub const SENT_REPRESENTING_NAME: u16 = 0x0042;
     pub const SENT_REPRESENTING_EMAIL: u16 = 0x0065;
+    pub const CONVERSATION_INDEX: u16 = 0x0071;
     pub const TRANSPORT_MESSAGE_HEADERS: u16 = 0x007D;
     pub const RECIPIENT_TYPE: u16 = 0x0C15;
     pub const SENDER_NAME: u16 = 0x0C1A;
@@ -427,8 +428,14 @@ fn item(
     let parts = mail::Parts {
         message_id: get(tag::INTERNET_MESSAGE_ID).map(|id| bare(&id)),
         in_reply_to: get(tag::IN_REPLY_TO).map(|id| bare(&id)),
-        references_root: get(tag::INTERNET_REFERENCES)
-            .and_then(|refs| refs.split_whitespace().next().map(bare)),
+        references: get(tag::INTERNET_REFERENCES)
+            .map(|refs| refs.split_whitespace().map(bare).collect())
+            .unwrap_or_default(),
+        // A sent mail has no header block; Outlook keeps the index of every mail as a property.
+        thread_index: match properties.get(tag::CONVERSATION_INDEX) {
+            Some(PropertyValue::Binary(index)) => Some(index.buffer().to_vec()),
+            _ => headers.as_deref().and_then(mail::thread_index_in),
+        },
         fallback: [
             ts.clone(),
             sender_address.clone().unwrap_or_default().to_lowercase(),
