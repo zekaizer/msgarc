@@ -27,6 +27,7 @@ fn ms(text: &str) -> i64 {
 fn item(id: &str, container: (&str, &str), at: &str, sender: &str, text: &str) -> NewItem {
     let (day, time) = at.split_once('T').unwrap();
     NewItem {
+        container_aliases: Vec::new(),
         src_item_id: id.to_string(),
         container_id: container.0.to_string(),
         container_name: Some(container.1.to_string()),

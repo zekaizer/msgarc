@@ -166,6 +166,7 @@ pub fn annotate(rules: &category::Rules, out: &mut impl Write) -> Result<(), Str
             out,
             &Annotation::Category {
                 id: item.id,
+                aliases: Vec::new(),
                 category,
             },
         )?;

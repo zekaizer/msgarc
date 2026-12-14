@@ -68,6 +68,7 @@ pub(crate) fn items(issue: &Issue, kept: &Kept) -> Built {
     let mut built = Built::default();
     let container = Container {
         id: issue.id.0.to_string(),
+        aliases: Vec::new(),
         name: Some(first(
             &format!("{} {}", issue.key, issue.summary),
             MAX_NAME_CHARS,

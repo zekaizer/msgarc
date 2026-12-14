@@ -310,11 +310,14 @@ pub fn category_parts(category: &str) -> Option<(&str, &str)> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Annotation {
-    /// The category of the stored item `id`; none when the field is absent.
+    /// The category of the stored item `id`, none when the field is absent, and aliases to add to
+    /// its container.
     Category {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         category: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        aliases: Vec<String>,
     },
     Done,
 }
@@ -329,6 +332,10 @@ pub struct Container {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Other ids of the same container: containers of one source that share an id or an alias are
+    /// one container (ADR 0020).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +466,7 @@ mod tests {
             item.container,
             Container {
                 id: "r1".into(),
+                aliases: Vec::new(),
                 name: Some("가족방".into())
             }
         );
@@ -820,6 +828,7 @@ mod tests {
             id: "1".into(),
             container: Container {
                 id: "c".into(),
+                aliases: Vec::new(),
                 name: None,
             },
             sender: Sender {

@@ -209,12 +209,23 @@ fn annotate(store: &Store, source_id: i64, plugin: &dyn Plugin, job: &Job<'_>) -
             ))));
         }
         let tx = store.begin()?;
-        for (item, category) in items.iter().zip(&answers) {
-            check_category(&item.id, category.as_deref())?;
-            tx.set_category(source_id, &item.id, category.as_deref())?;
+        for (item, answer) in items.iter().zip(&answers) {
+            check_category(&item.id, answer.category.as_deref())?;
+            check_aliases(&item.id, &answer.aliases)?;
+            tx.set_category(source_id, &item.id, answer.category.as_deref())?;
+            tx.add_aliases(source_id, &item.id, &answer.aliases)?;
         }
         tx.commit()?;
     }
+}
+
+fn check_aliases(id: &str, aliases: &[String]) -> Result<()> {
+    if aliases.iter().any(String::is_empty) {
+        return Err(invalid(format!(
+            "item {id:?}: an alias of its container is empty"
+        )));
+    }
+    Ok(())
 }
 
 fn check_category(id: &str, category: Option<&str>) -> Result<()> {
@@ -329,6 +340,7 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
         )));
     }
     check_category(&item.id, item.category.as_deref())?;
+    check_aliases(&item.id, &item.container.aliases)?;
     if item
         .recipients
         .iter()
@@ -379,6 +391,7 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
         folder: item.folder,
         src_item_id: item.id,
         container_id: item.container.id,
+        container_aliases: item.container.aliases,
         container_name: item.container.name,
         sender_id: item.sender.id,
         sender_name: item.sender.name,
@@ -399,7 +412,7 @@ mod tests {
     use super::*;
     use crate::Error;
     use crate::pipeline::Job;
-    use crate::plugin::{Describe, PluginError, Record, Value};
+    use crate::plugin::{Annotated, Describe, PluginError, Record, Value};
 
     struct FixedClock(i64);
 
@@ -410,6 +423,7 @@ mod tests {
     }
 
     type Rule = Box<dyn Fn(&crate::plugin::Item) -> Option<String>>;
+    type Aliases = Box<dyn Fn(&crate::plugin::Item) -> Vec<String>>;
 
     /// A plugin that replays records. `fail` makes it end like a process that exits with code 3.
     struct Fake {
@@ -419,6 +433,8 @@ mod tests {
         cursors_seen: RefCell<Vec<Option<Value>>>,
         /// The category of a stored item, as `annotate` answers it.
         rule: Option<Rule>,
+        /// The aliases `annotate` answers for a stored item.
+        aliases: Option<Aliases>,
         /// The ids of the items of each `annotate` call.
         annotated: RefCell<Vec<Vec<String>>>,
         /// The `annotate` call, counted from 0, that fails.
@@ -438,6 +454,7 @@ mod tests {
                 fail: false,
                 cursors_seen: RefCell::new(Vec::new()),
                 rule: None,
+                aliases: None,
                 annotated: RefCell::new(Vec::new()),
                 annotate_fails_at: None,
                 answers_short: false,
@@ -504,7 +521,7 @@ mod tests {
             unreachable!("ingest discards through the queue")
         }
 
-        fn annotate(&self, items: &[crate::plugin::Item]) -> Result<Vec<Option<String>>> {
+        fn annotate(&self, items: &[crate::plugin::Item]) -> Result<Vec<Annotated>> {
             let call = self.annotated.borrow().len();
             self.annotated
                 .borrow_mut()
@@ -513,7 +530,16 @@ mod tests {
                 return Err(Error::Plugin(PluginError::Exit(Some(3))));
             }
             let rule = self.rule.as_ref().expect("the test gave a rule");
-            let mut answers: Vec<_> = items.iter().map(rule).collect();
+            let mut answers: Vec<_> = items
+                .iter()
+                .map(|item| Annotated {
+                    category: rule(item),
+                    aliases: self
+                        .aliases
+                        .as_ref()
+                        .map_or_else(Vec::new, |rule| rule(item)),
+                })
+                .collect();
             if self.answers_short {
                 answers.pop();
             }
@@ -679,6 +705,72 @@ mod tests {
         let third = Fake::new(vec![]).annotating(Some("rules-2"), |_| unreachable!("same rules"));
         assert_eq!(ingest(&store, &third).error, None);
         assert!(third.annotated.borrow().is_empty());
+    }
+
+    fn mail(id: &str, container: &str, aliases: &[&str]) -> Value {
+        json!({"type": "item", "id": id, "container": {"id": container, "aliases": aliases},
+               "sender": {"name": "Kim"}, "ts": "2026-11-27T19:35:00+09:00", "text": id})
+    }
+
+    /// The ids of the items of each container, in the order the containers were stored.
+    fn threads(store: &Store) -> Vec<String> {
+        let mut select = store
+            .conn()
+            .prepare(
+                "SELECT (SELECT group_concat(src_item_id, ' ')
+                         FROM (SELECT src_item_id FROM items WHERE container_id = c.id ORDER BY src_item_id))
+                 FROM containers c ORDER BY c.id",
+            )
+            .unwrap();
+        select
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_aliases_of_a_record_merge_the_containers_they_name() {
+        let store = Store::open_in_memory().unwrap();
+        let plugin = Fake::new(vec![
+            mail("a", "a", &[]),
+            mail("c", "b", &["c"]),
+            cursor(1),
+            mail("b", "a", &["b"]),
+        ]);
+        assert_eq!(ingest(&store, &plugin).error, None);
+        assert_eq!(threads(&store), ["a b c"]);
+    }
+
+    #[test]
+    fn annotate_adds_the_aliases_it_answers_to_the_containers_of_stored_items() {
+        let store = Store::open_in_memory().unwrap();
+        let stored = vec![
+            mail("a", "a", &[]),
+            mail("b", "b", &[]),
+            mail("c", "c", &[]),
+        ];
+        let first = Fake::new(stored).annotating(Some("rules-1"), |_| None);
+        assert_eq!(ingest(&store, &first).error, None);
+        assert_eq!(threads(&store), ["a", "b", "c"]);
+
+        let mut second = Fake::new(vec![]).annotating(Some("rules-2"), |_| None);
+        second.aliases = Some(Box::new(|item| match item.id.as_str() {
+            "c" => vec!["a".to_string()],
+            _ => Vec::new(),
+        }));
+        assert_eq!(ingest(&store, &second).error, None);
+        assert_eq!(threads(&store), ["a c", "b"]);
+
+        // An alias the host cannot accept fails the run.
+        let mut third = Fake::new(vec![]).annotating(Some("rules-3"), |_| None);
+        third.aliases = Some(Box::new(|_| vec![String::new()]));
+        let report = ingest(&store, &third);
+        assert!(
+            report.error.as_ref().is_some_and(|e| e.contains("alias")),
+            "{report:?}"
+        );
+        assert_eq!(annotator_of(&store).as_deref(), Some("rules-2"));
     }
 
     #[test]
@@ -1224,6 +1316,7 @@ mod tests {
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00", "text": ""}),
             json!({"type": "item", "id": "", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
             json!({"type": "item", "id": "x", "container": {"id": ""}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
+            json!({"type": "item", "id": "x", "container": {"id": "r", "aliases": ["t", ""]}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": ""}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "restrictions": ["Not Valid"]}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "seq": i64::MIN}),
             json!({"type": "item", "id": "x", "container": {"id": "r"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00Z", "text": "", "recipients": [{"role": "to"}]}),

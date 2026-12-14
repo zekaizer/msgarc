@@ -57,7 +57,7 @@ One line.
 | `capabilities.attachments` | no | Whether the plugin answers `attachment`. Default `false` |
 | `capabilities.discard` | no | Whether the plugin answers `discard`. Default `false` |
 | `capabilities.annotate` | no | Whether the plugin answers `annotate`. Default `false` |
-| `annotator` | no | A text that names the rules by which the plugin gives items their category. Change it whenever the same item may get another category; see [Categories](#categories) |
+| `annotator` | no | A text that names the rules by which the plugin gives items their category and their containers aliases. Change it whenever the same item may get another category or other aliases; see [Categories](#categories) |
 
 The host records `name` and `kind` when it first sees the source. If a later `describe` answers another `name` or `kind` for the same source, the host refuses the ingest, so that a cursor written by one plugin is never handed to another. To change the plugin of a source, give the source a new name.
 
@@ -80,6 +80,7 @@ The fields of `item`:
 | `id` | yes | string, not empty | Identifies the item within the source. The same item always has the same `id` |
 | `container.id` | yes | string, not empty | The chat room or mail thread |
 | `container.name` | no | string | Its display name |
+| `container.aliases` | no | array of strings, none empty | Other ids of the same container: the host makes one container of those that share an id or an alias. See [Aliases merge containers](#what-the-host-does-with-the-records) |
 | `sender.id` | no | string | |
 | `sender.name` | yes | string | |
 | `ts` | yes | RFC 3339 with an offset | When the item was sent, such as `2026-11-27T19:35:00+09:00` |
@@ -190,22 +191,23 @@ A category says what an item is, where it is not a message that a person wrote t
 
 ### The answer to `annotate`
 
-The host sends `annotate` to give stored items their category again: when `annotator` in your `describe` answer differs from the one it has for the source, and when the user asks for it. After the request line it writes stored items, one `item` line each, and closes stdin. Answer every item with one line, in the order they came, then `done`:
+The host sends `annotate` to give stored items their category again, and their containers the aliases your rules now state: when `annotator` in your `describe` answer differs from the one it has for the source, and when the user asks for it. After the request line it writes stored items, one `item` line each, and closes stdin. Answer every item with one line, in the order they came, then `done`:
 
 ```json
 {"type": "category", "id": "m:1", "category": "auto/gerrit"}
-{"type": "category", "id": "m:2"}
+{"type": "category", "id": "m:2", "aliases": ["m:2", "m:1"]}
 {"type": "done"}
 ```
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `category` | `id`, `category` | The category of the item `id`. Without `category`: none |
+| `category` | `id`, `category`, `aliases` | The category of the item `id`; without `category`: none. `aliases`, where the line has it, are added to the container the item is in, as those of an `item` record are |
 | `done` | | Every item was answered |
 
 - An `item` line holds what the host stored of your record, without `reactions` and `edited_ts`: `ts` is in UTC whatever offset you wrote, and an item the user removed is not sent.
 - The host starts the plugin several times, with some of the items each time. Read stdin to its end.
 - Answer what `fetch` would write as the `category` of the same record. Do not connect to the source.
+- The `container.id` of an `item` line is the id of the container the item is in now, which is another one after a merge. Answer the aliases that the record itself tells, such as those in `extra`; fewer than `fetch` wrote take nothing away.
 
 ## What the host does with the records
 
@@ -215,11 +217,13 @@ The host sends `annotate` to give stored items their category again: when `annot
 - When the plugin wrote `done`, closed stdout and exited with code 0, it commits what came after the last cursor and keeps the last cursor.
 - On any failure it discards what came after the last commit. What was committed stays.
 
-A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` or an `edited_ts` without an offset, a reaction without a key, with a key of more than 128 characters, or with neither a sender id nor a sender name, a restriction name with other characters or more than 32 of them, a category of an unknown class), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
+A run fails on a line that breaks the rules above, a record the host cannot accept (an `item` without a required field, a `ts` or an `edited_ts` without an offset, a reaction without a key, with a key of more than 128 characters, or with neither a sender id nor a sender name, a restriction name with other characters or more than 32 of them, a category of an unknown class, an empty alias), an exit code other than 0, a missing `done`, a line after `done`, and on no output for the configured `idle_timeout_minutes` (default 10). When a run fails while the plugin is still running, the host ends the plugin together with the processes it started.
 
 **The cursor rule.** Before writing cursor C, write every item that a run started from C would not write. Then a run that dies at any line and starts again from the stored cursor loses nothing. Items committed after the last cursor arrive again in the next run; the host recognizes them, so nothing is stored twice. To avoid sending them again, write a cursor right before `done`.
 
 **The same `id` again.** An item whose `id` the source already has replaces the stored item when its title, text, recipients or folder changed. Otherwise the stored item stays as it is; only new restrictions are added and the category is replaced. In both cases `reactions`, where the record has it, replaces the stored reactions, and `edited_ts`, where the record has it, replaces the stored one. Sending everything again is therefore safe, only slower.
+
+**Aliases merge containers.** The host keeps every `container.id` and every alias that names a container. An item whose `container.id` and `aliases` name no stored container starts one, with that `container.id`. Where they name one, the item joins it. Where they name several, those become one: the container stored first stays, and the ids and aliases of the others name it from then on. The order in which the items arrive does not change which items end up together. State as an alias only what the item says of its container by an identifier, such as the ids of the mails that a mail answers: a merge is not undone, also when a later record states fewer aliases. An item whose content did not change still adds its aliases.
 
 **Restrictions are only added.** A restriction that a plugin stops declaring stays on the items that had it, until the user runs `msgarc run ingest --source NAME --reset-restrictions`. A plugin cannot make hidden items visible by dropping a restriction.
 

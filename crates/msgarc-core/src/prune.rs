@@ -351,7 +351,10 @@ mod tests {
             Ok(hashes.iter().filter_map(|hash| held.remove(hash)).sum())
         }
 
-        fn annotate(&self, _items: &[crate::plugin::Item]) -> crate::Result<Vec<Option<String>>> {
+        fn annotate(
+            &self,
+            _items: &[crate::plugin::Item],
+        ) -> crate::Result<Vec<crate::plugin::Annotated>> {
             unreachable!("a removal annotates nothing")
         }
     }
@@ -380,6 +383,7 @@ mod tests {
         attachments: Vec<Attachment>,
     ) -> NewItem {
         NewItem {
+            container_aliases: Vec::new(),
             src_item_id: id.to_string(),
             container_id: format!("thread-{id}"),
             container_name: None,

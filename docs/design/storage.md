@@ -48,6 +48,15 @@ CREATE TABLE containers (
 
 CREATE INDEX containers_last ON containers (last_ts_ms);
 
+-- Schema 9 (ADR 0020): what names a container besides its own id.
+CREATE TABLE container_keys (
+  source_id    INTEGER NOT NULL REFERENCES sources(id),
+  key          TEXT NOT NULL,       -- an alias a plugin stated, or the id of a container merged into this one
+  container_id INTEGER NOT NULL REFERENCES containers(id),
+  PRIMARY KEY (source_id, key)
+) WITHOUT ROWID;
+CREATE INDEX container_keys_container ON container_keys (container_id);
+
 CREATE TABLE items (
   id           INTEGER PRIMARY KEY,
   source_id    INTEGER NOT NULL REFERENCES sources(id),
@@ -207,6 +216,7 @@ WHERE i.deleted_at IS NULL;
 - `sources.plugin`, `sources.kind`: the name and kind that `describe` answered when the source was first created. If either differs in a later run, the host refuses the ingest.
 - `restrictions` and `restriction_mask`: each restriction name gets one bit position. `sources.restriction_mask` holds the restrictions the plugin declared for the whole source in `describe`. `items.restriction_mask` holds the restrictions attached to that item only. The `[[source]] restrictions` of the configuration are not stored in the DB; the daemon reads them from the configuration. A source that is not in the configuration is therefore seen only where every restriction is allowed: by the CLI and by a scope with `clearances = ["*"]`. The effective restrictions of an item are the union of these three. Chunks store no restrictions. Up to 63 restrictions can exist.
 - `containers.dirty_from_ms`: marks that the chunks from this timestamp onward must be rebuilt.
+- `container_keys`: a key names one container of its source, and no key is the `src_container_id` of a container of that source. An item is stored in the container that its `container.id` or one of its aliases names, by either column. Where they name several, the one with the lowest row id takes the items and the keys of the others and their `src_container_id` as a key, the chunks of the others are deleted, `dirty_from_ms` of the one that stays marks it for chunking as a whole, and the rows of the others go. The row id of a container that went names nothing afterwards.
 - `containers.last_ts_ms`: the latest item timestamp seen in that container. When storing an item, the host only ever raises this value. The `containers` tool uses it to build a list ordered by recent activity.
 - `items.content_hash`: blake3 over the title (empty when there is none), one zero byte, and the text, followed by the recipients and the folder when the item has any. An item without them keeps the hash it had before schema 2, and a mail that gains them on an ingest with `--full` is rewritten. It detects content changes on re-ingest. An item whose hash is unchanged keeps every stored field, including sender and time.
 - `item_attachments`: one row per attachment. Before schema 3 the list was a JSON column of `items`; the migration turns it into rows, and drops a list that is not a JSON array and an element that is not an object, so that a damaged column cannot keep the archive from opening. The rows are not part of `content_hash`: an item that arrives again with the same text and another attachment list gets the new rows and is not chunked again. It is indexed again when the names of its attachments changed, since the index holds them ([What is indexed](indexing.md#what-is-indexed)). `ref` means something to the plugin of the source only.
@@ -231,7 +241,7 @@ WHERE i.deleted_at IS NULL;
 
 ## Migrations
 
-- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 7.
+- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 9.
 - Derived index versions are kept in `meta`: `tokenizer_version`, and `chunk_fingerprint`, which holds the chunker version with the chunk settings. If one differs from what the code and the configuration give, only that index is rebuilt.
 
 ## Querying with the sqlite3 CLI (R9, IC1)

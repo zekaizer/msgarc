@@ -330,6 +330,7 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         id,
         container: Container {
             id: root,
+            aliases: Vec::new(),
             name: subject.as_deref().map(thread_name),
         },
         sender: Sender { id: address, name },
