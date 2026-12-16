@@ -2,6 +2,28 @@
 
 All notable changes to msgarc are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as [docs/dev/versioning.md](docs/dev/versioning.md) describes. `0.0.z` releases are alpha: any of them may break any contract.
 
+## [0.0.13] - 2026-12-16
+
+### Added
+
+- A source with `cold = true` is a cold archive ([ADR 0021](docs/adr/0021-cold-sources-keep-an-index-and-read-texts-from-the-source.md), [Cold archive](docs/design/cold-archive.md)): msgarc keeps its index in a file of its own, `cold/<n>.db` below the data folder, without the texts, and the plugin reads a text from the source when a query needs it. `archive.db` holds the source and its runs alone. `search` and `containers` cover a cold source where `source` names it alone; any other search lists in `cold` the cold sources that may hold matches, each with `up_to`, and the CLI prints them. `sources` marks such a source with `cold`. A line whose text cannot be read now, such as while its file is away, has `text_unavailable`. Semantic search does not cover cold sources, and `msgarc prune` refuses their items.
+- Plugin protocol: a plugin with the capability `read` gives each `item` a `ref` and answers the op `read` with the texts behind refs, one line for each. Both are optional, and the protocol stays version 2. `msgarc-plugin-pst` answers it, and `msgarc-plugin-jsonl` with `read = true`.
+- `msgarc attachment get` hands out the attachments of mail in PST files, read from the file without a copy. Mail stored before gets them with `msgarc run --source NAME --full`. A mail attached as a message is still described only.
+- `recursive = true` has `msgarc-plugin-pst` read the subfolders of a folder in `paths`.
+
+### Changed
+
+- The database schema is version 10. The table `item_refs` and the column `sources.cold_no` are new. The migration runs when the daemon starts and cannot be undone.
+- `msgarc-plugin-pst` names a file by its size and its first 64 KiB instead of its path: a file that was moved or renamed within `paths` is not read again. The cursor of earlier versions is taken over.
+- An ingest of PST files reads the data of every attachment once, for its exact size, its type and its hash, so it takes longer than before.
+- A line of the audit log of a query that read texts of a cold source carries `read=` with their number.
+
+### Fixed
+
+- `msgarc-plugin-pst` passed over every mail without the part of a message that holds recipients and attachments, with a warning in its log: in two public PST files, 39 % and 30 % of the mails. They are read now. To get them from files already ingested, run `msgarc run --source NAME --full` once.
+- A mail whose plain body holds whitespace alone was stored with an empty text although it had an HTML body, by the PST, IMAP and POP3 plugins. The HTML body is read in its place. `--full` corrects stored mail that the source still has.
+- A request over HTTP that was refused for its token, host, origin or size could end in a reset connection instead of the 401, 403 or 413, mostly on Windows under load.
+
 ## [0.0.12] - 2026-12-14
 
 ### Added
@@ -190,6 +212,7 @@ The first release.
 - Optional semantic search through an OpenAI-compatible embedding endpoint (`[embed]`): chunks that end at sessions, length limits and label changes, an int8 vector index with f32 rescoring, and hybrid ranking with keyword search.
 - The plugin protocol (JSON Lines over stdio, protocol 1) and four plugins: `msgarc-plugin-jsonl`, `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`.
 
+[0.0.13]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.13
 [0.0.12]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.12
 [0.0.11]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.11
 [0.0.10]: https://github.com/zekaizer/msgarc/releases/tag/v0.0.10
