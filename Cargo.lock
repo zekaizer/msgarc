@@ -1322,8 +1322,7 @@ dependencies = [
 [[package]]
 name = "outlook-pst"
 version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "299eace9d895cc31490927d7de779f8e8f3deb5fb6bd1e68eb192aa1da19bd47"
+source = "git+https://github.com/microsoft/outlook-pst-rs?rev=dc4a350f5e1f9d5ee4cbbbf71b24e55291a104ed#dc4a350f5e1f9d5ee4cbbbf71b24e55291a104ed"
 dependencies = [
  "byteorder",
  "thiserror",

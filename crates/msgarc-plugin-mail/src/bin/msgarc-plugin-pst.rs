@@ -543,13 +543,20 @@ fn time(filetime: i64) -> Option<String> {
         .map(|ts| ts.to_string())
 }
 
-/// The plain body, else the HTML body; and whether only an RTF body was there.
+/// The plain body, else the HTML body, a blank one counting as absent; and whether only an RTF
+/// body was there.
 fn body(message: &Rc<dyn Message>, code_page: u32) -> (Option<mail::Body>, bool) {
     let properties = message.properties();
-    if let Some(body) = properties.get(tag::BODY).and_then(|v| text(v, code_page)) {
+    let get = |id: u16| {
+        properties
+            .get(id)
+            .and_then(|value| text(value, code_page))
+            .filter(|text| !text.trim().is_empty())
+    };
+    if let Some(body) = get(tag::BODY) {
         return (Some(mail::Body::Text(body)), false);
     }
-    if let Some(html) = properties.get(tag::HTML).and_then(|v| text(v, code_page)) {
+    if let Some(html) = get(tag::HTML) {
         return (Some(mail::Body::Html(html)), false);
     }
     (None, properties.get(tag::RTF_COMPRESSED).is_some())

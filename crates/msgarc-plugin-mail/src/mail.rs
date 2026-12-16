@@ -1,6 +1,7 @@
 //! One mail as one item of protocol v2 (`docs/design/plugins.md`, "The mapping of a mail to an item").
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -202,13 +203,28 @@ pub fn item(
         Some(label) if is_iso_2022_kr(label) => Some(iso_2022_kr(&part.decoded())),
         _ => part.text().map(Cow::into_owned),
     };
-    let body = message
-        .text_body()
-        .filter_map(|part| match part.kind() {
-            PartKind::Text => text(part).map(Body::Text),
-            PartKind::Html => text(part).map(Body::Html),
+    let words = |part: MessagePart| {
+        let words = text(part).filter(|words| !words.trim().is_empty());
+        match part.kind() {
+            PartKind::Text => words.map(Body::Text),
+            PartKind::Html => words.map(Body::Html),
             _ => None,
+        }
+    };
+    // The alternatives whose plain version has words: their HTML version is not read.
+    let plain: HashSet<u32> = message
+        .text_body()
+        .filter(|part| !part.in_html_body() && words(*part).is_some())
+        .flat_map(alternatives)
+        .collect();
+    let body = message
+        .root()
+        .parts()
+        .filter(|part| {
+            part.in_text_body()
+                || part.in_html_body() && !alternatives(*part).any(|id| plain.contains(&id))
         })
+        .filter_map(words)
         .collect();
     let parts = Parts {
         message_id: message.message_id().map(str::to_string),
@@ -232,6 +248,13 @@ pub fn item(
         extra: serde_json::Map::from_iter([("mailbox".to_string(), json!(mailbox))]),
     };
     Ok(Some(assemble(parts)))
+}
+
+/// The ids of the `multipart/alternative` parts around `part`.
+fn alternatives(part: MessagePart) -> impl Iterator<Item = u32> {
+    std::iter::successors(part.parent(), |part| part.parent())
+        .filter(|part| part.is_content_type("multipart", "alternative"))
+        .map(|part| part.id())
 }
 
 /// The item of `parts` by the rules of `docs/design/plugins.md`, "The mapping of a mail to an
@@ -1355,6 +1378,55 @@ mod tests {
 
         let found = mail(headers, &multipart(&[image, &text("사진 뒤의 글")]));
         assert_eq!(found.text, "사진 뒤의 글", "a first part that is not text");
+    }
+
+    #[test]
+    fn a_blank_plain_version_gives_way_to_the_html_version() {
+        let part = |kind: &str, words: &str| {
+            format!("Content-Type: text/{kind}; charset=utf-8\r\n\r\n{words}\r\n")
+        };
+        let multipart = |kind: &str, boundary: &str, parts: &[&str]| {
+            let mut out =
+                format!("Content-Type: multipart/{kind}; boundary=\"{boundary}\"\r\n\r\n");
+            for part in parts {
+                out.push_str(&format!("--{boundary}\r\n{part}"));
+            }
+            out + &format!("--{boundary}--\r\n")
+        };
+        let text = |content: &str| {
+            let (kind, body) = content.split_once("\r\n\r\n").unwrap();
+            mail(&format!("Subject: 공사 안내\r\n{kind}"), body).text
+        };
+        let blank = part("plain", " \r\n\u{a0}");
+        let plain = part("plain", "글로 쓴 안내");
+        let html = part("html", "<p>내일 <b>공사</b>가 있습니다.</p>");
+        let footer = part("plain", "메일링 리스트 안내");
+        let image = "Content-Type: image/png\r\nContent-ID: <i@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n";
+
+        assert_eq!(
+            text(&multipart("alternative", "a", &[&blank, &html])),
+            "내일 공사가 있습니다."
+        );
+        assert_eq!(
+            text(&multipart("alternative", "a", &[&plain, &html])),
+            "글로 쓴 안내",
+            "a plain version with words is the one read"
+        );
+
+        let related = multipart("related", "r", &[&html, image]);
+        let notice = multipart("alternative", "a", &[&blank, &related]);
+        assert_eq!(
+            text(&multipart("mixed", "m", &[&notice, &footer])),
+            "내일 공사가 있습니다.\n\n메일링 리스트 안내",
+            "the HTML version takes the place of the plain one"
+        );
+
+        let two = multipart("mixed", "m", &[&blank, &plain]);
+        assert_eq!(
+            text(&multipart("alternative", "a", &[&two, &html])),
+            "글로 쓴 안내",
+            "a plain version of two parts is blank only when both are"
+        );
     }
 
     #[test]

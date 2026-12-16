@@ -182,6 +182,85 @@ Content-Type: text/html; charset=utf-8
 }
 
 #[test]
+fn a_blank_plain_body_gives_way_to_the_html_body() {
+    let mail = "Message-ID: <b1@example.com>
+From: hong@example.com
+To: tester@example.com
+Subject: 공사 안내
+Date: Fri, 27 Nov 2026 09:00:00 +0900
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=\"b\"
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+\u{20}
+
+--b
+Content-Type: text/html; charset=utf-8
+
+<p>내일 3층 공사가 있습니다.</p>
+--b--
+";
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(&file, &[("Inbox", &[mail])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        item(&run, "b1@example.com")["text"],
+        "내일 3층 공사가 있습니다."
+    );
+}
+
+/// Takes the sub-node tree, which holds the recipients and the attachments, from every mail of the
+/// Unicode PST file at `path`, and returns how many mails there were. Offsets are those of
+/// [MS-PST] 2.2.2.6 (HEADER) and 2.2.2.7.7 (BTPAGE).
+fn drop_sub_nodes(path: &std::path::Path) -> usize {
+    fn number(bytes: &[u8], at: usize) -> usize {
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize
+    }
+    let mut file = std::fs::read(path).unwrap();
+    let mut pages = vec![number(&file, 224)];
+    let mut mails = 0;
+    while let Some(at) = pages.pop() {
+        let page = &mut file[at..at + 512];
+        let (entries, size, level) = (page[488] as usize, page[490] as usize, page[491]);
+        for entry in (0..entries).map(|i| i * size) {
+            if level > 0 {
+                pages.push(number(page, entry + 16));
+            } else if page[entry] & 0x1f == 0x04 {
+                page[entry + 16..entry + 24].fill(0);
+                mails += 1;
+            }
+        }
+        let crc = page[..496].iter().fold(0u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xedb8_8320 * (crc & 1))
+            })
+        });
+        page[500..504].copy_from_slice(&crc.to_le_bytes());
+    }
+    std::fs::write(path, file).unwrap();
+    mails
+}
+
+#[test]
+fn r20_a_mail_without_a_sub_node_tree_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(&file, &[("Inbox", &[FIRST, SECOND_REPLY])]);
+    assert_eq!(drop_sub_nodes(&file), 2);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t1@example.com", "t3@example.com"]);
+    let first = item(&run, "t1@example.com");
+    assert_eq!(first["text"], "이번 주 회의는 목요일 3시입니다.");
+    assert_eq!(first["sender"]["name"], "홍길동");
+    assert_eq!(first.get("attachments"), None);
+}
+
+#[test]
 fn r20_a_mail_in_two_files_of_a_folder_keeps_one_id() {
     let dir = tempfile::tempdir().unwrap();
     pst_file(&dir.path().join("a.pst"), &[("Inbox", &[FIRST, HTML])]);

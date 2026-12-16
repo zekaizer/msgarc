@@ -19,8 +19,10 @@ imap = { version = "=3.0.0-alpha.15", default-features = false }
 imap-proto = "=0.16.7"
 mail-parser = { version = "1.0.2", features = ["full_encoding"] }
 msgarc-protocol.workspace = true
-# Microsoft's reader of the MS-PST format, pinned (ADR 0006).
-outlook-pst = "=1.2.0"
+# Microsoft's reader of the MS-PST format, pinned (ADR 0006). The commit is 1.2.0 with one merged
+# fix and microsoft/outlook-pst-rs#78, which reads mails without a sub-node tree; 1.2.0 refuses
+# them. Back to crates.io with the first release that holds #78.
+outlook-pst = { version = "=1.2.0", git = "https://github.com/microsoft/outlook-pst-rs", rev = "dc4a350f5e1f9d5ee4cbbbf71b24e55291a104ed" }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
