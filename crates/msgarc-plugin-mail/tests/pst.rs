@@ -182,6 +182,38 @@ Content-Type: text/html; charset=utf-8
 }
 
 #[test]
+fn a_blank_plain_body_gives_way_to_the_html_body() {
+    let mail = "Message-ID: <b1@example.com>
+From: hong@example.com
+To: tester@example.com
+Subject: 공사 안내
+Date: Fri, 27 Nov 2026 09:00:00 +0900
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=\"b\"
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+\u{20}
+
+--b
+Content-Type: text/html; charset=utf-8
+
+<p>내일 3층 공사가 있습니다.</p>
+--b--
+";
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.pst");
+    pst_file(&file, &[("Inbox", &[mail])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        item(&run, "b1@example.com")["text"],
+        "내일 3층 공사가 있습니다."
+    );
+}
+
+#[test]
 fn r20_a_mail_in_two_files_of_a_folder_keeps_one_id() {
     let dir = tempfile::tempdir().unwrap();
     pst_file(&dir.path().join("a.pst"), &[("Inbox", &[FIRST, HTML])]);
