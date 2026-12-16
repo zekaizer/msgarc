@@ -231,7 +231,11 @@ paths     = ["/data/pst/old"]
 recursive = true
 ```
 
-A search covers a cold source only where you name it (`msgarc search WORDS --source mail-2015-2020`), and otherwise says how many mails it may hold. While a PST file is away its mails are found without their texts. The rest is in [Cold archive](design/cold-archive.md).
+A search covers a cold source only where you name it (`msgarc search WORDS --source mail-2015-2020`), and otherwise says how many mails it may hold. While a PST file is away its mails are found without their texts.
+
+Make the files of a cold source read-only, after you closed them in Outlook. msgarc only reads them, and a file that changes is indexed again from the start. Outlook opens a PST file for writing or not at all, so to look into one with Outlook, open a copy outside the folders of the source.
+
+The rest is in [Cold archive](design/cold-archive.md).
 
 A mail plugin also says what a mail is. Spam that the server flagged, bounces and automatic replies become `noise`, which a search leaves out unless you add `--category noise`; review notices and invitations become `auto`. Rules of your own go into the source's configuration, and after a change the next run applies them to the mail already archived:
 

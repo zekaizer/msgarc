@@ -12,6 +12,7 @@ A cold source is searched through an index of its own and read from its files. T
 | `recursive` | `[source.config]` of `msgarc-plugin-pst` | `false` | A folder in `paths` is read with its subfolders |
 
 - A group of PST files is one cold source: one name to search by, one set of restrictions, one index file. Files that different scopes may see belong in different groups.
+- The files are meant not to change. Any write to a PST file can give it another key ([PST](plugins.md#pst)), and Outlook writes to a file it has open: the next ingest then reads the file from the start, and until then its texts are unavailable. The read-only attribute prevents that. The plugin reads such a file as any other, and the attribute is not part of the key. Outlook does not open a read-only PST file ([Microsoft KB 178756](https://jeffpar.github.io/kbarchive/kb/178/Q178756)), so the file is closed in Outlook first, and looked into through a copy outside `paths`; a copy inside is a file of its own once it changed.
 - A source that has items in `archive.db` cannot become cold, and a cold source cannot become hot: the ingest fails and says to use another name.
 - To drop a cold source, remove its block, stop the daemon and delete its index file. `archive.db` keeps the row of the source and its runs. An index file that is deleted while its source stays configured is built again by the next ingest.
 
