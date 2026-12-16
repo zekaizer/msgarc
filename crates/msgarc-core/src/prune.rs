@@ -92,6 +92,12 @@ pub fn prune<P: Plugin>(
             "a removal needs at least one condition".to_string(),
         ));
     }
+    if crate::cold::selected(store, &request.selector)?.is_some() {
+        return Err(AttachmentError::BadArgument(
+            "the items of a cold source cannot be removed: its index is built again from the source, which would bring them back"
+                .to_string(),
+        ));
+    }
     let now = clock.now_ms();
     let removal = match &request.target {
         Target::Items => {

@@ -307,7 +307,7 @@ The decisions are recorded in `docs/adr/`, from the plugin protocol (0001), the 
 | Phase 3 | MCP over HTTP and stdio, keyword search, `context`, `range`, `sources`, `containers`, bind and authentication, scopes and restrictions, token issuance, limits, audit log | R6-R8, R18, R19, R23, R24, R26, IC2 pass; called from a real client |
 | Phase 4 | First build `embed check` and measure the endpoint's dimension, input length, batch limit, and throughput. Then chunking, the HTTP embedder, model change detection, the int8 index and re-scoring, hybrid search, the evaluation harness | R5 measurements; the R10 test of the embed stage passes; the R29, R30, and R32 tests pass; re-scoring accuracy confirmed with real-model vectors |
 | Phase 5 | The first real source plugins: mail over IMAP and POP3, and Outlook PST archives (D8, R20). Then the first messenger, Microsoft Teams, from the cache of its desktop client (D1, R50) | The R20 tests pass against fake IMAP and POP3 servers and synthetic PST files, and the R50 tests on a synthetic cache that Edge wrote; `msgarc` ingests and searches a real mailbox or archive and a real Teams cache |
-| Phase 6 (proposed) | Cold sources: PST groups searched through an index of their own and read from their files ([cold-archive.md](cold-archive.md)) | The R53-R55 tests pass; the owner's PST files are searched on Windows |
+| Phase 6 | Cold sources: PST groups searched through an index of their own and read from their files ([cold-archive.md](cold-archive.md)) | The R53-R55 tests pass; the owner's PST files are searched on Windows |
 
 Phase 0 is complete. The results, and what they changed in this design, are in [Phase 0 results](phase0-results.md).
 

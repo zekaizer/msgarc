@@ -51,6 +51,9 @@ pub(crate) fn category_sql(param: usize) -> String {
 /// examined.
 pub(crate) const MAX_EXAMINED: usize = 10_000;
 
+/// Rows whose text a scan of a cold source checks at most: each text is read from the source.
+const MAX_COLD_CHECKS: usize = 1_000;
+
 /// A time order across containers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
@@ -87,6 +90,14 @@ impl Words {
         !self.terms.is_empty()
     }
 
+    /// The words as the index alone matches them, without the checks of the texts.
+    pub(crate) fn unchecked(mut self) -> Words {
+        for term in &mut self.terms {
+            term.must_contain.clear();
+        }
+        self
+    }
+
     /// The FTS5 expression of the terms under `mode`.
     fn expr(&self) -> String {
         match self.mode {
@@ -101,14 +112,19 @@ impl Words {
         self.terms.iter().any(|term| !term.must_contain.is_empty())
     }
 
-    /// Whether the item `id`, which the index matched, holds the words.
-    fn hold(&self, conn: &rusqlite::Connection, id: i64) -> Result<bool> {
+    /// Whether the item `id`, which the index matched, holds the words. One whose text cannot be
+    /// read now counts as holding them: nothing but the index can tell.
+    fn hold(&self, store: &Store, id: i64) -> Result<bool> {
         if !self.checks_rows() {
             return Ok(true);
         }
+        let conn = store.conn();
         let (title, text): (Option<String>, String) = conn
             .prepare_cached("SELECT title, text FROM items WHERE id = ?1")?
             .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let Some(text) = store.text(id, text)? else {
+            return Ok(true);
+        };
         let text = normalize(&text);
         let title = normalize(title.as_deref().unwrap_or(""));
         let in_text = |part: &String| text.contains(part.as_str()) || title.contains(part.as_str());
@@ -177,7 +193,8 @@ pub(crate) fn keyword_search(
 
 /// Whether `keyword_search` finds at least one item, or without words, whether `filter` selects one.
 /// Reads them in no order up to the first one it keeps, or with `page`, as the first page in that
-/// direction reads them, examining at most that many rows: a match past them counts as none.
+/// direction reads them, examining at most that many rows: a match past them counts as none. Where the
+/// check of a cold source stops early, the index alone counts.
 pub(crate) fn has_match(
     store: &Store,
     words: Option<&Words>,
@@ -195,11 +212,11 @@ pub(crate) fn has_match(
         None => (Walk::Unordered, None),
     };
     let mut found = false;
-    scan(store, words, filter, walk, bound, |_| {
+    let scanned = scan(store, words, filter, walk, bound, |_| {
         found = true;
         false
     })?;
-    Ok(found)
+    Ok(found || (checks_cold(store, words) && scanned != Scanned::Done))
 }
 
 /// How many items `keyword_search` finds without a limit, or without words, `filter` selects: every
@@ -292,7 +309,8 @@ enum Scanned {
 /// Hands the visible items that `filter` selects and `words`, where given, match to `visit` in the
 /// order of `walk`, until `visit` returns false, no row is left, or `bound` rows were examined. A row
 /// is examined when the SQL conditions let it through to the checks of `ItemMatch::holds` and
-/// `Words::hold`, so hidden and deleted items, and the items of other senders, never count toward
+/// `Words::hold`; where the latter reads the texts of a cold source, `MAX_COLD_CHECKS` is a bound as
+/// well. So hidden and deleted items, and the items of other senders, never count toward
 /// the bound (R26).
 fn scan(
     store: &Store,
@@ -305,6 +323,11 @@ fn scan(
     if words.is_some_and(|words| !words.has_terms()) {
         return Ok(Scanned::Done);
     }
+    let bound = match bound {
+        _ if !checks_cold(store, words) => bound,
+        Some(bound) => Some(bound.min(MAX_COLD_CHECKS)),
+        None => Some(MAX_COLD_CHECKS),
+    };
     let (sql, values) = statement(words, filter, walk);
     let conn = store.conn();
     let mut statement = conn.prepare_cached(&sql)?;
@@ -328,7 +351,7 @@ fn scan(
         last = Some(key);
         let folder: Option<String> = row.get(1)?;
         if item.holds(conn, id, folder.as_deref())?
-            && words.map_or(Ok(true), |words| words.hold(conn, id))?
+            && words.map_or(Ok(true), |words| words.hold(store, id))?
             && !visit(Kept {
                 id,
                 key,
@@ -339,6 +362,11 @@ fn scan(
         }
     }
     Ok(Scanned::Done)
+}
+
+/// Whether a scan reads the texts of a cold source to check `words`.
+fn checks_cold(store: &Store, words: Option<&Words>) -> bool {
+    store.is_cold() && words.is_some_and(Words::checks_rows)
 }
 
 /// The statement of a scan, with its parameters: the id, the folder, the score and the place in time

@@ -219,6 +219,20 @@ The first run reads the whole account; later runs fetch only new mail. `msgarc s
 
 Other mail sources work the same way: `msgarc-plugin-pop3` for a POP3 maildrop and `msgarc-plugin-pst` for archived Outlook PST files. Their keys are in [Mail plugins](design/plugins.md#mail-plugins). Messages of Microsoft Teams are read from the cache of the desktop client by `msgarc-plugin-teams`; its keys are in [Teams plugin](design/plugins.md#teams-plugin). Issues, comments and changes of a Jira Data Center server are read by `msgarc-plugin-jira`; its keys are in [Jira plugin](design/plugins.md#jira-plugin).
 
+Old PST files can stay a cold archive: msgarc keeps only an index of them, in a file of its own, and reads the texts from the PST files when you ask. One source is one group of files:
+
+```toml
+[[source]]
+name   = "mail-2015-2020"
+plugin = "msgarc-plugin-pst"
+cold   = true
+[source.config]
+paths     = ["/data/pst/old"]
+recursive = true
+```
+
+A search covers a cold source only where you name it (`msgarc search WORDS --source mail-2015-2020`), and otherwise says how many mails it may hold. While a PST file is away its mails are found without their texts. The rest is in [Cold archive](design/cold-archive.md).
+
 A mail plugin also says what a mail is. Spam that the server flagged, bounces and automatic replies become `noise`, which a search leaves out unless you add `--category noise`; review notices and invitations become `auto`. Rules of your own go into the source's configuration, and after a change the next run applies them to the mail already archived:
 
 ```toml

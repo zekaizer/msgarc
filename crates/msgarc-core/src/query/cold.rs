@@ -1,0 +1,674 @@
+//! Queries on cold sources (ADR 0021): which file answers a request, and what the archive says of the
+//! cold sources it did not search.
+
+use serde_json::Value;
+
+use crate::cold::{Texts, number_of};
+use crate::search::{self, MAX_EXAMINED};
+use crate::store::Store;
+
+use super::Archive;
+use super::contract::{
+    ColdMatches, ContainersArgs, ContextArgs, OneOrMany, QueryError, QueryResult, RangeArgs,
+    SearchArgs, SourceSummary, Tool,
+};
+use super::plan::Plan;
+use super::scope::{Allow, SourceInfo, Visible};
+
+/// The index files of the cold sources, as the daemon opens them.
+pub trait ColdFiles {
+    /// Runs `work` on a connection that reads the index file `number`.
+    fn with(&self, number: i64, work: &mut dyn FnMut(&Store)) -> crate::Result<()>;
+
+    /// What reads the texts of the source `name`. Starts nothing before the first text is asked for.
+    fn texts(&self, name: &str) -> crate::Result<Box<dyn Texts>>;
+}
+
+/// A cold source that answers a request.
+pub(super) struct ColdSource {
+    name: String,
+    number: i64,
+}
+
+/// What a request names: sources, and the ids of items or containers.
+fn named(tool: Tool, args: &Value) -> Option<(Vec<String>, Vec<i64>)> {
+    fn read<T: serde::de::DeserializeOwned>(args: &Value) -> Option<T> {
+        serde_json::from_value(args.clone()).ok()
+    }
+    let list = |names: &Option<OneOrMany<String>>| {
+        names.as_ref().map(OneOrMany::to_vec).unwrap_or_default()
+    };
+    Some(match tool {
+        Tool::Search => {
+            let args: SearchArgs = read(args)?;
+            let ids = args.container_id.as_ref().map(OneOrMany::to_vec);
+            (list(&args.source), ids.unwrap_or_default())
+        }
+        Tool::Containers => (list(&read::<ContainersArgs>(args)?.source), Vec::new()),
+        Tool::Context => (Vec::new(), vec![read::<ContextArgs>(args)?.item_id]),
+        Tool::Range => (Vec::new(), vec![read::<RangeArgs>(args)?.container_id]),
+        Tool::Sources => return None,
+    })
+}
+
+impl Archive<'_> {
+    /// The cold source that answers the request: the one it names, or the one its ids are in. None
+    /// where the archive answers, which also refuses a request that is malformed and one that names
+    /// a cold source the scope does not see (R26).
+    pub(super) fn cold_source(
+        &self,
+        allow: &Allow,
+        tool: Tool,
+        args: &Value,
+    ) -> QueryResult<Option<ColdSource>> {
+        if self.cold.is_none() {
+            return Ok(None);
+        }
+        let Some((names, ids)) = named(tool, args) else {
+            return Ok(None);
+        };
+        if names.is_empty() && ids.iter().all(|id| number_of(*id).is_none()) {
+            return Ok(None);
+        }
+        let visible = self.visible(allow)?;
+        let by_number = |number: Option<i64>| {
+            let found = visible.sources.iter().find(|source| source.cold == number);
+            found.filter(|_| number.is_some())
+        };
+        // Each source or id of the request, as the cold source it stands for.
+        let mut asked: Vec<Option<&SourceInfo>> = if names.is_empty() {
+            ids.iter().map(|id| by_number(number_of(*id))).collect()
+        } else {
+            let named = names.iter().map(|name| {
+                let mut sources = visible.sources.iter();
+                sources.find(|source| &source.name == name && source.cold.is_some())
+            });
+            named.collect()
+        };
+        asked.dedup_by_key(|source| source.map(|source| source.id));
+        let Some(source) = asked.iter().flatten().next() else {
+            return Ok(None);
+        };
+        if asked.len() > 1 {
+            return Err(QueryError::BadArgument(format!(
+                "source {:?} is cold and is searched alone: name it as the only source, or leave it out",
+                source.name
+            )));
+        }
+        Ok(source.cold.map(|number| ColdSource {
+            name: source.name.clone(),
+            number,
+        }))
+    }
+
+    /// The index file in `store` as an archive of its own.
+    fn on<'s>(&'s self, store: &'s Store) -> Archive<'s> {
+        Archive {
+            store,
+            sources: self.sources,
+            tz: self.tz.clone(),
+            semantic: None,
+            addresses: self.addresses,
+            cold: None,
+        }
+    }
+
+    pub(super) fn ask_cold(
+        &self,
+        source: &ColdSource,
+        allow: &Allow,
+        tool: Tool,
+        args: &Value,
+    ) -> QueryResult<(Value, usize)> {
+        let files = self
+            .cold
+            .expect("a cold source was found through the files");
+        let mut texts = Some(files.texts(&source.name)?);
+        let mut answer = None;
+        files.with(source.number, &mut |store| {
+            let Some(texts) = texts.take() else { return };
+            let call = || self.on(store).call(allow, tool, args.clone());
+            answer = Some(store.reading(texts, call));
+        })?;
+        answer.expect("the files run the work they are given")
+    }
+
+    /// The cold sources of `visible` that may hold matches of `args`, where it restricts the search
+    /// to no source and no container. A source whose file cannot be read is left out.
+    pub(super) fn cold_matches(
+        &self,
+        allow: &Allow,
+        visible: &Visible,
+        args: &SearchArgs,
+    ) -> Vec<ColdMatches> {
+        let Some(files) = self.cold else {
+            return Vec::new();
+        };
+        if args.source.is_some() || args.container_id.is_some() || args.cursor.is_some() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        for source in &visible.sources {
+            let Some(number) = source.cold else { continue };
+            let mut up_to = 0;
+            // An argument that names nothing in this source, such as a sender, matches nothing.
+            let _ = files.with(number, &mut |store| {
+                up_to = self.on(store).candidates(allow, args).unwrap_or(0);
+            });
+            if up_to > 0 {
+                matches.push(ColdMatches {
+                    source: source.name.clone(),
+                    up_to,
+                });
+            }
+        }
+        matches
+    }
+
+    /// How many items the index takes for matches of `args`, without reading a text.
+    fn candidates(&self, allow: &Allow, args: &SearchArgs) -> QueryResult<usize> {
+        let plan = Plan::of(args)?;
+        let visible = self.visible(allow)?;
+        let names = self.sender_names(&visible, args, &[])?;
+        let filter = self.item_filter(&visible, &names, args)?;
+        let words = plan
+            .query()
+            .map(|query| search::Words::new(query.text, args.mode).unchecked());
+        let counted = search::count(self.store, words.as_ref(), &filter, MAX_EXAMINED)?;
+        Ok(match counted {
+            super::Matches::Total(count) | super::Matches::AtLeast(count) => count,
+        })
+    }
+
+    /// The entry of the cold source `source` in `sources`: what its index holds, and no item where
+    /// its file cannot be read.
+    pub(super) fn cold_summary(
+        &self,
+        allow: &Allow,
+        source: &SourceInfo,
+        number: i64,
+    ) -> SourceSummary {
+        let mut summary = None;
+        if let Some(files) = self.cold {
+            let _ = files.with(number, &mut |store| {
+                let listed = self.on(store).sources(allow).ok();
+                summary = listed.and_then(|listed| listed.sources.into_iter().next());
+            });
+        }
+        let summary = summary.unwrap_or_else(|| SourceSummary {
+            name: source.name.clone(),
+            kind: source.kind.clone(),
+            items: 0,
+            containers: 0,
+            ts_start: None,
+            ts_end: None,
+            self_names: Vec::new(),
+            cold: true,
+        });
+        SourceSummary {
+            cold: true,
+            ..summary
+        }
+    }
+
+    /// `args` as far as a change of it can be offered. A request answered by a cold source keeps what
+    /// names that source: without it, the archive would answer.
+    pub(super) fn changeable(&self, args: &SearchArgs) -> SearchArgs {
+        let mut args = args.clone();
+        if self.store.is_cold() && args.source.take().is_none() {
+            args.container_id = None;
+        }
+        args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::clock::Clock;
+    use crate::cold::{self, ID_SPAN};
+    use crate::config::SourceConfig;
+    use crate::pipeline::Job;
+    use crate::pipeline::ingest::{IngestOptions, ingest_source};
+    use crate::plugin::{Annotated, Describe, Item, Missing, Plugin, Record};
+
+    struct At;
+
+    impl Clock for At {
+        fn now_ms(&self) -> i64 {
+            7
+        }
+    }
+
+    struct Replay(Vec<Value>);
+
+    impl Plugin for Replay {
+        fn describe(&self) -> crate::Result<Describe> {
+            let describe = json!({"protocol": 2, "name": "fake", "kind": "email", "capabilities": {"read": true}});
+            Ok(serde_json::from_value(describe).unwrap())
+        }
+
+        fn fetch(
+            &self,
+            _cursor: Option<&Value>,
+            sink: &mut dyn FnMut(Record) -> crate::Result<()>,
+        ) -> crate::Result<()> {
+            for record in &self.0 {
+                sink(serde_json::from_value(record.clone()).unwrap())?;
+            }
+            Ok(())
+        }
+
+        fn attachment(
+            &self,
+            _reference: &str,
+            _sink: &mut dyn FnMut(&[u8]) -> crate::Result<()>,
+        ) -> crate::Result<Option<(Missing, String)>> {
+            unreachable!()
+        }
+
+        fn discard(&self, _hashes: &[String]) -> crate::Result<u64> {
+            unreachable!()
+        }
+
+        fn annotate(&self, _items: &[Item]) -> crate::Result<Vec<Annotated>> {
+            unreachable!()
+        }
+    }
+
+    fn mail(number: usize, thread: &str, sender: &str, title: &str, text: &str) -> Value {
+        json!({"type": "item", "id": format!("m{number}"), "ref": format!("a:{number}"), "container": {"id": thread, "name": title},
+               "sender": {"name": sender}, "ts": format!("2026-11-{:02}T10:00:00+09:00", number + 1), "title": title,
+               "text": text, "folder": "Inbox", "recipients": [{"role": "to", "name": "김민수"}]})
+    }
+
+    fn mails() -> Vec<Value> {
+        let mut reply = mail(2, "t1", "이영희", "견적 요청", "견적서 첨부합니다");
+        reply["reply_to"] = json!("m1");
+        reply["attachments"] = json!([{"name": "견적서.pdf"}]);
+        let mut hidden = mail(3, "t1", "이영희", "견적 요청", "견적 금액은 비밀입니다");
+        hidden["restrictions"] = json!(["corp"]);
+        let mut noise = mail(6, "t4", "뉴스", "주간 소식", "견적서 작성법 안내");
+        noise["category"] = json!("noise/bulk");
+        vec![
+            mail(
+                1,
+                "t1",
+                "홍길동",
+                "견적 요청",
+                "내일까지 견적서 부탁드립니다",
+            ),
+            reply,
+            hidden,
+            // The phrase of 나가주 matches and the text does not hold it.
+            mail(4, "t2", "홍길동", "외출", "나가 가주 세요"),
+            mail(
+                5,
+                "t3",
+                "홍길동",
+                "긴 글",
+                &format!("{}끝 문장", "가".repeat(5_000)),
+            ),
+            noise,
+        ]
+    }
+
+    /// The archive with the mails in the source `hot`, in the cold sources `cold` and `other`, and
+    /// what the test lets the plugins read.
+    struct World {
+        dir: tempfile::TempDir,
+        archive: Store,
+        configured: Vec<SourceConfig>,
+        texts: Rc<HashMap<String, String>>,
+        /// The texts asked for.
+        read: Rc<Cell<usize>>,
+        started: RefCell<Vec<String>>,
+    }
+
+    struct Map(Rc<HashMap<String, String>>, Rc<Cell<usize>>);
+
+    // The tests use one thread.
+    unsafe impl Send for Map {}
+
+    impl Texts for Map {
+        fn text(&mut self, reference: &str) -> Option<String> {
+            self.1.set(self.1.get() + 1);
+            self.0.get(reference).cloned()
+        }
+    }
+
+    impl ColdFiles for World {
+        fn with(&self, number: i64, work: &mut dyn FnMut(&Store)) -> crate::Result<()> {
+            work(&Store::open_read(&self.file(number))?);
+            Ok(())
+        }
+
+        fn texts(&self, name: &str) -> crate::Result<Box<dyn Texts>> {
+            self.started.borrow_mut().push(name.to_string());
+            Ok(Box::new(Map(self.texts.clone(), self.read.clone())))
+        }
+    }
+
+    impl World {
+        fn new(mails: Vec<Value>) -> World {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = Store::open(&dir.path().join("archive.db")).unwrap();
+            let texts = mails
+                .iter()
+                .map(|mail| {
+                    let field = |name: &str| mail[name].as_str().unwrap().to_string();
+                    (field("ref"), field("text"))
+                })
+                .collect();
+            let plugin = Replay(mails);
+            let options = IngestOptions::default();
+            let report =
+                ingest_source(&archive, &At, "hot", &plugin, options, &Job::cli()).unwrap();
+            assert_eq!(report.error, None);
+            for name in ["cold", "other"] {
+                let report = cold::ingest(
+                    &archive,
+                    dir.path(),
+                    &At,
+                    name,
+                    &plugin,
+                    options,
+                    &Job::cli(),
+                )
+                .unwrap();
+                assert_eq!(report.error, None);
+            }
+            crate::pipeline::index::index(&archive, &At, &Job::cli()).unwrap();
+            World {
+                dir,
+                archive,
+                configured: ["hot", "cold", "other"]
+                    .map(|name| crate::config::tests::source(name, &[]))
+                    .to_vec(),
+                texts: Rc::new(texts),
+                read: Rc::default(),
+                started: RefCell::default(),
+            }
+        }
+
+        fn file(&self, number: i64) -> PathBuf {
+            cold::file(self.dir.path(), number)
+        }
+
+        fn ask(&self, allow: &Allow, tool: Tool, args: Value) -> QueryResult<Value> {
+            let archive = Archive {
+                store: &self.archive,
+                sources: &self.configured,
+                tz: jiff::tz::TimeZone::fixed(jiff::tz::offset(9)),
+                semantic: None,
+                addresses: true,
+                cold: Some(self),
+            };
+            archive.call(allow, tool, args).map(|(answer, _)| answer)
+        }
+
+        fn all(&self, tool: Tool, args: Value) -> Value {
+            self.ask(&Allow::All, tool, args).unwrap()
+        }
+    }
+
+    /// `answer` of a cold source as the source `hot` gives it: its ids and its name.
+    fn as_hot(answer: &Value) -> Value {
+        match answer {
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| {
+                    let value = match (name.as_str(), value) {
+                        ("source", Value::String(_)) => json!("hot"),
+                        // The id is the last part, after the time.
+                        ("next_cursor", Value::String(cursor)) => {
+                            let (place, id) = cursor.rsplit_once(':').unwrap();
+                            let id = id.parse::<i64>().unwrap() % ID_SPAN;
+                            json!(format!("{place}:{id}"))
+                        }
+                        (_, value) => as_hot(value),
+                    };
+                    (name.clone(), value)
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+            Value::Array(values) => values.iter().map(as_hot).collect(),
+            Value::Number(number) if number.as_i64().is_some_and(|n| n > ID_SPAN) => {
+                json!(number.as_i64().unwrap() % ID_SPAN)
+            }
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn r53_a_cold_source_answers_as_the_same_source_in_the_archive() {
+        let world = World::new(mails());
+        let corp = Allow::of_restrictions(&[]);
+        let requests = [
+            json!({"query": "견적서"}),
+            json!({"query": "나가주"}),
+            json!({"query": "견적서 나가주", "mode": "any"}),
+            json!({"query": "견적서", "order": "oldest", "limit": 1}),
+            json!({"query": "끝 문장"}),
+            json!({"query": "견적서.pdf"}),
+            json!({"query": "없는말씀"}),
+            json!({"query": "견적서", "category": "noise"}),
+            json!({"sender": "이영희"}),
+            json!({"query": "견적", "recipient": "민수", "folder": "inbox", "from": "2026-11-03"}),
+        ];
+        for allow in [&Allow::All, &corp] {
+            for request in &requests {
+                let with = |name: &str| {
+                    let mut request = request.clone();
+                    request["source"] = json!(name);
+                    world.ask(allow, Tool::Search, request).unwrap()
+                };
+                assert_eq!(as_hot(&with("cold")), with("hot"), "{allow:?} {request}");
+            }
+            for item in 1..=6 {
+                for extra in [
+                    json!({}),
+                    json!({"thread": true}),
+                    json!({"before": 1, "after": 0}),
+                ] {
+                    let with = |id: i64| {
+                        let mut request = extra.clone();
+                        request["item_id"] = json!(id);
+                        world.ask(allow, Tool::Context, request)
+                    };
+                    match (with(ID_SPAN + item), with(item)) {
+                        (Ok(cold), Ok(hot)) => assert_eq!(as_hot(&cold), hot),
+                        (Err(cold), Err(hot)) => assert_eq!(
+                            cold.to_string(),
+                            hot.to_string()
+                                .replace(&item.to_string(), &(ID_SPAN + item).to_string())
+                        ),
+                        (cold, hot) => panic!("item {item}: {cold:?} and {hot:?}"),
+                    }
+                }
+            }
+            for container in 1..=4 {
+                let with = |id: i64| {
+                    let request = json!({"container_id": id, "limit": 2});
+                    world.ask(allow, Tool::Range, request).unwrap()
+                };
+                assert_eq!(as_hot(&with(ID_SPAN + container)), with(container));
+            }
+            let with = |name: &str| {
+                let request = json!({"source": name, "query": "견적"});
+                world.ask(allow, Tool::Containers, request).unwrap()
+            };
+            assert_eq!(as_hot(&with("cold")), with("hot"));
+        }
+        assert!(world.started.borrow().iter().all(|name| name == "cold"));
+    }
+
+    #[test]
+    fn r53_a_long_text_is_read_on_from_the_source() {
+        let world = World::new(mails());
+        let request = |id: i64| json!({"item_id": id, "before": 0, "after": 0, "offset": 4_000});
+        let cold = world.all(Tool::Context, request(ID_SPAN + 5));
+        assert_eq!(as_hot(&cold), world.all(Tool::Context, request(5)));
+        let text = cold["items"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with("끝 문장"));
+    }
+
+    #[test]
+    fn r54_a_search_that_names_no_cold_source_names_those_that_may_hold_matches() {
+        let mut world = World::new(mails());
+        world.configured[2] = crate::config::tests::source("other", &["corp"]);
+        let answer = world.all(Tool::Search, json!({"query": "견적서"}));
+        assert!(
+            answer["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["source"] == "hot")
+        );
+        assert_eq!(
+            answer["cold"],
+            json!([{"source": "cold", "up_to": 2}, {"source": "other", "up_to": 2}])
+        );
+        assert_eq!(
+            world.all(Tool::Search, json!({"query": "나가주"}))["cold"][0],
+            json!({"source": "cold", "up_to": 1}),
+            "the index alone takes it for a match"
+        );
+        let nothing = Allow::of_restrictions(&[]);
+        let seen = world
+            .ask(&nothing, Tool::Search, json!({"query": "견적"}))
+            .unwrap();
+        assert_eq!(seen["cold"], json!([{"source": "cold", "up_to": 2}]));
+        for request in [
+            json!({"query": "없는말씀"}),
+            json!({"query": "견적서", "source": "hot"}),
+            json!({"query": "견적서", "container_id": 1}),
+            json!({"query": "견적서", "sender": "홍길동", "kind": "email", "from": "2027-01-01"}),
+        ] {
+            let answer = world.all(Tool::Search, request.clone());
+            assert_eq!(answer.get("cold"), None, "{request}");
+        }
+        assert!(world.started.borrow().is_empty(), "no plugin starts");
+    }
+
+    #[test]
+    fn a_cold_source_is_searched_alone() {
+        let world = World::new(mails());
+        for request in [
+            json!({"query": "견적", "source": ["cold", "hot"]}),
+            json!({"query": "견적", "source": ["cold", "other"]}),
+            json!({"query": "견적", "container_id": [1, ID_SPAN + 1]}),
+        ] {
+            let error = world
+                .ask(&Allow::All, Tool::Search, request.clone())
+                .unwrap_err();
+            assert!(matches!(error, QueryError::BadArgument(_)), "{request}");
+        }
+        let by_container = world.all(
+            Tool::Search,
+            json!({"query": "견적서", "container_id": ID_SPAN + 1}),
+        );
+        assert_eq!(by_container["hits"][0]["source"], "cold");
+    }
+
+    #[test]
+    fn r26_a_cold_source_a_scope_does_not_see_reads_as_one_that_is_not_there() {
+        let mut world = World::new(mails());
+        world.configured[1] = crate::config::tests::source("cold", &["corp"]);
+        let nothing = Allow::of_restrictions(&[]);
+        let ask = |tool: Tool, request: Value| {
+            world.ask(&nothing, tool, request).unwrap_err().to_string()
+        };
+        assert_eq!(
+            ask(Tool::Context, json!({"item_id": ID_SPAN + 1})),
+            format!("there is no item with id {}", ID_SPAN + 1)
+        );
+        assert_eq!(
+            ask(Tool::Range, json!({"container_id": ID_SPAN + 1})),
+            format!("there is no container with id {}", ID_SPAN + 1)
+        );
+        let search = ask(Tool::Search, json!({"query": "견적", "source": "cold"}));
+        assert!(
+            search.starts_with("there is no source named \"cold\""),
+            "{search}"
+        );
+        assert!(!search.contains("cold,"), "{search}");
+        assert!(world.started.borrow().is_empty());
+    }
+
+    #[test]
+    fn r55_an_item_whose_text_cannot_be_read_is_answered_without_it() {
+        let mut world = World::new(mails());
+        world.texts = Rc::default();
+        let found = world.all(
+            Tool::Search,
+            json!({"query": "견적서", "source": "cold", "order": "oldest"}),
+        );
+        let line = &found["hits"][0]["lines"][0];
+        assert_eq!(found["hits"].as_array().unwrap().len(), 2);
+        assert_eq!(line["text"], "");
+        assert_eq!(line["text_unavailable"], true);
+        assert_eq!(line["sender"], "홍길동");
+        assert_eq!(line["title"], "견적 요청");
+        let context = world.all(Tool::Context, json!({"item_id": ID_SPAN + 1}));
+        assert!(
+            context["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|line| line["text_unavailable"] == true)
+        );
+        let offset = json!({"item_id": ID_SPAN + 5, "offset": 4_000});
+        let error = world
+            .ask(&Allow::All, Tool::Context, offset)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be read now"), "{error}");
+    }
+
+    #[test]
+    fn a_text_is_read_once_for_a_call_and_a_check_stops_after_a_thousand() {
+        let many = (0..1_500)
+            .map(|number| {
+                let mut mail = mail(1, "t1", "홍길동", "외출", "나가 가주 세요");
+                mail["id"] = json!(format!("m{number}"));
+                mail["ref"] = json!(format!("a:{number}"));
+                mail
+            })
+            .collect();
+        let world = World::new(many);
+        let answer = world.all(Tool::Search, json!({"query": "나가주", "source": "cold"}));
+        assert_eq!(answer["hits"], json!([]));
+        assert_eq!(answer["matches"], json!({"at_least": 0}));
+        assert_eq!(
+            answer.get("words_in_no_text"),
+            None,
+            "the texts not read may hold it"
+        );
+        assert!(world.read.get() <= 2_000, "{}", world.read.get());
+    }
+
+    #[test]
+    fn sources_lists_a_cold_source_with_what_its_index_holds() {
+        let world = World::new(mails());
+        let answer = world.all(Tool::Sources, json!({}));
+        let sources = answer["sources"].as_array().unwrap();
+        let named = |name: &str| sources.iter().find(|s| s["name"] == name).unwrap().clone();
+        let (cold, mut hot) = (named("cold"), named("hot"));
+        assert_eq!(hot.get("cold"), None);
+        hot["name"] = json!("cold");
+        hot["cold"] = json!(true);
+        assert_eq!(cold, hot);
+        std::fs::remove_file(world.file(1)).unwrap();
+        let answer = world.all(Tool::Sources, json!({}));
+        assert_eq!(answer["sources"][0]["items"], 0, "its file is gone");
+        assert!(!world.file(1).exists());
+    }
+}

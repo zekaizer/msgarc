@@ -343,6 +343,9 @@ pub struct Line {
     /// The item matched the search terms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hit: bool,
+    /// The item is in a cold source and its text cannot be read from there now; `text` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_unavailable: bool,
     /// `text` is not all of the item's text, or the title, the sender or the recipients were cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
@@ -435,8 +438,20 @@ pub struct SearchResult {
     /// first combined change that does when none alone does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_match: Vec<Change>,
+    /// The cold sources that the request did not search and that may hold matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold: Vec<ColdMatches>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+/// What the index of a cold source says of a request that did not search it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdMatches {
+    pub source: String,
+    /// The items the index takes for matches, counted up to `search::MAX_EXAMINED`: without their
+    /// texts, some may turn out not to be.
+    pub up_to: usize,
 }
 
 /// A word of the query that names visible senders, as written, with their names.
@@ -547,6 +562,9 @@ pub struct SourceSummary {
     /// The sender names under which the user writes in the source, as the configuration gives them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub self_names: Vec<String>,
+    /// The texts of the source are read from its files; `search` covers it only where `source` names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cold: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

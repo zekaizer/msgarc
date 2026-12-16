@@ -1,6 +1,6 @@
 # Cold archive
 
-Status: proposed, not implemented. The decision is [ADR 0021](../adr/0021-cold-sources-keep-an-index-and-read-texts-from-the-source.md).
+The decision is [ADR 0021](../adr/0021-cold-sources-keep-an-index-and-read-texts-from-the-source.md).
 
 A cold source is searched through an index of its own and read from its files. The first is `msgarc-plugin-pst`. A source without `cold = true` works as before in every respect.
 
@@ -12,7 +12,8 @@ A cold source is searched through an index of its own and read from its files. T
 | `recursive` | `[source.config]` of `msgarc-plugin-pst` | `false` | A folder in `paths` is read with its subfolders |
 
 - A group of PST files is one cold source: one name to search by, one set of restrictions, one index file. Files that different scopes may see belong in different groups.
-- A source that has items in `archive.db` cannot become cold, and a cold source cannot become hot: the ingest fails and says to use another name, or to remove the items first.
+- A source that has items in `archive.db` cannot become cold, and a cold source cannot become hot: the ingest fails and says to use another name.
+- To drop a cold source, remove its block, stop the daemon and delete its index file. `archive.db` keeps the row of the source and its runs. An index file that is deleted while its source stays configured is built again by the next ingest.
 
 ## Storage
 
@@ -40,29 +41,26 @@ The contract is in [PROTOCOL.md](../../crates/msgarc-protocol/PROTOCOL.md), "Rea
 
 ## Queries
 
-1. The ids, or `source`, of a request tell which file answers it. A `search` that names cold and other sources together is a tool error, since their rankings do not compare.
-2. The conditions, scopes and the keyword search run on the cold file as on `archive.db`.
-3. Terms that need a check against the text ([Query translation](indexing.md#query-translation), rules 3 and 5) are checked on texts read in batches of 100, best candidates first, until `limit` hits hold, and for at most 1,000 texts per call.
-4. The texts of the lines of the answer are read in one batch.
+1. The ids, or `source`, of a request tell which file answers it. A `search` that names a cold source together with another source is a tool error, since their rankings do not compare.
+2. The conditions, scopes and the keyword search run on the index file as on `archive.db`, and the answer is the one the same items would give there, ids and the points below apart.
+3. A term that needs a check against the text ([Query translation](indexing.md#query-translation), rules 3 and 5) reads the texts of the index's matches, best first or in time order, at most 1,000 in one pass.
+4. The texts of the lines of the answer are read last. A text is read once in a call.
 
-- `matches` is exact when no term needs the check, and otherwise `at_least` the number of items that passed it.
-- A line without its text has `text: ""` and `text_unavailable: true`. An item whose check cannot be made is left out, and the answer says how many were.
-- A search that names no cold source carries `cold`, a list of the cold sources that the scope sees and that hold candidates, each with `up_to`, the number of candidates before the check. It starts no plugin.
-- `sources` marks a cold source with `cold: true`.
+- `matches` is `at_least` where a check stopped at its bound, and a page in time order then goes on with `next_cursor`.
+- A line whose text cannot be read has `text: ""` and `text_unavailable: true`. In a check such an item counts as a match, since the index took it for one.
+- A search that names no source, no container and no cursor carries `cold`, the cold sources that the scope sees and that may hold matches, each with `up_to`, the number of items the index takes for matches, counted up to 10,000. It starts no plugin.
+- `would_match` of a cold source offers no change that leaves out what names the source: the archive would answer it.
+- `sources` marks a cold source with `cold: true`. Its counts come from the index file, and are 0 where the file is missing.
+- `msgarc attachment find`, `get` and `check`, and `msgarc usage`, work on a cold source that a condition names, or whose ids it names.
+
+Measured on the two public PST files of the ADR, 11,139 mails in one cold source and the same in an ordinary one, through the CLI, with optimization, on Linux: 80 searches took 19 ms in the median from the archive and 24 ms from the cold source, and gave the same hits; where an answer reached its size limit, the cold one held one hit less, for its longer ids. 150 `context` lookups were equal and took 7 ms. The index file holds 30.1 MB of tables, 3.9 % of the PST files, where the archive grew by 64.2 MB; `archive.db` did not grow with the cold source.
 
 ## Limits and security
 
 - `read` starts the pinned executable of the source, as an ingest does, with refs from the index only. No argument of a tool reaches a plugin.
-- A `read` that takes longer than 10 seconds is ended, and the texts still missing are `unavailable`.
+- The plugin has 10 seconds for the texts of one query. Then it is ended, and the texts still missing are unavailable. A query on a cold source holds one of the four read connections for as long.
+- A plugin that fails says why in its log file, `plugin-<source>.log`.
 - A line of the audit log for a call that started a plugin carries `read=<texts>`.
 - The plugin takes a `ref` whose file is not among its `paths` as `unavailable` and opens no other file.
-- `prune` refuses cold items in the first version: a removal would be forgotten with the index file.
-
-## Steps
-
-| Step | Content | Evidence of completion |
-|---|---|---|
-| 1 | `ref` and `read` in the protocol, `msgarc-plugin-pst` and `msgarc-plugin-jsonl`; files named by their hash; `recursive`; the attachments of `msgarc-plugin-pst` | A process test reads back every text and every attachment that `fetch` wrote, after the file was renamed, and gets `unavailable` without it |
-| 2 | `cold`, the cold file, ingest into it | `archive.db` gains the source, its runs and no item; the cold file holds no text; a second run stores nothing |
-| 3 | `search`, `context`, `range`, `sources`, `containers` on cold sources; the `cold` list; audit and limits | The answers for a source ingested hot and cold are equal, scopes included, apart from `matches` and ids |
-| 4 | A real archive | Time of a search and size of the index on the owner's PST files, on Windows |
+- `prune` refuses cold items: the index is built again from the source, which would bring them back.
+- The index file is no protection of the content: its keyword index holds every pair of syllables of the texts, and titles and names as they are.

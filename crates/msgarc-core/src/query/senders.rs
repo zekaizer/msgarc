@@ -138,6 +138,7 @@ pub fn unmatched_self_names(
                         id: row.id,
                         name: row.name,
                         kind: row.kind,
+                        cold: None,
                     }],
                 },
             )?,

@@ -120,12 +120,23 @@ fn run() -> Result<(), String> {
         }
         Op::Read => {
             let texts = texts(&request)?;
-            msgarc_protocol::answer_read(&mut out.out, |reference| match texts.get(reference) {
-                Some(text) => TextLine::Text { text: text.clone() },
-                None => TextLine::Error {
-                    code: Missing::Gone,
-                    msg: "no line has this id".to_string(),
-                },
+            let hold_after = integer(config, "hold_after_records");
+            let mut answered = 0;
+            msgarc_protocol::answer_read(&mut out.out, |reference| {
+                if out.fail_after == Some(answered) {
+                    std::process::exit(3);
+                }
+                if hold_after == Some(answered) {
+                    hold(None);
+                }
+                answered += 1;
+                match texts.get(reference) {
+                    Some(text) => TextLine::Text { text: text.clone() },
+                    None => TextLine::Error {
+                        code: Missing::Gone,
+                        msg: "no line has this id".to_string(),
+                    },
+                }
             })
         }
         Op::Discard => {

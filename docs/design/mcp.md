@@ -169,6 +169,8 @@ For each container it returns the id, name, source, kind, item count and time sp
 
 Ordering uses the latest visible item of each container, computed per call. `containers.last_ts_ms` would be faster: with 200,000 items and 20,000 containers, the query that uses its index took 14 ms and the aggregate over visible items 122 ms (median of 7, SQLite 3.46.1 from Python, file DB, warm cache). But that column also counts hidden and deleted items, and an order or a `next_cursor` built from it shows when they happened. The aggregate scans the visible items, so it slows down in proportion to their count.
 
+**Cold sources** ([Cold archive](cold-archive.md)). `search` and `containers` cover a source that `sources` marks with `cold: true` only where `source` names it, alone; `context`, `range` and `container_id` reach it by id. A `search` that covered the archive lists in `cold` the cold sources that may hold matches, each as `{"source": name, "up_to": n}`. A line with `text_unavailable: true` has an empty `text`, because the files of its source cannot be read now.
+
 **Common rules.**
 
 - An array argument also accepts a single value without the array.

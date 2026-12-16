@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::attachment::{self, AttachmentError, Selector};
 use crate::clock::Clock;
 use crate::pipeline::Job;
 use crate::pipeline::ingest::{self, IngestOptions, IngestReport};
@@ -22,6 +23,34 @@ pub fn number_of(id: i64) -> Option<i64> {
 /// The index file `number` below the data folder.
 pub fn file(data_dir: &Path, number: i64) -> PathBuf {
     data_dir.join("cold").join(format!("{number}.db"))
+}
+
+/// The number of the index file that holds what `selector` selects; None for the archive, also where it
+/// names no source and no id.
+pub fn selected(archive: &Store, selector: &Selector) -> attachment::Result<Option<i64>> {
+    let mut files: Vec<Option<i64>> = selector
+        .item
+        .iter()
+        .chain(&selector.container)
+        .map(|id| number_of(*id))
+        .collect();
+    for name in &selector.source {
+        files.push(archive.source(name)?.and_then(|source| source.cold_no));
+    }
+    files.dedup();
+    match files.as_slice() {
+        [] => Ok(None),
+        [file] => Ok(*file),
+        _ => Err(AttachmentError::BadArgument(
+            "the items of a cold source are selected apart from those of other sources".to_string(),
+        )),
+    }
+}
+
+/// Reads the texts of a cold source again, by the refs its plugin gave.
+pub trait Texts: Send {
+    /// None when the text cannot be read now.
+    fn text(&mut self, reference: &str) -> Option<String>;
 }
 
 /// Runs the plugin of the cold source `name` once into its index file. The run and the source are

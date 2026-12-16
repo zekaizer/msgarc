@@ -1,12 +1,17 @@
 //! The query operations the daemon answers for the CLI and MCP: scopes, the pool of read connections
 //! and the audit lines of queries.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use crate::attachment::{self, AttachmentError, Selector};
 use crate::clock::Clock;
+use crate::cold::{self, Texts};
 use crate::config::Config;
 use crate::control::{ErrorBody, Via};
-use crate::query::{Allow, Archive, QueryError, Tool};
+use crate::plugin::{PluginTexts, ProcessPlugin};
+use crate::query::{Allow, Archive, ColdFiles, QueryError, Tool};
 use crate::search::semantic::SemanticService;
 use crate::store::Store;
 use crate::{Error, Result};
@@ -17,7 +22,8 @@ use super::log::Log;
 /// and the others wait.
 struct Readers {
     db: std::path::PathBuf,
-    idle: Mutex<Vec<Store>>,
+    /// By file: the archive and the index files of the cold sources.
+    idle: Mutex<std::collections::HashMap<std::path::PathBuf, Vec<Store>>>,
     permits: Arc<tokio::sync::Semaphore>,
 }
 
@@ -27,9 +33,31 @@ impl Readers {
     fn new(db: std::path::PathBuf) -> Readers {
         Readers {
             db,
-            idle: Mutex::new(Vec::new()),
+            idle: Mutex::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(READERS)),
         }
+    }
+
+    /// Runs `work` on a read connection to `file`, which goes back to the idle ones.
+    fn on<T>(&self, file: &std::path::Path, work: impl FnOnce(&Store) -> T) -> Result<T> {
+        let pooled = self
+            .idle
+            .lock()
+            .expect("the reader lock is not poisoned")
+            .get_mut(file)
+            .and_then(Vec::pop);
+        let store = match pooled {
+            Some(store) => store,
+            None => Store::open_read(file)?,
+        };
+        let out = work(&store);
+        self.idle
+            .lock()
+            .expect("the reader lock is not poisoned")
+            .entry(file.to_path_buf())
+            .or_default()
+            .push(store);
+        Ok(out)
     }
 
     /// Runs `work` on a read connection, off the runtime thread.
@@ -47,25 +75,52 @@ impl Readers {
         let readers = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let pooled = readers
-                .idle
-                .lock()
-                .expect("the reader lock is not poisoned")
-                .pop();
-            let store = match pooled {
-                Some(store) => store,
-                None => Store::open_read(&readers.db)?,
-            };
-            let out = work(&store);
-            readers
-                .idle
-                .lock()
-                .expect("the reader lock is not poisoned")
-                .push(store);
-            Ok(out)
+            readers.on(&readers.db, |store| work(store))
         })
         .await
         .map_err(|e| Error::Io("running a query".to_string(), std::io::Error::other(e)))?
+    }
+}
+
+/// The index files of the cold sources for one query, which holds a permit already.
+struct Files<'a> {
+    readers: &'a Readers,
+    config: &'a Config,
+    /// The texts the plugins were asked for.
+    asked: Arc<AtomicUsize>,
+}
+
+/// How long the plugin of a cold source may take for the texts of one query.
+const TEXTS_LIMIT: Duration = Duration::from_secs(10);
+
+impl ColdFiles for Files<'_> {
+    fn with(&self, number: i64, work: &mut dyn FnMut(&Store)) -> Result<()> {
+        let file = cold::file(&self.config.data_dir, number);
+        self.readers.on(&file, |store| work(store))
+    }
+
+    fn texts(&self, name: &str) -> Result<Box<dyn Texts>> {
+        let source = self.config.sources.iter().find(|s| s.name == name);
+        let plugin = source
+            .map(|source| ProcessPlugin::for_source(self.config, source))
+            .transpose()?;
+        Ok(Box::new(Counted {
+            // Without its block in the configuration a source has no plugin to ask.
+            texts: plugin.map(|plugin| plugin.texts(TEXTS_LIMIT)),
+            asked: self.asked.clone(),
+        }))
+    }
+}
+
+struct Counted {
+    texts: Option<PluginTexts<'static>>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Texts for Counted {
+    fn text(&mut self, reference: &str) -> Option<String> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        self.texts.as_mut()?.text(reference)
     }
 }
 
@@ -203,9 +258,17 @@ impl Queries {
         };
         let sources = self.config.clone();
         let semantic = self.semantic.clone();
+        let readers = self.readers.clone();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let read = asked.clone();
         let outcome = self
             .readers
             .with(move |store| {
+                let files = Files {
+                    readers: &readers,
+                    config: &sources,
+                    asked,
+                };
                 let archive = Archive {
                     store,
                     sources: &sources.sources,
@@ -214,6 +277,7 @@ impl Queries {
                         .as_deref()
                         .map(|s| s as &dyn crate::query::SemanticSource),
                     addresses,
+                    cold: Some(&files),
                 };
                 archive.call(&allow, tool, args)
             })
@@ -224,7 +288,11 @@ impl Queries {
         };
         let result = match outcome {
             Ok(Ok((result, count))) => {
-                audit(&name, &format!("results={count}"));
+                let read = match read.load(Ordering::Relaxed) {
+                    0 => String::new(),
+                    texts => format!(" read={texts}"),
+                };
+                audit(&name, &format!("results={count}{read}"));
                 return Ok(result);
             }
             Ok(Err(QueryError::BadArgument(message))) => error("bad_argument", message),
@@ -275,6 +343,7 @@ impl Queries {
                             .map(|s| s as &dyn crate::query::SemanticSource),
                         // An evaluation scores rankings and returns no line.
                         addresses: false,
+                        cold: None,
                     };
                     let mut questions = Vec::new();
                     let mut skipped = Vec::new();
@@ -325,13 +394,31 @@ impl Queries {
 }
 
 impl Queries {
+    /// Runs `work` on the file that holds what `selector` selects: the archive, or the index of the
+    /// cold source that it names or whose ids it holds.
+    async fn selected<T: Send + 'static>(
+        &self,
+        selector: Selector,
+        work: impl FnOnce(&Store, &Selector) -> attachment::Result<T> + Send + 'static,
+    ) -> attachment::Result<T> {
+        let readers = self.readers.clone();
+        let data_dir = self.config.data_dir.clone();
+        self.readers
+            .with(move |store| match cold::selected(store, &selector)? {
+                None => work(store, &selector),
+                Some(number) => readers.on(&cold::file(&data_dir, number), |store| {
+                    work(store, &selector)
+                })?,
+            })
+            .await?
+    }
+
     /// Answers the attachment commands of the CLI. Reading an original starts its plugin, off the
     /// runtime thread and outside the job queue: it writes nothing to the archive.
     pub(super) async fn attachments(
         &self,
         command: crate::control::AttachmentCommand,
     ) -> std::result::Result<serde_json::Value, ErrorBody> {
-        use crate::attachment::{self, AttachmentError};
         use crate::control::AttachmentCommand;
 
         let tool = command.tool();
@@ -351,11 +438,10 @@ impl Queries {
                     limit,
                 } => {
                     let rows = self
-                        .readers
-                        .with(move |store| {
-                            attachment::find(store, &tz, &selector, &filter, limit as usize)
+                        .selected(selector, move |store, selector| {
+                            attachment::find(store, &tz, selector, &filter, limit as usize)
                         })
-                        .await??;
+                        .await?;
                     Ok((serde_json::json!({"attachments": rows}), rows.len()))
                 }
                 AttachmentCommand::Get { item, pos, dir } => {
@@ -365,10 +451,15 @@ impl Queries {
                             "the folder to write to must be an absolute path".to_string(),
                         ));
                     }
+                    let selector = attachment::Selector {
+                        item: vec![item],
+                        ..Default::default()
+                    };
                     let original = self
-                        .readers
-                        .with(move |store| attachment::original(store, item, pos))
-                        .await??;
+                        .selected(selector, move |store, _| {
+                            attachment::original(store, item, pos)
+                        })
+                        .await?;
                     let (path, size) = tokio::task::spawn_blocking(move || {
                         let plugin = attachment::plugin_of(&config, &original.source)?;
                         attachment::export(&plugin, &original, &dir)
@@ -379,9 +470,10 @@ impl Queries {
                 }
                 AttachmentCommand::Check { selector } => {
                     let list = self
-                        .readers
-                        .with(move |store| attachment::originals(store, &tz, &selector))
-                        .await??;
+                        .selected(selector, move |store, selector| {
+                            attachment::originals(store, &tz, selector)
+                        })
+                        .await?;
                     let report = tokio::task::spawn_blocking(move || {
                         attachment::check(&list, &|source| attachment::plugin_of(&config, source))
                     })
@@ -429,19 +521,16 @@ impl Queries {
         limit: u32,
     ) -> std::result::Result<serde_json::Value, ErrorBody> {
         let outcome = self
-            .readers
-            .with(move |store| {
+            .selected(selector, move |store, selector| {
                 crate::prune::usage(
                     store,
                     &jiff::tz::TimeZone::system(),
-                    &selector,
+                    selector,
                     by,
                     limit as usize,
                 )
             })
-            .await
-            .map_err(crate::attachment::AttachmentError::Failed)
-            .and_then(|usage| usage);
+            .await;
         let audit = |outcome: &str| {
             self.audit.line(&format!(
                 "via=cli scope=(unrestricted) tool=usage {outcome}"

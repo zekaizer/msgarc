@@ -52,10 +52,23 @@ pub struct Store {
     conn: Connection,
     /// The number of this file where it is the index of a cold source (ADR 0021).
     cold: Option<i64>,
+    /// What reads the texts of a cold source, for the length of one query.
+    reading: std::cell::RefCell<Option<Reading>>,
     /// The sender names of the last search on this connection, which `query` uses again while the
     /// archive and the scope are the same.
     pub(crate) sender_names: std::cell::RefCell<Option<crate::query::KeptNames>>,
 }
+
+struct Reading {
+    texts: Box<dyn crate::cold::Texts>,
+    /// The texts read so far, by item: a check, an excerpt and a line ask for the same one.
+    kept: std::collections::HashMap<i64, Option<String>>,
+    /// The length of the kept texts.
+    bytes: usize,
+}
+
+/// Kept texts longer than this together are let go, and read again if they are asked for again.
+const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRow {
@@ -291,10 +304,51 @@ impl Store {
         self.cold.is_some()
     }
 
+    /// Has `work` read texts through `texts`, on the index of a cold source.
+    pub fn reading<T>(&self, texts: Box<dyn crate::cold::Texts>, work: impl FnOnce() -> T) -> T {
+        *self.reading.borrow_mut() = Some(Reading {
+            texts,
+            kept: Default::default(),
+            bytes: 0,
+        });
+        let out = work();
+        *self.reading.borrow_mut() = None;
+        out
+    }
+
+    /// The text of the item `id`, whose row holds `stored`. None for an item of a cold source whose
+    /// text cannot be read now.
+    pub(crate) fn text(&self, id: i64, stored: String) -> Result<Option<String>> {
+        if !self.is_cold() {
+            return Ok(Some(stored));
+        }
+        let mut reading = self.reading.borrow_mut();
+        let Some(reading) = reading.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(text) = reading.kept.get(&id) {
+            return Ok(text.clone());
+        }
+        let text = self
+            .refs(id)?
+            .iter()
+            .find_map(|reference| reading.texts.text(reference));
+        reading.bytes += text.as_ref().map_or(0, String::len);
+        if reading.bytes > MAX_KEPT_BYTES {
+            reading.kept.clear();
+            reading.bytes = 0;
+        }
+        reading.kept.insert(id, text.clone());
+        Ok(text)
+    }
+
     /// A connection that only reads, beside the writer. The writer has already brought the schema up
     /// to date; this one refuses any other version.
     pub fn open_read(path: &Path) -> Result<Store> {
-        let conn = Connection::open(path)?;
+        // Without the flag that creates a missing file.
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
@@ -343,6 +397,7 @@ impl Store {
         let mut store = Store {
             conn,
             cold: None,
+            reading: Default::default(),
             sender_names: Default::default(),
         };
         store.cold = store.meta(COLD_NO)?.and_then(|number| number.parse().ok());
@@ -1101,7 +1156,7 @@ impl Tx<'_> {
                      (SELECT id FROM item_refs WHERE item_id = ?1 ORDER BY id DESC LIMIT ?2)",
             )?
             .execute([id, MAX_REFS])?;
-        Ok(Some(id).filter(|_| indexed != Some(version)))
+        Ok((indexed != Some(version)).then_some(id))
     }
 
     /// Forgets the cursor of the source, so that the next fetch reads it from the start.

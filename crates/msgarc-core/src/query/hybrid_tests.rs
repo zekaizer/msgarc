@@ -187,6 +187,7 @@ impl World {
             tz: KST,
             semantic: Some(&self.source),
             addresses: true,
+            cold: None,
         }
     }
 
@@ -458,6 +459,7 @@ fn r45_the_evaluation_rankings_with_embedding_compute_none_of_the_fields() {
         tz: KST,
         semantic: Some(&w.source),
         addresses: true,
+        cold: None,
     };
     let args: SearchArgs = serde_json::from_value(json!({"query": "정형외과 병원"})).unwrap();
     let searched = w.search(&Allow::All, json!({"query": "정형외과 병원"}));
