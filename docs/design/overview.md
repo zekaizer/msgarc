@@ -204,6 +204,7 @@ args    = []
 restrictions  = ["corp"]                        # optional; added to the plugin's own restrictions
 self_names = ["홍길동"]                    # optional; the sender names under which you write in this source
 enabled = true
+cold = false                              # true: an index of its own, texts read from the source (cold-archive.md)
 idle_timeout_minutes = 10                 # kill the plugin after this long without output
 [source.config]                           # passed to the plugin verbatim
 path = '\\nas\exports\chat'              # UNC path in a TOML literal string

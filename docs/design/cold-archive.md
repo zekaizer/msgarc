@@ -19,8 +19,9 @@ A cold source is searched through an index of its own and read from its files. T
 - `<data folder>/cold/<n>.db` has the schema of `archive.db`. `sources.cold_no` in `archive.db` holds `n`, from 1, never used again. The source's cursor is in the cold file, in one transaction with its items; its `job_runs` rows are in `archive.db`.
 - Row ids of items and containers start at `n * 2^40`. Ids stay below 2^53, the largest integer every JSON client reads exactly, for up to 8,191 cold sources.
 - `items.text` is empty and `items.extra` NULL. `content_hash` is made from the text as for any item, so a second ingest sees a change.
-- `item_refs (item_id, ref)` holds the places of a text. An item that arrives again with another `ref`, such as the same mail in a second file, gains a row.
-- The keyword index is written in the transaction that stores the item, from the text of the record. The index and embed stages do not run on a cold file. When the tokenizer version or the plugin's `annotator` changed, the next ingest reads the source from the start.
+- `item_refs` holds the places of a text: an item that arrives again with the same text and another `ref`, such as the same mail in a second file, gains a row, at most 8. An item whose text changed loses the places of the old one.
+- The keyword index is written in the transaction that stores the item, from the text of the record. The index and embed stages do not run on a cold file.
+- New rules, a tokenizer version or an `annotator` that differs from the stored one, or `--reannotate`, make the next ingest read the source from the start. The items stay searchable by the old categories until they arrive again; with a new tokenizer version the index starts empty.
 
 ## Reading texts
 

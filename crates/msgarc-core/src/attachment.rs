@@ -672,6 +672,7 @@ mod tests {
     fn mail(id: &str, ts_ms: i64, sender: &str, attachments: Vec<Attachment>) -> NewItem {
         NewItem {
             container_aliases: Vec::new(),
+            reference: None,
             src_item_id: id.to_string(),
             container_id: format!("thread-{id}"),
             container_name: Some(format!("제목 {id}")),

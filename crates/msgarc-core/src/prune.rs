@@ -384,6 +384,7 @@ mod tests {
     ) -> NewItem {
         NewItem {
             container_aliases: Vec::new(),
+            reference: None,
             src_item_id: id.to_string(),
             container_id: format!("thread-{id}"),
             container_name: None,

@@ -124,9 +124,10 @@ pub fn unmatched_self_names(
     configured: &[SourceConfig],
 ) -> crate::Result<Vec<(String, String)>> {
     let mut unmatched = Vec::new();
+    // The senders of a cold source are in its own file, not in `store`.
     for source in configured
         .iter()
-        .filter(|source| !source.self_names.is_empty())
+        .filter(|source| !source.self_names.is_empty() && !source.cold)
     {
         let names = match store.source(&source.name)? {
             Some(row) => SenderNames::read(

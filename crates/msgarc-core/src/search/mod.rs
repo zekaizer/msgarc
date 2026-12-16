@@ -523,6 +523,7 @@ mod tests {
     fn new_item(id: usize, title: Option<&str>, text: &str) -> NewItem {
         NewItem {
             container_aliases: Vec::new(),
+            reference: None,
             src_item_id: id.to_string(),
             container_id: "r1".to_string(),
             container_name: Some("가족방".to_string()),

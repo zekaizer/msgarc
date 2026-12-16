@@ -328,6 +328,7 @@ pub(crate) mod tests {
         for i in 0..n {
             let item = NewItem {
                 container_aliases: Vec::new(),
+                reference: None,
                 src_item_id: i.to_string(),
                 container_id: "c".into(),
                 container_name: None,

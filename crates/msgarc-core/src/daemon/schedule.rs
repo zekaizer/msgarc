@@ -281,6 +281,7 @@ mod tests {
                 restrictions: vec![],
                 self_names: vec![],
                 enabled: true,
+                cold: false,
                 idle_timeout: Duration::from_secs(60),
                 state_dir: None,
                 env: vec![],

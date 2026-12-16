@@ -110,6 +110,7 @@ fn world(items: &[(&str, &str, bool, bool)]) -> World {
             source,
             &NewItem {
                 container_aliases: Vec::new(),
+                reference: None,
                 src_item_id: id.to_string(),
                 container_id: "room".into(),
                 container_name: Some("가족방".into()),
@@ -651,6 +652,7 @@ fn a_fused_hit_that_an_earlier_hit_shows_is_folded_into_it() {
     for i in 0..12 {
         let late = NewItem {
             container_aliases: Vec::new(),
+            reference: None,
             src_item_id: format!("r{i:02}"),
             container_id: "room".into(),
             container_name: Some("가족방".into()),
