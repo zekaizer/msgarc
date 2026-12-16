@@ -261,6 +261,7 @@ restrictions = ["corp"]
 - `extra.mailbox` is the folder path below the top of the file, such as `Inbox/Projects`, and `extra.pst` the file name.
 - The cursor is `{"v": 1, "files": {"<path>": {"size": S, "head": H, "folder": F, "row": R, "done": D}}}`: for each file its size, a hash of its first 64 KiB, and how far the run got, as the number of the folder in reading order and the row in it. A file whose size or head changed is read again from the start; a file that is done is skipped. A cursor follows every 100 messages and the end of every file.
 - The body is the plain one, else the HTML one. A body of whitespace alone counts as none, in `fetch` as in `--stats`. A message whose body is only compressed RTF gets an empty `text`, with a `log` record.
+- A mail without a sub-node tree, the part of a message that holds its recipients and attachments, is read as a mail without either. The release 1.2.0 of `outlook-pst` refuses such a mail, so the plugin is built from a commit of its repository that reads it ([microsoft/outlook-pst-rs#78](https://github.com/microsoft/outlook-pst-rs/pull/78)), until a release does.
 - An attachment is listed with its name and the size Outlook records for it, which includes some overhead; its MIME type is left out. Reading either exactly would read the attachment's data.
 - A file that is not a readable PST is passed over with a `log` record and tried again on the next run, so that one broken archive does not stop the others. A path that does not exist fails the run.
 - Times are written in UTC.
