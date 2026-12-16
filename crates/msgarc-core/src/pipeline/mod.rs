@@ -163,6 +163,15 @@ pub fn run_stages(
                 return Ok(report);
             }
             let outcome = match ProcessPlugin::for_source(config, source) {
+                Ok(plugin) if source.cold => crate::cold::ingest(
+                    store,
+                    &config.data_dir,
+                    clock,
+                    &source.name,
+                    &plugin.cancelled_by(job.cancel),
+                    options.ingest,
+                    job,
+                )?,
                 Ok(plugin) => ingest::ingest_source(
                     store,
                     clock,

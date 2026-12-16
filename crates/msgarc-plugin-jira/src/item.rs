@@ -94,6 +94,7 @@ pub(crate) fn items(issue: &Issue, kept: &Kept) -> Built {
         }
         Item {
             id,
+            reference: None,
             container: container.clone(),
             sender: sender(author),
             ts: ts.to_string(),

@@ -57,6 +57,16 @@ CREATE TABLE container_keys (
 ) WITHOUT ROWID;
 CREATE INDEX container_keys_container ON container_keys (container_id);
 
+-- Schema 10 (ADR 0021): where the plugin of a cold source reads the text of an item. Empty in archive.db.
+--   sources.cold_no INTEGER: the number of the source's index file; NULL for a source that is not cold
+CREATE TABLE item_refs (
+  id        INTEGER PRIMARY KEY,      -- a higher one was stated later
+  item_id   INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  ref       TEXT NOT NULL,            -- opaque, owned by the plugin
+  text_hash BLOB NOT NULL,            -- of the text that was there
+  UNIQUE (item_id, ref)
+);
+
 CREATE TABLE items (
   id           INTEGER PRIMARY KEY,
   source_id    INTEGER NOT NULL REFERENCES sources(id),
@@ -210,6 +220,7 @@ WHERE i.deleted_at IS NULL;
 
 ## Column notes
 
+- `sources.cold_no`: a cold source has its items in `cold/<cold_no>.db` below the data folder, a file with this same schema, and none in `archive.db` ([Cold archive](cold-archive.md)).
 - `sources.cursor`: opaque JSON given by the plugin. The host does not interpret it.
 - `items.category` and `items.category_name`: what the item is ([Categories](plugins.md#categories)). Both are NULL or both are set. `v_items.category` shows them as `class/name`. They are not part of `content_hash`: an item that arrives again with the same content and another category keeps its index row, and its container is chunked again.
 - `sources.annotator`: the `annotator` that the plugin's `describe` answered when the categories of the source's items were last stated in full. When `describe` answers another one, the host replays the stored items.
@@ -241,7 +252,7 @@ WHERE i.deleted_at IS NULL;
 
 ## Migrations
 
-- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 9.
+- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 10.
 - Derived index versions are kept in `meta`: `tokenizer_version`, and `chunk_fingerprint`, which holds the chunker version with the chunk settings. If one differs from what the code and the configuration give, only that index is rebuilt.
 
 ## Querying with the sqlite3 CLI (R9, IC1)

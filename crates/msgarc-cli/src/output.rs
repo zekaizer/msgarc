@@ -196,6 +196,14 @@ pub(crate) fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     for change in &result.would_match {
         out!("(would match {})", change_flags(change));
     }
+    for cold in &result.cold {
+        out!(
+            "(up to {} more in the cold source {}: search it with --source {})",
+            cold.up_to,
+            cold.source,
+            cold.source
+        );
+    }
     Ok(())
 }
 
@@ -274,12 +282,16 @@ pub(crate) fn print_line(line: &query::Line, container: &str) -> Result<(), Erro
     } else {
         format!(" {{{}}}", one_line(&keys.join("; ")))
     };
+    let text = if line.text_unavailable {
+        "(text not readable now)".to_string()
+    } else {
+        one_line(&line.text)
+    };
     out!(
-        "{} | {} | {container} | {} | {category}{title}{}{edited}{reactions}",
+        "{} | {} | {container} | {} | {category}{title}{text}{edited}{reactions}",
         line.item_id,
         line.ts,
-        line.sender,
-        one_line(&line.text)
+        line.sender
     );
     Ok(())
 }

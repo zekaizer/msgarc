@@ -19,7 +19,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v7.sql"),
     include_str!("store/schema_v8.sql"),
     include_str!("store/schema_v9.sql"),
+    include_str!("store/schema_v10.sql"),
 ];
+
+/// The key in `meta` of an index file's number.
+const COLD_NO: &str = "cold_no";
+
+/// The refs kept for an item of a cold source: the same text in this many places.
+const MAX_REFS: i64 = 8;
 
 /// `restrictions.id` is a bit position, and SQLite integers are signed.
 const MAX_RESTRICTIONS: i64 = 63;
@@ -43,10 +50,25 @@ pub(crate) fn attachment_names(row: &rusqlite::Row, index: usize) -> rusqlite::R
 
 pub struct Store {
     conn: Connection,
+    /// The number of this file where it is the index of a cold source (ADR 0021).
+    cold: Option<i64>,
+    /// What reads the texts of a cold source, for the length of one query.
+    reading: std::cell::RefCell<Option<Reading>>,
     /// The sender names of the last search on this connection, which `query` uses again while the
     /// archive and the scope are the same.
     pub(crate) sender_names: std::cell::RefCell<Option<crate::query::KeptNames>>,
 }
+
+struct Reading {
+    texts: Box<dyn crate::cold::Texts>,
+    /// The texts read so far, by item: a check, an excerpt and a line ask for the same one.
+    kept: std::collections::HashMap<i64, Option<String>>,
+    /// The length of the kept texts.
+    bytes: usize,
+}
+
+/// Kept texts longer than this together are let go, and read again if they are asked for again.
+const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRow {
@@ -59,6 +81,8 @@ pub struct SourceRow {
     pub restriction_mask: i64,
     /// The `annotator` whose rules the categories of the items come from.
     pub annotator: Option<String>,
+    /// The number of the source's index file, for a cold source (ADR 0021).
+    pub cold_no: Option<i64>,
 }
 
 /// A stored item as the record its plugin wrote.
@@ -73,6 +97,8 @@ fn category_columns(category: Option<&str>) -> (Option<&str>, Option<&str>) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewItem {
     pub src_item_id: String,
+    /// Where the plugin reads the text again. Kept by the index of a cold source alone.
+    pub reference: Option<String>,
     pub container_id: String,
     /// Other ids of the container: containers that share one become one (ADR 0020).
     pub container_aliases: Vec<String>,
@@ -260,10 +286,69 @@ impl Store {
         Store::configure(conn)
     }
 
+    /// Opens the index file `number` of a cold source as [`Store::open`] opens the archive. A new
+    /// file takes the number.
+    pub fn open_cold(path: &Path, number: i64) -> Result<Store> {
+        let mut store = Store::open(path)?;
+        if store.cold.is_none() {
+            let tx = store.begin()?;
+            tx.set_meta(COLD_NO, &number.to_string())?;
+            tx.commit()?;
+            store.cold = Some(number);
+        }
+        Ok(store)
+    }
+
+    /// Whether this is the index of a cold source, which holds no text.
+    pub fn is_cold(&self) -> bool {
+        self.cold.is_some()
+    }
+
+    /// Has `work` read texts through `texts`, on the index of a cold source.
+    pub fn reading<T>(&self, texts: Box<dyn crate::cold::Texts>, work: impl FnOnce() -> T) -> T {
+        *self.reading.borrow_mut() = Some(Reading {
+            texts,
+            kept: Default::default(),
+            bytes: 0,
+        });
+        let out = work();
+        *self.reading.borrow_mut() = None;
+        out
+    }
+
+    /// The text of the item `id`, whose row holds `stored`. None for an item of a cold source whose
+    /// text cannot be read now.
+    pub(crate) fn text(&self, id: i64, stored: String) -> Result<Option<String>> {
+        if !self.is_cold() {
+            return Ok(Some(stored));
+        }
+        let mut reading = self.reading.borrow_mut();
+        let Some(reading) = reading.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(text) = reading.kept.get(&id) {
+            return Ok(text.clone());
+        }
+        let text = self
+            .refs(id)?
+            .iter()
+            .find_map(|reference| reading.texts.text(reference));
+        reading.bytes += text.as_ref().map_or(0, String::len);
+        if reading.bytes > MAX_KEPT_BYTES {
+            reading.kept.clear();
+            reading.bytes = 0;
+        }
+        reading.kept.insert(id, text.clone());
+        Ok(text)
+    }
+
     /// A connection that only reads, beside the writer. The writer has already brought the schema up
     /// to date; this one refuses any other version.
     pub fn open_read(path: &Path) -> Result<Store> {
-        let conn = Connection::open(path)?;
+        // Without the flag that creates a missing file.
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
@@ -275,10 +360,7 @@ impl Store {
                 MIGRATIONS.len()
             )));
         }
-        Ok(Store {
-            conn,
-            sender_names: Default::default(),
-        })
+        Store::of(conn)
     }
 
     #[cfg(test)]
@@ -308,10 +390,18 @@ impl Store {
             tx.pragma_update(None, "user_version", index as i64 + 1)?;
             tx.commit()?;
         }
-        Ok(Store {
+        Store::of(conn)
+    }
+
+    fn of(conn: Connection) -> Result<Store> {
+        let mut store = Store {
             conn,
+            cold: None,
+            reading: Default::default(),
             sender_names: Default::default(),
-        })
+        };
+        store.cold = store.meta(COLD_NO)?.and_then(|number| number.parse().ok());
+        Ok(store)
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -323,6 +413,7 @@ impl Store {
         let behavior = rusqlite::TransactionBehavior::Immediate;
         Ok(Tx {
             tx: rusqlite::Transaction::new_unchecked(&self.conn, behavior)?,
+            cold: self.cold,
         })
     }
 
@@ -360,7 +451,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, kind, plugin, cursor, restriction_mask, annotator FROM sources WHERE name = ?1",
+                "SELECT id, name, kind, plugin, cursor, restriction_mask, annotator, cold_no FROM sources WHERE name = ?1",
                 [name],
                 |row| {
                     Ok(SourceRow {
@@ -371,6 +462,7 @@ impl Store {
                         cursor: row.get(4)?,
                         restriction_mask: row.get(5)?,
                         annotator: row.get(6)?,
+                        cold_no: row.get(7)?,
                     })
                 },
             )
@@ -396,7 +488,36 @@ impl Store {
             cursor: None,
             restriction_mask: 0,
             annotator: None,
+            cold_no: None,
         })
+    }
+
+    /// Whether the archive holds an item of the source, deleted ones included.
+    pub fn has_items(&self, source_id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM items WHERE source_id = ?1")?
+            .exists([source_id])?)
+    }
+
+    /// Gives the source an index file of its own and returns the number: the next one, which no
+    /// source had before, since sources are never deleted.
+    pub fn make_cold(&self, source_id: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "UPDATE sources SET cold_no = coalesce(cold_no, (SELECT coalesce(max(cold_no), 0) + 1 FROM sources))
+             WHERE id = ?1 RETURNING cold_no",
+            [source_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The refs of an item of a cold source, the one stated last first.
+    pub fn refs(&self, item: i64) -> Result<Vec<String>> {
+        let mut select = self
+            .conn
+            .prepare_cached("SELECT ref FROM item_refs WHERE item_id = ?1 ORDER BY id DESC")?;
+        let rows = select.query_map([item], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Sets the source of a run that started before the source row existed.
@@ -527,6 +648,8 @@ impl Store {
 
 /// A write transaction. Dropping it without `commit` rolls everything back.
 pub struct Tx<'a> {
+    /// As in the store.
+    cold: Option<i64>,
     tx: rusqlite::Transaction<'a>,
 }
 
@@ -664,8 +787,9 @@ impl Tx<'_> {
                 // The new container has `id` as its own, wherever else the record names it.
                 unknown.retain(|key| *key != id);
                 self.tx.query_row(
-                    "INSERT INTO containers (source_id, src_container_id, name) VALUES (?1, ?2, ?3) RETURNING id",
-                    params![source_id, id, name],
+                    "INSERT INTO containers (id, source_id, src_container_id, name)
+                     VALUES ((SELECT coalesce(max(id), ?4) + 1 FROM containers), ?1, ?2, ?3) RETURNING id",
+                    params![source_id, id, name, self.first_id()],
                     |row| row.get(0),
                 )?
             }
@@ -770,6 +894,7 @@ impl Tx<'_> {
             let extra: Option<String> = row.get(11)?;
             let item = StoredItem {
                 id: row.get(1)?,
+                reference: None,
                 container: msgarc_protocol::Container {
                     id: row.get(2)?,
                     aliases: Vec::new(),
@@ -877,14 +1002,20 @@ impl Tx<'_> {
             .optional()?;
 
         let (class, name) = category_columns(item.category.as_deref());
+        // The index of a cold source keeps neither the text nor what the plugin adds.
+        let (text, extra) = match self.cold {
+            Some(_) => ("", None),
+            None => (item.text.as_str(), item.extra.as_deref()),
+        };
         let Some((id, old_hash, old_mask, deleted, old_container, old_ts, removed, old_category)) =
             stored
         else {
             self.tx.execute(
                 "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
                                     text, reply_to, extra, content_hash, ingested_at, restriction_mask, folder,
-                                    category, category_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                                    category, category_name, id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                         (SELECT coalesce(max(id), ?18) + 1 FROM items))",
                 params![
                     source_id,
                     container,
@@ -894,15 +1025,16 @@ impl Tx<'_> {
                     item.ts_ms,
                     item.seq,
                     item.title,
-                    item.text,
+                    text,
                     item.reply_to,
-                    item.extra,
+                    extra,
                     hash.as_slice(),
                     now_ms,
                     item.restriction_mask,
                     item.folder,
                     class,
-                    name
+                    name,
+                    self.first_id()
                 ],
             )?;
             let id = self.tx.last_insert_rowid();
@@ -949,9 +1081,9 @@ impl Tx<'_> {
                     item.ts_ms,
                     item.seq,
                     item.title,
-                    item.text,
+                    text,
                     item.reply_to,
-                    item.extra,
+                    extra,
                     hash.as_slice(),
                     mask,
                     item.folder,
@@ -992,6 +1124,48 @@ impl Tx<'_> {
                 Ok(Upsert::Unchanged)
             }
         }
+    }
+
+    /// The id that the first item and the first container come after.
+    fn first_id(&self) -> i64 {
+        self.cold.unwrap_or(0) * crate::cold::ID_SPAN
+    }
+
+    /// Keeps `item.reference` as a place of the stored item's text, and drops the places of another
+    /// text. Returns the id of the item when its index row is due under `version`. For the index of
+    /// a cold source.
+    pub fn keep_ref(&self, source_id: i64, item: &NewItem, version: i64) -> Result<Option<i64>> {
+        let (id, indexed): (i64, Option<i64>) = self.tx.query_row(
+            "SELECT id, fts_version FROM items WHERE source_id = ?1 AND src_item_id = ?2",
+            params![source_id, item.src_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let hash = blake3::hash(item.text.as_bytes());
+        self.tx
+            .prepare_cached("DELETE FROM item_refs WHERE item_id = ?1 AND text_hash IS NOT ?2")?
+            .execute(params![id, hash.as_bytes()])?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO item_refs (item_id, ref, text_hash) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (item_id, ref) DO NOTHING",
+            )?
+            .execute(params![id, item.reference, hash.as_bytes()])?;
+        self.tx
+            .prepare_cached(
+                "DELETE FROM item_refs WHERE item_id = ?1 AND id NOT IN
+                     (SELECT id FROM item_refs WHERE item_id = ?1 ORDER BY id DESC LIMIT ?2)",
+            )?
+            .execute([id, MAX_REFS])?;
+        Ok((indexed != Some(version)).then_some(id))
+    }
+
+    /// Forgets the cursor of the source, so that the next fetch reads it from the start.
+    pub fn clear_cursor(&self, source_id: i64) -> Result<()> {
+        self.tx.execute(
+            "UPDATE sources SET cursor = NULL WHERE id = ?1",
+            [source_id],
+        )?;
+        Ok(())
     }
 
     /// Stores the edit time and the reactions of `item` where it states them. A reaction stated
@@ -1422,6 +1596,7 @@ mod tests {
     fn item(id: &str, ts_ms: i64, text: &str) -> NewItem {
         NewItem {
             container_aliases: Vec::new(),
+            reference: None,
             src_item_id: id.to_string(),
             container_id: "room-1".to_string(),
             container_name: Some("가족방".to_string()),
@@ -1461,7 +1636,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -2046,7 +2221,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -2124,7 +2299,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
         assert_eq!(
             attachment_rows(&store),
             [
@@ -3027,7 +3202,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
         assert_eq!(category_of(&store, "m1"), (None, None));
         assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
         assert_eq!(
@@ -3057,7 +3232,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
         assert_eq!(store.source("s").unwrap().unwrap().restriction_mask, 1);
         assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 2);
         let tx = store.begin().unwrap();
@@ -3088,7 +3263,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 9);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
         let last = store.last_runs().unwrap();
         assert_eq!(
             (last[0].source.as_deref(), last[0].items, last[0].warnings),

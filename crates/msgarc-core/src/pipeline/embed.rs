@@ -504,6 +504,7 @@ mod tests {
                     self.source,
                     &NewItem {
                         container_aliases: Vec::new(),
+                        reference: None,
                         src_item_id: id.to_string(),
                         container_id: "room".to_string(),
                         container_name: Some("가족방".to_string()),
@@ -923,6 +924,7 @@ mod tests {
             renamed.source,
             &NewItem {
                 container_aliases: Vec::new(),
+                reference: None,
                 src_item_id: "h1".into(),
                 container_id: "room".into(),
                 container_name: Some("새 이름".into()),
@@ -983,6 +985,7 @@ mod tests {
             world.source,
             &NewItem {
                 container_aliases: Vec::new(),
+                reference: None,
                 src_item_id: "h9b".to_string(),
                 container_id: "room".to_string(),
                 container_name: Some("가족방".to_string()),

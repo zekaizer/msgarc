@@ -3,31 +3,42 @@
 //! hold without showing any of it. The keys of `[source.config]` and the cursor are described in
 //! `docs/design/plugins.md`, "Mail plugins".
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use base64::Engine;
 use encoding_rs::Encoding;
 use msgarc_plugin_mail::category::{Rule, Rules};
 use msgarc_plugin_mail::{CURSOR_EVERY, mail};
-use msgarc_protocol::{Capabilities, Describe, Op, PROTOCOL_VERSION, Record, log, request, write};
+use msgarc_protocol::{
+    Capabilities, Describe, Missing, Op, PROTOCOL_VERSION, Part, Record, Stored, TextLine, log,
+    request, write,
+};
 use outlook_pst::ltp::prop_context::PropertyValue;
 use outlook_pst::ltp::table_context::TableContext;
+use outlook_pst::messaging::attachment::{
+    AnsiAttachment, Attachment, AttachmentData, UnicodeAttachment,
+};
 use outlook_pst::messaging::folder::Folder;
-use outlook_pst::messaging::message::Message;
-use outlook_pst::messaging::store::Store;
+use outlook_pst::messaging::message::{AnsiMessage, Message, UnicodeMessage};
+use outlook_pst::messaging::store::{AnsiStore, Store, UnicodeStore};
 use outlook_pst::ndb::node_id::NodeId;
+use outlook_pst::{AnsiPstFile, UnicodePstFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const CURSOR_VERSION: u32 = 1;
+const CURSOR_VERSION: u32 = 2;
 
 /// The part of a file whose hash tells whether the file changed.
 const HEAD_BYTES: u64 = 64 * 1024;
 
 /// FILETIME counts 100 ns from 1601-01-01; this many seconds lie between that and 1970-01-01.
 const FILETIME_TO_UNIX: i64 = 11_644_473_600;
+
+/// The `ATTACH_METHOD` of a mail attached as a message.
+const EMBEDDED_MESSAGE: &str = "5";
 
 /// MAPI property tags (MS-OXPROPS).
 mod tag {
@@ -56,7 +67,9 @@ mod tag {
     pub const CREATION_TIME: u16 = 0x3007;
     pub const CONTAINER_CLASS: u16 = 0x3613;
     pub const ATTACH_FILENAME: u16 = 0x3704;
+    pub const ATTACH_METHOD: u16 = 0x3705;
     pub const ATTACH_LONG_FILENAME: u16 = 0x3707;
+    pub const ATTACH_MIME_TAG: u16 = 0x370E;
     pub const SMTP_ADDRESS: u16 = 0x39FE;
     pub const INTERNET_CPID: u16 = 0x3FDE;
     pub const MESSAGE_CODEPAGE: u16 = 0x3FFD;
@@ -67,6 +80,9 @@ mod tag {
 #[serde(deny_unknown_fields)]
 struct Config {
     paths: Vec<String>,
+    /// Whether a folder of `paths` is read with its subfolders.
+    #[serde(default)]
+    recursive: bool,
     #[serde(default)]
     include_deleted: bool,
     #[serde(default)]
@@ -83,6 +99,7 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct Cursor {
     v: u32,
+    /// By the key of the file, which a move or a new name does not change.
     files: BTreeMap<String, Position>,
 }
 
@@ -90,11 +107,58 @@ struct Cursor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Position {
+    folder: usize,
+    row: usize,
+    done: bool,
+}
+
+/// The cursor of version 1, which named a file by its path and kept what its key is made of.
+#[derive(Deserialize)]
+struct PathCursor {
+    files: BTreeMap<String, PathPosition>,
+}
+
+#[derive(Deserialize)]
+struct PathPosition {
     size: u64,
     head: String,
     folder: usize,
     row: usize,
     done: bool,
+}
+
+impl Cursor {
+    fn read(stored: Option<Value>) -> Result<Cursor, String> {
+        let stored = match stored {
+            None | Some(Value::Null) => json!({"v": CURSOR_VERSION, "files": {}}),
+            Some(stored) => stored,
+        };
+        let cursor = if stored["v"] == 1 {
+            serde_json::from_value(stored).map(|old: PathCursor| Cursor {
+                v: CURSOR_VERSION,
+                files: old
+                    .files
+                    .into_values()
+                    .map(|at| {
+                        let position = Position {
+                            folder: at.folder,
+                            row: at.row,
+                            done: at.done,
+                        };
+                        (file_key(at.size, &at.head), position)
+                    })
+                    .collect(),
+            })
+        } else {
+            serde_json::from_value::<Cursor>(stored)
+        };
+        cursor
+            .ok()
+            .filter(|cursor| cursor.v == CURSOR_VERSION)
+            .ok_or_else(|| {
+                "the cursor is not one this plugin wrote; run a full re-ingest (--full)".to_string()
+            })
+    }
 }
 
 fn yes() -> bool {
@@ -131,55 +195,59 @@ fn run() -> Result<(), String> {
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: false,
-                    attachments: false,
+                    attachments: true,
                     discard: false,
                     annotate: true,
+                    read: true,
                 },
                 annotator: Some(rules.annotator()),
             };
             write(&mut out, &describe)
         }
         Op::Fetch => {
-            let mut cursor = match request.cursor {
-                None | Some(Value::Null) => Cursor::default(),
-                Some(value) => serde_json::from_value::<Cursor>(value)
-                    .ok()
-                    .filter(|cursor| cursor.v == CURSOR_VERSION)
-                    .ok_or(
-                        "the cursor is not one this plugin wrote; run a full re-ingest (--full)",
-                    )?,
-            };
-            cursor.v = CURSOR_VERSION;
-            for file in files(&config.paths)? {
+            let mut cursor = Cursor::read(request.cursor)?;
+            for file in files(&config.paths, config.recursive)? {
                 fetch_file(&file, &config, &rules, &mut cursor, &mut out)?;
             }
             write(&mut out, &Record::<Value>::Done)
         }
-        Op::Attachment | Op::Discard => {
-            Err("this plugin keeps no originals of attachments".to_string())
+        Op::Attachment => {
+            let reference = request.reference.unwrap_or_default();
+            match Library::new(&config).attachment(&reference) {
+                Ok(bytes) => {
+                    for chunk in bytes.chunks(DATA_BYTES) {
+                        let base64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+                        write(&mut out, &Part::Data { base64 })?;
+                    }
+                    write(&mut out, &Part::Done)
+                }
+                Err((code, msg)) => write(&mut out, &Part::Error { code, msg }),
+            }
         }
+        Op::Discard => Err("this plugin keeps no originals of its own".to_string()),
         Op::Annotate => msgarc_plugin_mail::annotate(&rules, &mut out),
+        Op::Read => {
+            let mut library = Library::new(&config);
+            msgarc_protocol::answer_read(&mut out, |reference| match library.text(reference) {
+                Ok(text) => TextLine::Text { text },
+                Err((code, msg)) => TextLine::Error { code, msg },
+            })
+        }
     }
 }
 
-/// The PST files of `paths`: each file as it is, and the `*.pst` files of each folder in name order.
-fn files(paths: &[String]) -> Result<Vec<PathBuf>, String> {
+/// The bytes of one `data` line. A multiple of three, so that only the last line is padded.
+const DATA_BYTES: usize = 48 * 1024;
+
+/// The PST files of `paths`: each file as it is, and the `*.pst` files of each folder in name order,
+/// where `recursive` those of its subfolders after its own.
+fn files(paths: &[String], recursive: bool) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for path in paths {
         let path = PathBuf::from(path);
         let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if meta.is_dir() {
-            let mut found: Vec<PathBuf> = std::fs::read_dir(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|p| {
-                    p.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pst"))
-                        && p.is_file()
-                })
-                .collect();
-            found.sort();
-            files.extend(found);
+            folder_files(&path, recursive, &mut files)?;
         } else {
             files.push(path);
         }
@@ -187,8 +255,41 @@ fn files(paths: &[String]) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// The size of `file` and a hash of its head: together they tell whether the file changed.
-fn identity(file: &Path) -> Result<(u64, String), String> {
+fn folder_files(folder: &Path, recursive: bool, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut found = Vec::new();
+    let mut folders = Vec::new();
+    let entries = std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // A link to a folder is not followed - it could lead back up.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            folders.push(path);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pst"))
+            && path.is_file()
+        {
+            found.push(path);
+        }
+    }
+    found.sort();
+    files.extend(found);
+    if recursive {
+        folders.sort();
+        for folder in folders {
+            folder_files(&folder, recursive, files)?;
+        }
+    }
+    Ok(())
+}
+
+/// What names a file wherever it lies, from its size and the hash of its head.
+fn file_key(size: u64, head: &str) -> String {
+    blake3::hash(format!("{size}:{head}").as_bytes()).to_hex()[..16].to_string()
+}
+
+/// The key of `file`.
+fn identity(file: &Path) -> Result<String, String> {
     let mut handle = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let size = handle
         .metadata()
@@ -199,7 +300,7 @@ fn identity(file: &Path) -> Result<(u64, String), String> {
         .take(HEAD_BYTES)
         .read_to_end(&mut head)
         .map_err(|e| format!("{}: {e}", file.display()))?;
-    Ok((size, blake3::hash(&head).to_hex()[..32].to_string()))
+    Ok(file_key(size, &blake3::hash(&head).to_hex()[..32]))
 }
 
 /// A mail folder of a store and its path below the top of the file.
@@ -209,9 +310,133 @@ struct MailFolder {
     deleted: bool,
 }
 
-fn open(file: &Path) -> Result<Rc<dyn Store>, String> {
-    outlook_pst::open_store(file)
-        .map_err(|e| format!("{}: not a readable PST file: {e}", file.display()))
+/// An open PST file. The reader gives the data of an attachment for the concrete formats only.
+enum Pst {
+    Unicode(Rc<UnicodeStore>),
+    Ansi(Rc<AnsiStore>),
+}
+
+impl Pst {
+    fn open(file: &Path) -> Result<Pst, String> {
+        let opened = match UnicodePstFile::open(file) {
+            Ok(pst) => UnicodeStore::read(Rc::new(pst)).map(Pst::Unicode),
+            Err(_) => AnsiPstFile::open(file)
+                .and_then(|pst| AnsiStore::read(Rc::new(pst)))
+                .map(Pst::Ansi),
+        };
+        opened.map_err(|e| format!("{}: not a readable PST file: {e}", file.display()))
+    }
+
+    fn store(&self) -> Rc<dyn Store> {
+        match self {
+            Pst::Unicode(store) => store.clone(),
+            Pst::Ansi(store) => store.clone(),
+        }
+    }
+
+    fn message(&self, node: u32) -> std::io::Result<Rc<dyn Message>> {
+        let store = self.store();
+        let entry = store.properties().make_entry_id(NodeId::from(node))?;
+        store.open_message(&entry, None)
+    }
+
+    fn attachment(&self, message: u32, node: u32) -> std::io::Result<Rc<dyn Attachment>> {
+        let entry = self
+            .store()
+            .properties()
+            .make_entry_id(NodeId::from(message))?;
+        let node = NodeId::from(node);
+        // Without properties: the message is opened for its attachment only.
+        Ok(match self {
+            Pst::Unicode(store) => {
+                let message = UnicodeMessage::read(store.clone(), &entry, Some(&[]))?;
+                UnicodeAttachment::read(message, node, None)?
+            }
+            Pst::Ansi(store) => {
+                let message = AnsiMessage::read(store.clone(), &entry, Some(&[]))?;
+                AnsiAttachment::read(message, node, None)?
+            }
+        })
+    }
+}
+
+/// Reads again what the refs of `fetch` name: `<file key>:<message>` the text of a mail, and
+/// `<file key>:<message>:<attachment>` the data of an attachment, the last two as node ids.
+struct Library<'a> {
+    config: &'a Config,
+    /// The files of the configuration by key, listed when the first ref comes.
+    files: Option<HashMap<String, PathBuf>>,
+    open: HashMap<String, Rc<Pst>>,
+}
+
+/// Why a ref cannot be read. The reason names no file.
+type Unread = (Missing, String);
+
+impl Library<'_> {
+    fn new(config: &Config) -> Library<'_> {
+        Library {
+            config,
+            files: None,
+            open: HashMap::new(),
+        }
+    }
+
+    fn pst(&mut self, key: &str) -> Result<Rc<Pst>, Unread> {
+        if let Some(pst) = self.open.get(key) {
+            return Ok(pst.clone());
+        }
+        let config = self.config;
+        let files = self.files.get_or_insert_with(|| {
+            // One path that is away does not hide the files of the others.
+            config
+                .paths
+                .iter()
+                .filter_map(|path| files(std::slice::from_ref(path), config.recursive).ok())
+                .flatten()
+                .filter_map(|file| Some((identity(&file).ok()?, file)))
+                .collect()
+        });
+        let unavailable = |msg: &str| (Missing::Unavailable, msg.to_string());
+        let file = files
+            .get(key)
+            .ok_or_else(|| unavailable("the file is not among the paths, or it changed"))?;
+        let pst = Pst::open(file).map_err(|_| unavailable("the file cannot be read now"))?;
+        let pst = Rc::new(pst);
+        self.open.insert(key.to_string(), pst.clone());
+        Ok(pst)
+    }
+
+    fn text(&mut self, reference: &str) -> Result<String, Unread> {
+        let (key, message) = reference.split_once(':').unwrap_or((reference, ""));
+        let pst = self.pst(key)?;
+        let gone = |reason: String| (Missing::Gone, reason);
+        let node = message
+            .parse()
+            .map_err(|_| gone("the ref names no message".to_string()))?;
+        let message = pst
+            .message(node)
+            .map_err(|e| gone(format!("the message is not readable: {e}")))?;
+        let (item, _, _) = item(&message, "", "", Vec::new())
+            .ok_or_else(|| gone("the message has no time".to_string()))?;
+        Ok(item.text)
+    }
+
+    fn attachment(&mut self, reference: &str) -> Result<Vec<u8>, Unread> {
+        let gone = |reason: &str| (Missing::Gone, reason.to_string());
+        let mut parts = reference.split(':');
+        let pst = self.pst(parts.next().unwrap_or_default())?;
+        let mut node = || parts.next().and_then(|part| part.parse().ok());
+        let (Some(message), Some(attachment)) = (node(), node()) else {
+            return Err(gone("the ref names no attachment"));
+        };
+        let attachment = pst
+            .attachment(message, attachment)
+            .map_err(|e| gone(&format!("the attachment is not readable: {e}")))?;
+        match attachment.data() {
+            Some(AttachmentData::Binary(data)) => Ok(data.buffer().to_vec()),
+            _ => Err(gone("the attachment has no data of its own")),
+        }
+    }
 }
 
 /// The mail folders of `store` in reading order: depth first, in the order the file lists them.
@@ -286,24 +511,21 @@ fn fetch_file(
     cursor: &mut Cursor,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let key = file.to_string_lossy().into_owned();
     // A file that cannot be read is passed over and tried again next run, so that one broken
     // archive does not stop the others.
-    let (size, head) = match identity(file) {
-        Ok(identity) => identity,
+    let key = match identity(file) {
+        Ok(key) => key,
         Err(e) => return log(out, "warn", &format!("skipped: {e}")),
     };
     let start = match cursor.files.get(&key) {
-        Some(at) if at.size == size && at.head == head => {
-            if at.done {
-                return Ok(());
-            }
-            (at.folder, at.row)
-        }
-        _ => (0, 0),
+        Some(at) if at.done => return Ok(()),
+        Some(at) => (at.folder, at.row),
+        None => (0, 0),
     };
-    let (store, folders) = match open(file).and_then(|store| Ok((store.clone(), folders(&store)?)))
-    {
+    let (pst, folders) = match Pst::open(file).and_then(|pst| {
+        let folders = folders(&pst.store())?;
+        Ok((pst, folders))
+    }) {
         Ok(opened) => opened,
         Err(e) => return log(out, "warn", &format!("skipped {}: {e}", file.display())),
     };
@@ -323,14 +545,15 @@ fn fetch_file(
             if (f, r) < start {
                 continue;
             }
-            let node = NodeId::from(u32::from(row.id()));
-            let opened = store
-                .properties()
-                .make_entry_id(node)
-                .and_then(|entry| store.open_message(&entry, None));
-            match opened {
+            let node = u32::from(row.id());
+            match pst.message(node) {
                 Ok(message) if !is_mail(&message) => {}
-                Ok(message) => match item(&message, &folder.path, &name) {
+                Ok(message) => match item(
+                    &message,
+                    &folder.path,
+                    &name,
+                    attachments(&pst, &message, (&key, node), &name, out)?,
+                ) {
                     None => log(
                         out,
                         "warn",
@@ -350,6 +573,7 @@ fn fetch_file(
                             )?;
                         }
                         item.category = rules.category(&item);
+                        item.reference = Some(format!("{key}:{node}"));
                         write(out, &Record::Item(Box::new(item)))?;
                     }
                 },
@@ -364,8 +588,6 @@ fn fetch_file(
                 cursor.files.insert(
                     key.clone(),
                     Position {
-                        size,
-                        head: head.clone(),
                         folder: f,
                         row: r + 1,
                         done: false,
@@ -378,8 +600,6 @@ fn fetch_file(
     cursor.files.insert(
         key,
         Position {
-            size,
-            head,
             folder: 0,
             row: 0,
             done: true,
@@ -405,6 +625,7 @@ fn item(
     message: &Rc<dyn Message>,
     mailbox: &str,
     file: &str,
+    attachments: Vec<msgarc_protocol::Attachment>,
 ) -> Option<(msgarc_protocol::Item<Value>, bool, bool)> {
     let properties = message.properties();
     let code_page = code_page(message);
@@ -447,7 +668,7 @@ fn item(
         ts,
         subject,
         body: body.into_iter().collect(),
-        attachments: attachments(message, code_page),
+        attachments,
         to,
         cc,
         folder: mailbox.to_string(),
@@ -576,14 +797,15 @@ fn sender_address(message: &Rc<dyn Message>, code_page: u32) -> Option<String> {
     .filter(|address| !address.is_empty())
 }
 
-/// The rows of a table as property maps.
-fn rows(table: &Rc<dyn TableContext>, code_page: u32) -> Vec<BTreeMap<u16, String>> {
+/// The rows of a table as property maps, each with its row id.
+fn rows(table: &Rc<dyn TableContext>, code_page: u32) -> Vec<(u32, BTreeMap<u16, String>)> {
     let context = table.context();
     table
         .rows_matrix()
         .filter_map(|row| {
             let values = row.columns(context).ok()?;
-            Some(
+            Some((
+                u32::from(row.id()),
                 context
                     .columns()
                     .iter()
@@ -599,7 +821,7 @@ fn rows(table: &Rc<dyn TableContext>, code_page: u32) -> Vec<BTreeMap<u16, Strin
                         Some((column.prop_id(), text))
                     })
                     .collect(),
-            )
+            ))
         })
         .collect()
 }
@@ -610,7 +832,7 @@ fn recipients(message: &Rc<dyn Message>, code_page: u32) -> (Vec<mail::Person>, 
     let Some(table) = message.recipient_table() else {
         return (to, cc);
     };
-    for row in rows(table, code_page) {
+    for (_, row) in rows(table, code_page) {
         let address = row.get(&tag::SMTP_ADDRESS).cloned().or_else(|| {
             row.get(&tag::ADDRESS_TYPE)
                 .filter(|t| t.eq_ignore_ascii_case("SMTP"))
@@ -629,28 +851,58 @@ fn recipients(message: &Rc<dyn Message>, code_page: u32) -> (Vec<mail::Person>, 
     (to, cc)
 }
 
-fn attachments(message: &Rc<dyn Message>, code_page: u32) -> Vec<msgarc_protocol::Attachment> {
+/// The attachments of `message`, the node `node` of the file with the key `key`. Each is opened, since the table
+/// holds neither its type nor its exact size. One without data of its own, such as a mail attached
+/// as a message, is described and cannot be read back.
+fn attachments(
+    pst: &Pst,
+    message: &Rc<dyn Message>,
+    (key, node): (&str, u32),
+    file: &str,
+    out: &mut impl Write,
+) -> Result<Vec<msgarc_protocol::Attachment>, String> {
     let Some(table) = message.attachment_table() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    rows(table, code_page)
-        .into_iter()
-        .map(|row| {
-            let name = row
+    let code_page = code_page(message);
+    let mut attachments = Vec::new();
+    for (id, row) in rows(table, code_page) {
+        let mut attachment = msgarc_protocol::Attachment {
+            name: row
                 .get(&tag::ATTACH_LONG_FILENAME)
                 .or_else(|| row.get(&tag::ATTACH_FILENAME))
                 .cloned()
-                .unwrap_or_else(|| "attachment".to_string());
-            let size = row.get(&tag::ATTACH_SIZE).and_then(|s| s.parse().ok());
-            // The attachment table has no MIME column; the attachment object has, but opening it
-            // reads the attachment's data.
-            msgarc_protocol::Attachment {
-                name,
-                size,
-                ..Default::default()
+                .unwrap_or_else(|| "attachment".to_string()),
+            size: row.get(&tag::ATTACH_SIZE).and_then(|s| s.parse().ok()),
+            ..Default::default()
+        };
+        if row.get(&tag::ATTACH_METHOD).map(String::as_str) == Some(EMBEDDED_MESSAGE) {
+            attachments.push(attachment);
+            continue;
+        }
+        match pst.attachment(node, id) {
+            Ok(opened) => {
+                attachment.mime = opened
+                    .properties()
+                    .get(tag::ATTACH_MIME_TAG)
+                    .and_then(|value| text(value, code_page))
+                    .filter(|mime| !mime.is_empty());
+                if let Some(AttachmentData::Binary(data)) = opened.data() {
+                    attachment.size = Some(data.buffer().len() as u64);
+                    attachment.hash = Some(blake3::hash(data.buffer()).to_hex().to_string());
+                    attachment.stored = Some(Stored::Referenced);
+                    attachment.reference = Some(format!("{key}:{node}:{id}"));
+                }
             }
-        })
-        .collect()
+            Err(e) => log(
+                out,
+                "warn",
+                &format!("an attachment in {file} is not readable: {e}"),
+            )?,
+        }
+        attachments.push(attachment);
+    }
+    Ok(attachments)
 }
 
 /// Counts what `paths` hold, without a subject, a name or a body.
@@ -664,11 +916,12 @@ fn stats(paths: &[String]) -> Result<(), String> {
     // matched once every file is read: a parent may come after its reply or in another file.
     let mut replies: HashSet<String> = HashSet::new();
     let mut parents: Vec<String> = Vec::new();
-    let files = files(paths)?;
+    let files = files(paths, false)?;
     for file in &files {
-        let Ok((store, folders)) =
-            open(file).and_then(|store| Ok((store.clone(), folders(&store)?)))
-        else {
+        let Ok((pst, folders)) = Pst::open(file).and_then(|pst| {
+            let folders = folders(&pst.store())?;
+            Ok((pst, folders))
+        }) else {
             *counts.entry("files not readable").or_default() += 1;
             continue;
         };
@@ -678,12 +931,7 @@ fn stats(paths: &[String]) -> Result<(), String> {
                 continue;
             };
             for row in contents.rows_matrix() {
-                let node = NodeId::from(u32::from(row.id()));
-                let opened = store
-                    .properties()
-                    .make_entry_id(node)
-                    .and_then(|entry| store.open_message(&entry, None));
-                let Ok(message) = opened else {
+                let Ok(message) = pst.message(u32::from(row.id())) else {
                     *counts.entry("messages not readable").or_default() += 1;
                     continue;
                 };

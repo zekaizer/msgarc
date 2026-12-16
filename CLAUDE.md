@@ -28,6 +28,7 @@ A personal message archive your LLM can search and cite. Rust workspace under `c
 | `text`, index stage | `docs/design/indexing.md` |
 | `embed`, chunking, embed stage | `docs/design/embedding.md` |
 | `search` | `docs/design/search.md` |
+| Cold sources (`cold = true`), reading texts from the source | `docs/design/cold-archive.md` |
 | `daemon`, `control` | `docs/design/daemon.md` |
 | `mcp` | `docs/design/mcp.md` |
 | Authentication, file permissions, plugin execution, limits, audit log | `docs/design/security.md` |

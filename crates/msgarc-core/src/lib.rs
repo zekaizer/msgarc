@@ -2,6 +2,7 @@
 
 pub mod attachment;
 pub mod clock;
+pub mod cold;
 pub mod config;
 pub mod control;
 pub mod daemon;

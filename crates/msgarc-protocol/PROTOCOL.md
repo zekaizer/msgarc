@@ -5,12 +5,12 @@ A source plugin turns one source, such as the export files of a messenger, into 
 ## A plugin is an executable
 
 - The host starts the plugin once for every call and passes the arguments from the configuration (`plugin` and `args` of the `[[source]]` table).
-- The host writes one request line to the plugin's stdin and closes stdin. Only `annotate` has more input: the stored items follow the request line.
+- The host writes one request line to the plugin's stdin and closes stdin. `annotate` and `read` have more input after the request line: the stored items, and the refs of the texts asked for.
 - The plugin writes its answer to stdout, one JSON value per line, and exits with code 0.
 - Diagnostics go to stderr or into `log` records. The host appends both to `<data folder>/logs/plugin-<source name>.log`.
 - A plugin holds no state between calls that the host needs. The host keeps the ingest position (the cursor) and hands it back with the next request.
 
-There are two calls that every plugin answers: `describe` asks who the plugin is, and `fetch` asks for the records. A plugin that keeps the originals of attachments also answers `attachment`, and one that owns them answers `discard`. A plugin that gives stored items their category again answers `annotate`.
+There are two calls that every plugin answers: `describe` asks who the plugin is, and `fetch` asks for the records. A plugin that keeps the originals of attachments also answers `attachment`, and one that owns them answers `discard`. A plugin that gives stored items their category again answers `annotate`. A plugin that can read a text again answers `read`, which a cold source needs.
 
 ## Lines
 
@@ -29,14 +29,14 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 | Field | Meaning |
 |---|---|
 | `protocol` | Always `2` for this version |
-| `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, for one with `discard` also `discard`, and for one with `annotate` also `annotate` |
+| `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, for one with `discard` also `discard`, for one with `annotate` also `annotate`, and for one with `read` also `read` |
 | `source` | The name of the source in the configuration |
 | `cursor` | The `value` of the last cursor the host committed for this source, unchanged. `null` on the first run and on a full re-ingest |
 | `state_dir` | A folder for this source alone. See [State](#state) |
 | `config` | The `[source.config]` table of the configuration, converted to JSON. The host does not interpret it |
 | `ref` | Only with `attachment`: the `ref` of the attachment whose original is asked for |
 | `hashes` | Only with `discard`: the hashes of the `owned` originals to delete |
-| `secrets` | With every op but `describe`, when the `secrets` list of the source names variables: an object of each name and the value the host read from its own environment, such as `{"MSGARC_IMAP_PASSWORD": "app-password"}`. `fetch` has every listed name: the host does not start it when one is not set or its value is not UTF-8. `annotate` follows a `fetch` of the same run and has them too. `attachment` and `discard` have the names that the host can read, set and UTF-8, and may have none. Absent when there are none. See [Environment](#environment) |
+| `secrets` | With every op but `describe`, when the `secrets` list of the source names variables: an object of each name and the value the host read from its own environment, such as `{"MSGARC_IMAP_PASSWORD": "app-password"}`. `fetch` has every listed name: the host does not start it when one is not set or its value is not UTF-8. `annotate` follows a `fetch` of the same run and has them too. `attachment`, `discard` and `read` have the names that the host can read, set and UTF-8, and may have none. Absent when there are none. See [Environment](#environment) |
 
 ## The answer to `describe`
 
@@ -57,6 +57,7 @@ One line.
 | `capabilities.attachments` | no | Whether the plugin answers `attachment`. Default `false` |
 | `capabilities.discard` | no | Whether the plugin answers `discard`. Default `false` |
 | `capabilities.annotate` | no | Whether the plugin answers `annotate`. Default `false` |
+| `capabilities.read` | no | Whether the plugin answers `read` and gives every `item` a `ref`. Default `false` |
 | `annotator` | no | A text that names the rules by which the plugin gives items their category and their containers aliases. Change it whenever the same item may get another category or other aliases; see [Categories](#categories) |
 
 The host records `name` and `kind` when it first sees the source. If a later `describe` answers another `name` or `kind` for the same source, the host refuses the ingest, so that a cursor written by one plugin is never handed to another. To change the plugin of a source, give the source a new name.
@@ -104,6 +105,35 @@ A restriction name is made of 1 to 32 lowercase ASCII letters, digits, `-` and `
 {"type": "cursor", "value": {"last_id": 8812}}
 {"type": "done"}
 ```
+
+## Reading a text again
+
+The host keeps no text of a source that the user configured as cold (`cold = true`). It keeps the `ref` of each item and asks for the text when a query needs it.
+
+- `ref` in an `item` is what the plugin needs to find the text again: a string of 1 to 2,000 characters. The host stores it and hands it back unchanged, and ignores it for a source that is not cold.
+- Where the same item is in several places, write it once for each, with another `ref`. The host keeps them and tries another one when a text cannot be read.
+
+### The answer to `read`
+
+After the request line the host writes one line with a `ref`, waits for its answer, and goes on with the next. It closes stdin when it needs no more.
+
+```json
+{"ref": "9f2c:2097188"}
+```
+
+Answer each line with one line, and flush it at once:
+
+```json
+{"type": "text", "text": "주간회의 자료 공유합니다"}
+{"type": "error", "code": "unavailable", "msg": "the file cannot be read now"}
+```
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `text` | `text` | What `fetch` would write as the `text` of the item now |
+| `error` | `code`, `msg` | The text cannot be read: `gone` when it no longer exists, `unavailable` when it cannot be reached now. `msg` names no file and quotes no content |
+
+Exit with code 0 when stdin ends. The host ends a plugin that takes longer than a few seconds, and treats the texts still missing as unavailable.
 
 ## Reactions
 

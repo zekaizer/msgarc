@@ -33,6 +33,9 @@ pub enum Op {
     /// The categories of the stored items that follow the request line; only for a plugin with the
     /// capability `annotate`.
     Annotate,
+    /// The texts behind the refs that follow the request line; only for a plugin with the capability
+    /// `read`.
+    Read,
 }
 
 /// The one line the host writes to the plugin's stdin.
@@ -197,6 +200,9 @@ pub struct Capabilities {
     /// Whether the plugin answers `annotate`.
     #[serde(default)]
     pub annotate: bool,
+    /// Whether the plugin answers `read` and gives each item a `ref`.
+    #[serde(default)]
+    pub read: bool,
 }
 
 /// One line of the answer to `fetch`.
@@ -233,6 +239,9 @@ pub fn log(out: &mut impl Write, level: &str, msg: &str) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Item<V> {
     pub id: String,
+    /// What the plugin needs to read the text again. Opaque to the host.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     pub container: Container,
     pub sender: Sender,
     /// RFC 3339 with an offset.
@@ -414,6 +423,36 @@ pub enum Missing {
     Gone,
     /// The original cannot be reached now; a later request may succeed.
     Unavailable,
+}
+
+/// One line of the input of `read`, after the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextRef {
+    #[serde(rename = "ref")]
+    pub reference: String,
+}
+
+/// One line of the answer to `read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum TextLine {
+    Text { text: String },
+    Error { code: Missing, msg: String },
+}
+
+/// Answers `read`: passes each ref on stdin to `text` and writes its answer before the next ref is
+/// read, until stdin ends.
+pub fn answer_read(
+    out: &mut impl Write,
+    mut text: impl FnMut(&str) -> TextLine,
+) -> Result<(), String> {
+    for line in std::io::stdin().lines() {
+        let line = line.map_err(|e| format!("reading the refs: {e}"))?;
+        let asked: TextRef =
+            serde_json::from_str(&line).map_err(|e| format!("a ref line is not valid: {e}"))?;
+        write(out, &text(&asked.reference))?;
+    }
+    Ok(())
 }
 
 /// One recipient; at least one of `name` and `address` is present.
@@ -826,6 +865,7 @@ mod tests {
     fn records_are_written_without_empty_optional_fields() {
         let item = Record::Item(Box::new(Item {
             id: "1".into(),
+            reference: None,
             container: Container {
                 id: "c".into(),
                 aliases: Vec::new(),

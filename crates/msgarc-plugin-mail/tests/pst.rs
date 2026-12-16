@@ -34,7 +34,7 @@ fn describe_names_an_incremental_email_source() {
     assert_eq!(
         described,
         [
-            json!({"protocol": 2, "name": "pst", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false, "annotate": true}})
+            json!({"protocol": 2, "name": "pst", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": false, "annotate": true, "read": true}})
         ]
     );
 }
@@ -131,11 +131,7 @@ fn r20_an_archive_is_read_into_threads_with_the_shared_mapping() {
         html["text"]
     );
     assert_eq!(html["attachments"][0]["name"], "menu.pdf");
-    assert_eq!(
-        html["attachments"][0].get("mime"),
-        None,
-        "the attachment table holds no MIME type"
-    );
+    assert_eq!(html["attachments"][0]["mime"], "application/pdf");
 }
 
 #[test]
@@ -298,7 +294,7 @@ fn r20_a_file_that_did_not_change_is_not_read_again() {
     let first = pst("fetch", &config(&[dir.path()]), &Value::Null);
     assert!(first.success, "{}", first.stderr);
     let cursor = first.last_cursor();
-    assert_eq!(cursor["v"], 1);
+    assert_eq!(cursor["v"], 2);
     assert_eq!(cursor["files"].as_object().unwrap().len(), 2);
 
     let nothing = pst("fetch", &config(&[dir.path()]), &cursor);
@@ -533,4 +529,147 @@ fn r42_annotate_states_the_category_of_a_stored_mail() {
             json!({"type": "done"}),
         ]
     );
+}
+
+/// Each item's id, `ref` and text, as `fetch` wrote them.
+fn texts(run: &Run) -> Vec<(String, String, String)> {
+    let field = |item: &Value, name: &str| item[name].as_str().unwrap_or_default().to_string();
+    run.items()
+        .iter()
+        .map(|item| (field(item, "id"), field(item, "ref"), field(item, "text")))
+        .collect()
+}
+
+#[test]
+fn r53_a_ref_reads_the_text_that_fetch_wrote_also_after_the_file_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("2025");
+    std::fs::create_dir(&sub).unwrap();
+    pst_file(
+        &dir.path().join("a.pst"),
+        &[
+            ("Inbox", &[FIRST, SECOND_REPLY, LEGACY]),
+            ("Sent Items", &[REPLY]),
+        ],
+    );
+    pst_file(&sub.join("b.pst"), &[("Inbox", &[HTML, FORWARD])]);
+    let config = json!({"paths": [dir.path()], "recursive": true});
+    let run = pst("fetch", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let stored = texts(&run);
+    assert_eq!(stored.len(), 6, "the folder is read with its subfolder");
+
+    std::fs::rename(dir.path().join("a.pst"), sub.join("renamed.pst")).unwrap();
+    let refs: Vec<&str> = stored.iter().map(|(_, r, _)| r.as_str()).collect();
+    let answers = pst_read(&config, &refs);
+    let expected: Vec<Value> = stored
+        .iter()
+        .map(|(_, _, text)| json!({"type": "text", "text": text}))
+        .collect();
+    assert_eq!(answers, expected);
+
+    let again = pst("fetch", &config, &run.last_cursor());
+    assert!(again.success, "{}", again.stderr);
+    assert!(again.items().is_empty(), "a moved file is not read again");
+}
+
+#[test]
+fn r55_a_ref_whose_file_or_mail_is_not_there_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.pst");
+    pst_file(&file, &[("Inbox", &[FIRST])]);
+    let config = config(&[dir.path()]);
+    let run = pst("fetch", &config, &Value::Null);
+    let reference = texts(&run)[0].1.clone();
+    let (key, _) = reference.split_once(':').expect("a file and a message");
+
+    let absent = format!("{key}:4");
+    let answers = pst_read(&config, &[&absent, "elsewhere:2097188", &reference]);
+    assert_eq!(answers[0]["code"], "gone", "{}", answers[0]);
+    assert_eq!(answers[1]["code"], "unavailable", "{}", answers[1]);
+    assert_eq!(answers[2]["type"], "text", "{}", answers[2]);
+
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(pst_read(&config, &[&reference])[0]["code"], "unavailable");
+}
+
+#[test]
+fn r35_an_attachment_is_described_exactly_and_read_from_the_pst() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.pst");
+    pst_file(&file, &[("Inbox", &[HTML])]);
+    let config = config(&[dir.path()]);
+    let described = pst("describe", &config, &Value::Null);
+    assert_eq!(described.records[0]["capabilities"]["attachments"], true);
+    let run = pst("fetch", &config, &Value::Null);
+    let attachment = &run.items()[0]["attachments"][0];
+    let bytes = b"%PDF-1.4\n";
+    assert_eq!(attachment["stored"], "referenced");
+    assert_eq!(attachment["size"], bytes.len());
+    assert_eq!(attachment["mime"], "application/pdf");
+    assert_eq!(attachment["hash"], blake3::hash(bytes).to_hex().to_string());
+
+    let reference = attachment["ref"].as_str().unwrap();
+    let answer = pst_attachment(&config, reference);
+    assert!(answer.success, "{}", answer.stderr);
+    assert_eq!(data(&answer), bytes);
+    assert_eq!(answer.records.last().unwrap()["type"], "done");
+
+    std::fs::remove_file(&file).unwrap();
+    let answer = pst_attachment(&config, reference);
+    assert!(answer.success, "{}", answer.stderr);
+    assert_eq!(answer.records[0]["code"], "unavailable");
+}
+
+#[test]
+fn a_mail_attached_as_a_message_is_described_without_an_original() {
+    let mail = format!(
+        "Message-ID: <o1@example.com>
+From: hong@example.com
+To: tester@example.com
+Subject: 지난 메일
+Date: Fri, 27 Nov 2026 09:00:00 +0900
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=\"o\"
+
+--o
+Content-Type: text/plain; charset=utf-8
+
+첨부한 메일을 보세요.
+--o
+Content-Type: message/rfc822
+
+{FIRST}
+--o--
+"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.pst");
+    pst_file(&file, &[("Inbox", &[&mail])]);
+    let run = pst("fetch", &config(&[&file]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let attachments = item(&run, "o1@example.com")["attachments"]
+        .as_array()
+        .unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].get("stored"), None, "{}", attachments[0]);
+    assert!(
+        run.records.iter().all(|record| record["type"] != "log"),
+        "{:?}",
+        run.records
+    );
+}
+
+#[test]
+fn a_cursor_of_the_first_version_still_tells_which_files_are_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.pst");
+    pst_file(&file, &[("Inbox", &[FIRST])]);
+    let bytes = std::fs::read(&file).unwrap();
+    let head = blake3::hash(&bytes[..64 * 1024]).to_hex()[..32].to_string();
+    let position = json!({"size": bytes.len(), "head": head, "folder": 0, "row": 0, "done": true});
+    let cursor = json!({"v": 1, "files": {file.to_str().unwrap(): position}});
+    let run = pst("fetch", &config(&[dir.path()]), &cursor);
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.items().is_empty());
 }

@@ -1,0 +1,436 @@
+//! Cold sources (ADR 0021, `docs/design/cold-archive.md`): each has its index in a file of its own,
+//! without the texts, which its plugin reads from the source when a query needs them.
+
+use std::path::{Path, PathBuf};
+
+use crate::attachment::{self, AttachmentError, Selector};
+use crate::clock::Clock;
+use crate::pipeline::Job;
+use crate::pipeline::ingest::{self, IngestOptions, IngestReport};
+use crate::plugin::Plugin;
+use crate::store::Store;
+use crate::{Error, Result};
+
+/// The row ids of items and containers in the index file `n` start after `n * ID_SPAN`, so that an id
+/// names its file. Up to the file 8191 they stay below 2^53, which every JSON client reads exactly.
+pub const ID_SPAN: i64 = 1 << 40;
+
+/// The number of the index file that holds the item or the container `id`; None for the archive.
+pub fn number_of(id: i64) -> Option<i64> {
+    Some(id / ID_SPAN).filter(|number| *number > 0)
+}
+
+/// The index file `number` below the data folder.
+pub fn file(data_dir: &Path, number: i64) -> PathBuf {
+    data_dir.join("cold").join(format!("{number}.db"))
+}
+
+/// The number of the index file that holds what `selector` selects; None for the archive, also where it
+/// names no source and no id.
+pub fn selected(archive: &Store, selector: &Selector) -> attachment::Result<Option<i64>> {
+    let mut files: Vec<Option<i64>> = selector
+        .item
+        .iter()
+        .chain(&selector.container)
+        .map(|id| number_of(*id))
+        .collect();
+    for name in &selector.source {
+        files.push(archive.source(name)?.and_then(|source| source.cold_no));
+    }
+    files.dedup();
+    match files.as_slice() {
+        [] => Ok(None),
+        [file] => Ok(*file),
+        _ => Err(AttachmentError::BadArgument(
+            "the items of a cold source are selected apart from those of other sources".to_string(),
+        )),
+    }
+}
+
+/// Reads the texts of a cold source again, by the refs its plugin gave.
+pub trait Texts: Send {
+    /// None when the text cannot be read now.
+    fn text(&mut self, reference: &str) -> Option<String>;
+}
+
+/// Runs the plugin of the cold source `name` once into its index file. The run and the source are
+/// recorded in `archive` as for any source; nothing else is.
+pub fn ingest(
+    archive: &Store,
+    data_dir: &Path,
+    clock: &dyn Clock,
+    name: &str,
+    plugin: &dyn Plugin,
+    options: IngestOptions,
+    job: &Job<'_>,
+) -> Result<IngestReport> {
+    ingest::recorded(archive, clock, name, job, |run, report| {
+        let index = open(archive, data_dir, clock, name, plugin, options, run)?;
+        let known = index.source(name)?;
+        ingest::run(
+            &index,
+            clock,
+            name,
+            known,
+            plugin,
+            options,
+            (run, job),
+            report,
+        )
+    })
+}
+
+/// Opens the index file of the cold source `name` for the run `run`, which makes the source cold the
+/// first time.
+fn open(
+    archive: &Store,
+    data_dir: &Path,
+    clock: &dyn Clock,
+    name: &str,
+    plugin: &dyn Plugin,
+    options: IngestOptions,
+    run: i64,
+) -> Result<Store> {
+    let describe = plugin.describe()?;
+    if !describe.capabilities.read {
+        return Err(Error::Config(format!(
+            "source {name:?} is cold, and its plugin does not answer read"
+        )));
+    }
+    let source = match archive.source(name)? {
+        Some(source) => source,
+        None => archive.create_source(name, &describe.kind, &describe.name, clock.now_ms())?,
+    };
+    archive.set_job_source(run, source.id)?;
+    if source.cold_no.is_none() && archive.has_items(source.id)? {
+        return Err(Error::Config(format!(
+            "the archive already holds items of source {name:?}, so it cannot become cold; give the cold source another name"
+        )));
+    }
+    // A scope that may not see the source must not learn of it from the archive either (R26).
+    let tx = archive.begin()?;
+    tx.set_source_restrictions(
+        source.id,
+        tx.restriction_mask(&describe.restrictions)?,
+        options.reset_restrictions,
+    )?;
+    tx.commit()?;
+    let number = archive.make_cold(source.id)?;
+    let path = file(data_dir, number);
+    let folder = path.parent().expect("the file is in a folder");
+    std::fs::create_dir_all(folder)
+        .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
+    Store::open_cold(&path, number)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::plugin::{Annotated, Describe, Item, Missing, Record};
+    use crate::search::{Mode, Words, keyword_search};
+
+    struct At(i64);
+
+    impl Clock for At {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+    }
+
+    /// Replays records and answers `describe`; notes the cursor of each fetch.
+    struct Fake {
+        describe: Value,
+        records: Vec<Value>,
+        cursors: RefCell<Vec<Option<Value>>>,
+    }
+
+    impl Fake {
+        fn new(records: Vec<Value>) -> Fake {
+            Fake {
+                describe: json!({"protocol": 2, "name": "fake", "kind": "email", "capabilities": {"read": true}}),
+                records,
+                cursors: RefCell::default(),
+            }
+        }
+    }
+
+    impl Plugin for Fake {
+        fn describe(&self) -> Result<Describe> {
+            Ok(serde_json::from_value(self.describe.clone()).unwrap())
+        }
+
+        fn fetch(
+            &self,
+            cursor: Option<&Value>,
+            sink: &mut dyn FnMut(Record) -> Result<()>,
+        ) -> Result<()> {
+            self.cursors.borrow_mut().push(cursor.cloned());
+            for record in &self.records {
+                sink(serde_json::from_value(record.clone()).unwrap())?;
+            }
+            Ok(())
+        }
+
+        fn attachment(
+            &self,
+            _reference: &str,
+            _sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+        ) -> Result<Option<(Missing, String)>> {
+            unreachable!()
+        }
+
+        fn discard(&self, _hashes: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+
+        fn annotate(&self, _items: &[Item]) -> Result<Vec<Annotated>> {
+            unreachable!("a cold source keeps no record to annotate")
+        }
+    }
+
+    fn item(id: &str, reference: &str, text: &str) -> Value {
+        json!({"type": "item", "id": id, "ref": reference, "container": {"id": "t1"}, "sender": {"name": "홍길동"},
+               "ts": "2026-11-27T10:00:00+09:00", "title": "견적 요청", "text": text, "extra": {"headers": "X: 1"}})
+    }
+
+    fn cursor(value: i64) -> Value {
+        json!({"type": "cursor", "value": value})
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        archive: Store,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = Store::open(&dir.path().join("archive.db")).unwrap();
+            Fixture { dir, archive }
+        }
+
+        fn run(&self, name: &str, plugin: &Fake) -> IngestReport {
+            let options = IngestOptions::default();
+            let (clock, job) = (At(1_000), Job::cli());
+            ingest(
+                &self.archive,
+                self.dir.path(),
+                &clock,
+                name,
+                plugin,
+                options,
+                &job,
+            )
+            .unwrap()
+        }
+
+        fn index(&self, number: i64) -> Store {
+            Store::open_read(&file(self.dir.path(), number)).unwrap()
+        }
+    }
+
+    fn one<T: rusqlite::types::FromSql>(store: &Store, sql: &str) -> T {
+        store.conn().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn refs(index: &Store) -> Vec<String> {
+        let mut statement = index
+            .conn()
+            .prepare("SELECT ref FROM item_refs ORDER BY id")
+            .unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn r53_the_index_file_holds_the_items_without_their_texts_and_the_archive_none() {
+        let fixture = Fixture::new();
+        let plugin = Fake::new(vec![
+            item("m1", "a:1", "내일까지 견적서 부탁드립니다"),
+            item("m2", "a:2", "회의실 예약했습니다"),
+            cursor(1),
+        ]);
+        assert_eq!(fixture.run("cold-a", &plugin).error, None);
+        assert_eq!(fixture.run("cold-b", &plugin).items, 2);
+
+        let archive = &fixture.archive;
+        assert_eq!(one::<i64>(archive, "SELECT count(*) FROM items"), 0);
+        assert_eq!(one::<i64>(archive, "SELECT count(*) FROM containers"), 0);
+        assert_eq!(one::<i64>(archive, "SELECT count(*) FROM job_runs"), 2);
+        assert_eq!(
+            archive.source("cold-b").unwrap().unwrap().cold_no,
+            Some(2),
+            "each source has a file"
+        );
+
+        let index = fixture.index(2);
+        assert_eq!(
+            one::<String>(&index, "SELECT group_concat(text, '') FROM items"),
+            ""
+        );
+        assert_eq!(
+            one::<i64>(&index, "SELECT count(*) FROM items WHERE extra IS NULL"),
+            2
+        );
+        assert_eq!(refs(&index), ["a:1", "a:2"]);
+        for table in ["items", "containers"] {
+            let first: i64 = one(&index, &format!("SELECT min(id) FROM {table}"));
+            assert_eq!(first, 2 * ID_SPAN + 1, "{table}");
+            assert_eq!(number_of(first), Some(2));
+        }
+        let words: i64 = one(
+            &index,
+            "SELECT count(*) FROM items_fts WHERE items_fts MATCH '\"견적 적서\"'",
+        );
+        assert_eq!(words, 1, "indexed as it was stored");
+    }
+
+    #[test]
+    fn every_place_of_the_same_text_is_kept_and_those_of_an_older_text_go() {
+        let fixture = Fixture::new();
+        let text = "내일까지 견적서 부탁드립니다";
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", text)]));
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "b:7", text)]));
+        assert_eq!(refs(&fixture.index(1)), ["a:1", "b:7"]);
+        let mut moved = item("m1", "c:9", text);
+        moved["folder"] = json!("보관");
+        fixture.run("cold-a", &Fake::new(vec![moved]));
+        assert_eq!(
+            refs(&fixture.index(1)),
+            ["a:1", "b:7", "c:9"],
+            "another folder, the same text"
+        );
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "d:1", "취소합니다")]));
+        let index = fixture.index(1);
+        assert_eq!(refs(&index), ["d:1"]);
+        let found = |word: &str| {
+            let sql = format!("SELECT count(*) FROM items_fts WHERE items_fts MATCH '\"{word}\"'");
+            one::<i64>(&index, &sql)
+        };
+        assert_eq!((found("견적 적서"), found("취소")), (0, 1));
+    }
+
+    #[test]
+    fn an_index_file_that_is_gone_is_built_again_from_the_start() {
+        let fixture = Fixture::new();
+        let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);
+        fixture.run("cold-a", &plugin);
+        fixture.run("cold-a", &plugin);
+        std::fs::remove_dir_all(fixture.dir.path().join("cold")).unwrap();
+        assert_eq!(fixture.run("cold-a", &plugin).items, 1);
+        assert_eq!(
+            *plugin.cursors.borrow(),
+            [None, Some(json!(5)), None],
+            "the cursor goes with the file"
+        );
+        assert_eq!(
+            fixture.archive.source("cold-a").unwrap().unwrap().cold_no,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn new_rules_read_the_source_again_once() {
+        let fixture = Fixture::new();
+        let mut plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);
+        plugin.describe["annotator"] = json!("v1");
+        fixture.run("cold-a", &plugin);
+        fixture.run("cold-a", &plugin);
+        plugin.describe["annotator"] = json!("v2");
+        fixture.run("cold-a", &plugin);
+        fixture.run("cold-a", &plugin);
+        // As an index that another tokenizer wrote.
+        let index = Store::open(&file(fixture.dir.path(), 1)).unwrap();
+        let tx = index.begin().unwrap();
+        tx.set_meta("tokenizer_version", "0").unwrap();
+        tx.commit().unwrap();
+        drop(index);
+        fixture.run("cold-a", &plugin);
+        fixture.run("cold-a", &plugin);
+        let five = Some(json!(5));
+        assert_eq!(
+            *plugin.cursors.borrow(),
+            [None, five.clone(), None, five.clone(), None, five]
+        );
+        let found = keyword_search_ids(&fixture.index(1), "본문");
+        assert_eq!(found.len(), 1);
+    }
+
+    fn keyword_search_ids(index: &Store, query: &str) -> Vec<i64> {
+        let filter = crate::query::ItemFilter {
+            deny: 0,
+            sources: "[1]".to_string(),
+            containers: None,
+            from: None,
+            to: None,
+            senders: None,
+            recipient: None,
+            folder: None,
+            categories: crate::search::EVERY_CATEGORY.to_string(),
+            addresses: false,
+        };
+        keyword_search(index, &Words::new(query, Mode::All), &filter, 10)
+            .unwrap()
+            .iter()
+            .map(|hit| hit.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_source_is_cold_from_its_first_item_on_or_never() {
+        let fixture = Fixture::new();
+        let plugin = Fake::new(vec![item("m1", "a:1", "본문")]);
+        let hot = ingest::ingest_source(
+            &fixture.archive,
+            &At(1),
+            "mail",
+            &plugin,
+            IngestOptions::default(),
+            &Job::cli(),
+        )
+        .unwrap();
+        assert_eq!(hot.error, None);
+        let error = fixture.run("mail", &plugin).error.unwrap();
+        assert!(error.contains("\"mail\""), "{error}");
+        assert!(error.contains("archive already holds"), "{error}");
+
+        fixture.run("cold-a", &plugin);
+        let back = ingest::ingest_source(
+            &fixture.archive,
+            &At(1),
+            "cold-a",
+            &plugin,
+            IngestOptions::default(),
+            &Job::cli(),
+        )
+        .unwrap();
+        assert!(back.error.unwrap().contains("is cold"));
+        assert_eq!(
+            one::<i64>(&fixture.archive, "SELECT count(*) FROM items"),
+            1
+        );
+    }
+
+    #[test]
+    fn a_cold_source_needs_a_plugin_that_reads_texts_and_a_ref_for_each_item() {
+        let fixture = Fixture::new();
+        let mut unable = Fake::new(vec![item("m1", "a:1", "본문")]);
+        unable.describe["capabilities"] = json!({});
+        let error = fixture.run("cold-a", &unable).error.unwrap();
+        assert!(error.contains("does not answer read"), "{error}");
+
+        let mut without = item("m1", "a:1", "본문");
+        without.as_object_mut().unwrap().remove("ref");
+        for record in [without, item("m1", "", "본문")] {
+            let error = fixture
+                .run("cold-a", &Fake::new(vec![record]))
+                .error
+                .unwrap();
+            assert!(error.contains("ref"), "{error}");
+        }
+    }
+}

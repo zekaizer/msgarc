@@ -62,6 +62,7 @@ fn serve() -> Result<(), String> {
                     attachments: false,
                     discard: false,
                     annotate: true,
+                    read: false,
                 },
                 annotator: Some(ANNOTATOR.to_string()),
             },
@@ -88,6 +89,7 @@ fn serve() -> Result<(), String> {
         Op::Attachment | Op::Discard => {
             Err("this plugin keeps no originals of attachments".to_string())
         }
+        Op::Read => Err("this plugin reads no text again".to_string()),
     }
 }
 

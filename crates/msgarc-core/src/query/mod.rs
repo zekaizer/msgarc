@@ -3,6 +3,7 @@
 //! and the response limits of `docs/design/security.md`, "Limits".
 
 mod budget;
+mod cold;
 mod contract;
 mod cursor;
 mod eval;
@@ -23,9 +24,10 @@ use crate::config::SourceConfig;
 use crate::search::{self, Direction, Key, Mode};
 use crate::store::Store;
 
+pub use cold::ColdFiles;
 pub use contract::{
-    Change, ContainersArgs, ContextArgs, ContextResult, FilterArg, Line, Matches, OneOrMany, Order,
-    QueryError, RangeArgs, SearchArgs, SearchResult, Tool,
+    Change, ColdMatches, ContainersArgs, ContextArgs, ContextResult, FilterArg, Line, Matches,
+    OneOrMany, Order, QueryError, RangeArgs, SearchArgs, SearchResult, Tool,
 };
 pub use eval::EvalQuery;
 pub(crate) use plan::{ItemFilter, time_bound};
@@ -58,6 +60,8 @@ pub struct Archive<'a> {
     pub semantic: Option<&'a dyn SemanticSource>,
     /// Lines show recipient addresses, and the recipient filter matches them.
     pub addresses: bool,
+    /// The index files of the cold sources; None where the archive answers for itself alone.
+    pub cold: Option<&'a dyn ColdFiles>,
 }
 
 /// What the semantic half of a search needs: the vector of the query and the index of the model.
@@ -175,6 +179,8 @@ struct ItemRow {
     /// `class/name`.
     category: Option<String>,
     edited_ms: Option<i64>,
+    /// The item is in a cold source and its text cannot be read now.
+    unread: bool,
 }
 
 impl ItemRow {
@@ -194,6 +200,7 @@ impl ItemRow {
             folder: row.get(11)?,
             category: row.get(12)?,
             edited_ms: row.get(13)?,
+            unread: false,
         })
     }
 
@@ -231,7 +238,10 @@ impl Archive<'_> {
     ) -> QueryResult<(serde_json::Value, usize)> {
         // One read transaction: every statement of the call sees the same snapshot of the archive.
         let snapshot = self.store.conn().unchecked_transaction()?;
-        let answer = self.dispatch(allow, tool, args);
+        let answer = match self.cold_source(allow, tool, &args)? {
+            Some(source) => self.ask_cold(&source, allow, tool, &args),
+            None => self.dispatch(allow, tool, args),
+        };
         snapshot.finish()?;
         answer
     }
@@ -385,19 +395,38 @@ impl Archive<'_> {
             edited_at: row.edited_ms.map(|ms| self.ts(ms)),
             reactions,
             reactions_more,
+            text_unavailable: row.unread,
             hit,
         })
+    }
+
+    /// `row` with its text, which the row of a cold source does not hold.
+    fn with_text(&self, mut row: ItemRow) -> QueryResult<ItemRow> {
+        let text = self.store.text(row.id, std::mem::take(&mut row.text))?;
+        row.unread = text.is_none();
+        row.text = text.unwrap_or_default();
+        Ok(row)
+    }
+
+    /// The rows of a statement on `ITEM`, with their texts.
+    fn rows(
+        &self,
+        rows: impl Iterator<Item = rusqlite::Result<ItemRow>>,
+    ) -> QueryResult<Vec<ItemRow>> {
+        rows.map(|row| self.with_text(row?)).collect()
     }
 
     /// A visible item by id.
     fn item(&self, visible: &Visible, id: i64) -> QueryResult<ItemRow> {
         let sql = format!("SELECT {ITEM} FROM items i WHERE i.id = ?3 AND {VISIBLE}");
-        self.store
+        let row = self
+            .store
             .conn()
             .prepare_cached(&sql)?
             .query_row(params![visible.all(), visible.deny, id], ItemRow::read)
             .optional()?
-            .ok_or_else(|| QueryError::NotFound(format!("there is no item with id {id}")))
+            .ok_or_else(|| QueryError::NotFound(format!("there is no item with id {id}")))?;
+        self.with_text(row)
     }
 
     /// The chunk an item belongs to, the first part of a split item, when no item of it is hidden or
@@ -434,7 +463,7 @@ impl Archive<'_> {
         let mut statement = self.store.conn().prepare_cached(&sql)?;
         let rows =
             statement.query_map(params![visible.all(), visible.deny, chunk], ItemRow::read)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(rows)
     }
 
     /// The name of a container, which the caller knows to exist.
@@ -483,7 +512,7 @@ impl Archive<'_> {
             ],
             ItemRow::read,
         )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(rows)
     }
 
     /// `row` with `around` visible items on each side, in container order.
@@ -605,6 +634,7 @@ impl Archive<'_> {
             words_in_sender_names,
             words_in_container_names,
             would_match,
+            cold: self.cold_matches(allow, &visible, args),
             truncated: false,
         };
         Ok(fit(
@@ -673,6 +703,7 @@ impl Archive<'_> {
             words_in_sender_names: Vec::new(),
             words_in_container_names: Vec::new(),
             would_match: Vec::new(),
+            cold: Vec::new(),
             truncated: false,
         };
         Ok(fit(result, None))
@@ -845,7 +876,7 @@ impl Archive<'_> {
                 page,
             )?)
         };
-        let (single, combined) = changes(args);
+        let (single, combined) = changes(&self.changeable(args));
         let mut matching = Vec::new();
         for change in single {
             if matches(&change)? {
@@ -1031,6 +1062,12 @@ impl Archive<'_> {
         let visible = self.visible(allow)?;
         let anchor = self.item(&visible, args.item_id)?;
         let offset = args.offset.unwrap_or(0) as usize;
+        if offset > 0 && anchor.unread {
+            return Err(QueryError::NotFound(format!(
+                "the text of item {} cannot be read now",
+                anchor.id
+            )));
+        }
         if offset > 0 {
             let length = anchor.text.chars().count();
             if offset >= length {
@@ -1110,7 +1147,9 @@ impl Archive<'_> {
                     params![sources, deny, current.source_id, parent],
                     ItemRow::read,
                 )
-                .optional()?;
+                .optional()?
+                .map(|parent| self.with_text(parent))
+                .transpose()?;
             match parent {
                 Some(parent) if seen.insert(parent.id) => {
                     rows.push(parent.clone());
@@ -1134,6 +1173,7 @@ impl Archive<'_> {
                     break;
                 }
                 if seen.insert(child.id) {
+                    let child = self.with_text(child)?;
                     rows.push(child.clone());
                     queue.push_back(child);
                 }
@@ -1210,6 +1250,7 @@ impl Archive<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let more = rows.len() > limit;
         rows.truncate(limit);
+        let rows = self.rows(rows.into_iter().map(Ok))?;
         let mut result = RangeResult {
             source: source.name.clone(),
             kind: source.kind.clone(),
@@ -1288,6 +1329,9 @@ impl Archive<'_> {
                     })
                     .cloned()
                     .collect();
+                if let Some(number) = source.cold {
+                    return self.cold_summary(allow, source, number);
+                }
                 SourceSummary {
                     name: source.name.clone(),
                     kind: source.kind.clone(),
@@ -1296,6 +1340,7 @@ impl Archive<'_> {
                     ts_start: counts.map(|c| self.ts(c.2)),
                     ts_end: counts.map(|c| self.ts(c.3)),
                     self_names,
+                    cold: false,
                 }
             })
             .collect();

@@ -58,6 +58,12 @@ Preconditions:
 - **No password anywhere (IMAP, POP3).** Run `grep -rlF "$(. "/tmp/msgarc-verify-$RUN/run.env"; echo "$MAIL_PASSWORD")" "target/verify-msgarc/$RUN" "/tmp/msgarc-verify-$RUN/data" "/tmp/msgarc-verify-$RUN/config"`. It prints nothing and exits 1: neither the configuration, the archive, the logs nor any evidence holds the password.
 - **Audit.** Read `target/verify-msgarc/$RUN/audit.log`. It has `via=stdio scope=internal tool=context results=3` (`results=1` with POP3) for the thread, `via=stdio scope=cloud tool=search` lines for the other searches, `via=cli scope=(unrestricted) tool=search` for the CLI filters and `via=http scope=cloud tool=search results=1`. `grep -c -e 회의 -e 공지 -e 투표 -e '@' audit.log` prints `0`.
 
+## Cold PST group
+
+- Add to the configuration of a `VERIFY_MAIL=pst` instance a source `cold-mail` with `plugin` as that of `mail`, `cold = true` and the same `paths`, run `$V restart "$RUN"`, then `$V cli "$RUN" cold-ingest -- run --source cold-mail --wait`: `ingest cold-mail: 5 items`, the warning for `broken.pst`, and `index: 0 items`.
+- `call search {"query": "회의"}` in `stdio new internal` has hits of `mail` only and `"cold":[{"source":"cold-mail","up_to":3}]`. With `"source": "cold-mail"` the first hit has item id 1099511627777 and the text `이번 주 회의는 목요일 3시입니다.`, and `audit.log` ends that line with `read=` and a number.
+- Move `pst/archive-2026.pst` out of the folder and repeat the second search: the lines have `text_unavailable: true` and no text. Move it back under another name: the texts are back without an ingest.
+
 ## Gotchas
 
 - There is no real mail account here. `fake_mail.py` speaks only the commands that the plugins send today and answers any other with `BAD` or `-ERR`; a plugin that starts sending a new command fails here before it fails on a real server. TLS (`tls = true`, `ca_file`) is not reachable this way.

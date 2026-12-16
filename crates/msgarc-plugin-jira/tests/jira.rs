@@ -349,7 +349,7 @@ fn describe_and_annotate_need_no_server_no_token_and_no_ca_file() {
         run.records,
         [json!({
             "protocol": 2, "name": "jira", "kind": "issue", "restrictions": ["corp"],
-            "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false, "annotate": true},
+            "capabilities": {"incremental": true, "deletes": false, "attachments": false, "discard": false, "annotate": true, "read": false},
             "annotator": "jira-1",
         })]
     );

@@ -28,6 +28,7 @@ fn item(id: &str, container: (&str, &str), at: &str, sender: &str, text: &str) -
     let (day, time) = at.split_once('T').unwrap();
     NewItem {
         container_aliases: Vec::new(),
+        reference: None,
         src_item_id: id.to_string(),
         container_id: container.0.to_string(),
         container_name: Some(container.1.to_string()),
@@ -105,6 +106,7 @@ impl Fixture {
             tz: KST,
             semantic: None,
             addresses: true,
+            cold: None,
         }
     }
 
@@ -358,6 +360,7 @@ fn r34_a_mail_line_shows_recipient_addresses_only_where_allowed() {
     let lines = |addresses: bool| {
         let archive = Archive {
             addresses,
+            cold: None,
             ..f.archive()
         };
         let found = archive
@@ -478,6 +481,7 @@ fn r33_search_filters_by_recipient_and_folder() {
     let find = |addresses: bool, extra| {
         let archive = Archive {
             addresses,
+            cold: None,
             ..f.archive()
         };
         let result = archive.search(&Allow::All, &with("회의", extra)).unwrap();
@@ -1086,6 +1090,7 @@ fn sources_have_counts_and_time_spans() {
             ts_start: Some("2026-11-28T08:00:00+09:00".to_string()),
             ts_end: Some("2026-11-28T11:00:00+09:00".to_string()),
             self_names: vec![],
+            cold: false,
         }
     );
     let chat = result
@@ -2959,6 +2964,7 @@ fn r45_r34_an_address_in_recipient_is_probed_only_where_addresses_are_shown() {
     let answer = |addresses: bool, recipient: &str| {
         Archive {
             addresses,
+            cold: None,
             ..f.archive()
         }
         .call(
@@ -4719,6 +4725,7 @@ fn r47_r34_an_address_in_recipient_lists_alike_whether_a_mail_went_to_it_where_a
     let answer = |recipient: &str| {
         Archive {
             addresses: false,
+            cold: None,
             ..f.archive()
         }
         .call(
@@ -4734,6 +4741,7 @@ fn r47_r34_an_address_in_recipient_lists_alike_whether_a_mail_went_to_it_where_a
     let listing = |recipient: &str| {
         Archive {
             addresses: false,
+            cold: None,
             ..f.archive()
         }
         .call(
@@ -5237,6 +5245,7 @@ fn r7_r45_a_search_sees_the_senders_that_an_ingest_adds_and_a_delete_removes() {
             tz: KST,
             semantic: None,
             addresses: true,
+            cold: None,
         };
         let search = |args: serde_json::Value| searched_in(&archive, &none(), args);
         let words = json!({"query": "회의 이서준", "mode": "any"});

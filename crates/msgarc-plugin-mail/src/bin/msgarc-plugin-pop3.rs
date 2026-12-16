@@ -95,6 +95,7 @@ fn run() -> Result<(), String> {
                     attachments: true,
                     discard: true,
                     annotate: true,
+                    read: false,
                 },
                 annotator: Some(rules.annotator()),
             };
@@ -120,6 +121,7 @@ fn run() -> Result<(), String> {
         Op::Attachment => originals.answer(request.reference.as_deref(), &mut out),
         Op::Discard => write(&mut out, &originals.discard(&request.hashes)?),
         Op::Annotate => msgarc_plugin_mail::annotate(&rules, &mut out),
+        Op::Read => Err("this plugin reads no text again".to_string()),
     }
 }
 

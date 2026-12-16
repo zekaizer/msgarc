@@ -32,6 +32,8 @@ pub(super) struct SourceInfo {
     pub(super) id: i64,
     pub(super) name: String,
     pub(super) kind: String,
+    /// The number of the index file of a cold source.
+    pub(super) cold: Option<i64>,
 }
 
 /// What a scope may see of the archive at the time of one request.
@@ -136,19 +138,21 @@ pub(super) fn visible(
         }
         deny = !allowed;
     }
-    let mut statement =
-        conn.prepare_cached("SELECT id, name, kind, restriction_mask FROM sources ORDER BY name")?;
+    let mut statement = conn.prepare_cached(
+        "SELECT id, name, kind, restriction_mask, cold_no FROM sources ORDER BY name",
+    )?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, i64>(3)?,
+            row.get::<_, Option<i64>>(4)?,
         ))
     })?;
     let mut sources = Vec::new();
     for row in rows {
-        let (id, name, kind, mask) = row?;
+        let (id, name, kind, mask, cold) = row?;
         // Restrictions of the configuration apply to every item of the source and are not stored: a
         // source gone from the configuration has lost them.
         let hidden = match configured.iter().find(|source| source.name == name) {
@@ -159,7 +163,12 @@ pub(super) fn visible(
             None => allow != &Allow::All,
         };
         if mask & deny == 0 && !hidden {
-            sources.push(SourceInfo { id, name, kind });
+            sources.push(SourceInfo {
+                id,
+                name,
+                kind,
+                cold,
+            });
         }
     }
     Ok(Visible { deny, sources })

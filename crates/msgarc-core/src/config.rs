@@ -164,6 +164,8 @@ pub struct SourceConfig {
     /// The sender names under which the user writes in this source, as written.
     pub self_names: Vec<String>,
     pub enabled: bool,
+    /// The source is searched through an index of its own and its texts are read from it (ADR 0021).
+    pub cold: bool,
     /// The plugin is ended after this long without output.
     pub idle_timeout: Duration,
     /// Set only when the configuration names it; it is then passed on unchanged and not created.
@@ -366,6 +368,8 @@ struct RawSource {
     self_names: Vec<String>,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
+    #[serde(default)]
+    cold: bool,
     #[serde(default = "default_idle_timeout_minutes")]
     idle_timeout_minutes: f64,
     state_dir: Option<String>,
@@ -556,6 +560,7 @@ impl Config {
                 restrictions: source.restrictions,
                 self_names: source.self_names,
                 enabled: source.enabled,
+                cold: source.cold,
                 idle_timeout,
                 state_dir: source.state_dir,
                 env: source.env,
@@ -938,6 +943,7 @@ pub(crate) mod tests {
                 .collect(),
             self_names: vec![],
             enabled: true,
+            cold: false,
             idle_timeout: Duration::from_secs(60),
             state_dir: None,
             env: vec![],
@@ -1003,6 +1009,7 @@ args = ['--fast']
 restrictions = ['corp', 'hr_2']
 self_names = ['홍길동', 'Gildong HONG']
 enabled = false
+cold = true
 idle_timeout_minutes = 0.5
 state_dir = 'C:\\Tools\\state'
 env = ['SSH_AUTH_SOCK']
@@ -1020,6 +1027,7 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(source.restrictions, ["corp", "hr_2"]);
         assert_eq!(source.self_names, ["홍길동", "Gildong HONG"], "as written");
         assert!(!source.enabled);
+        assert!(source.cold);
         assert_eq!(source.idle_timeout, Duration::from_secs(30));
         assert_eq!(source.state_dir.as_deref(), Some(r"C:\Tools\state"));
         assert_eq!(source.env, ["SSH_AUTH_SOCK"]);
@@ -1035,7 +1043,7 @@ nested = {{ on = true, names = ['a'] }}
         let source = &parse(&format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\n"))
             .unwrap()
             .sources[0];
-        assert!(source.enabled);
+        assert!(source.enabled && !source.cold);
         assert_eq!(source.idle_timeout, Duration::from_secs(600));
         assert_eq!(source.state_dir, None);
         assert_eq!(source.config, serde_json::json!({}));

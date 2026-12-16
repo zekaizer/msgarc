@@ -5,6 +5,7 @@ use crate::clock::Clock;
 use crate::config::is_restriction_name;
 use crate::plugin::{Describe, Item, Plugin, PluginError, Record, Value};
 use crate::store::{JobStatus, NewItem, NewReaction, SourceRow, Stage, Store, Tx, Upsert};
+use crate::text::{TOKENIZER_VERSION, body_tokens, index_tokens};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -37,31 +38,50 @@ pub fn ingest_source(
     options: IngestOptions,
     job: &Job<'_>,
 ) -> Result<IngestReport> {
-    let known = store.source(name)?;
-    let id = store.start_job(
+    recorded(store, clock, name, job, |id, report| {
+        let known = store.source(name)?;
+        if known.as_ref().is_some_and(|known| known.cold_no.is_some()) {
+            return Err(Error::Config(format!(
+                "source {name:?} is cold: its items are in an index file of their own; set cold = true again or use another name"
+            )));
+        }
+        run(
+            store,
+            clock,
+            name,
+            known,
+            plugin,
+            options,
+            (id, job),
+            report,
+        )
+    })
+}
+
+/// Records what `work` does as an ingest run of the source `name` in `job_runs` of `archive`. `work`
+/// gets the id of the run.
+pub(crate) fn recorded(
+    archive: &Store,
+    clock: &dyn Clock,
+    name: &str,
+    job: &Job<'_>,
+    work: impl FnOnce(i64, &mut IngestReport) -> Result<()>,
+) -> Result<IngestReport> {
+    let id = archive.start_job(
         Stage::Ingest,
-        known.as_ref().map(|source| source.id),
+        archive.source(name)?.map(|source| source.id),
         job.trigger,
         clock.now_ms(),
     )?;
     let mut report = IngestReport::default();
-    let outcome = run(
-        store,
-        clock,
-        name,
-        known,
-        plugin,
-        options,
-        (id, job),
-        &mut report,
-    );
+    let outcome = work(id, &mut report);
     let status = match &outcome {
         Ok(()) => JobStatus::Ok,
         Err(Error::Cancelled) => JobStatus::Cancelled,
         Err(_) => JobStatus::Failed,
     };
     report.error = outcome.err().map(|error| error.to_string());
-    store.finish_job(
+    archive.finish_job(
         id,
         status,
         report.items,
@@ -76,8 +96,10 @@ fn invalid(reason: String) -> Error {
     Error::Plugin(PluginError::Invalid(reason))
 }
 
+/// Runs the plugin into `store`, the archive or the index file of a cold source. The run `id` is one
+/// of the archive: only there a source that the run creates is set as its source.
 #[allow(clippy::too_many_arguments)]
-fn run(
+pub(crate) fn run(
     store: &Store,
     clock: &dyn Clock,
     name: &str,
@@ -91,7 +113,7 @@ fn run(
     let describe = plugin.describe()?;
     check_describe(&describe)?;
     let new = known.is_none();
-    let source = match known {
+    let mut source = match known {
         Some(source) if source.plugin == describe.name && source.kind == describe.kind => source,
         Some(source) => {
             return Err(invalid(format!(
@@ -102,7 +124,9 @@ fn run(
         None => {
             let source =
                 store.create_source(name, &describe.kind, &describe.name, clock.now_ms())?;
-            store.set_job_source(id, source.id)?;
+            if !store.is_cold() {
+                store.set_job_source(id, source.id)?;
+            }
             source
         }
     };
@@ -113,6 +137,26 @@ fn run(
         tx.restriction_mask(&describe.restrictions)?,
         options.reset_restrictions,
     )?;
+    if store.is_cold() {
+        // Neither the index nor the categories can be made again without the texts, so that new
+        // rules read the source from the start. The cursor goes with the old rules: a run that
+        // stops early goes on from its own.
+        let version = TOKENIZER_VERSION.to_string();
+        let indexed = store.meta("tokenizer_version")?;
+        if indexed.as_deref() != Some(version.as_str()) {
+            tx.reset_fts()?;
+            tx.set_meta("tokenizer_version", &version)?;
+        }
+        if !new
+            && (options.reannotate
+                || describe.annotator != source.annotator
+                || indexed.as_deref() != Some(version.as_str()))
+        {
+            tx.clear_cursor(source.id)?;
+            source.cursor = None;
+        }
+        tx.set_annotator(source.id, describe.annotator.as_deref())?;
+    }
     tx.commit()?;
 
     let cursor: Option<Value> = match &source.cursor {
@@ -133,10 +177,25 @@ fn run(
         match record {
             Record::Item(item) => {
                 let item = new_item(open, *item)?;
+                if store.is_cold() && item.reference.is_none() {
+                    return Err(invalid(format!(
+                        "item {:?} has no ref, which a cold source needs to read its text again",
+                        item.src_item_id
+                    )));
+                }
                 let stored =
                     open.upsert_item(source.id, &item, clock.now_ms(), options.reset_restrictions)?;
                 // An item the user removed is not stored again, so it is not counted (ADR 0009).
                 if stored != Upsert::Removed {
+                    if store.is_cold()
+                        && let Some(id) = open.keep_ref(source.id, &item, TOKENIZER_VERSION)?
+                    {
+                        let names: Vec<String> =
+                            item.attachments.iter().map(|a| a.name.clone()).collect();
+                        let title = index_tokens(item.title.as_deref().unwrap_or(""));
+                        let body = body_tokens(&item.text, &names);
+                        open.write_fts(id, Some((&title, &body)), TOKENIZER_VERSION)?;
+                    }
                     pending += 1;
                     received += 1;
                     (job.progress)(Progress::Ingest {
@@ -165,6 +224,9 @@ fn run(
         .expect("a transaction is open after the last record")
         .commit()?;
     report.items += pending;
+    if store.is_cold() {
+        return Ok(());
+    }
 
     // After the fetch, so that rules that fail on a stored item do not keep new items out.
     if options.reannotate && !describe.capabilities.annotate {
@@ -243,7 +305,7 @@ fn check_category(id: &str, category: Option<&str>) -> Result<()> {
 /// one item.
 const ANNOTATE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The longest `ref` of an attachment (`PROTOCOL.md`).
+/// The longest `ref` of an item and of an attachment (`PROTOCOL.md`).
 const MAX_REF_CHARS: usize = 2_000;
 
 fn check_describe(describe: &Describe) -> Result<()> {
@@ -351,6 +413,16 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
             item.id
         )));
     }
+    if item
+        .reference
+        .as_deref()
+        .is_some_and(|reference| reference.is_empty() || reference.chars().count() > MAX_REF_CHARS)
+    {
+        return Err(invalid(format!(
+            "item {:?}: the ref has 1 to {MAX_REF_CHARS} characters",
+            item.id
+        )));
+    }
     let mut attachments = item.attachments;
     for attachment in &mut attachments {
         let Some(stored) = attachment.stored else {
@@ -381,6 +453,7 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
         }
     }
     Ok(NewItem {
+        reference: item.reference,
         restriction_mask: tx.restriction_mask(&item.restrictions)?,
         category: item.category,
         edited_ms,
