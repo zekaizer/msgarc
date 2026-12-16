@@ -115,7 +115,7 @@ The whole suite passes on Linux and on Win11 (2026-11-28). The tests of `msgarc-
 | R26, a source gone from the configuration | `query::tests::r26_a_source_gone_from_the_configuration_...` (three), `r26_a_disabled_source_keeps_its_configuration_restrictions`; `query::hybrid_tests::r26_a_source_gone_from_the_configuration_is_left_out_of_semantic_search`; `r26_a_source_whose_block_is_removed_is_seen_only_unrestricted` in `source_removal.rs`, over MCP on stdio after a restart |
 | Limits | `query::tests`: `malformed_arguments_...`, `limits_are_clamped_...`, `long_bodies_are_cut_...`, `long_titles_senders_...`; `config::tests::restriction_names`; `http_refuses_...` in `phase3.rs` for the 1 MB body |
 | R8, IC2 | `phase3.rs`: `r8_ic2_stdio_new_...` and `r8_ic2_stdio_legacy_...`, search then context with each protocol generation; `r19_http_needs_a_token_...` does the same over HTTP with a legacy client. Claude Code ran it once by hand on each transport and in both modes |
-| R18, R19, Authentication | `phase3.rs`: `r18_...` (needs an interface besides loopback; it reports a skip without one), `r19_...`, `a_new_token_...`; `config::tests::r19_...` refuses HTTP without a token |
+| R18, R19, Authentication | `phase3.rs`: `r18_...` (needs an interface besides loopback; it reports a skip without one), `r19_...`, `a_refused_request_is_answered_and_its_body_read`, `a_new_token_...`; `config::tests::r19_...` refuses HTTP without a token |
 | R23 | Every Phase 3 test runs without an embedding endpoint; `search` answers `semantic: disabled` |
 | R27, Audit log | `phase3.rs`: the three `r27_...` tests; `daemon::tests::refusals_are_logged_...` for the bound on refused-request lines |
 | D5 | `phase3.rs`: `d5_...` |

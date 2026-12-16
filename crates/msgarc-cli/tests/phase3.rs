@@ -925,8 +925,8 @@ fn http_refuses_browser_origins_foreign_hosts_and_large_bodies() {
     let large = mcp_post(
         &address,
         Some(CLOUD_TOKEN),
-        &json!(null),
-        &[("Content-Length", "2000000")],
+        &json!("x".repeat(2_000_000)),
+        &[],
     );
     assert_eq!(large.status, 413, "{}", large.body);
     let stream = http(
@@ -939,6 +939,57 @@ fn http_refuses_browser_origins_foreign_hosts_and_large_bodies() {
         "",
     );
     assert_eq!(stream.status, 405, "no SSE stream");
+}
+
+/// A server that closes a connection with a body still to come resets it, and the client may lose the
+/// answer. The next request on the connection is answered only when the body was read.
+#[test]
+fn a_refused_request_is_answered_and_its_body_read() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let world = archive(&http_scopes("127.0.0.1:0", ""));
+    let address = http_address(&world);
+    let list = request(1, "tools/list", json!({}), Some(NEW)).to_string();
+    let head = |token: &str, host: &str, length: usize| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: {NEW}\r\nMcp-Method: tools/list\r\n\
+             Content-Length: {length}\r\n\r\n"
+        )
+    };
+    let large = "x".repeat(2_000_000);
+    for (refused, body, status) in [
+        (head("wrong", &address, list.len()), &list, 401),
+        (head(CLOUD_TOKEN, "evil.example", list.len()), &list, 403),
+        (head(CLOUD_TOKEN, &address, large.len()), &large, 413),
+    ] {
+        let mut stream = std::net::TcpStream::connect(&address).unwrap();
+        let mut answers = BufReader::new(stream.try_clone().unwrap());
+        let mut answer = || -> std::io::Result<u16> {
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                if answers.read_line(&mut line)? == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                lines.push(line.to_ascii_lowercase());
+            }
+            let length = lines
+                .iter()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |length| length.trim().parse().unwrap());
+            answers.read_exact(&mut vec![0; length])?;
+            Ok(lines[0].split(' ').nth(1).unwrap().parse().unwrap())
+        };
+        stream.write_all(refused.as_bytes()).unwrap();
+        assert_eq!(answer().unwrap(), status);
+        let next = format!("{body}{}{list}", head(CLOUD_TOKEN, &address, list.len()));
+        let sent = stream.write_all(next.as_bytes());
+        assert_eq!(answer().ok(), Some(200), "after {status}: {sent:?}");
+    }
 }
 
 /// An address of this machine other than loopback, if it has one.
@@ -1273,8 +1324,8 @@ fn r27_requests_refused_for_their_arguments_headers_or_size_are_logged_too() {
         mcp_post(
             &address,
             Some(CLOUD_TOKEN),
-            &json!(null),
-            &[("Content-Length", "2000000")]
+            &json!("x".repeat(2_000_000)),
+            &[],
         )
         .status,
         413

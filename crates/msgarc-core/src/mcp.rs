@@ -321,15 +321,68 @@ fn refuse(status: axum::http::StatusCode, message: &str) -> axum::response::Resp
     response
 }
 
+/// A request body that is read to its end also when the request is refused: a connection closed with
+/// a body still to come is reset, and the client may lose the answer.
+struct ReadToEnd(axum::body::Body);
+
+/// What is read of a body that nobody wants, at most, and for how long.
+const MAX_UNWANTED_BYTES: usize = 16 << 20;
+const UNWANTED_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl http_body::Body for ReadToEnd {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.0).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.size_hint()
+    }
+}
+
+impl Drop for ReadToEnd {
+    fn drop(&mut self) {
+        use http_body::Body;
+
+        // Without a runtime the connection is going as well.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.0.is_end_stream() {
+            return;
+        }
+        let mut body = std::mem::take(&mut self.0);
+        runtime.spawn(tokio::time::timeout(UNWANTED_LIMIT, async move {
+            let mut read = 0;
+            while read < MAX_UNWANTED_BYTES {
+                match std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+                    Some(Ok(frame)) => read += frame.data_ref().map_or(0, |data| data.len()),
+                    _ => break,
+                }
+            }
+        }));
+    }
+}
+
 /// Admits a request into the scope of its token (R19), before the body is read.
 async fn gate(
     axum::extract::State(gate): axum::extract::State<Gate>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    mut request: axum::extract::Request,
+    request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::StatusCode;
 
+    let mut request = request.map(|body| axum::body::Body::new(ReadToEnd(body)));
     let declared = request
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)

@@ -96,7 +96,7 @@ The numbers are Proposed values.
 | Search query | 1,000 characters, 32 words | Tool error |
 | Item body, title and sender, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated`. A body shows the part that matched, or the part from the `offset` of `context`, and says where to read on (R44) |
 | Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |
-| HTTP request body | 1MB | Rejected with 413 |
+| HTTP request body | 1MB | Rejected with 413. The body of a refused request is read and dropped, up to 16 MB and for 5 seconds, so that the client gets the answer and not a reset connection |
 | One control channel request line | 1MB | The connection is closed |
 | Concurrent queries | 4, the number of read connections | Waits |
 
