@@ -371,6 +371,7 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
     );
     let mut item = Item {
         id,
+        reference: None,
         container: Container {
             id: root,
             aliases,

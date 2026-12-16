@@ -91,7 +91,7 @@ fn describe_names_a_chat_source_that_deletes_and_annotates() {
     assert_eq!(
         run.records,
         [
-            json!({"protocol": 2, "name": "teams", "kind": "chat", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": true, "attachments": false, "discard": false, "annotate": true}, "annotator": "teams-1"})
+            json!({"protocol": 2, "name": "teams", "kind": "chat", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": true, "attachments": false, "discard": false, "annotate": true, "read": false}, "annotator": "teams-1"})
         ]
     );
 }

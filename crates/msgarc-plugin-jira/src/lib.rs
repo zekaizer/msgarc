@@ -50,6 +50,7 @@ pub fn serve(
         Op::Attachment | Op::Discard => {
             Err("this plugin keeps no originals of attachments".to_string())
         }
+        Op::Read => Err("this plugin reads no text again".to_string()),
     }
 }
 
@@ -66,6 +67,7 @@ fn describe(config: &Config) -> Describe {
             attachments: false,
             discard: false,
             annotate: true,
+            read: false,
         },
         annotator: Some(item::ANNOTATOR.to_string()),
     }

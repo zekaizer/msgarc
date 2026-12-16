@@ -309,6 +309,7 @@ impl Account {
         .filter(|message| names(message));
         let mut item = Item {
             id: key.id(),
+            reference: None,
             container: Container {
                 id: key.conversation.clone(),
                 aliases: Vec::new(),

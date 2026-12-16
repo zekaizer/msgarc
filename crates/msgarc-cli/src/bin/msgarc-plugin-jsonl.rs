@@ -13,6 +13,7 @@
 //! | `restrictions` | `[]` | The restrictions that `describe` answers |
 //! | `cursor_every` | 1000 | A cursor follows at least this many lines |
 //! | `synthetic_ids` | false | Lines are items without `id`; one is built from container, time, sender and text |
+//! | `read` | false | The plugin answers `read`: it adds the `id` of each item as its `ref`, and the text it answers is that of the last line with the `id` |
 //! | `categories` | `[]` | Rules that give an item its category: `{ category = "auto/bot", sender = "..." }` or `text = "..."`, a part of the sender name or of the text. The first rule that matches decides; an item that none matches keeps the `category` of its line |
 //!
 //! With `categories` the plugin answers `annotate`, so that the rules reach the items already stored.
@@ -39,7 +40,9 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
-use msgarc_protocol::{Capabilities, Describe, Missing, Op, PROTOCOL_VERSION, Part, Request};
+use msgarc_protocol::{
+    Capabilities, Describe, Missing, Op, PROTOCOL_VERSION, Part, Request, TextLine,
+};
 use serde_json::{Value, json};
 
 /// How much of a file's head identifies it.
@@ -81,6 +84,7 @@ fn run() -> Result<(), String> {
                     attachments: true,
                     discard: config["blobs"].is_string(),
                     annotate: !rules.is_empty(),
+                    read: reads(config),
                 },
                 annotator: (!rules.is_empty()).then(|| config["categories"].to_string()),
             };
@@ -113,6 +117,16 @@ fn run() -> Result<(), String> {
             }
             out.flush();
             Ok(())
+        }
+        Op::Read => {
+            let texts = texts(&request)?;
+            msgarc_protocol::answer_read(&mut out.out, |reference| match texts.get(reference) {
+                Some(text) => TextLine::Text { text: text.clone() },
+                None => TextLine::Error {
+                    code: Missing::Gone,
+                    msg: "no line has this id".to_string(),
+                },
+            })
         }
         Op::Discard => {
             out.fail_after = None;
@@ -217,6 +231,45 @@ fn attachment(request: &Request<Value>, out: &mut Output) -> Result<(), String> 
     part(&Part::Done);
     out.flush();
     Ok(())
+}
+
+/// Whether the configuration has the plugin answer `read`.
+fn reads(config: &Value) -> bool {
+    config["read"].as_bool().unwrap_or(false)
+}
+
+/// The text of every item below the source's folder, by its id.
+fn texts(request: &Request<Value>) -> Result<HashMap<String, String>, String> {
+    let folder = PathBuf::from(
+        request.config["path"]
+            .as_str()
+            .ok_or("config.path is required")?,
+    );
+    let mut texts = HashMap::new();
+    for name in names(&folder)? {
+        let content = std::fs::read_to_string(folder.join(&name))
+            .map_err(|e| format!("reading {name}: {e}"))?;
+        for line in content.lines() {
+            let Ok(item) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str()) {
+                texts.insert(id.to_string(), text.to_string());
+            }
+        }
+    }
+    Ok(texts)
+}
+
+/// The `*.jsonl` files of `folder` in name order.
+fn names(folder: &Path) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .map_err(|e| format!("reading {}: {e}", folder.display()))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".jsonl"))
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 fn integer(config: &Value, key: &str) -> Option<u64> {
@@ -337,12 +390,7 @@ fn fetch(request: &Request<Value>, rules: &[Rule], out: &mut Output) -> Result<(
     let hold_after = integer(config, "hold_after_records");
     let hold_until = config["hold_until"].as_str().map(PathBuf::from);
 
-    let mut files: Vec<String> = std::fs::read_dir(&folder)
-        .map_err(|e| format!("reading {}: {e}", folder.display()))?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".jsonl"))
-        .collect();
-    files.sort();
+    let files = names(&folder)?;
 
     // The cursor is honored only while the file it names is still the file it was taken in.
     let resume = request
@@ -428,13 +476,16 @@ fn fetch(request: &Request<Value>, rules: &[Rule], out: &mut Output) -> Result<(
                 *ordinal += 1;
                 emitted = item.to_string().into_bytes();
             }
-            if !rules.is_empty() {
+            if !rules.is_empty() || reads(config) {
                 let mut record: Value = serde_json::from_slice(&emitted)
                     .map_err(|e| format!("{name} line {line_number}: {e}"))?;
-                if record["type"] == "item"
-                    && let Some(category) = category(rules, &record)
-                {
-                    record["category"] = json!(category);
+                if record["type"] == "item" {
+                    if let Some(category) = category(rules, &record) {
+                        record["category"] = json!(category);
+                    }
+                    if reads(config) {
+                        record["ref"] = record["id"].clone();
+                    }
                     emitted = record.to_string().into_bytes();
                 }
             }

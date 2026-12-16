@@ -32,7 +32,7 @@ fn describe_names_an_incremental_email_source() {
     assert_eq!(
         described,
         [
-            json!({"protocol": 2, "name": "imap", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true, "annotate": true}})
+            json!({"protocol": 2, "name": "imap", "kind": "email", "restrictions": ["corp"], "capabilities": {"incremental": true, "deletes": false, "attachments": true, "discard": true, "annotate": true, "read": false}})
         ]
     );
     assert!(

@@ -233,7 +233,7 @@ impl<'a> ProcessPlugin<'a> {
         match op {
             Op::Describe => Ok(Secrets::default()),
             Op::Fetch => self.secrets.iter().map(read).collect(),
-            Op::Attachment | Op::Discard | Op::Annotate => Ok(self
+            Op::Attachment | Op::Discard | Op::Annotate | Op::Read => Ok(self
                 .secrets
                 .iter()
                 .filter_map(|name| read(name).ok())

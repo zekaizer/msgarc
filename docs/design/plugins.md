@@ -158,7 +158,7 @@ The host stores what an attachment is: its name, type and size, whether it is sh
 |---|---|---|
 | `msgarc-plugin-imap`, `msgarc-plugin-pop3` | `owned` | `<state_dir>/attachments/<first two hex digits>/<hash>`, one file per content, written when the mail is read. The `ref` is the hash. A copy whose length is not that of the attachment is damaged and is written again |
 | `msgarc-plugin-jsonl` | as the input line says | A `referenced` attachment has a `ref` that is the path of a file below `path`, with `/` between its parts |
-| `msgarc-plugin-pst` | none | Not kept yet: the attachment is described only |
+| `msgarc-plugin-pst` | `referenced` | The data in the PST file, by the key of the file and the node ids of the mail and the attachment. A mail attached as a message has no data of its own and is described only |
 | `msgarc-plugin-teams` | none | Not kept: the attachment is described by its name only ([Teams plugin](#teams-plugin)) |
 | `msgarc-plugin-jira` | none | Not kept: an attachment or image is named in the text only ([Jira plugin](#jira-plugin)) |
 
@@ -253,16 +253,18 @@ restrictions = ["corp"]
 | `[source.config]` key | Default | Meaning |
 |---|---|---|
 | `paths` | required | PST files, and folders whose `*.pst` files are read, in name order |
+| `recursive` | `false` | Whether a folder in `paths` is read with its subfolders. A link to a folder is not followed |
 | `include_deleted` | `false` | Whether the store's Deleted Items folder is read |
 | `restrictions` | `[]` | The restrictions that `describe` answers |
 
 - One source should hold every archive of one account. The same mail in two files or two folders has one `id`, so the host stores it once. A copy with another folder or another body replaces the stored one, as any changed item does: the copy read last stays, and a `folder` filter finds the mail under that copy's folder only. Copies that are the same in both leave the first one stored, with the `extra.pst` of the file it came from. Two sources do not share ids, and a mail in both is stored twice.
 - Mail and meeting messages are read (`IPM.Note…`, `IPM.Schedule.Meeting…`); contacts, appointments, tasks and notes are not.
 - `extra.mailbox` is the folder path below the top of the file, such as `Inbox/Projects`, and `extra.pst` the file name.
-- The cursor is `{"v": 1, "files": {"<path>": {"size": S, "head": H, "folder": F, "row": R, "done": D}}}`: for each file its size, a hash of its first 64 KiB, and how far the run got, as the number of the folder in reading order and the row in it. A file whose size or head changed is read again from the start; a file that is done is skipped. A cursor follows every 100 messages and the end of every file.
+- A file is named by its key, a hash of its size and of its first 64 KiB. The cursor is `{"v": 2, "files": {"<key>": {"folder": F, "row": R, "done": D}}}`: for each file how far the run got, as the number of the folder in reading order and the row in it. A file that changed has another key and is read from the start; one that was moved or renamed within `paths` keeps its key and is not read again. A cursor follows every 100 messages and the end of every file. A cursor of version 1, which named the files by path, is taken over.
 - The body is the plain one, else the HTML one. A body of whitespace alone counts as none, in `fetch` as in `--stats`. A message whose body is only compressed RTF gets an empty `text`, with a `log` record.
 - A mail without a sub-node tree, the part of a message that holds its recipients and attachments, is read as a mail without either. The release 1.2.0 of `outlook-pst` refuses such a mail, so the plugin is built from a commit of its repository that reads it ([microsoft/outlook-pst-rs#78](https://github.com/microsoft/outlook-pst-rs/pull/78)), until a release does.
-- An attachment is listed with its name and the size Outlook records for it, which includes some overhead; its MIME type is left out. Reading either exactly would read the attachment's data.
+- Each attachment is opened during the ingest, for its type, its exact size and its hash, and is `referenced` ([ADR 0008](../adr/0008-plugins-keep-attachment-originals.md)): `msgarc attachment get` reads it from the PST file. An ingest therefore reads the data of every attachment once; nothing of it is kept. A mail attached as a message has no data of its own and is described only.
+- The plugin answers `read`: the `ref` of an item is `<file key>:<node id of the message>`. It looks for the file among the `paths` of the configuration and opens no other.
 - A file that is not a readable PST is passed over with a `log` record and tried again on the next run, so that one broken archive does not stop the others. A path that does not exist fails the run.
 - Times are written in UTC.
 

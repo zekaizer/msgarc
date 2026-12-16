@@ -770,6 +770,7 @@ impl Tx<'_> {
             let extra: Option<String> = row.get(11)?;
             let item = StoredItem {
                 id: row.get(1)?,
+                reference: None,
                 container: msgarc_protocol::Container {
                     id: row.get(2)?,
                     aliases: Vec::new(),

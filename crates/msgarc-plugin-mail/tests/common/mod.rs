@@ -552,6 +552,37 @@ pub fn pst(op: &str, config: &Value, cursor: &Value) -> Run {
     )
 }
 
+/// The lines of the PST plugin's answer to `read` for `refs`.
+pub fn pst_read(config: &Value, refs: &[&str]) -> Vec<Value> {
+    let state = tempfile::tempdir().unwrap();
+    let mut request = json!({"protocol": 2, "op": "read", "source": "mail", "cursor": null, "state_dir": state.path(), "config": config}).to_string();
+    for reference in refs {
+        request += &format!("\n{}", json!({"ref": reference}));
+    }
+    let run = run(
+        Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-pst")),
+        &request,
+    );
+    assert!(run.success, "{}", run.stderr);
+    run.records
+}
+
+/// The PST plugin's answer to `attachment` for `reference`.
+pub fn pst_attachment(config: &Value, reference: &str) -> Run {
+    let state = tempfile::tempdir().unwrap();
+    let exe = env!("CARGO_BIN_EXE_msgarc-plugin-pst");
+    spawn_in(
+        exe,
+        state.path(),
+        "attachment",
+        config,
+        &Value::Null,
+        Some(reference),
+        &[],
+        &[],
+    )
+}
+
 /// Runs `msgarc-plugin-pst` with `args` and no request: its own command line, such as `--stats`.
 pub fn pst_command(args: &[&std::path::Path]) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-pst"))
@@ -693,16 +724,21 @@ fn spawn_in(
             .into();
     }
     let mut command = Command::new(exe);
-    command
-        .env_remove(PASSWORD_ENV)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.env_remove(PASSWORD_ENV);
     for (name, value) in env {
         command.env(name, value);
     }
+    run(command, &request.to_string())
+}
+
+/// Runs `command` with `input` and a line ending on stdin.
+fn run(mut command: Command, input: &str) -> Run {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
-    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    writeln!(child.stdin.take().unwrap(), "{input}").unwrap();
     let output = child.wait_with_output().unwrap();
     let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     Run {
