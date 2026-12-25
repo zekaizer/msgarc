@@ -1,6 +1,8 @@
 //! The query operations the daemon answers for the CLI and MCP: scopes, the pool of read connections
 //! and the audit lines of queries.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -102,6 +104,10 @@ struct Files<'a> {
     asked: Arc<AtomicUsize>,
     /// The daemon's stop, which ends the plugins.
     stop: &'a Arc<AtomicBool>,
+    /// `daemon.log`, which names an index file that the query could not read.
+    log: &'a Log,
+    /// The index files that `log` named for this query.
+    reported: RefCell<HashSet<i64>>,
 }
 
 /// How long the plugin of a cold source may take for the texts of one query.
@@ -111,6 +117,16 @@ impl ColdFiles for Files<'_> {
     fn with(&self, number: i64, work: &mut dyn FnMut(&Store)) -> Result<()> {
         let file = cold::file(&self.config.data_dir, number);
         self.readers.on(&file, |store| work(store))
+    }
+
+    fn unreadable(&self, number: i64, error: &Error) {
+        if self.reported.borrow_mut().insert(number) {
+            let file = cold::file(&self.config.data_dir, number);
+            self.log.line(&format!(
+                "the index file {} is left out of a query: {error}",
+                file.display()
+            ));
+        }
     }
 
     fn texts(&self, name: &str) -> Result<Box<dyn Texts>> {
@@ -279,6 +295,7 @@ impl Queries {
         let semantic = self.semantic.clone();
         let readers = self.readers.clone();
         let stop = self.stop.clone();
+        let log = self.log.clone();
         let tz = self.clock.time_zone();
         let asked = Arc::new(AtomicUsize::new(0));
         let read = asked.clone();
@@ -290,6 +307,8 @@ impl Queries {
                     config: &sources,
                     asked,
                     stop: &stop,
+                    log: &log,
+                    reported: RefCell::default(),
                 };
                 // Before the call opens its read transaction.
                 let searching = semantic.as_deref().map(SemanticService::searching);
@@ -698,6 +717,51 @@ mod tests {
             answer["sources"][0]["ts_start"], "2026-12-01T01:45:00+05:45",
             "{answer}"
         );
+    }
+
+    #[test]
+    fn an_index_file_a_query_cannot_read_is_named_in_daemon_log_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        };
+        let log = Log::open(&config).unwrap();
+        let readers = Readers::new(config.db.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let files = Files {
+            readers: &readers,
+            config: &config,
+            asked: Arc::new(AtomicUsize::new(0)),
+            stop: &stop,
+            log: &log,
+            reported: RefCell::default(),
+        };
+        let broken = Error::Io(
+            "reading the index file".to_string(),
+            std::io::Error::other("file is not a database"),
+        );
+
+        files.unreadable(1, &broken);
+        files.unreadable(1, &broken);
+        files.unreadable(2, &broken);
+
+        let logged =
+            std::fs::read_to_string(config.data_dir.join("logs").join("daemon.log")).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        for (line, number) in lines.iter().zip([1, 2]) {
+            let file = cold::file(&config.data_dir, number);
+            assert!(line.contains(&file.display().to_string()), "{line}");
+            assert!(line.contains("file is not a database"), "{line}");
+        }
     }
 
     #[test]
