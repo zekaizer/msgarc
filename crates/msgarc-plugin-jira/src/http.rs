@@ -250,7 +250,7 @@ impl Http {
         }
         let mut response = request
             .call()
-            .map_err(|e| transport(e, &what, self.route))?;
+            .map_err(|e| failed(e, &what, self.route, issues))?;
         let status = response.status().as_u16();
         let hints = hints(response.headers(), jiff::Timestamp::now());
         let date = response
@@ -276,20 +276,22 @@ impl Http {
                 // cursor passes that issue.
                 ureq::Error::BodyExceedsLimit(limit) => {
                     let mib = limit >> 20;
-                    return Err(Failure::Fatal(match issues {
-                        Some(1) => format!(
+                    return Err(match issues {
+                        Some(1) => Failure::Fatal(format!(
                             "{what}: the answer for one issue is larger than {mib} MiB; the source cannot pass that issue until jql excludes it, and a changed jql starts the source from the beginning"
-                        ),
+                        )),
                         Some(_) => {
-                            format!("{what}: the answer is larger than {mib} MiB; lower page_size")
+                            Failure::Fewer(format!("{what}: the answer is larger than {mib} MiB"))
                         }
-                        None => format!("{what}: the answer is larger than {mib} MiB"),
-                    }));
+                        None => {
+                            Failure::Fatal(format!("{what}: the answer is larger than {mib} MiB"))
+                        }
+                    });
                 }
                 // The status and the headers arrived: they decide, with the part of the body
                 // that was read. Only Jira's answer is nothing without its body.
                 _ if !jiras => {}
-                e => return Err(transport(e, &what, self.route)),
+                e => return Err(failed(e, &what, self.route, issues)),
             }
         }
         let body = if jiras {
@@ -366,6 +368,19 @@ impl Source for Http {
         parse_comments(&answer.body)
             .map(Some)
             .map_err(Failure::Fatal)
+    }
+}
+
+/// `transport` for a request that asked for `issues` issues, None for one that is no search. A
+/// page of many issues with long changelogs may take longer than the timeout: a search of more
+/// than one issue that timed out asks for fewer.
+fn failed(error: ureq::Error, what: &str, route: Route, issues: Option<u32>) -> Failure {
+    let late = matches!(error, ureq::Error::Timeout(_));
+    match transport(error, what, route) {
+        Failure::Transient(message) if late && issues.is_some_and(|issues| issues > 1) => {
+            Failure::Fewer(message)
+        }
+        failure => failure,
     }
 }
 
@@ -460,10 +475,6 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         {
             Failure::Transient(format!("{what}: {text}{}", route.way()))
         }
-        // A page of many issues with long changelogs may take longer than the timeout.
-        ureq::Error::Timeout(_) if what.ends_with(SEARCH) => Failure::Transient(format!(
-            "{what}: {text}; if this keeps happening, lower page_size"
-        )),
         ureq::Error::Timeout(_)
         | ureq::Error::Io(_)
         | ureq::Error::Protocol(_)
@@ -1018,21 +1029,21 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let search = |issues: u32| {
-            fatal(
-                answered_with(over(), LIMIT, |http, config| {
-                    http.search(&search_of(config, issues))
-                })
-                .err(),
-            )
+            answered_with(over(), LIMIT, |http, config| {
+                http.search(&search_of(config, issues))
+            })
+            .err()
         };
         for issues in [2, 100, 1000] {
             assert_eq!(
                 search(issues),
-                "GET /rest/api/2/search: the answer is larger than 1 MiB; lower page_size"
+                Some(Failure::Fewer(
+                    "GET /rest/api/2/search: the answer is larger than 1 MiB".to_string()
+                ))
             );
         }
         assert_eq!(
-            search(1),
+            fatal(search(1)),
             "GET /rest/api/2/search: the answer for one issue is larger than 1 MiB; the source cannot pass that issue until jql excludes it, and a changed jql starts the source from the beginning"
         );
         assert_eq!(
@@ -1620,20 +1631,31 @@ mod tests {
     }
 
     #[test]
-    fn a_search_that_times_out_names_page_size() {
+    fn a_search_of_several_issues_that_times_out_asks_for_fewer() {
         let timeout = || ureq::Error::Timeout(ureq::Timeout::Global);
+        let late = format!("{PATH}: the answer did not arrive within 120 s");
+        for issues in [2, 100, 1000] {
+            assert_eq!(
+                failed(timeout(), PATH, DIRECT, Some(issues)),
+                Failure::Fewer(late.clone())
+            );
+        }
         assert_eq!(
-            transport(timeout(), PATH, DIRECT),
-            Failure::Transient(format!(
-                "{PATH}: the answer did not arrive within 120 s; if this keeps happening, lower page_size"
-            ))
+            failed(timeout(), PATH, DIRECT, Some(1)),
+            Failure::Transient(late)
         );
         assert_eq!(
-            transport(timeout(), "GET /rest/api/2/issue/1/comment", DIRECT),
+            failed(timeout(), "GET /rest/api/2/issue/1/comment", DIRECT, None),
             Failure::Transient(
                 "GET /rest/api/2/issue/1/comment: the answer did not arrive within 120 s"
                     .to_string()
             )
+        );
+        // Another failure of a search is the one `transport` gives.
+        let reset = || ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert_eq!(
+            failed(reset(), PATH, DIRECT, Some(100)),
+            transport(reset(), PATH, DIRECT)
         );
     }
 

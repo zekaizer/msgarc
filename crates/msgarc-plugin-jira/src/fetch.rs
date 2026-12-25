@@ -69,6 +69,9 @@ pub(crate) enum Failure {
     Throttled(Option<Duration>),
     /// Worth a few more tries: a timeout, a reset, a 5xx.
     Transient(String),
+    /// The answer to a search of more than one issue was too large or did not arrive in time:
+    /// `run` asks again for fewer issues, and `call` fails with the text.
+    Fewer(String),
     /// The text is the message the run fails with.
     Fatal(String),
 }
@@ -613,10 +616,29 @@ pub(crate) fn run<S: Source, W: Write>(
         lag: config.index_lag,
     };
     let mut plan = Plan::start(resume, config.index_lag);
-    while let Some(query) = plan.query(&config.jql, config.page_size, horizon.until)? {
-        let page = call(out, sleeper, "GET /rest/api/2/search", || {
-            source.search(&query)
+    // Halved for the rest of the run by each answer that asks for fewer issues: the plan follows
+    // a page shorter than the one of `config`, as that of a server that caps it.
+    let mut page_size = config.page_size;
+    while let Some(query) = plan.query(&config.jql, page_size, horizon.until)? {
+        let answer = call(out, sleeper, "GET /rest/api/2/search", || {
+            match source.search(&query) {
+                Err(Failure::Fewer(message)) if query.max_results > 1 => Ok(Err(message)),
+                other => other.map(Ok),
+            }
         })?;
+        let page = match answer {
+            Ok(page) => page,
+            Err(message) => {
+                page_size = query.max_results / 2;
+                out.log(
+                    "warn",
+                    &format!(
+                        "{message}; asking for {page_size} issues a page for the rest of the run"
+                    ),
+                )?;
+                continue;
+            }
+        };
         for left_out in &page.left_out {
             out.log("warn", left_out)?;
         }
@@ -625,7 +647,7 @@ pub(crate) fn run<S: Source, W: Write>(
             next,
             note,
             wait,
-        } = plan.advance(page, horizon, config.page_size)?;
+        } = plan.advance(page, horizon, page_size)?;
         match note {
             Some(Note::Info(note)) => out.log("info", note)?,
             Some(Note::Warn(note)) => out.log("warn", note)?,
@@ -742,7 +764,7 @@ fn call<T, W: Write>(
         out.before_blocking(|| what.to_string())?;
         match request() {
             Ok(value) => return Ok(value),
-            Err(Failure::Fatal(message)) => return Err(message),
+            Err(Failure::Fatal(message) | Failure::Fewer(message)) => return Err(message),
             Err(Failure::Transient(message)) => {
                 if transient == TRANSIENT_RETRIES {
                     return Err(format!("{message} (after {} tries)", transient + 1));

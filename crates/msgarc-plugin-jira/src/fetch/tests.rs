@@ -936,6 +936,9 @@ struct Model {
     /// How far the clock moves at each request.
     step: Box<dyn FnMut() -> i64>,
     cap: u32,
+    /// The most issues a search answer holds before it is too large: a search for more fails as
+    /// `Fewer`.
+    fits: usize,
     /// How many comments a search answer embeds of an issue, at most.
     embed: usize,
     /// Which ones.
@@ -980,6 +983,7 @@ impl Model {
             now: U,
             step: Box::new(|| 0),
             cap: 1000,
+            fits: usize::MAX,
             embed: 1000,
             embedded: Embedded::Oldest,
             comment_page: 1000,
@@ -1112,6 +1116,12 @@ impl Source for Model {
             .take(take)
             .map(|(_, _, at)| *at)
             .collect();
+        if chosen.len() > self.fits {
+            self.searches.push(call);
+            return Err(Failure::Fewer(
+                "GET /rest/api/2/search: the answer is larger than 128 MiB".to_string(),
+            ));
+        }
         if let Some(mut hook) = self.during.take() {
             hook(&call, &mut self.entries, self.now);
             self.during = Some(hook);
@@ -1367,6 +1377,41 @@ fn every_issue_is_written_with_a_cursor_after_every_page() {
     let cursor = host.cursor.unwrap();
     assert_eq!(cursor["v"], 1);
     assert_eq!(cursor["scope"], config(5).scope());
+}
+
+#[test]
+fn a_search_whose_answer_is_too_large_is_asked_for_half_as_many_issues_down_to_one() {
+    let mut model = Model::of(&spread(12));
+    model.fits = 3;
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    let asked: Vec<u32> = model.searches.iter().map(|s| s.max_results).collect();
+    assert_eq!(asked[..2], [10, 5]);
+    assert!(asked[2..].iter().all(|asked| *asked == 2), "{asked:?}");
+    assert_eq!(
+        warnings(&run),
+        [
+            "GET /rest/api/2/search: the answer is larger than 128 MiB; asking for 5 issues a page for the rest of the run",
+            "GET /rest/api/2/search: the answer is larger than 128 MiB; asking for 2 issues a page for the rest of the run",
+        ]
+    );
+
+    // A search of one issue that is still too large fails the run.
+    let mut model = Model::of(&spread(12));
+    model.fits = 0;
+    let run = Host::default().fetch(&mut model, &config(4), None);
+    assert_eq!(
+        run.result,
+        Err("GET /rest/api/2/search: the answer is larger than 128 MiB".to_string())
+    );
+    let asked: Vec<u32> = model.searches.iter().map(|s| s.max_results).collect();
+    assert_eq!(asked, [4, 2, 1]);
 }
 
 #[test]
