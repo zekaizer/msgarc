@@ -31,6 +31,11 @@ pub struct Mailbox {
     pub refuse_sizes: bool,
     /// UIDs whose `RFC822.SIZE` the answer leaves out, as for a mail expunged meanwhile.
     pub sizeless: Vec<u32>,
+    /// UIDs whose body the answer leaves out, as for a mail expunged meanwhile.
+    pub bodiless: Vec<u32>,
+    /// UIDs whose `FLAGS` every fetch of bodies is answered with as well, asked for or not, as a
+    /// server tells of flags another client changed.
+    pub flagged: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -69,6 +74,8 @@ impl FakeImap {
             refused: Vec::new(),
             refuse_sizes: false,
             sizeless: Vec::new(),
+            bodiless: Vec::new(),
+            flagged: Vec::new(),
         });
     }
 
@@ -301,9 +308,20 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
                             }
                             None => {}
                         }
+                        if body {
+                            for uid in &mailbox.flagged {
+                                let seq = uids.iter().position(|u| u == uid).unwrap() + 1;
+                                reply.push_str(&format!(
+                                    "* {seq} FETCH (UID {uid} FLAGS (\\Seen))\r\n"
+                                ));
+                            }
+                        }
                         for uid in set {
                             let seq = uids.iter().position(|u| *u == uid).unwrap() + 1;
                             let raw = &mailbox.mails[seq - 1].1;
+                            if body && mailbox.bodiless.contains(&uid) {
+                                continue;
+                            }
                             if body {
                                 reply.push_str(&format!(
                                     "* {seq} FETCH (UID {uid} INTERNALDATE \"28-Nov-2026 09:00:00 +0900\" BODY[] {{{}}}\r\n{raw})\r\n",

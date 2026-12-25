@@ -547,6 +547,37 @@ fn a_mail_left_out_of_the_answer_of_sizes_is_still_read() {
 }
 
 #[test]
+fn a_mail_left_out_of_the_answer_of_bodies_is_logged_and_answers_not_asked_for_are_not() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.add("INBOX", SECOND_REPLY);
+    {
+        let mut state = server.state.lock().unwrap();
+        // The flags of a mail read before and of one asked for come unasked.
+        state.mailboxes[0].flagged = vec![1, 2];
+        state.mailboxes[0].bodiless = vec![3];
+    }
+    let cursor = json!({"v": 1, "mailboxes": {"INBOX": {"uidvalidity": 7, "uid": 1}}});
+    let run = plugin("fetch", &server.config(), &cursor);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t2@example.com"]);
+    let warnings: Vec<&str> = run
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("INBOX UID 3"), "{warnings:?}");
+    assert_eq!(
+        run.last_cursor()["mailboxes"]["INBOX"],
+        json!({"uidvalidity": 7, "uid": 3}),
+        "the cursor passes it"
+    );
+}
+
+#[test]
 fn a_batch_the_server_refuses_whole_is_passed_over_and_not_asked_for_again() {
     let server = server();
     for raw in [FIRST, REPLY, SECOND_REPLY] {

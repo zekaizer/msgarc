@@ -375,15 +375,27 @@ fn read(
         Err(e) if refused(&e) => return Ok(false),
         Err(e) => return Err(format!("fetching from mailbox {name}: {e}")),
     };
-    let mut fetched: Vec<_> = fetches.iter().filter(|f| f.uid.is_some()).collect();
-    fetched.sort_by_key(|f| f.uid);
-    for message in fetched {
-        let uid = message.uid.expect("filtered above");
-        let internal = message.internal_date().map(|date| date.to_rfc3339());
-        let item = match message.body() {
-            Some(raw) => mail::item(raw, name, internal.as_deref(), originals)?,
-            None => None,
+    // A server may add FETCH answers that were not asked for, such as the flags of a mail that
+    // another client changed, whether the batch holds that mail or not.
+    let mut bodies: HashMap<u32, (&[u8], Option<String>)> = HashMap::new();
+    for fetch in fetches.iter() {
+        if let (Some(uid), Some(raw)) = (fetch.uid, fetch.body())
+            && uids.contains(&uid)
+        {
+            let internal = fetch.internal_date().map(|date| date.to_rfc3339());
+            bodies.entry(uid).or_insert((raw, internal));
+        }
+    }
+    for uid in uids {
+        let Some((raw, internal)) = bodies.get(uid) else {
+            log(
+                out,
+                "warn",
+                &format!("the server sent no body of {name} UID {uid}; passed over"),
+            )?;
+            continue;
         };
+        let item = mail::item(raw, name, internal.as_deref(), originals)?;
         match item {
             Some((mut item, cut)) => {
                 if cut {
