@@ -397,6 +397,25 @@ fn failed(error: ureq::Error, what: &str, route: Route, issues: Option<u32>) -> 
     }
 }
 
+/// What `transport` tells the faults of the libraries by. ureq passes on the errors of rustls and
+/// of the lookup of std as io errors and exports no type of rustls, so their text and the code of
+/// the system are what there is to match.
+mod probe {
+    /// rustls, of a record that is no TLS.
+    pub(super) const NOT_TLS: &str = "InvalidContentType";
+    /// rustls, of a certificate whose issuer no root names.
+    pub(super) const UNKNOWN_ISSUER: &str = "invalid peer certificate: UnknownIssuer";
+    /// webpki through rustls, of a server's certificate marked as a CA.
+    pub(super) const CA_AS_SERVER: &str = "CaUsedAsEndEntity";
+    /// std on Unix, of a lookup that failed.
+    pub(super) const LOOKUP_FAILED: &str = "failed to lookup address information";
+    /// The socket errors of a lookup that failed on Windows, WSAHOST_NOT_FOUND to WSANO_DATA,
+    /// which std passes on as they are.
+    pub(super) const LOOKUP_FAILED_CODES: std::ops::RangeInclusive<i32> = 11001..=11004;
+    /// ureq, before the status of the proxy's answer to `CONNECT`.
+    pub(super) const PROXY_ANSWERED: &str = "proxy server responded ";
+}
+
 /// A request that got no status, or an answer of Jira whose body broke: a lookup, a connection or
 /// an answer that broke may pass, a certificate does not.
 fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
@@ -411,13 +430,15 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         _ => shown(&error.to_string()),
     };
     // A lookup that gave no address, or one that failed: ureq passes on the io error of std. On
-    // Unix it has this text and a kind that only std can name. On Windows it is the socket error
-    // of the lookup, 11001 (WSAHOST_NOT_FOUND) to 11004 (WSANO_DATA), which no Unix has.
+    // Unix it has a text and a kind that only std can name, on Windows the socket error of the
+    // lookup, which no Unix has.
     let name_not_found = match error {
         ureq::Error::HostNotFound => true,
         ureq::Error::Io(ref io) => {
-            text.contains("failed to lookup address information")
-                || matches!(io.raw_os_error(), Some(11001..=11004))
+            text.contains(probe::LOOKUP_FAILED)
+                || io
+                    .raw_os_error()
+                    .is_some_and(|code| probe::LOOKUP_FAILED_CODES.contains(&code))
         }
         _ => false,
     };
@@ -429,7 +450,7 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         ureq::Error::Io(ref io)
             if (route.tls || route.via == Via::TlsProxy)
                 && io.kind() == ErrorKind::InvalidData
-                && text.contains("InvalidContentType") =>
+                && text.contains(probe::NOT_TLS) =>
         {
             let who = match (route.via, route.tls) {
                 (Via::TlsProxy, true) => {
@@ -449,11 +470,9 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         }
         // rustls reports a certificate it does not trust as InvalidData.
         ureq::Error::Io(ref io) if io.kind() == ErrorKind::InvalidData => {
-            // ureq passes the fault of a handshake on as an io error and exports no type of
-            // rustls, so the name in the text is what there is to match.
-            let advice = if text.contains("invalid peer certificate: UnknownIssuer") {
+            let advice = if text.contains(probe::UNKNOWN_ISSUER) {
                 "; set ca_file to the PEM certificate of the CA that signed the server's certificate, with the intermediate certificates if the server does not send them"
-            } else if text.contains("CaUsedAsEndEntity") {
+            } else if text.contains(probe::CA_AS_SERVER) {
                 "; the server's certificate is marked as a CA, and rustls refuses such a certificate as a server certificate"
             } else {
                 ""
@@ -495,7 +514,7 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
         ureq::Error::ConnectProxyFailed(ref reason) => {
             // ureq gives the proxy's answer to `CONNECT` as this text only.
             let status = reason
-                .strip_prefix("proxy server responded ")
+                .strip_prefix(probe::PROXY_ANSWERED)
                 .and_then(|answer| answer.split('/').next()?.parse::<u16>().ok());
             const PROXY: &str = "the proxy that the environment names";
             match status {
