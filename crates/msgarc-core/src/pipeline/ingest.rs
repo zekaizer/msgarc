@@ -1,5 +1,7 @@
 //! The ingest stage: one run of one source's plugin into `items` (`docs/design/plugins.md`).
 
+use msgarc_protocol::MAX_REF_CHARS;
+
 use super::{Job, Progress};
 use crate::clock::Clock;
 use crate::config::is_restriction_name;
@@ -313,9 +315,6 @@ fn check_category(id: &str, category: Option<&str>) -> Result<()> {
 /// The stored items of one `annotate` call, as the bytes of their records. A call holds at least
 /// one item.
 const ANNOTATE_PAGE_BYTES: usize = 4 * 1024 * 1024;
-
-/// The longest `ref` of an item and of an attachment (`PROTOCOL.md`).
-const MAX_REF_CHARS: usize = 2_000;
 
 fn check_describe(describe: &Describe) -> Result<()> {
     if describe.name.is_empty() || describe.kind.is_empty() {

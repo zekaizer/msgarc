@@ -21,6 +21,9 @@ pub const SPECIFICATION: &str = include_str!("../PROTOCOL.md");
 /// A line, without its line ending, may not be longer than this.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
+/// The longest `ref` of an item and of an attachment, in characters.
+pub const MAX_REF_CHARS: usize = 2_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
