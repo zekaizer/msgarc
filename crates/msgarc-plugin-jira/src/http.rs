@@ -127,10 +127,13 @@ impl Http {
         let auth = match &config.token_env {
             None => Auth::Anonymous,
             Some(name) => {
+                // A message names the variable only once it is found: token_env may hold the
+                // token itself.
+                let looks_like_a_name = name.starts_with(|c: char| !c.is_ascii_digit())
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                 let value = secret(name).map_err(|e| match e {
-                    SecretError::NotSet(_) => format!(
-                        "the token variable {e}: start the daemon with it set, and list it in the source's secrets"
-                    ),
+                    SecretError::NotSet(_) if looks_like_a_name => "the variable that token_env names is set neither in the request's secrets nor in the environment: start the daemon with it set, and list it in the source's secrets".to_string(),
+                    SecretError::NotSet(_) => "the variable that token_env names is set neither in the request's secrets nor in the environment, and its name does not look like one of letters, digits and _: token_env holds the name of the variable, not the token".to_string(),
                     SecretError::NotUnicode(_) => format!("the token variable {e}"),
                 })?;
                 let token = value.trim();
@@ -844,7 +847,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.contains("JIRA_TOKEN") && error.contains("secrets"),
+            error.contains("token_env") && error.contains("secrets"),
             "{error}"
         );
         for bad in ["", "  ", "a\nb", "a\rb", "a\0b", "a b", "tokén", "a\u{7f}"] {
@@ -871,7 +874,7 @@ mod tests {
         };
         assert_eq!(
             refused(None),
-            "the token variable JIRA_TOKEN is set neither in the request's secrets nor in the environment: start the daemon with it set, and list it in the source's secrets"
+            "the variable that token_env names is set neither in the request's secrets nor in the environment: start the daemon with it set, and list it in the source's secrets"
         );
         for token in [
             "Bearer t0ken-value",
@@ -919,6 +922,44 @@ mod tests {
             not_unicode.err().unwrap(),
             "the token variable JIRA_TOKEN is set in the environment, but its value is not UTF-8"
         );
+    }
+
+    #[test]
+    fn a_token_written_in_token_env_is_in_no_message() {
+        let missing = |token_env: &str| {
+            Http::connect(
+                &config(json!({"token_env": token_env})),
+                |name| Err(SecretError::NotSet(name.to_string())),
+                None,
+            )
+            .err()
+            .unwrap()
+        };
+        // Made-up tokens in the form of a personal access token of Jira: 44 characters of base64,
+        // one without + and / and so in the form of a variable name.
+        // Each is written in two pieces, which secret scanners do not take for a token.
+        for token in [
+            concat!("NzE3OTk0NDcx", "MjM2OkZha2VUb2tlbkZvclRlc3RzQUJD"),
+            concat!("MTIzNDU2Nzg5", "MDEyOkZha2U+VG9rZW4/Rm9yVGVzdHNY"),
+        ] {
+            let error = missing(token);
+            assert!(!error.contains(&token[..6]), "{error}");
+        }
+        assert_eq!(
+            missing(concat!("NzE3OTk0NDcx", "MjM2OkZha2VUb2tlbkZvclRlc3RzQUJD")),
+            missing("JIRA_TOKEN")
+        );
+        for token_env in [
+            concat!("MTIzNDU2Nzg5", "MDEyOkZha2U+VG9rZW4/Rm9yVGVzdHNY"),
+            "9TOKEN",
+            "JIRA-TOKEN",
+        ] {
+            assert_eq!(
+                missing(token_env),
+                "the variable that token_env names is set neither in the request's secrets nor in the environment, and its name does not look like one of letters, digits and _: token_env holds the name of the variable, not the token",
+                "{token_env}"
+            );
+        }
     }
 
     #[test]
