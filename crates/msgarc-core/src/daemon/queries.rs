@@ -269,12 +269,14 @@ impl Queries {
                     config: &sources,
                     asked,
                 };
+                // Before the call opens its read transaction.
+                let searching = semantic.as_deref().map(SemanticService::searching);
                 let archive = Archive {
                     store,
                     sources: &sources.sources,
                     tz: jiff::tz::TimeZone::system(),
-                    semantic: semantic
-                        .as_deref()
+                    semantic: searching
+                        .as_ref()
                         .map(|s| s as &dyn crate::query::SemanticSource),
                     addresses,
                     cold: Some(&files),
@@ -334,12 +336,14 @@ impl Queries {
             .readers
             .with(
                 move |store| -> std::result::Result<serde_json::Value, String> {
+                    // Before the questions open their read transactions.
+                    let searching = semantic.as_deref().map(SemanticService::searching);
                     let archive = Archive {
                         store,
                         sources: &config.sources,
                         tz: jiff::tz::TimeZone::system(),
-                        semantic: semantic
-                            .as_deref()
+                        semantic: searching
+                            .as_ref()
                             .map(|s| s as &dyn crate::query::SemanticSource),
                         // An evaluation scores rankings and returns no line.
                         addresses: false,
@@ -355,10 +359,10 @@ impl Queries {
                             })),
                             None => skipped.push(query.id.clone()),
                         }
-                        if let Some(service) = &semantic
+                        if let Some(searching) = &searching
                             && let Some(text) = query.search.query.as_deref()
                             && let Ok((vector, index)) =
-                                crate::query::SemanticSource::prepare(service.as_ref(), store, text)
+                                crate::query::SemanticSource::prepare(searching, store, text)
                         {
                             agreements.push(
                                 crate::search::vector::agreement(store, &index, &vector)

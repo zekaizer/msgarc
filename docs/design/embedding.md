@@ -222,7 +222,7 @@ The reasons for this order are as follows.
 - The top 10 selected with int8 alone had recall@10 of 0.988. Rescoring the top 20 or more with f32 gave 1.000. Binary quantization, which keeps only the sign, reached 0.964 even when rescoring 400, so it is not used.
 - The benefit of int8 is memory. Speed was similar. A single-threaded full scan took 37.9 ms for f32 and 32.1 ms for int8 at 100,000 vectors, and 110.1 ms and 96.5 ms at 300,000.
 - Loading the index takes about 0.1 seconds per 50,000 vectors. This is the measured time to read them from SQLite.
-- When the embed stage finishes, the index is dropped and loaded again on the next search. There is no incremental update.
+- When the embed stage finishes, the index is dropped and loaded again on the next search. There is no incremental update. A search that began before the drop reads the archive as it was before the stage ended: the index it loads serves that search alone and is not kept.
 - The means that reduces memory and time the most is dimension reduction (`dim`). Both are proportional to the dimension.
 
 Measurement conditions and limits are as follows.
