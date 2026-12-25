@@ -330,15 +330,18 @@ impl<'a> ProcessPlugin<'a> {
 
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
-        // A plugin that does not read its request must not block the host on a full pipe.
-        let writer = std::thread::spawn(move || {
+        // A plugin that does not read its request must not block the host on a full pipe. Neither pipe
+        // thread is joined: a descendant that left the process tree of the plugin can hold a pipe open
+        // for as long as it runs. Each thread ends with its pipe, the reader also at the first line
+        // after the call returned.
+        std::thread::spawn(move || {
             let _ = stdin.write_all(&request_line);
         });
         // The bound gives back-pressure: a plugin cannot outrun the database by more than this many
         // lines. A line of an original may be 8 MB, so only one waits while another is written.
         let ahead = if op == Op::Attachment { 1 } else { 64 };
         let (sender, receiver) = mpsc::sync_channel(ahead);
-        let reader = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut stdout = BufReader::new(stdout);
             loop {
                 let line = read_line(&mut stdout, MAX_LINE_BYTES);
@@ -396,9 +399,6 @@ impl<'a> ProcessPlugin<'a> {
         if status.is_err() {
             group.terminate(&mut child);
         }
-        drop(receiver);
-        let _ = writer.join();
-        let _ = reader.join();
         match status? {
             status if status.success() => Ok(()),
             status => Err(Error::Plugin(PluginError::Exit(status.code()))),

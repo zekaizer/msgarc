@@ -420,6 +420,34 @@ fn r15_stop_ends_a_plugin_that_closed_its_output_and_does_not_exit() {
 }
 
 #[test]
+fn r15_stop_does_not_wait_for_a_descendant_that_left_the_process_group_of_the_plugin() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("plugin.pid");
+    let release = world.dir.path().join("release");
+    // The descendant keeps the output pipe open until the test creates `release`. A session of its
+    // own takes it out of the process group on Unix; on Windows the Job Object still ends it.
+    let body = format!(
+        "{DESCRIBE}{}{}print(json.dumps({{\"type\": \"cursor\", \"value\": 2}}), flush=True)\nimport subprocess\nrelease = {release:?}\nsubprocess.Popen([sys.executable, \"-c\", \"import os, time\\nwhile not os.path.exists(%r):\\n    time.sleep(0.01)\\n\" % release], stdin=subprocess.DEVNULL, start_new_session=True)\nopen({pid:?} + \".tmp\", \"w\").write(str(os.getpid()))\nos.replace({pid:?} + \".tmp\", {pid:?})\nwhile not os.path.exists(release):\n    time.sleep(0.01)\n",
+        python_item("1"),
+        python_item("2"),
+        pid = pid_file.to_str().unwrap(),
+        release = release.to_str().unwrap(),
+    );
+    let Some(source) = python_source(&world, "escapes", &body, "idle_timeout_minutes = 60") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    world.run_queued(&[]).ok();
+    plugin_pid(&pid_file);
+
+    stop_within_a_minute(&world, &release);
+    std::fs::write(&release, "").unwrap();
+    assert_eq!(world.last_ingest().0, "cancelled");
+    assert_eq!(world.items(), 2, "what was committed stays");
+}
+
+#[test]
 fn a_client_that_sends_nothing_is_disconnected_and_others_are_served() {
     use msgarc_core::platform::control;
 
