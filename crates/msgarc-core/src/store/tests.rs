@@ -72,10 +72,26 @@ fn an_archive_from_a_newer_build_is_refused() {
 }
 
 #[test]
+fn an_index_file_from_a_newer_build_is_refused_with_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("1.db");
+    Store::open_cold(&path, 1)
+        .unwrap()
+        .conn
+        .pragma_update(None, "user_version", 99)
+        .unwrap();
+    let refused = Store::open_cold(&path, 1).err().unwrap().to_string();
+    assert!(
+        refused.contains(&path.display().to_string()) && refused.contains("newer"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn exclusive_mode_uses_no_shared_memory_file_and_locks_others_out() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive.db");
-    let store = Store::open_with(&path, true).unwrap();
+    let store = Store::open_with(&path, true, "the archive").unwrap();
     store.create_source("s", "chat", "p", 1).unwrap();
     assert!(dir.path().join("archive.db-wal").exists());
     assert!(!dir.path().join("archive.db-shm").exists());

@@ -56,17 +56,22 @@ impl Store {
     /// A DB on a network filesystem is opened with an exclusive lock, which makes WAL work without
     /// shared memory; no other process can open it while this one runs.
     pub fn open(path: &Path) -> Result<Store> {
-        let exclusive = crate::platform::is_network_path(path);
-        Store::open_with(path, exclusive)
+        Store::open_as(path, "the archive")
     }
 
-    fn open_with(path: &Path, exclusive: bool) -> Result<Store> {
+    /// Opens `path` as [`Store::open`] does; `what` names the file in an error.
+    fn open_as(path: &Path, what: &str) -> Result<Store> {
+        let exclusive = crate::platform::is_network_path(path);
+        Store::open_with(path, exclusive, what)
+    }
+
+    fn open_with(path: &Path, exclusive: bool, what: &str) -> Result<Store> {
         let conn = Connection::open(path)?;
         if exclusive {
             // Must precede the first access to the file.
             conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         }
-        Store::configure(conn)
+        Store::configure(conn, what)
     }
 
     /// A connection that only reads, beside the writer. The writer has already brought the schema up
@@ -93,10 +98,10 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> Result<Store> {
-        Store::configure(Connection::open_in_memory()?)
+        Store::configure(Connection::open_in_memory()?, "the archive")
     }
 
-    fn configure(mut conn: Connection) -> Result<Store> {
+    fn configure(mut conn: Connection, what: &str) -> Result<Store> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -108,7 +113,7 @@ impl Store {
         let version = usize::try_from(version).unwrap_or(usize::MAX);
         if version > MIGRATIONS.len() {
             return Err(Error::Config(format!(
-                "the archive has schema version {version}, newer than this build supports ({})",
+                "{what} has schema version {version}, newer than this build supports ({})",
                 MIGRATIONS.len()
             )));
         }
