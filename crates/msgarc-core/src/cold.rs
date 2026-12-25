@@ -139,7 +139,9 @@ fn open(
             }
         }
     }
-    Store::open_cold(&path, number)
+    let index = Store::open_cold(&path, number)?;
+    index.check_cold(number, name)?;
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -409,6 +411,33 @@ mod tests {
         assert_eq!(
             one::<String>(&index, "SELECT value FROM meta WHERE key = 'cold_no'"),
             "2"
+        );
+        assert_eq!(refs(&index), ["b:1"]);
+    }
+
+    #[test]
+    fn an_index_file_of_another_source_is_refused_and_keeps_its_items() {
+        // As an archive restored from a backup older than its cold sources: the number of cold-b
+        // goes to cold-a.
+        let earlier = Fixture::new();
+        earlier.run("cold-b", &Fake::new(vec![item("n1", "b:1", "회의")]));
+        let fixture = Fixture::new();
+        let path = file(fixture.dir.path(), 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(file(earlier.dir.path(), 1), &path).unwrap();
+
+        let error = fixture
+            .run("cold-a", &Fake::new(vec![item("m1", "a:1", "본문")]))
+            .error
+            .unwrap_or_default();
+        assert!(
+            error.contains(&path.display().to_string()) && error.contains("\"cold-b\""),
+            "{error}"
+        );
+        let index = fixture.index(1);
+        assert_eq!(
+            one::<String>(&index, "SELECT group_concat(name) FROM sources"),
+            "cold-b"
         );
         assert_eq!(refs(&index), ["b:1"]);
     }

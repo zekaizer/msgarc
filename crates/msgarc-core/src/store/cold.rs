@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::{NewItem, Store, Tx};
 use crate::{Error, Result};
@@ -36,25 +36,48 @@ impl Store {
             tx.commit()?;
             store.cold = Some(number);
         }
-        store.check_cold(number)?;
+        store.check_number(number)?;
         Ok(store)
     }
 
-    /// Refuses this file unless it is the index file `number` of a cold source, with an error that
-    /// names the file.
-    pub fn check_cold(&self, number: i64) -> Result<()> {
-        let found = self.meta(COLD_NO)?;
-        if found == Some(number.to_string()) {
-            return Ok(());
+    /// Refuses this file unless it is the index file `number` of the cold source `name`: it holds
+    /// that number and no source of another name. The error names the file.
+    pub fn check_cold(&self, number: i64, name: &str) -> Result<()> {
+        self.check_number(number)?;
+        let other: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM sources WHERE name IS NOT ?1 LIMIT 1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match other {
+            Some(other) => Err(self.refused(&format!(
+                "the index file of cold source {other:?}, not {name:?}"
+            ))),
+            None => Ok(()),
         }
-        let what = match found {
-            Some(found) => format!("the index file of cold source number {found:?}, not {number}"),
-            None => format!("not the index file of cold source number {number}"),
-        };
-        Err(Error::Config(format!(
+    }
+
+    fn check_number(&self, number: i64) -> Result<()> {
+        match self.meta(COLD_NO)? {
+            Some(found) if found == number.to_string() => Ok(()),
+            Some(found) => Err(self.refused(&format!(
+                "the index file of cold source number {found:?}, not {number}"
+            ))),
+            None => Err(self.refused(&format!(
+                "not the index file of cold source number {number}"
+            ))),
+        }
+    }
+
+    /// This file is refused for being `what`.
+    fn refused(&self, what: &str) -> Error {
+        Error::Config(format!(
             "{} is {what}; delete it, and the next ingest of the source builds it again",
             self.path.display()
-        )))
+        ))
     }
 
     /// Whether this is the index of a cold source, which holds no text.

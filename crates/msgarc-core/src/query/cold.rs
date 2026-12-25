@@ -60,9 +60,11 @@ fn covers_cold(args: &SearchArgs) -> bool {
     args.source.is_none() && args.container_id.is_none() && args.cursor.is_none()
 }
 
-/// Runs `work` on the index file `number`, which is refused where it is not that file.
+/// Runs `work` on the index file `number` of the cold source `name`, which is refused where it is
+/// not that file.
 fn on_file<T>(
     files: &dyn ColdFiles,
+    name: &str,
     number: i64,
     work: impl FnOnce(&Store) -> QueryResult<T>,
 ) -> QueryResult<T> {
@@ -70,7 +72,7 @@ fn on_file<T>(
     let mut out = None;
     files.with(number, &mut |store| {
         if let Some(work) = work.take() {
-            let checked = store.check_cold(number).map_err(QueryError::from);
+            let checked = store.check_cold(number, name).map_err(QueryError::from);
             out = Some(checked.and_then(|()| work(store)));
         }
     })?;
@@ -150,7 +152,7 @@ impl Archive<'_> {
             .cold
             .expect("a cold source was found through the files");
         let texts = files.texts(&source.name)?;
-        on_file(files, source.number, |store| {
+        on_file(files, &source.name, source.number, |store| {
             store.reading(texts, || self.on(store).call(allow, tool, args.clone()))
         })
     }
@@ -173,8 +175,9 @@ impl Archive<'_> {
             return names.clone();
         }
         let mut cold = Vec::new();
-        for number in visible.sources.iter().filter_map(|source| source.cold) {
-            let read = on_file(files, number, |store| {
+        for source in &visible.sources {
+            let Some(number) = source.cold else { continue };
+            let read = on_file(files, &source.name, number, |store| {
                 let archive = self.on(store);
                 let visible = archive.visible(allow)?;
                 archive.sender_names(&visible, args, &[])
@@ -202,7 +205,7 @@ impl Archive<'_> {
         for source in &visible.sources {
             let Some(number) = source.cold else { continue };
             // An argument that names nothing in this source, such as a sender, matches nothing.
-            let up_to = on_file(files, number, |store| {
+            let up_to = on_file(files, &source.name, number, |store| {
                 self.on(store).candidates(allow, args)
             })
             .unwrap_or(0);
@@ -239,9 +242,12 @@ impl Archive<'_> {
         source: &SourceInfo,
         number: i64,
     ) -> SourceSummary {
-        let listed = self
-            .cold
-            .and_then(|files| on_file(files, number, |store| self.on(store).sources(allow)).ok());
+        let listed = self.cold.and_then(|files| {
+            on_file(files, &source.name, number, |store| {
+                self.on(store).sources(allow)
+            })
+            .ok()
+        });
         let summary = listed.and_then(|listed| listed.sources.into_iter().next());
         let summary = summary.unwrap_or_else(|| SourceSummary {
             name: source.name.clone(),
@@ -855,6 +861,38 @@ mod tests {
             .map(|s| (s["name"].as_str().unwrap(), s["items"].as_i64().unwrap()))
             .collect();
         assert_eq!(names, [("cold", 0), ("hot", 6), ("other", 6)]);
+    }
+
+    #[test]
+    fn an_index_file_of_another_source_is_refused_with_its_name_and_left_out() {
+        let world = World::new(mails());
+        let (first, second) = (world.file(1), world.file(2));
+        std::fs::remove_file(&first).unwrap();
+        std::fs::copy(&second, &first).unwrap();
+        // The file of `other` with the number of `cold`, as one restored from another archive.
+        let index = Store::open(&first).unwrap();
+        let tx = index.begin().unwrap();
+        tx.set_meta("cold_no", "1").unwrap();
+        tx.commit().unwrap();
+        drop(index);
+
+        let request = json!({"query": "견적서", "source": "cold"});
+        let error = world.ask(&Allow::All, Tool::Search, request).unwrap_err();
+        let QueryError::Archive(detail) = &error else {
+            panic!("{error:?}")
+        };
+        let detail = detail.to_string();
+        assert!(
+            detail.contains(&first.display().to_string()) && detail.contains("\"other\""),
+            "{detail}"
+        );
+        assert_eq!(
+            world.all(Tool::Search, json!({"query": "견적서"}))["cold"],
+            json!([{"source": "other", "up_to": 2}])
+        );
+        let answer = world.all(Tool::Sources, json!({}));
+        assert_eq!(answer["sources"][0]["name"], "cold");
+        assert_eq!(answer["sources"][0]["items"], 0);
     }
 
     #[test]
