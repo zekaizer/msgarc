@@ -124,5 +124,6 @@ WantedBy=default.target
 ## Logs
 
 - The daemon appends timestamped lines to `<data folder>/logs/daemon.log`: start, stop, each job with its trigger and counts, and errors. Item bodies are not logged; only counts and identifiers are.
+- Every panic of the daemon process, in a job or elsewhere, is written to `daemon.log` as `thread '<name>' panicked at <file>:<line>:<column>: <message>` before it goes to the standard error, which a detached daemon does not keep.
 - `<data folder>/logs/audit.log` is the audit log of [security.md](security.md#audit-log).
 - Neither file is rotated yet.

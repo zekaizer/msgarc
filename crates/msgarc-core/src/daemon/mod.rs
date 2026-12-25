@@ -37,16 +37,20 @@ pub fn run(config: Config, clock: Arc<dyn Clock + Send + Sync>) -> Result<()> {
     run_at(config, clock, control::address(), true)
 }
 
-/// `run` at `address`. Without `signals` only a `stop` request ends it, so that a daemon inside a
-/// test process leaves the process's signal handling alone.
+/// `run` at `address`. Without `owns_process` only a `stop` request ends it and its panics are not
+/// logged, so that a daemon inside a test process leaves the process's signal handling and panic
+/// hook alone.
 pub fn run_at(
     config: Config,
     clock: Arc<dyn Clock + Send + Sync>,
     address: control::Address,
-    signals: bool,
+    owns_process: bool,
 ) -> Result<()> {
     let log = Arc::new(Log::open(&config)?);
-    let result = serve_until_stopped(config, clock, log.clone(), address, signals);
+    if owns_process {
+        std::panic::set_hook(panic_hook(log.clone(), std::panic::take_hook()));
+    }
+    let result = serve_until_stopped(config, clock, log.clone(), address, owns_process);
     if let Err(error) = &result {
         // `msgarc start` shows this line when the detached daemon exits before it answers.
         log.line(&format!("daemon failed: {error}"));
@@ -285,6 +289,25 @@ fn serve_until_stopped(
     Ok(())
 }
 
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// A panic hook that writes the thread, the place in the source and the message of a panic to
+/// `log`, then hands the panic to `previous`.
+fn panic_hook(log: Arc<Log>, previous: PanicHook) -> PanicHook {
+    Box::new(move |info| {
+        let thread = std::thread::current();
+        let mut line = format!("thread '{}' panicked", thread.name().unwrap_or("<unnamed>"));
+        if let Some(place) = info.location() {
+            line.push_str(&format!(" at {place}"));
+        }
+        if let Some(message) = info.payload_as_str() {
+            line.push_str(&format!(": {message}"));
+        }
+        log.line(&line);
+        previous(info);
+    })
+}
+
 /// The message of a panic, when it is text.
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
     payload
@@ -479,6 +502,46 @@ mod tests {
             }
             1_000
         }
+    }
+
+    #[test]
+    fn a_panic_goes_to_the_daemon_log_with_its_thread_place_and_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        };
+        let log = Arc::new(Log::open(&config).unwrap());
+        // The hook is the whole process's: the one before it still gets every panic, also those of
+        // other tests meanwhile, and comes back after.
+        let before = Arc::new(std::panic::take_hook());
+        let passed = before.clone();
+        std::panic::set_hook(panic_hook(log, Box::new(move |info| passed(info))));
+        let panicked = std::thread::Builder::new()
+            .name("job runner".to_string())
+            .spawn(|| panic!("the clock broke"))
+            .unwrap()
+            .join();
+        drop(std::panic::take_hook());
+        std::panic::set_hook(Box::new(move |info| before(info)));
+
+        assert!(panicked.is_err());
+        let logged =
+            std::fs::read_to_string(config.data_dir.join("logs").join("daemon.log")).unwrap();
+        let place = format!("thread 'job runner' panicked at {}:", file!());
+        assert!(
+            logged
+                .lines()
+                .any(|line| line.contains(&place) && line.ends_with(": the clock broke")),
+            "{logged}"
+        );
     }
 
     #[test]
