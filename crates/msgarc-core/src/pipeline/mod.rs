@@ -198,7 +198,7 @@ pub fn run_stages(
             // have deleted (ADR 0009). What fails again stays on the list.
             if !store.discards()?.is_empty() {
                 crate::prune::drain(store, Some(&source.name), &|name| {
-                    crate::attachment::discarder_of(config, name)
+                    crate::attachment::discarder_of(config, name, job.cancel)
                 })?;
             }
         }

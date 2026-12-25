@@ -5,7 +5,8 @@ use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -121,7 +122,23 @@ pub struct ProcessPlugin<'a> {
     /// Receives the plugin's stderr and its `log` records.
     log_file: PathBuf,
     /// When set, the plugin is ended and the call fails with `Error::Cancelled`.
-    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    cancel: Option<Cancel<'a>>,
+}
+
+/// The cancel flag of a plugin.
+#[derive(Clone)]
+enum Cancel<'a> {
+    Borrowed(&'a AtomicBool),
+    Shared(Arc<AtomicBool>),
+}
+
+impl Cancel<'_> {
+    fn flag(&self) -> &AtomicBool {
+        match self {
+            Cancel::Borrowed(flag) => flag,
+            Cancel::Shared(flag) => flag,
+        }
+    }
 }
 
 impl<'a> ProcessPlugin<'a> {
@@ -197,11 +214,23 @@ impl<'a> ProcessPlugin<'a> {
 
     /// Makes every call watch `flag`: once it is set, the plugin is ended and the call fails with
     /// `Error::Cancelled`, also while the plugin writes nothing.
-    pub fn cancelled_by(self, flag: &'a std::sync::atomic::AtomicBool) -> ProcessPlugin<'a> {
+    pub fn cancelled_by(self, flag: &'a AtomicBool) -> ProcessPlugin<'a> {
         ProcessPlugin {
-            cancel: Some(flag),
+            cancel: Some(Cancel::Borrowed(flag)),
             ..self
         }
+    }
+
+    /// `cancelled_by` with a flag that the plugin keeps a share of.
+    pub fn cancelled_by_shared(self, flag: Arc<AtomicBool>) -> ProcessPlugin<'a> {
+        ProcessPlugin {
+            cancel: Some(Cancel::Shared(flag)),
+            ..self
+        }
+    }
+
+    fn cancel_flag(&self) -> Option<&AtomicBool> {
+        self.cancel.as_ref().map(Cancel::flag)
     }
 
     fn open_log(&self) -> std::io::Result<std::fs::File> {
@@ -356,7 +385,7 @@ impl<'a> ProcessPlugin<'a> {
         let mut number = 0;
         let mut last_output = Instant::now();
         let read = loop {
-            if cancelled(self.cancel) {
+            if cancelled(self.cancel_flag()) {
                 break Err(Error::Cancelled);
             }
             let idle_left = self.idle_timeout.saturating_sub(last_output.elapsed());
@@ -386,10 +415,10 @@ impl<'a> ProcessPlugin<'a> {
             Ok(()) => wait_until(
                 &mut process.child,
                 Instant::now().checked_add(self.idle_timeout),
-                self.cancel,
+                self.cancel_flag(),
             )
             .ok_or_else(|| {
-                if cancelled(self.cancel) {
+                if cancelled(self.cancel_flag()) {
                     Error::Cancelled
                 } else {
                     Error::Plugin(PluginError::Idle(self.idle_timeout))
@@ -422,22 +451,24 @@ impl Drop for Started {
     }
 }
 
-/// The texts of a cold source, read by its plugin. One process answers until this is dropped, or until
-/// `limit` has passed since its start; every text after that is unavailable.
+/// The texts of a cold source, read by its plugin. One process answers until this is dropped, until
+/// `limit` has passed since its start, or until the cancel flag of the plugin is set; every text after
+/// that is unavailable.
 pub struct PluginTexts<'a> {
     plugin: ProcessPlugin<'a>,
     limit: Duration,
-    state: Reading,
+    state: Reading<'a>,
 }
 
-enum Reading {
+enum Reading<'a> {
     Idle,
-    Running(Running),
-    /// The plugin did not start, broke the contract or took too long.
+    Running(Running<'a>),
+    /// The plugin did not start, broke the contract, took too long or was cancelled.
     Ended,
 }
 
-struct Running {
+struct Running<'a> {
+    cancel: Option<Cancel<'a>>,
     child: std::process::Child,
     group: platform::ProcessGroup,
     /// What a thread of its own writes to the plugin - one that does not read must not block the
@@ -447,8 +478,11 @@ struct Running {
     deadline: Instant,
 }
 
-impl PluginTexts<'_> {
-    fn begin(&self) -> Result<Running> {
+impl<'a> PluginTexts<'a> {
+    fn begin(&self) -> Result<Running<'a>> {
+        if cancelled(self.plugin.cancel_flag()) {
+            return Err(Error::Cancelled);
+        }
         let mut request = serde_json::to_vec(&Request {
             protocol: PROTOCOL_VERSION,
             op: Op::Read,
@@ -486,6 +520,7 @@ impl PluginTexts<'_> {
         });
         let _ = input.send(request);
         Ok(Running {
+            cancel: self.plugin.cancel.clone(),
             child,
             group,
             input: Some(input),
@@ -495,7 +530,7 @@ impl PluginTexts<'_> {
     }
 }
 
-impl Running {
+impl Running<'_> {
     fn ask(&mut self, reference: &str) -> std::result::Result<TextLine, String> {
         let mut line = serde_json::to_vec(&TextRef {
             reference: reference.to_string(),
@@ -504,24 +539,35 @@ impl Running {
         line.push(b'\n');
         // A failure to write shows as an answer that does not come.
         let _ = self.input.as_ref().expect("open until the drop").send(line);
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        match self.lines.recv_timeout(left) {
-            Ok(Ok(Some(line))) => serde_json::from_str(&line).map_err(|e| e.to_string()),
-            Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err("the plugin ended before it answered".to_string())
+        loop {
+            if cancelled(self.cancel.as_ref().map(Cancel::flag)) {
+                return Err("cancelled".to_string());
             }
-            Ok(Err(reason)) => Err(reason),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err("the plugin took too long".to_string()),
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("the plugin took too long".to_string());
+            }
+            match self.lines.recv_timeout(left.min(CANCEL_POLL)) {
+                Ok(Ok(Some(line))) => {
+                    return serde_json::from_str(&line).map_err(|e| e.to_string());
+                }
+                Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the plugin ended before it answered".to_string());
+                }
+                Ok(Err(reason)) => return Err(reason),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 }
 
-impl Drop for Running {
+impl Drop for Running<'_> {
     fn drop(&mut self) {
         self.input = None;
-        // A plugin that answered everything ends with its input.
+        // A plugin that answered everything ends with its input; a cancelled one is ended at once.
         let deadline = Instant::now() + Duration::from_secs(1);
-        if wait_until(&mut self.child, Some(deadline), None).is_none() {
+        let cancel = self.cancel.as_ref().map(Cancel::flag);
+        if wait_until(&mut self.child, Some(deadline), cancel).is_none() {
             self.group.terminate(&mut self.child);
         }
     }
@@ -568,7 +614,7 @@ fn refuse_labels(number: u64, line: &str) -> Result<()> {
 /// How often a call that waits for the plugin looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
-fn cancelled(flag: Option<&std::sync::atomic::AtomicBool>) -> bool {
+fn cancelled(flag: Option<&AtomicBool>) -> bool {
     flag.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -577,7 +623,7 @@ fn cancelled(flag: Option<&std::sync::atomic::AtomicBool>) -> bool {
 fn wait_until(
     child: &mut std::process::Child,
     deadline: Option<Instant>,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&AtomicBool>,
 ) -> Option<ExitStatus> {
     loop {
         match child.try_wait() {

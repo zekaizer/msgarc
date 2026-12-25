@@ -1,7 +1,7 @@
 //! The query operations the daemon answers for the CLI and MCP: scopes, the pool of read connections
 //! and the audit lines of queries.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -100,6 +100,8 @@ struct Files<'a> {
     config: &'a Config,
     /// The texts the plugins were asked for.
     asked: Arc<AtomicUsize>,
+    /// The daemon's stop, which ends the plugins.
+    stop: &'a Arc<AtomicBool>,
 }
 
 /// How long the plugin of a cold source may take for the texts of one query.
@@ -115,7 +117,8 @@ impl ColdFiles for Files<'_> {
         let source = self.config.sources.iter().find(|s| s.name == name);
         let plugin = source
             .map(|source| ProcessPlugin::for_source(self.config, source))
-            .transpose()?;
+            .transpose()?
+            .map(|plugin| plugin.cancelled_by_shared(self.stop.clone()));
         Ok(Box::new(Counted {
             // Without its block in the configuration a source has no plugin to ask.
             texts: plugin.map(|plugin| plugin.texts(TEXTS_LIMIT)),
@@ -181,6 +184,8 @@ pub(super) struct Queries {
     clock: Arc<dyn Clock + Send + Sync>,
     refusals: Mutex<Throttle>,
     semantic: Option<Arc<SemanticService>>,
+    /// The daemon's stop: the plugins that queries start end with it, as those of jobs do.
+    stop: Arc<AtomicBool>,
 }
 
 impl Queries {
@@ -190,6 +195,7 @@ impl Queries {
         audit: Arc<Log>,
         clock: Arc<dyn Clock + Send + Sync>,
         semantic: Option<Arc<SemanticService>>,
+        stop: Arc<AtomicBool>,
     ) -> Queries {
         Queries {
             readers: Arc::new(Readers::new(config.db.clone())),
@@ -199,6 +205,7 @@ impl Queries {
             clock,
             refusals: Mutex::new(Throttle::default()),
             semantic,
+            stop,
         }
     }
 
@@ -271,6 +278,7 @@ impl Queries {
         let sources = self.config.clone();
         let semantic = self.semantic.clone();
         let readers = self.readers.clone();
+        let stop = self.stop.clone();
         let asked = Arc::new(AtomicUsize::new(0));
         let read = asked.clone();
         let outcome = self
@@ -280,6 +288,7 @@ impl Queries {
                     readers: &readers,
                     config: &sources,
                     asked,
+                    stop: &stop,
                 };
                 // Before the call opens its read transaction.
                 let searching = semantic.as_deref().map(SemanticService::searching);
@@ -461,6 +470,7 @@ impl Queries {
             ))
         };
         let tz = jiff::tz::TimeZone::system();
+        let stop = self.stop.clone();
         let outcome: attachment::Result<(serde_json::Value, usize)> = async {
             match command {
                 AttachmentCommand::Find {
@@ -492,7 +502,7 @@ impl Queries {
                         })
                         .await?;
                     let (path, size) = tokio::task::spawn_blocking(move || {
-                        let plugin = attachment::plugin_of(&config, &original.source)?;
+                        let plugin = attachment::plugin_of(&config, &original.source, &stop)?;
                         attachment::export(&plugin, &original, &dir)
                     })
                     .await
@@ -506,7 +516,9 @@ impl Queries {
                         })
                         .await?;
                     let report = tokio::task::spawn_blocking(move || {
-                        attachment::check(&list, &|source| attachment::plugin_of(&config, source))
+                        attachment::check(&list, &|source| {
+                            attachment::plugin_of(&config, source, &stop)
+                        })
                     })
                     .await
                     .map_err(blocking)?;

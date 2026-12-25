@@ -171,6 +171,7 @@ fn serve_until_stopped(
         Arc::new(Log::open_file(&config, "audit.log")?),
         clock.clone(),
         semantic.clone(),
+        shared.cancel.clone(),
     ));
     let stop = Arc::new(Notify::new());
     let http_stop = Arc::new(Notify::new());

@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -450,9 +451,14 @@ pub fn export(plugin: &dyn Plugin, original: &Original, dir: &Path) -> Result<(P
 }
 
 /// The plugin of `source` as the configuration has it, after it said that it hands out originals.
-/// A disabled source still has its plugin; one that left the configuration has none.
-pub fn plugin_of(config: &Config, source: &str) -> Result<ProcessPlugin<'static>> {
-    let (plugin, capabilities) = configured(config, source)?;
+/// A disabled source still has its plugin; one that left the configuration has none. Every call of
+/// the plugin, the one that asks it, too, ends once `cancel` is set.
+pub fn plugin_of<'a>(
+    config: &Config,
+    source: &str,
+    cancel: &'a AtomicBool,
+) -> Result<ProcessPlugin<'a>> {
+    let (plugin, capabilities) = configured(config, source, cancel)?;
     if !capabilities.attachments {
         return Err(AttachmentError::NotFound(format!(
             "the plugin of source {source:?} hands out no originals"
@@ -461,9 +467,14 @@ pub fn plugin_of(config: &Config, source: &str) -> Result<ProcessPlugin<'static>
     Ok(plugin)
 }
 
-/// The plugin of `source`, after it said that it deletes the originals it owns (ADR 0009).
-pub fn discarder_of(config: &Config, source: &str) -> Result<ProcessPlugin<'static>> {
-    let (plugin, capabilities) = configured(config, source)?;
+/// The plugin of `source`, after it said that it deletes the originals it owns (ADR 0009). Every
+/// call of the plugin ends once `cancel` is set.
+pub fn discarder_of<'a>(
+    config: &Config,
+    source: &str,
+    cancel: &'a AtomicBool,
+) -> Result<ProcessPlugin<'a>> {
+    let (plugin, capabilities) = configured(config, source, cancel)?;
     if !capabilities.discard {
         return Err(AttachmentError::NotFound(format!(
             "the plugin of source {source:?} deletes no originals"
@@ -472,10 +483,11 @@ pub fn discarder_of(config: &Config, source: &str) -> Result<ProcessPlugin<'stat
     Ok(plugin)
 }
 
-fn configured(
+fn configured<'a>(
     config: &Config,
     source: &str,
-) -> Result<(ProcessPlugin<'static>, msgarc_protocol::Capabilities)> {
+    cancel: &'a AtomicBool,
+) -> Result<(ProcessPlugin<'a>, msgarc_protocol::Capabilities)> {
     let configured = config
         .sources
         .iter()
@@ -483,7 +495,7 @@ fn configured(
         .ok_or_else(|| {
             AttachmentError::NotFound(format!("source {source:?} is not in the configuration"))
         })?;
-    let plugin = ProcessPlugin::for_source(config, configured)?;
+    let plugin = ProcessPlugin::for_source(config, configured)?.cancelled_by(cancel);
     let capabilities = plugin.describe()?.capabilities;
     Ok((plugin, capabilities))
 }

@@ -86,7 +86,8 @@ struct Queue {
 pub(super) struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
-    cancel: AtomicBool,
+    /// Set on a stop: the runner and the plugins of queries see it.
+    pub(super) cancel: Arc<AtomicBool>,
     pub(super) schedule: Mutex<HashMap<String, ScheduleState>>,
     /// Entries whose job is queued or running.
     pub(super) in_flight: Mutex<HashSet<String>>,
@@ -107,7 +108,7 @@ impl Shared {
         Shared {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             schedule: Mutex::new(schedule),
             in_flight: Mutex::new(HashSet::new()),
             job_ended: Notify::new(),
@@ -323,7 +324,7 @@ pub(super) fn run_jobs(
                     clock,
                     &jiff::tz::TimeZone::system(),
                     request,
-                    &|source| crate::attachment::discarder_of(config, source),
+                    &|source| crate::attachment::discarder_of(config, source, &shared.cancel),
                 );
                 // The words of removed items leave the index now, not with the next scheduled run.
                 let pruned = pruned.and_then(|report| {

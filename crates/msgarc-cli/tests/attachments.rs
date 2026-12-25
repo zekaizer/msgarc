@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::*;
 use serde_json::{Value, json};
 
@@ -439,6 +441,71 @@ fn an_answer_that_breaks_the_contract_writes_no_file() {
     assert_eq!(
         (report["checked"].as_i64(), report["ok"].as_i64()),
         (Some(6), Some(0))
+    );
+}
+
+/// A plugin that, asked for an original, writes its pid to the file `pid` of its config and sends
+/// nothing for two minutes.
+const SILENT: &str = r#"
+if request["op"] == "describe":
+    print(json.dumps({"protocol": 2, "name": "script", "kind": "chat", "capabilities": {"attachments": True}}))
+elif request["op"] == "fetch":
+    print(json.dumps({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00+09:00", "text": "t",
+                      "attachments": [{"name": "big.bin", "stored": "referenced", "ref": "big"}]}))
+    print(json.dumps({"type": "done"}))
+else:
+    pid = request["config"]["pid"]
+    open(pid + ".tmp", "w").write(str(os.getpid()))
+    os.replace(pid + ".tmp", pid)
+    time.sleep(120)
+"#;
+
+#[test]
+fn the_plugin_that_reads_an_original_is_ended_when_the_daemon_stops() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("plugin.pid");
+    let keys = format!("[source.config]\npid = {}\n", literal(&pid_file));
+    let Some(source) = python_source(&world, "silent", SILENT, &keys) else {
+        return;
+    };
+    world.configure_raw(&source);
+    world.msgarc(&["run"]).ok();
+    let out = world.dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut get = world.spawn(&[
+        "attachment",
+        "get",
+        "1",
+        "0",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    // The plugin renames a complete file into place, so the file is whole once it exists.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pid_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the plugin did not write its pid"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let plugin: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    world.stop_daemon();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process_alive(plugin) {
+        assert!(Instant::now() < deadline, "the plugin was left running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    get.wait().unwrap();
+    assert_eq!(
+        std::fs::read_dir(&out).unwrap().count(),
+        0,
+        "nothing is left of the file"
     );
 }
 

@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::*;
@@ -137,6 +138,24 @@ fn a_plugin_that_does_not_answer_is_ended_at_the_limit() {
     let mut texts = plugin.texts(Duration::from_millis(300));
     assert_eq!(texts.text("m1"), None);
     assert_eq!(texts.text("m2"), None, "and is not started again");
+}
+
+#[test]
+fn a_plugin_that_reads_texts_is_asked_nothing_more_once_its_cancel_flag_is_set() {
+    let world = world("", "");
+    world.configure_raw(&world.source("old", "cold = true", "read = true\nkind = 'email'"));
+    let config = Config::load(&world.dir.path().join("config/msgarc/config.toml")).unwrap();
+    let stop = AtomicBool::new(false);
+    let plugin = ProcessPlugin::for_source(&config, &config.sources[0])
+        .unwrap()
+        .cancelled_by(&stop);
+    let mut texts = plugin.texts(Duration::from_secs(60));
+    assert_eq!(
+        texts.text("m1").as_deref(),
+        Some("내일까지 견적서 부탁드립니다")
+    );
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(texts.text("m2"), None);
 }
 
 #[test]
