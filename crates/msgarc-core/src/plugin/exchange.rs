@@ -55,7 +55,8 @@ impl ProcessPlugin<'_> {
         request_line.extend(input);
 
         // The bound gives back-pressure: a plugin cannot outrun the database by more than this many
-        // lines. A line of an original may be 8 MB, so only one waits while another is written.
+        // lines, nor by more than `WAITING_BYTES`. A line of an original may be 8 MB, so only one
+        // waits while another is written.
         let ahead = if op == Op::Attachment { 1 } else { 64 };
         let (mut process, mut stdin) = Process::start(self, ahead)?;
         // A plugin that does not read its request must not block the host on a full pipe. The writer

@@ -93,6 +93,7 @@ The numbers are Proposed values.
 | Target | Limit | When exceeded |
 |---|---|---|
 | One line of plugin output | 8MB | Ingest fails |
+| Plugin output that waits to be handled | 64 lines, one for `attachment` and `read`, and 16MB in all beyond the line being handled, the line being read included | The host reads the next line once the lines that wait leave room for one of 8MB; until then the plugin's writes wait |
 | Restriction name | 32 characters | Ingest fails |
 | Category | One of the host's classes, and a name of 32 characters | Ingest fails |
 | Attachment `size` | 2^63 − 1 bytes, the largest SQLite integer | Ingest fails |

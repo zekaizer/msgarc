@@ -303,9 +303,12 @@ fn read_line(
 #[cfg(test)]
 mod tests {
     use std::io::BufReader;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     use msgarc_protocol::MAX_LINE_BYTES;
 
+    use super::process::{Lines, WAITING_BYTES};
     use super::*;
 
     fn lines(input: &[u8], max: usize) -> Vec<std::result::Result<Option<String>, String>> {
@@ -381,5 +384,112 @@ mod tests {
         let mut reader = BufReader::with_capacity(16, input.as_bytes());
         assert_eq!(read_line(&mut reader, MAX_LINE_BYTES), ok(&line));
         assert_eq!(read_line(&mut reader, MAX_LINE_BYTES), ok("short"));
+    }
+
+    /// An output of `lines` lines of `len` bytes each, the line ending included. `given` counts the
+    /// bytes it gave out, and `dropped` is set once it is dropped.
+    struct Output {
+        len: usize,
+        lines: usize,
+        given: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Output {
+        fn new(len: usize, lines: usize) -> Output {
+            Output {
+                len,
+                lines,
+                given: Arc::new(AtomicUsize::new(0)),
+                dropped: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl std::io::Read for Output {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let at = self.given.load(Ordering::SeqCst);
+            let n = buf.len().min(self.len * self.lines - at);
+            buf[..n].fill(b'x');
+            let first_end = self.len - 1 - at % self.len;
+            for end in (first_end..n).step_by(self.len) {
+                buf[end] = b'\n';
+            }
+            self.given.store(at + n, Ordering::SeqCst);
+            Ok(n)
+        }
+    }
+
+    /// The bytes that `BufReader` may hold of a line not yet read whole.
+    const BUFFER: usize = 4096;
+
+    #[test]
+    fn the_lines_that_wait_to_be_taken_hold_at_most_waiting_bytes() {
+        // Ten lines of 4 MB, where 64 lines may wait: only the bytes bound them.
+        let len = 4 * 1024 * 1024;
+        let output = Output::new(len, 10);
+        let given = output.given.clone();
+        let lines = Lines::read(BufReader::with_capacity(BUFFER, output), 64);
+        let read = || given.load(Ordering::SeqCst);
+        // The reader stops at the end of the output, or where a line of the largest size no longer
+        // fits beside what waits.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while read() < 10 * len && lines.held() + MAX_LINE_BYTES <= WAITING_BYTES {
+            assert!(Instant::now() < deadline, "the reader went on reading");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            read() <= WAITING_BYTES + BUFFER,
+            "{} bytes were read ahead",
+            read()
+        );
+        assert!(
+            read() <= lines.held() + BUFFER,
+            "{} {}",
+            read(),
+            lines.held()
+        );
+        for _ in 0..10 {
+            let line = lines.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert_eq!(
+                line.map(|line| line.map(|line| line.len())),
+                Ok(Some(len - 1))
+            );
+            assert!(lines.held() <= WAITING_BYTES, "{}", lines.held());
+        }
+        assert_eq!(lines.recv_timeout(Duration::from_secs(60)), Ok(Ok(None)));
+    }
+
+    #[test]
+    fn a_reader_that_waits_for_room_ends_once_its_lines_are_dropped() {
+        let len = 4 * 1024 * 1024;
+        let output = Output::new(len, 10);
+        let (given, dropped) = (output.given.clone(), output.dropped.clone());
+        let lines = Lines::read(BufReader::with_capacity(BUFFER, output), 64);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while lines.held() + MAX_LINE_BYTES <= WAITING_BYTES {
+            assert!(
+                Instant::now() < deadline,
+                "the reader did not fill its room"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let waiting = given.load(Ordering::SeqCst);
+        drop(lines);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the reader still waits");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            given.load(Ordering::SeqCst),
+            waiting,
+            "and it read no further"
+        );
     }
 }

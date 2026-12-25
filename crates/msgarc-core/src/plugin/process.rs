@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use msgarc_protocol::MAX_LINE_BYTES;
@@ -134,38 +134,114 @@ impl Drop for Process<'_> {
     }
 }
 
+/// What the lines that wait to be taken may hold in all, in bytes, the line being read included.
+pub(super) const WAITING_BYTES: usize = 2 * MAX_LINE_BYTES;
+
 /// One line of a plugin's output as [`read_line`] gives it.
 pub(super) type Line = std::result::Result<Option<String>, String>;
 
 /// The output of a plugin, read by a thread of its own. The thread is not joined: a descendant that
 /// left the process tree of the plugin can hold the pipe open for as long as it runs. It ends with the
-/// output, or at the first line after this is dropped.
+/// output, or at the latest at the first line after this is dropped.
 pub(super) struct Lines {
     receiver: mpsc::Receiver<Line>,
+    held: Arc<Held>,
+}
+
+/// The bytes of the lines read and not yet taken.
+struct Held {
+    /// None once the lines are dropped.
+    bytes: Mutex<Option<usize>>,
+    taken: Condvar,
+}
+
+impl Held {
+    fn bytes(&self) -> std::sync::MutexGuard<'_, Option<usize>> {
+        self.bytes.lock().expect("the held lock is not poisoned")
+    }
+
+    /// Waits until a line of the largest size fits beside what is held. False once the lines are
+    /// dropped.
+    fn wait_for_room(&self) -> bool {
+        let mut bytes = self.bytes();
+        loop {
+            match *bytes {
+                None => return false,
+                Some(held) if held + MAX_LINE_BYTES <= WAITING_BYTES => return true,
+                Some(_) => {
+                    bytes = self
+                        .taken
+                        .wait(bytes)
+                        .expect("the held lock is not poisoned")
+                }
+            }
+        }
+    }
+
+    fn add(&self, line: &Line) {
+        if let Some(held) = self.bytes().as_mut() {
+            *held += line_bytes(line);
+        }
+    }
+
+    fn take(&self, line: &Line) {
+        if let Some(held) = self.bytes().as_mut() {
+            *held -= line_bytes(line);
+        }
+        self.taken.notify_one();
+    }
+}
+
+fn line_bytes(line: &Line) -> usize {
+    line.as_ref()
+        .map_or(0, |line| line.as_ref().map_or(0, String::len))
 }
 
 impl Lines {
-    /// Starts the thread that reads `output`. At most `ahead` lines wait to be taken.
+    /// Starts the thread that reads `output`. At most `ahead` lines and [`WAITING_BYTES`] wait to
+    /// be taken; the thread reads the next line only when one of the largest size fits.
     pub(super) fn read(mut output: impl BufRead + Send + 'static, ahead: usize) -> Lines {
         let (sender, receiver) = mpsc::sync_channel(ahead);
+        let held = Arc::new(Held {
+            bytes: Mutex::new(Some(0)),
+            taken: Condvar::new(),
+        });
+        let reader = Arc::clone(&held);
         std::thread::spawn(move || {
-            loop {
+            while reader.wait_for_room() {
                 let line = read_line(&mut output, MAX_LINE_BYTES);
                 let last = !matches!(line, Ok(Some(_)));
+                reader.add(&line);
                 if sender.send(line).is_err() || last {
                     break;
                 }
             }
         });
-        Lines { receiver }
+        Lines { receiver, held }
     }
 
-    /// The next line, as [`mpsc::Receiver::recv_timeout`] gives it.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held.bytes().unwrap_or(0)
+    }
+
+    /// The next line, as [`mpsc::Receiver::recv_timeout`] gives it. Its bytes no longer count as
+    /// waiting.
     pub(super) fn recv_timeout(
         &self,
         timeout: Duration,
     ) -> std::result::Result<Line, mpsc::RecvTimeoutError> {
-        self.receiver.recv_timeout(timeout)
+        let line = self.receiver.recv_timeout(timeout)?;
+        self.held.take(&line);
+        Ok(line)
+    }
+}
+
+impl Drop for Lines {
+    /// Lets a reader that waits for room end.
+    fn drop(&mut self) {
+        *self.held.bytes() = None;
+        self.held.taken.notify_one();
     }
 }
 
