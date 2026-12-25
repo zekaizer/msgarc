@@ -92,6 +92,7 @@ fn open(
     run: i64,
 ) -> Result<Store> {
     let describe = plugin.describe()?;
+    ingest::check_describe(&describe)?;
     if !describe.capabilities.read {
         return Err(Error::Config(format!(
             "source {name:?} is cold, and its plugin does not answer read"
@@ -543,5 +544,22 @@ mod tests {
                 .unwrap();
             assert!(error.contains("ref"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_describe_that_fails_its_check_leaves_no_source_and_no_restriction() {
+        let fixture = Fixture::new();
+        let mut named = Fake::new(vec![item("m1", "a:1", "본문")]);
+        named.describe["restrictions"] = json!(["Secret Stuff"]);
+        let mut kindless = Fake::new(vec![item("m1", "a:1", "본문")]);
+        kindless.describe["kind"] = json!("");
+        for (plugin, reason) in [(kindless, "kind"), (named, "restriction name")] {
+            let error = fixture.run("cold-a", &plugin).error.unwrap();
+            assert!(error.contains(reason), "{error}");
+        }
+        let archive = &fixture.archive;
+        assert_eq!(archive.source("cold-a").unwrap(), None);
+        assert_eq!(one::<i64>(archive, "SELECT count(*) FROM restrictions"), 0);
+        assert!(!fixture.dir.path().join("cold").exists());
     }
 }

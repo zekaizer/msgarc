@@ -308,7 +308,7 @@ const ANNOTATE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The longest `ref` of an item and of an attachment (`PROTOCOL.md`).
 const MAX_REF_CHARS: usize = 2_000;
 
-fn check_describe(describe: &Describe) -> Result<()> {
+pub(crate) fn check_describe(describe: &Describe) -> Result<()> {
     if describe.name.is_empty() || describe.kind.is_empty() {
         return Err(Error::Plugin(PluginError::Describe(
             "name and kind must not be empty".to_string(),
