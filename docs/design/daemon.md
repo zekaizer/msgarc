@@ -39,7 +39,7 @@
 - A schedule entry is due either at times of the day (`at`) or at an interval (`every_minutes`). It sets exactly one of the two.
 - For each schedule entry, the scheduler computes the most recent scheduled time before now (`due`).
 - If `done_due_at < due`, the entry runs. On success, `done_due_at = due`.
-- On failure, only `last_attempt_at` is updated and the entry is retried after `retry_after_minutes`. When the next `due` arrives, the scheduler moves on to that one.
+- On failure, only `last_attempt_at` is updated and the entry is retried after `retry_after_minutes`. When the next `due` arrives, the scheduler moves on to that one. `retry_after_minutes` takes a number of minutes above 0, 30 by default, and at most 307445734561825860, so that the wait in seconds fits in 64 bits; a larger one is refused as too large.
 - The loop wakes at intervals of at most 60 seconds and re-reads the wall clock. After the PC resumes from sleep or the clock changes, a missed schedule is picked up right away.
 - Schedules missed while the daemon was down are caught up at the next startup by the same rule. However many were missed, the entry runs once.
 - `at` takes `HH:MM` or `HH:MM:SS` in local time. A time that a clock change skips runs once, right after the gap; a repeated time runs at its first occurrence. The scheduler reads the time zone at every look, as `status` does, so when the time zone of the system changes, the entries run at their times in the new zone without a restart. The change shows within about six minutes: the time zone of the system is read again after at most five.

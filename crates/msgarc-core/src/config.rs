@@ -858,12 +858,24 @@ fn schedule(
             ));
         }
     }
-    let retry_after = Duration::try_from_secs_f64(raw.retry_after_minutes * 60.0)
-        .ok()
-        .filter(|retry| !retry.is_zero())
-        .ok_or_else(|| {
-            fail("retry_after_minutes must be a positive number of minutes".to_string())
-        })?;
+    // Multiplied after the conversion: the f64 product of a number of minutes near the bound rounds
+    // past the range of seconds.
+    let retry_after = match Duration::try_from_secs_f64(raw.retry_after_minutes)
+        .map(|minutes| minutes.checked_mul(60))
+    {
+        Ok(Some(retry)) if !retry.is_zero() => retry,
+        Ok(None) | Err(_) if raw.retry_after_minutes > 0.0 => {
+            return Err(fail(format!(
+                "retry_after_minutes is too large: at most {} minutes",
+                u64::MAX / 60
+            )));
+        }
+        _ => {
+            return Err(fail(
+                "retry_after_minutes must be a positive number of minutes".to_string(),
+            ));
+        }
+    };
     Ok(ScheduleConfig {
         name,
         when,
@@ -1426,6 +1438,39 @@ nested = {{ on = true, names = ['a'] }}
         assert!(
             config_error(&format!("{BASE}[[schedule]]\nname = ''\nat = ['02:30']\n"))
                 .contains("name")
+        );
+    }
+
+    #[test]
+    fn a_retry_wait_past_its_bound_is_refused_as_too_large() {
+        let entry = |minutes: &str| {
+            format!(
+                "{BASE}[[schedule]]\nname = 'n'\nat = ['02:30']\nretry_after_minutes = {minutes}\n"
+            )
+        };
+        let bound = u64::MAX / 60;
+        for minutes in ["3.1e17", "1e300", "inf"] {
+            let message = config_error(&entry(minutes));
+            assert!(
+                message.contains(&format!(
+                    "retry_after_minutes is too large: at most {bound} minutes"
+                )),
+                "{minutes}: {message}"
+            );
+        }
+        for minutes in ["0", "-1", "-inf", "nan", "1e-12"] {
+            let message = config_error(&entry(minutes));
+            assert!(
+                message.contains("retry_after_minutes must be a positive number of minutes"),
+                "{minutes}: {message}"
+            );
+        }
+        let largest =
+            parse(&entry(&bound.to_string())).map(|config| config.schedules[0].retry_after);
+        // The bound in minutes, as the f64 that it is read as.
+        assert_eq!(
+            largest.map_err(|error| error.to_string()),
+            Ok(Duration::from_secs((bound as f64 as u64) * 60))
         );
     }
 
