@@ -74,10 +74,11 @@ fn serve_until_stopped(
                 }
                 ListenError::Other(message) => Error::Config(message),
             })?;
-    let archive = pipeline::lock_archive(&config)?;
+    // Before the archive lock: a lock that another user holds and can change is refused as such.
     for warning in check_permissions(&config)? {
         log.line(&format!("warning: {warning}"));
     }
+    let archive = pipeline::lock_archive(&config)?;
     let store = open_archive(&config, &log)?;
     // Runs that a killed process left in `running`.
     let interrupted = store.fail_running_jobs(clock.now_ms(), "interrupted")?;
