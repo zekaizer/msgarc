@@ -8,8 +8,8 @@ use msgarc_protocol::SecretError;
 use crate::config::{BaseUrl, Config};
 use crate::fetch::{Failure, Query, Source};
 use crate::jira::{
-    CommentPage, IssueId, Page, ServerInfo, http_date, parse_comments, parse_search,
-    parse_server_info, shown,
+    CommentPage, IssueId, Page, ServerInfo, cut_server_text, http_date, parse_comments,
+    parse_search, parse_server_info,
 };
 
 /// A request, its body included, ends within this.
@@ -301,7 +301,7 @@ impl Http {
                 ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData => {
                     return Err(Failure::Transient(format!(
                         "{what}: {}",
-                        shown(&e.to_string())
+                        cut_server_text(&e.to_string())
                     )));
                 }
                 e => return Err(failed(e, &what, self.route, issues)),
@@ -432,7 +432,7 @@ fn transport(error: ureq::Error, what: &str, route: Route) -> Failure {
             "the answer did not arrive within {} s",
             REQUEST_TIMEOUT.as_secs()
         ),
-        _ => shown(&error.to_string()),
+        _ => cut_server_text(&error.to_string()),
     };
     // A lookup that gave no address, or one that failed: ureq passes on the io error of std. On
     // Unix it has a text and a kind that only std can name, on Windows the socket error of the
@@ -554,11 +554,11 @@ pub(crate) fn judge(
         200..=299 if hints.is_json() => Ok(()),
         200..=299 => fatal(format!(
             "the answer is not Jira's JSON (content-type {}); base_url may lead to a login page or a proxy",
-            shown(hints.content_type.as_deref().unwrap_or("none"))
+            cut_server_text(hints.content_type.as_deref().unwrap_or("none"))
         )),
         300..=399 => {
             let target = hints.location.as_deref().unwrap_or("nowhere");
-            let target = shown(target.split(['?', '#']).next().unwrap_or_default());
+            let target = cut_server_text(target.split(['?', '#']).next().unwrap_or_default());
             fatal(format!(
                 "the server redirects to {target}; set base_url to the final address (a redirect would drop the token, so the plugin does not follow it)"
             ))
@@ -574,7 +574,7 @@ pub(crate) fn judge(
             hints
                 .login_reason
                 .as_deref()
-                .map(|reason| format!(" ({})", shown(reason)))
+                .map(|reason| format!(" ({})", cut_server_text(reason)))
                 .unwrap_or_default(),
             jira_message(body)
         )),
@@ -622,7 +622,7 @@ fn jira_message(body: &str) -> String {
     if messages.is_empty() {
         return String::new();
     }
-    format!(": {}", shown(&messages.join("; ")))
+    format!(": {}", cut_server_text(&messages.join("; ")))
 }
 
 /// `now` is the local clock, which counts a dated `Retry-After` when the answer has no `Date`.

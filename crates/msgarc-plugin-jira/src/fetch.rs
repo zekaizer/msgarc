@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::config::{Config, Jql};
 use crate::item;
-use crate::jira::{CommentPage, Issue, IssueId, Ms, Page, ServerInfo, shown};
+use crate::jira::{CommentPage, Issue, IssueId, Ms, Page, ServerInfo, cut_server_text};
 use crate::out::Out;
 use plan::{Advance, Horizon, Note, Plan};
 pub(crate) use retry::{Sleeper, ThreadSleeper};
@@ -121,8 +121,8 @@ pub(crate) fn run<S: Source, W: Write>(
         "info",
         &format!(
             "Jira {} ({})",
-            shown(&info.version),
-            shown(&info.deployment)
+            cut_server_text(&info.version),
+            cut_server_text(&info.deployment)
         ),
     )?;
     // Cloud answers the same paths with another search, text format and user ids.
