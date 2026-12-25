@@ -16,13 +16,13 @@ pub enum EmbedError {
     /// No answer: the connection failed or the request timed out.
     Unreachable(String),
     /// The server answered 5xx. Retried like no answer; during the length probe, a refusal.
-    Server { status: u16, message: String },
+    Server { status: u16, length: usize },
     /// 429; the server asks to wait this long.
     RateLimited(Duration),
     /// The server says the batch or the input is too large.
-    TooLarge(String),
+    TooLarge { status: u16, length: usize },
     /// Another 4xx: retrying the same input does not help.
-    Rejected { status: u16, message: String },
+    Rejected { status: u16, length: usize },
     /// The answer breaks the contract: count, dimension or values.
     Invalid(String),
     /// A search's request was not sent: `requests_per_minute` has no slot for it within its timeout.
@@ -37,24 +37,23 @@ impl std::fmt::Display for EmbedError {
             EmbedError::Unreachable(why) => {
                 write!(f, "the embedding endpoint did not answer: {why}")
             }
-            EmbedError::Server { status, message } => {
-                write!(f, "the embedding endpoint failed ({status}): {message}")
-            }
+            EmbedError::Server { status, length } => write!(
+                f,
+                "the embedding endpoint failed ({status}) with an answer of {length} bytes"
+            ),
             EmbedError::RateLimited(wait) => write!(
                 f,
                 "the embedding endpoint asked to wait {} s",
                 wait.as_secs()
             ),
-            EmbedError::TooLarge(why) => write!(
+            EmbedError::TooLarge { status, length } => write!(
                 f,
-                "the embedding endpoint refused a request as too large: {why}"
+                "the embedding endpoint refused a request as too large ({status}) with an answer of {length} bytes"
             ),
-            EmbedError::Rejected { status, message } => {
-                write!(
-                    f,
-                    "the embedding endpoint refused the request ({status}): {message}"
-                )
-            }
+            EmbedError::Rejected { status, length } => write!(
+                f,
+                "the embedding endpoint refused the request ({status}) with an answer of {length} bytes"
+            ),
             EmbedError::Invalid(why) => write!(
                 f,
                 "the embedding endpoint answered something unusable: {why}"
@@ -394,7 +393,9 @@ pub fn measure_input_chars(
             Err(error) if !answered => Err(error),
             // A long input refused. No answer at all, or a wait, says nothing about the length.
             Err(
-                EmbedError::Server { .. } | EmbedError::TooLarge(_) | EmbedError::Rejected { .. },
+                EmbedError::Server { .. }
+                | EmbedError::TooLarge { .. }
+                | EmbedError::Rejected { .. },
             ) => Ok(false),
             Err(error) => Err(error),
         }
@@ -680,7 +681,9 @@ impl Endpoint for HttpEndpoint {
             .limit(MAX_ANSWER_BYTES)
             .read_to_string()
             .map_err(|error| EmbedError::Unreachable(error.to_string()))?;
-        let message = || text.chars().take(300).collect::<String>();
+        // An error answer may echo the input, so its body is never kept: errors reach `daemon.log`,
+        // `job_runs` and `status`.
+        let length = text.len();
         match status {
             200..=299 => {}
             429 => {
@@ -688,20 +691,12 @@ impl Endpoint for HttpEndpoint {
                     retry_after.unwrap_or(1),
                 )));
             }
-            413 => return Err(EmbedError::TooLarge(message())),
-            400..=499 if says_too_large(&text) => return Err(EmbedError::TooLarge(message())),
-            400..=499 => {
-                return Err(EmbedError::Rejected {
-                    status,
-                    message: message(),
-                });
+            413 => return Err(EmbedError::TooLarge { status, length }),
+            400..=499 if says_too_large(&text) => {
+                return Err(EmbedError::TooLarge { status, length });
             }
-            _ => {
-                return Err(EmbedError::Server {
-                    status,
-                    message: message(),
-                });
-            }
+            400..=499 => return Err(EmbedError::Rejected { status, length }),
+            _ => return Err(EmbedError::Server { status, length }),
         }
         let answer: Answer =
             serde_json::from_str(&text).map_err(|error| EmbedError::Invalid(error.to_string()))?;
@@ -867,7 +862,7 @@ pub(crate) mod tests {
         );
         let rejected = Err(EmbedError::Rejected {
             status: 400,
-            message: "no".into(),
+            length: 2,
         });
         let (embedder, seen) = scripted(vec![rejected], &c);
         assert!(matches!(
@@ -946,7 +941,7 @@ pub(crate) mod tests {
                     if self.reject && input.chars().count() > self.limit {
                         return Err(EmbedError::Server {
                             status: 500,
-                            message: "input is too large".into(),
+                            length: 17,
                         });
                     }
                     Ok(hashed(&input.chars().take(self.limit).collect::<String>()))
@@ -1254,7 +1249,7 @@ pub(crate) mod tests {
                 Err(EmbedError::RateLimited(Duration::ZERO)),
                 Err(EmbedError::Server {
                     status: 503,
-                    message: "busy".into(),
+                    length: 4,
                 }),
                 Err(EmbedError::RateLimited(Duration::ZERO)),
             ],
@@ -1324,7 +1319,10 @@ pub(crate) mod tests {
                 timeout: Duration,
             ) -> Result<Vec<Vec<f32>>, EmbedError> {
                 if inputs.len() > self.1 {
-                    return Err(EmbedError::TooLarge("batch".into()));
+                    return Err(EmbedError::TooLarge {
+                        status: 413,
+                        length: 0,
+                    });
                 }
                 self.0.post(inputs, timeout)
             }
@@ -1463,10 +1461,13 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             embedder.embed_docs(&["가"]),
-            Err(EmbedError::TooLarge(_))
+            Err(EmbedError::TooLarge { .. })
         ));
         assert!(
-            matches!(embedder.embed_docs(&["가"]), Err(EmbedError::TooLarge(_))),
+            matches!(
+                embedder.embed_docs(&["가"]),
+                Err(EmbedError::TooLarge { .. })
+            ),
             "a 400 that says so"
         );
         assert!(matches!(
@@ -1487,5 +1488,39 @@ pub(crate) mod tests {
             body,
             serde_json::json!({"model": "test-model", "input": ["가", "나"]})
         );
+    }
+
+    #[test]
+    fn an_error_answer_leaves_its_status_and_length_but_never_its_body() {
+        // Each answer echoes the input, as servers do in their error messages.
+        let answers: Vec<(u16, String)> = [
+            (401, "bad input"),
+            (500, "failed on"),
+            (413, "too large"),
+            (400, "input is too long"),
+        ]
+        .into_iter()
+        .map(|(status, error)| (status, format!(r#"{{"error":"{error}: 주간 회의록"}}"#)))
+        .collect();
+        let (url, server) = fake_server(
+            answers
+                .iter()
+                .map(|(status, body)| (*status, String::new(), body.clone()))
+                .collect(),
+        );
+        let endpoint = HttpEndpoint::new(&config(&url)).unwrap();
+        for (status, body) in &answers {
+            let error = endpoint
+                .post(&["주간 회의록".to_string()], Duration::from_secs(10))
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("회의록"), "{error}");
+            assert!(
+                error.contains(&format!("({status})"))
+                    && error.contains(&format!("an answer of {} bytes", body.len())),
+                "{error}"
+            );
+        }
+        server.join().unwrap();
     }
 }

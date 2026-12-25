@@ -163,7 +163,7 @@ fn the_error_of_a_run_shows_a_space_for_each_control_character_of_a_plugin() {
 }
 
 #[test]
-fn the_error_of_the_embed_stage_shows_a_space_for_each_control_character_of_the_endpoint() {
+fn the_error_of_the_embed_stage_shows_nothing_of_the_answer_of_the_endpoint() {
     let fake = FakeEmbedder::start();
     fake.refuse_with(FORGED);
     let world = World::new();
@@ -174,12 +174,26 @@ fn the_error_of_the_embed_stage_shows_a_space_for_each_control_character_of_the_
     ));
     world.write("a.jsonl", &[item("1", "하나")]);
     let run = world.msgarc(&["run"]).failed();
-    shows_forged(
-        &clean_lines(&run.stdout),
-        "embed: failed, 0 chunks embedded: ",
-    );
     let status = world.msgarc(&["status"]).ok().stdout;
-    shows_forged(&clean_lines(&status), "last: embed failed ");
+    let refused = format!("(401) with an answer of {} bytes", FORGED.len());
+    for (lines, start) in [
+        (
+            clean_lines(&run.stdout),
+            "embed: failed, 0 chunks embedded: ",
+        ),
+        (clean_lines(&status), "last: embed failed "),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(start) && line.contains(&refused)),
+            "no line {start:?}...{refused:?} in {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("forged")),
+            "{lines:?}"
+        );
+    }
 }
 
 #[test]

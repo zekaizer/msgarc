@@ -271,7 +271,7 @@ fn run(
         }
         let vectors: Vec<Option<Vec<f32>>> = match embedder.embed_docs(&refs) {
             Ok(vectors) => vectors.into_iter().map(Some).collect(),
-            Err(EmbedError::TooLarge(_)) if batch_size > 1 && refs.len() > 1 => {
+            Err(EmbedError::TooLarge { .. }) if batch_size > 1 && refs.len() > 1 => {
                 // For the rest of this run.
                 batch_size = (batch_size / 2).max(1);
                 continue;
@@ -332,9 +332,9 @@ fn isolate(embedder: &Embedder, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>>
         .iter()
         .map(|text| match embedder.embed_docs(&[text]) {
             Ok(mut vector) => Ok(vector.pop()),
-            Err(EmbedError::Rejected { .. } | EmbedError::TooLarge(_) | EmbedError::Invalid(_)) => {
-                Ok(None)
-            }
+            Err(
+                EmbedError::Rejected { .. } | EmbedError::TooLarge { .. } | EmbedError::Invalid(_),
+            ) => Ok(None),
             Err(error) => {
                 let up =
                     *healthy.get_or_insert_with(|| embedder.embed_docs(&CANARIES[..1]).is_ok());
@@ -437,19 +437,22 @@ mod tests {
             }
             let max = b.max_batch.load(Ordering::SeqCst);
             if max > 0 && inputs.len() > max {
-                return Err(EmbedError::TooLarge("batch".into()));
+                return Err(EmbedError::TooLarge {
+                    status: 413,
+                    length: 0,
+                });
             }
             if inputs.iter().any(|input| input.contains("REFUSE")) {
                 return Err(EmbedError::Rejected {
                     status: 422,
-                    message: "no".into(),
+                    length: 2,
                 });
             }
             // Input-specific failures: a 500 for one text, a zero vector for another.
             if inputs.iter().any(|input| input.contains("BOOM")) {
                 return Err(EmbedError::Server {
                     status: 500,
-                    message: "boom".into(),
+                    length: 4,
                 });
             }
             if inputs.iter().any(|input| input.contains("ZERO")) {
@@ -463,7 +466,7 @@ mod tests {
                     if b.refuse_long.load(Ordering::SeqCst) && length > limit {
                         return Err(EmbedError::Server {
                             status: 500,
-                            message: "too large".into(),
+                            length: 9,
                         });
                     }
                     let seen: String = input.chars().take(limit).collect();
