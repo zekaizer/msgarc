@@ -5,9 +5,11 @@
 //! format has one private module: `leveldb` (MANIFEST, tables, write-ahead logs), `idb` (IndexedDB
 //! keys and metadata, Blink's value envelope, blob files), `v8` (the V8 ValueSerializer as a serde
 //! `Deserializer`) and `html` (message bodies). `teams` holds the Teams schema, the merge of an
-//! account's copies and the mapping to records. This file owns the read as a whole: it calls the
-//! formats, hands what they decode to `teams`, and scopes what they could not read. `idb` reads a
-//! `leveldb::Snapshot`; no other module calls another.
+//! account's copies and the mapping to records. This file owns the read as a whole: it calls
+//! `leveldb`, `idb` and `v8`, hands what they decode to `teams`, and scopes what they could not
+//! read. The other calls between modules: `idb` reads a `leveldb::Snapshot`, `teams` reads message
+//! bodies with `html`, and `leveldb`, `idb` and `v8` read numbers with `varint` of this file, as
+//! `leveldb` and `idb` read Snappy streams with its `snappy`. No other module calls another.
 
 mod html;
 mod idb;
