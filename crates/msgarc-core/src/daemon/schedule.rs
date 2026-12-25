@@ -77,25 +77,14 @@ pub(super) async fn schedule_loop(
             .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
             .unwrap_or(now);
         for entry in config.schedules.iter().filter(|entry| config.runs(entry)) {
-            let state = shared
-                .schedule
-                .lock()
-                .expect("the schedule lock is not poisoned")
-                .get(&entry.name)
-                .copied();
-            let busy = shared
-                .in_flight
-                .lock()
-                .expect("the in-flight lock is not poisoned")
-                .contains(&entry.name);
-            if !busy
-                && let Decision::Run { due } = scheduler::decide(
-                    state,
-                    scheduler::latest_due(&entry.when, &tz, now),
-                    now,
-                    entry.retry_after,
-                )
-            {
+            let latest = scheduler::latest_due(&entry.when, &tz, now);
+            let (state, due) = shared.claim(&entry.name, |state| {
+                match scheduler::decide(state, latest, now, entry.retry_after) {
+                    Decision::Run { due } => Some(due),
+                    Decision::Register { .. } | Decision::Wait => None,
+                }
+            });
+            if let Some(due) = due {
                 // Right after startup a due run was missed while the daemon was down (R16).
                 let trigger = if first { "catchup" } else { "schedule" };
                 let options = RunOptions {
@@ -110,11 +99,6 @@ pub(super) async fn schedule_loop(
                     entries: vec![(entry.name.clone(), due.as_millisecond())],
                     waiters: vec![],
                 };
-                shared
-                    .in_flight
-                    .lock()
-                    .expect("the in-flight lock is not poisoned")
-                    .insert(entry.name.clone());
                 if shared.submit(pending).is_err() {
                     return;
                 }

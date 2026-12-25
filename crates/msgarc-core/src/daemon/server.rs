@@ -341,17 +341,17 @@ async fn status(
     })??;
     let now = timestamp(clock.now_ms());
     let tz = jiff::tz::TimeZone::system();
-    let schedule = shared
-        .schedule
+    let entries = shared
+        .entries
         .lock()
-        .expect("the schedule lock is not poisoned");
+        .expect("the entries lock is not poisoned");
     let next = config
         .schedules
         .iter()
         .filter(|entry| config.runs(entry))
         .filter_map(|entry| {
             let at = scheduler::next_wake(
-                schedule.get(&entry.name).copied(),
+                entries.state.get(&entry.name).copied(),
                 &entry.when,
                 &tz,
                 now,

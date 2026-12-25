@@ -88,15 +88,21 @@ pub(super) struct Shared {
     wake: Condvar,
     /// Set on a stop: the runner and the plugins of queries see it.
     pub(super) cancel: Arc<AtomicBool>,
-    pub(super) schedule: Mutex<HashMap<String, ScheduleState>>,
-    /// Entries whose job is queued or running.
-    pub(super) in_flight: Mutex<HashSet<String>>,
+    pub(super) entries: Mutex<Entries>,
     /// The scheduler looks again when a job ends: a failure starts a retry wait.
     pub(super) job_ended: Notify,
     /// Where MCP over HTTP listens, for `status`.
     pub(super) http: Option<crate::control::HttpLine>,
     /// Semantic search, when embedding is on.
     pub(super) semantic: Option<Arc<SemanticService>>,
+}
+
+/// The schedule entries, as the scheduler and the runner share them.
+#[derive(Default)]
+pub(super) struct Entries {
+    pub(super) state: HashMap<String, ScheduleState>,
+    /// Entries whose job is queued or running.
+    pub(super) in_flight: HashSet<String>,
 }
 
 impl Shared {
@@ -109,12 +115,38 @@ impl Shared {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
             cancel: Arc::new(AtomicBool::new(false)),
-            schedule: Mutex::new(schedule),
-            in_flight: Mutex::new(HashSet::new()),
+            entries: Mutex::new(Entries {
+                state: schedule,
+                in_flight: HashSet::new(),
+            }),
             job_ended: Notify::new(),
             http,
             semantic,
         }
+    }
+
+    /// The state of `entry`, and the scheduled time that `due` gives for it unless its job is queued
+    /// or running; the entry is then marked as in flight. `due` runs under the lock that the runner
+    /// records the end of a job under, so an entry that is not in flight has the state its last job
+    /// left.
+    pub(super) fn claim<T>(
+        &self,
+        entry: &str,
+        due: impl FnOnce(Option<ScheduleState>) -> Option<T>,
+    ) -> (Option<ScheduleState>, Option<T>) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("the entries lock is not poisoned");
+        let state = entries.state.get(entry).copied();
+        if entries.in_flight.contains(entry) {
+            return (state, None);
+        }
+        let claimed = due(state);
+        if claimed.is_some() {
+            entries.in_flight.insert(entry.to_string());
+        }
+        (state, claimed)
     }
 
     /// Queues a job, or attaches its waiters to an identical one that is queued or running (the stages
@@ -241,10 +273,10 @@ pub(super) fn run_jobs(
         let now = clock.now_ms();
         for (entry, _) in &entries {
             let mut schedule = shared
-                .schedule
+                .entries
                 .lock()
-                .expect("the schedule lock is not poisoned");
-            let state = schedule.entry(entry.clone()).or_default();
+                .expect("the entries lock is not poisoned");
+            let state = schedule.state.entry(entry.clone()).or_default();
             state.last_attempt_at = Some(now);
             if let Err(error) = store.save_schedule_state(entry, *state) {
                 log.line(&format!("saving the state of schedule {entry:?}: {error}"));
@@ -405,22 +437,19 @@ pub(super) fn run_jobs(
             Err(_) => false,
         };
         for (entry, due) in &finished.entries {
+            // The completed time and the end of the flight under one lock, as `claim` reads them.
+            let mut schedule = shared
+                .entries
+                .lock()
+                .expect("the entries lock is not poisoned");
             if succeeded {
-                let mut schedule = shared
-                    .schedule
-                    .lock()
-                    .expect("the schedule lock is not poisoned");
-                let state = schedule.entry(entry.clone()).or_default();
+                let state = schedule.state.entry(entry.clone()).or_default();
                 state.done_due_at = Some(state.done_due_at.map_or(*due, |done| done.max(*due)));
                 if let Err(error) = store.save_schedule_state(entry, *state) {
                     log.line(&format!("saving the state of schedule {entry:?}: {error}"));
                 }
             }
-            shared
-                .in_flight
-                .lock()
-                .expect("the in-flight lock is not poisoned")
-                .remove(entry);
+            schedule.in_flight.remove(entry);
         }
         let embedded = matches!(&work, Work::Run(options)
             if options.stages.is_empty() || options.stages.contains(&Stage::Embed));
@@ -535,6 +564,33 @@ mod tests {
     }
 
     #[test]
+    fn the_scheduler_decides_on_an_entry_under_the_lock_that_the_runner_ends_its_job_under() {
+        let attempted = ScheduleState {
+            done_due_at: Some(0),
+            last_attempt_at: Some(5),
+        };
+        let shared = Shared::new(
+            HashMap::from([("nightly".to_string(), attempted)]),
+            None,
+            None,
+        );
+        let (state, claimed) = shared.claim("nightly", |state| {
+            // A job that ended in between would leave the entry free with the state from before it.
+            assert!(
+                shared.entries.try_lock().is_err(),
+                "the runner cannot end a job of the entry while the scheduler decides"
+            );
+            assert_eq!(state, Some(attempted));
+            Some(10)
+        });
+        assert_eq!((state, claimed), (Some(attempted), Some(10)));
+        let (_, again) = shared.claim("nightly", |_| -> Option<i64> {
+            panic!("an entry in flight is not decided on")
+        });
+        assert_eq!(again, None);
+    }
+
+    #[test]
     fn a_job_that_panics_fails_and_the_runner_goes_on_with_the_next() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
@@ -558,9 +614,10 @@ mod tests {
             at: 3,
         };
         shared
-            .in_flight
+            .entries
             .lock()
             .unwrap()
+            .in_flight
             .insert("nightly".to_string());
         let (first, first_waiter, mut first_events) = index_job(vec![("nightly".to_string(), 0)]);
         let ended = RunnerEnded(first_waiter);
@@ -577,7 +634,7 @@ mod tests {
             assert_eq!(failure.code, "failed");
             assert_eq!(failure.message, "the job panicked: the clock broke");
             assert!(shared.activity().0.is_none(), "nothing runs");
-            assert!(shared.in_flight.lock().unwrap().is_empty());
+            assert!(shared.entries.lock().unwrap().in_flight.is_empty());
 
             let (second, _, mut second_events) = index_job(vec![]);
             assert!(matches!(shared.submit(second), Ok(false)));
