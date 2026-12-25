@@ -411,6 +411,25 @@ pub(crate) fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+/// How many bytes a raw Snappy stream may declare for each of its own. No element of a stream
+/// gives more than 64 bytes for the 3 it takes, so a stream that declares more is damaged.
+const SNAPPY_RATIO: usize = 22;
+
+/// The bytes a raw Snappy stream holds. One that declares more than `SNAPPY_RATIO` bytes for each
+/// of its own is refused before they are allocated: a broken length would allocate up to 4 GiB.
+pub(crate) fn snappy(stream: &[u8]) -> Result<Vec<u8>, String> {
+    let declared = snap::raw::decompress_len(stream).map_err(|error| error.to_string())?;
+    if declared > stream.len().saturating_mul(SNAPPY_RATIO) {
+        return Err(format!(
+            "a Snappy stream that declares {declared} bytes, more than its {} can hold",
+            stream.len()
+        ));
+    }
+    snap::raw::Decoder::new()
+        .decompress_vec(stream)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

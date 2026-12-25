@@ -18,7 +18,7 @@ use std::io::{ErrorKind, Read};
 use std::ops::Bound;
 use std::path::Path;
 
-use crate::varint;
+use crate::{snappy, varint};
 
 /// Reads the folder `dir`, keeping the entries of the keys for which `keep` holds; the values of
 /// other keys are not copied. `pinning` runs once the MANIFEST is read and before any table or log
@@ -499,8 +499,7 @@ fn block<'a>(table: &'a [u8], handle: &Handle) -> Result<Cow<'a, [u8]>, String> 
     let (contents, compression) = checked.split_at(checked.len() - 1);
     match compression[0] {
         0 => Ok(Cow::Borrowed(contents)),
-        1 => snap::raw::Decoder::new()
-            .decompress_vec(contents)
+        1 => snappy(contents)
             .map(Cow::Owned)
             .map_err(|error| format!("a Snappy block that does not decompress: {error}")),
         other => Err(format!("a block with the unknown compression type {other}")),

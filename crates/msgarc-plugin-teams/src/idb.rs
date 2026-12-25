@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::leveldb::{Keys, Snapshot};
-use crate::varint;
+use crate::{snappy, varint};
 
 /// The comparator name IndexedDB gives its LevelDB. Another name: the folder is not an IndexedDB.
 const COMPARATOR: &str = "idb_cmp1";
@@ -326,12 +326,10 @@ impl<'s> Idb<'s> {
                     }
                     Cow::Owned(blob)
                 }
-                Some(2) => {
-                    let whole = snap::raw::Decoder::new().decompress_vec(&bytes[start..]);
-                    Cow::Owned(
-                        whole.map_err(|error| Unreadable::Envelope(format!("Snappy: {error}")))?,
-                    )
-                }
+                Some(2) => Cow::Owned(
+                    snappy(&bytes[start..])
+                        .map_err(|error| Unreadable::Envelope(format!("Snappy: {error}")))?,
+                ),
                 _ => {
                     return Err(envelope(
                         "a value that needs a processing this reader does not know",
@@ -1049,6 +1047,18 @@ mod tests {
             record(b"\x01\xff\x11\x01\x05\x00"),
             Err(Unreadable::Blob(_))
         ));
+        // Snappy that gives 21 bytes for each of its own reads; one that declares 1 MiB for its 7
+        // is refused by its declared length.
+        let envelope = [&b"\xff\x10\xff\x0f\"\x80\x80\x04"[..], &[b'a'; 1 << 16]].concat();
+        let packed = snap::raw::Encoder::new().compress_vec(&envelope).unwrap();
+        assert!(packed.len() * 21 < envelope.len(), "{}", packed.len());
+        let unpacked = record(&[&b"\x01\xff\x11\x02"[..], &packed].concat()).unwrap();
+        assert_eq!(unpacked, envelope[2..]);
+        let declared = record(b"\x01\xff\x11\x02\x80\x80\x40\x00a\x00b");
+        assert!(
+            matches!(&declared, Err(Unreadable::Envelope(reason)) if reason.contains("more than")),
+            "{declared:?}"
+        );
     }
 
     #[test]
