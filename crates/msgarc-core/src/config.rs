@@ -811,14 +811,28 @@ fn schedule(
                 .collect::<Result<Vec<_>>>()?;
             When::At(times)
         }
-        (None, Some(minutes)) => Duration::try_from_secs_f64(minutes * 60.0)
-            .ok()
-            .filter(|every| *every >= Duration::from_secs(60))
-            .filter(|every| i64::try_from(every.as_millis()).is_ok())
-            .map(When::Every)
-            .ok_or_else(|| {
-                fail("every_minutes must be a number of minutes, 1 or more".to_string())
-            })?,
+        (None, Some(minutes)) => {
+            // Multiplied after the conversion, as `retry_after_minutes`. The scheduler counts in
+            // milliseconds of an i64.
+            let every = Duration::try_from_secs_f64(minutes)
+                .ok()
+                .and_then(|minutes| minutes.checked_mul(60))
+                .filter(|every| i64::try_from(every.as_millis()).is_ok());
+            match every {
+                Some(every) if every >= Duration::from_secs(60) => When::Every(every),
+                None if minutes > 1.0 => {
+                    return Err(fail(format!(
+                        "every_minutes is too large: at most {} minutes",
+                        i64::MAX / 60_000
+                    )));
+                }
+                _ => {
+                    return Err(fail(
+                        "every_minutes must be a number of minutes, 1 or more".to_string(),
+                    ));
+                }
+            }
+        }
         _ => {
             return Err(fail(
                 "exactly one of at or every_minutes must be set".to_string(),
@@ -1431,9 +1445,10 @@ nested = {{ on = true, names = ['a'] }}
             ("every_minutes = 0.5", "every_minutes"),
             ("every_minutes = -5", "every_minutes"),
             ("every_minutes = nan", "every_minutes"),
-            ("every_minutes = inf", "every_minutes"),
-            ("every_minutes = 1e17", "every_minutes"),
-            ("every_minutes = 1e300", "every_minutes"),
+            ("every_minutes = 0.5", "1 or more"),
+            ("every_minutes = inf", "every_minutes is too large"),
+            ("every_minutes = 1e17", "every_minutes is too large"),
+            ("every_minutes = 1e300", "every_minutes is too large"),
             ("every_minutes = 15\nsource = 'chat'", "chat"),
             (
                 "every_minutes = 15\nsource = 'mail'\nstages = ['index']",
@@ -1443,8 +1458,15 @@ nested = {{ on = true, names = ['a'] }}
             let message = config_error(&entry(keys));
             assert!(message.contains(expected), "{keys}: {message}");
         }
-        // The smallest interval is one minute.
+        // The smallest interval is one minute, and the largest one whose milliseconds an i64 holds.
         assert!(parse(&entry("every_minutes = 1")).is_ok());
+        let largest = i64::MAX / 60_000;
+        assert!(parse(&entry(&format!("every_minutes = {largest}"))).is_ok());
+        let message = config_error(&entry(&format!("every_minutes = {}", largest + 1)));
+        assert!(
+            message.contains(&format!("at most {largest} minutes")),
+            "{message}"
+        );
     }
 
     #[test]
