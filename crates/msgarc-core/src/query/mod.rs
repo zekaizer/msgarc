@@ -967,13 +967,23 @@ impl Archive<'_> {
         let terms = match_terms(query.text);
 
         // Fusion units, each with its semantic rank and its keyword rank: its place among the units in
-        // the order of their best items, so that the items of one chunk take one rank.
+        // the order of their best items, so that the items of one chunk take one rank. Chunks of one
+        // text are one unit, the first of them in keyword order and then in semantic order, and take
+        // one rank in each ranking.
+        let mut by_text: std::collections::HashMap<Vec<u8>, Unit> = Default::default();
+        let mut one = |unit: Unit| -> QueryResult<Unit> {
+            match unit {
+                Unit::Chunk(chunk) => Ok(*by_text.entry(self.text_hash(chunk)?).or_insert(unit)),
+                Unit::Item(_) => Ok(unit),
+            }
+        };
         let mut units: Vec<Unit> = Vec::new();
         let mut keyword_rank: std::collections::HashMap<Unit, usize> = Default::default();
         for hit in &found {
             let unit = if fusing {
-                self.chunk_of(hit.id, visible.deny)?
-                    .map_or(Unit::Item(hit.id), Unit::Chunk)
+                one(self
+                    .chunk_of(hit.id, visible.deny)?
+                    .map_or(Unit::Item(hit.id), Unit::Chunk))?
             } else {
                 Unit::Item(hit.id)
             };
@@ -982,17 +992,18 @@ impl Archive<'_> {
                 units.push(unit);
             }
         }
-        let semantic_rank: std::collections::HashMap<Unit, usize> = by_meaning
-            .iter()
-            .enumerate()
-            .map(|(rank, (chunk, _))| (Unit::Chunk(*chunk), rank))
-            .collect();
-        let meets: std::collections::HashMap<i64, i64> = by_meaning.iter().copied().collect();
+        let mut semantic_rank: std::collections::HashMap<Unit, usize> = Default::default();
         for (chunk, _) in &by_meaning {
-            if !keyword_rank.contains_key(&Unit::Chunk(*chunk)) {
-                units.push(Unit::Chunk(*chunk));
+            let unit = one(Unit::Chunk(*chunk))?;
+            let rank = semantic_rank.len();
+            if let std::collections::hash_map::Entry::Vacant(slot) = semantic_rank.entry(unit) {
+                slot.insert(rank);
+                if !keyword_rank.contains_key(&unit) {
+                    units.push(unit);
+                }
             }
         }
+        let meets: std::collections::HashMap<i64, i64> = by_meaning.iter().copied().collect();
         let score = |unit: &Unit| {
             let part =
                 |rank: Option<&usize>| rank.map_or(0.0, |rank| 1.0 / (RRF_K + *rank as f64 + 1.0));
@@ -1000,7 +1011,6 @@ impl Archive<'_> {
         };
         // Stable: a tie keeps the keyword order, then the semantic order.
         units.sort_by(|a, b| score(b).total_cmp(&score(a)));
-        let mut seen_texts = HashSet::new();
         // The hit that shows each item as a line.
         let mut shown: std::collections::HashMap<i64, usize> = Default::default();
         // Where the line of each item that matched starts: once per item, which windows can share.
@@ -1015,13 +1025,7 @@ impl Archive<'_> {
                     let row = self.item(visible, id)?;
                     self.window(visible, &row, 2, 2)?
                 }
-                Unit::Chunk(chunk) => {
-                    // Units with the same text are one.
-                    if !seen_texts.insert(self.text_hash(chunk)?) {
-                        continue;
-                    }
-                    self.chunk_rows(visible, chunk)?
-                }
+                Unit::Chunk(chunk) => self.chunk_rows(visible, chunk)?,
             };
             let Some(first) = rows.first() else { continue };
             let anchor = match unit {

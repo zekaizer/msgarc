@@ -706,6 +706,110 @@ fn the_matches_of_one_chunk_take_one_keyword_rank() {
 }
 
 #[test]
+fn chunks_of_the_same_text_are_one_unit_with_one_rank_in_each_ranking() {
+    fn item(container: &str, name: &str, id: &str, ts_ms: i64, text: &str) -> NewItem {
+        NewItem {
+            container_aliases: Vec::new(),
+            reference: None,
+            src_item_id: id.into(),
+            container_id: container.into(),
+            container_name: Some(name.into()),
+            sender_id: None,
+            sender_name: "홍길동".into(),
+            ts_ms,
+            seq: None,
+            title: None,
+            text: text.into(),
+            reply_to: None,
+            attachments: vec![],
+            extra: None,
+            recipients: vec![],
+            folder: None,
+            restriction_mask: 0,
+            category: None,
+            edited_ms: None,
+            reactions: None,
+        }
+    }
+    // By meaning to `회의`: the same text in three rooms of one name first, then `미팅 끝나고 저녁`,
+    // then the two keyword matches, which hold two more topics.
+    let same = "미팅 일정 잡자";
+    let w = world(&of(&[
+        plain("k1", "회의 저녁 숙소"),
+        plain("k2", "회의 점심 비행기"),
+        plain("q", "미팅 끝나고 저녁"),
+        plain("d", same),
+    ]));
+    let source = w.store.source("chat-main").unwrap().unwrap().id;
+    let tx = w.store.begin().unwrap();
+    for room in ["room2", "room3"] {
+        tx.upsert_item(
+            source,
+            &item(room, "가족방", room, DAY + 3 * HOUR, same),
+            0,
+            false,
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+    embed(
+        &w.store,
+        &w.config,
+        &w.source.embedder,
+        &Fixed,
+        &KST,
+        EmbedOptions::default(),
+        &crate::pipeline::Job::cli(),
+    )
+    .unwrap();
+    let copies: i64 = w
+        .store
+        .conn()
+        .query_row(
+            "SELECT max(n) FROM (SELECT count(*) AS n FROM chunks GROUP BY text_hash)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(copies, 3);
+    // A keyword match below the two by BM25 and in no chunk: keyword rank 2 alone.
+    let late = "회의 자료는 내일 오전까지 메일로 보내 주세요";
+    let tx = w.store.begin().unwrap();
+    tx.upsert_item(
+        source,
+        &item("work", "팀방", "r", DAY + 20 * HOUR, late),
+        0,
+        false,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Ok);
+    let anchors: Vec<String> = result
+        .hits
+        .iter()
+        .map(|hit| w.text(hit.anchor_item_id))
+        .collect();
+    assert_eq!(
+        anchors.iter().filter(|text| *text == same).count(),
+        1,
+        "{anchors:?}"
+    );
+    let at = |text: &str| {
+        anchors
+            .iter()
+            .position(|anchor| anchor == text)
+            .unwrap_or_else(|| panic!("{text}: {anchors:?}"))
+    };
+    // Semantic rank 1 (1/62) is above keyword rank 2 (1/63); with the copies at ranks 1 and 2 it
+    // would be rank 3 (1/64).
+    assert!(at("미팅 끝나고 저녁") < at(late), "{anchors:?}");
+}
+
+#[test]
 fn a_chunk_is_one_hit_with_its_items_as_lines() {
     let items = [
         (
