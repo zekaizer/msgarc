@@ -1502,6 +1502,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn files_of_the_version_that_go_once_they_are_open_are_read_whole() {
+        let whole = read(&golden(), everything, &mut || {}).unwrap();
+        let (_dir, leveldb) = copy();
+        let pinned = pin(&leveldb, &mut || {}).unwrap();
+        // A compaction deletes the tables it merged and a flush the log it wrote out.
+        for name in [TABLE_OF_PASS_2, TABLE_OF_PASS_3, LOG] {
+            fs::remove_file(leveldb.join(name)).unwrap();
+        }
+        let snapshot = pinned.read(&everything).unwrap();
+        assert!(snapshot.damage().is_empty(), "{:?}", snapshot.damage());
+        let (files, all) = (snapshot.files(), whole.files());
+        assert_eq!(
+            (files.tables, files.logs, files.bytes, files.unfinished),
+            (all.tables, all.logs, all.bytes, all.unfinished)
+        );
+        let entries = |snapshot: &Snapshot| -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+            snapshot
+                .live(&[])
+                .map(|entry| (entry.key.to_vec(), entry.sequence, entry.value.to_vec()))
+                .collect()
+        };
+        assert_eq!(entries(&snapshot), entries(&whole));
+    }
+
+    #[test]
     fn a_table_the_manifest_does_not_name_is_not_read() {
         let (_dir, leveldb) = copy();
         fs::write(

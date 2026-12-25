@@ -443,7 +443,7 @@ A key that is not in the table fails the run.
 
 - A damaged table or block can hold the stores its keys span, and fails the accounts of those stores only. A damaged log record can hold any key and fails every account. `fetch` decodes the values of its own account only, so a value of another account that does not decode, or whose blob file is gone, does not fail this source.
 - A record that the end of a log cuts short is not damage. Teams had not finished writing it, so it was never committed, and the plugin does not read it. `--stats` counts it as an unfinished log record. Zeros where a crash cut a preallocated log short are not damage either: as in LevelDB, a header of type 0 and length 0 ends its block. A MANIFEST whose last edit the end of the file cuts short gives the version before that edit.
-- A table, log or blob file that is gone when the plugin opens it means that Teams moved on during the read. The plugin reads the folder again, up to 3 reads in all, and only a file still gone after the third is damage.
+- A table, log or blob file that is gone when the plugin opens it means that Teams moved on during the read. The plugin reads the folder again, up to 3 reads in all, and only a file still gone after the third is damage. A table or log that Teams deletes once the plugin holds it open stays readable through the plugin's handle. Not checked on Windows: whether a file that Teams deleted while another process still held it open can stay under its name and fail to open with an error other than a missing file, which fails the run.
 - A folder that is not an IndexedDB fails the run whatever the account: no `CURRENT`, a MANIFEST that does not parse, another comparator than IndexedDB's, or an I/O error other than a missing file.
 
 ### Limits
