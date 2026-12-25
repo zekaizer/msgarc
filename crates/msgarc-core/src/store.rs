@@ -299,9 +299,17 @@ impl Store {
     }
 
     /// Opens the index file `number` of a cold source as [`Store::open`] opens the archive. A new
-    /// file takes the number.
+    /// file takes the number; a file of another number is refused.
     pub fn open_cold(path: &Path, number: i64) -> Result<Store> {
         let mut store = Store::open(path)?;
+        if let Some(found) = store.meta(COLD_NO)?
+            && found != number.to_string()
+        {
+            return Err(Error::Config(format!(
+                "{} is the index file of cold source number {found:?}, not {number}; delete it, and the next ingest of the source builds it again",
+                path.display()
+            )));
+        }
         if store.cold.is_none() {
             let tx = store.begin()?;
             tx.set_meta(COLD_NO, &number.to_string())?;

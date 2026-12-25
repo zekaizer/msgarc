@@ -352,6 +352,31 @@ mod tests {
     }
 
     #[test]
+    fn an_index_file_of_another_number_is_refused_and_keeps_its_items() {
+        let fixture = Fixture::new();
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", "본문")]));
+        fixture.run("cold-b", &Fake::new(vec![item("n1", "b:1", "회의")]));
+        let (first, second) = (file(fixture.dir.path(), 1), file(fixture.dir.path(), 2));
+        std::fs::remove_file(&first).unwrap();
+        std::fs::rename(&second, &first).unwrap();
+
+        let error = fixture
+            .run("cold-a", &Fake::new(vec![item("m2", "a:2", "점심")]))
+            .error
+            .unwrap_or_default();
+        assert!(
+            error.contains(&first.display().to_string()) && error.contains('2'),
+            "{error}"
+        );
+        let index = fixture.index(1);
+        assert_eq!(
+            one::<String>(&index, "SELECT value FROM meta WHERE key = 'cold_no'"),
+            "2"
+        );
+        assert_eq!(refs(&index), ["b:1"]);
+    }
+
+    #[test]
     fn an_index_file_built_again_shares_no_wal_or_shm_with_a_reader_of_the_deleted_one() {
         let fixture = Fixture::new();
         let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);

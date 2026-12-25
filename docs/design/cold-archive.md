@@ -18,7 +18,7 @@ A cold source is searched through an index of its own and read from its files. T
 
 ## Storage
 
-- `<data folder>/cold/<n>.db` has the schema of `archive.db`. `sources.cold_no` in `archive.db` holds `n`, from 1, never used again. The source's cursor is in the cold file, in one transaction with its items; its `job_runs` rows are in `archive.db`.
+- `<data folder>/cold/<n>.db` has the schema of `archive.db`. `sources.cold_no` in `archive.db` holds `n`, from 1, never used again. The file holds its `n` in `meta` under `cold_no`; a file at `cold/<n>.db` that holds another number, such as one restored from another backup, is refused: the ingest of the source and the migration at the start of the daemon fail with an error that names the file, and write nothing of the source into it. Deleting it lets the next ingest build it again. The source's cursor is in the cold file, in one transaction with its items; its `job_runs` rows are in `archive.db`.
 - Row ids of items and containers start at `n * 2^40`. Ids stay below 2^53, the largest integer every JSON client reads exactly, for up to 8,191 cold sources.
 - `items.text` is empty and `items.extra` NULL. `content_hash` is made from the text as for any item, so a second ingest sees a change.
 - `item_refs` holds the places of a text: an item that arrives again with the same text and another `ref`, such as the same mail in a second file, gains a row, at most 8. An item whose text changed loses the places of the old one.
