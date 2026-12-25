@@ -7,12 +7,12 @@ use std::io::Write;
 use std::time::Duration;
 
 use msgarc_plugin_mail::category::{Rule, Rules};
-use msgarc_plugin_mail::{CURSOR_EVERY, Originals, Server, Stream, connect, mail, password};
-use msgarc_protocol::{
-    Capabilities, Describe, Op, PROTOCOL_VERSION, Record, Secrets, log, request, write,
+use msgarc_plugin_mail::{
+    CURSOR_EVERY, Keys, Originals, Plugin, Server, Stream, connect, mail, password,
 };
+use msgarc_protocol::{Record, Secrets, log, write};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 const CURSOR_VERSION: u32 = 1;
 
@@ -78,61 +78,36 @@ struct Position {
 type Session = imap::Session<Box<dyn Stream>>;
 
 fn main() {
-    if let Err(message) = run() {
-        eprintln!("msgarc-plugin-imap: {message}");
-        std::process::exit(1);
-    }
+    msgarc_plugin_mail::run::<Config>();
 }
 
-fn run() -> Result<(), String> {
-    let request = request()?;
-    let config: Config = serde_json::from_value(request.config)
-        .map_err(|e| format!("[source.config] is not valid: {e}"))?;
-    let rules = Rules::new(config.categories.clone(), config.default_categories)
-        .map_err(|e| format!("[source.config] is not valid: {e}"))?;
-    let mut out = std::io::stdout().lock();
-    let originals = Originals::new(&request.state_dir, config.attachment_max_bytes);
-    match request.op {
-        Op::Describe => {
-            let describe = Describe {
-                protocol: PROTOCOL_VERSION,
-                name: "imap".to_string(),
-                kind: "email".to_string(),
-                restrictions: config.restrictions,
-                capabilities: Capabilities {
-                    incremental: true,
-                    deletes: false,
-                    // Also with `attachments = false`: the originals kept before are still read.
-                    attachments: true,
-                    discard: true,
-                    annotate: true,
-                    read: false,
-                },
-                annotator: Some(rules.annotator()),
-            };
-            write(&mut out, &describe)
+impl Plugin for Config {
+    const NAME: &'static str = "imap";
+    const CURSOR_VERSION: u32 = CURSOR_VERSION;
+    type Cursor = Cursor;
+
+    fn keys(&self) -> Keys<'_> {
+        Keys {
+            restrictions: &self.restrictions,
+            attachments: self.attachments,
+            attachment_max_bytes: self.attachment_max_bytes,
+            categories: &self.categories,
+            default_categories: self.default_categories,
         }
-        Op::Fetch => {
-            let cursor = match request.cursor {
-                None | Some(Value::Null) => Cursor::default(),
-                Some(value) => serde_json::from_value::<Cursor>(value)
-                    .ok()
-                    .filter(|cursor| cursor.v == CURSOR_VERSION)
-                    .ok_or(
-                        "the cursor is not one this plugin wrote; run a full re-ingest (--full)",
-                    )?,
-            };
-            let mut session = login(&config, &request.secrets)?;
-            let keep = config.attachments.then_some(&originals);
-            let result = fetch(&mut session, &config, cursor, keep, &rules, &mut out);
-            let _ = session.logout();
-            result?;
-            write(&mut out, &Record::<Value>::Done)
-        }
-        Op::Attachment => originals.answer(request.reference.as_deref(), &mut out),
-        Op::Discard => write(&mut out, &originals.discard(&request.hashes)?),
-        Op::Annotate => msgarc_plugin_mail::annotate(&rules, &mut out),
-        Op::Read => Err("this plugin reads no text again".to_string()),
+    }
+
+    fn fetch(
+        &self,
+        secrets: &Secrets,
+        cursor: Cursor,
+        originals: Option<&Originals>,
+        rules: &Rules,
+        out: &mut impl Write,
+    ) -> Result<(), String> {
+        let mut session = login(self, secrets)?;
+        let result = fetch(&mut session, self, cursor, originals, rules, out);
+        let _ = session.logout();
+        result
     }
 }
 

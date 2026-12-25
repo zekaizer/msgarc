@@ -1,6 +1,7 @@
 //! What the mail plugins `msgarc-plugin-imap` and `msgarc-plugin-pop3` share (ADR 0005): the
-//! mapping of a mail to an item, the connection to the server, and the originals of attachments.
-//! `docs/design/plugins.md`, "Mail plugins", describes their configuration.
+//! answers to every op but the fetch itself, the mapping of a mail to an item, the connection to the
+//! server, and the originals of attachments. `docs/design/plugins.md`, "Mail plugins", describes
+//! their configuration.
 
 pub mod category;
 pub mod mail;
@@ -12,9 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
+use category::{Rule, Rules};
 use msgarc_protocol::{
-    Annotation, DATA_BYTES, Discarded, Missing, Part, Record, SecretError, Secrets, write,
+    Annotation, Capabilities, DATA_BYTES, Describe, Discarded, Missing, Op, PROTOCOL_VERSION, Part,
+    Record, SecretError, Secrets, request, write,
 };
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 /// A cursor follows at most this many mails.
@@ -30,6 +34,97 @@ pub struct Server<'a> {
     pub tls: bool,
     pub ca_file: Option<&'a str>,
     pub timeout: Duration,
+}
+
+/// What a plugin that reads mail from a server has of its own: its `[source.config]`, its cursor and
+/// its fetch. [`run`] answers every op with it.
+pub trait Plugin: DeserializeOwned {
+    /// The `name` that `describe` answers; the program is `msgarc-plugin-<NAME>`.
+    const NAME: &'static str;
+    /// The `v` of the cursor that this version writes. A cursor with another `v` fails a fetch.
+    const CURSOR_VERSION: u32;
+    type Cursor: Default + DeserializeOwned;
+
+    fn keys(&self) -> Keys<'_>;
+
+    /// Writes the items after `cursor` and the cursors, but not `done`. `originals` is None when
+    /// the configuration keeps no originals.
+    fn fetch(
+        &self,
+        secrets: &Secrets,
+        cursor: Self::Cursor,
+        originals: Option<&Originals>,
+        rules: &Rules,
+        out: &mut impl Write,
+    ) -> Result<(), String>;
+}
+
+/// The keys of `[source.config]` that [`run`] reads.
+pub struct Keys<'a> {
+    pub restrictions: &'a [String],
+    pub attachments: bool,
+    pub attachment_max_bytes: Option<u64>,
+    pub categories: &'a [Rule],
+    pub default_categories: bool,
+}
+
+/// The `main` of the plugin `P`: answers the request, and on a failure writes it to stderr and
+/// exits with code 1.
+pub fn run<P: Plugin>() {
+    if let Err(message) = answer::<P>() {
+        eprintln!("msgarc-plugin-{}: {message}", P::NAME);
+        std::process::exit(1);
+    }
+}
+
+fn answer<P: Plugin>() -> Result<(), String> {
+    let request = request()?;
+    let config: P = serde_json::from_value(request.config)
+        .map_err(|e| format!("[source.config] is not valid: {e}"))?;
+    let keys = config.keys();
+    let rules = Rules::new(keys.categories.to_vec(), keys.default_categories)
+        .map_err(|e| format!("[source.config] is not valid: {e}"))?;
+    let mut out = std::io::stdout().lock();
+    let originals = Originals::new(&request.state_dir, keys.attachment_max_bytes);
+    match request.op {
+        Op::Describe => {
+            let describe = Describe {
+                protocol: PROTOCOL_VERSION,
+                name: P::NAME.to_string(),
+                kind: "email".to_string(),
+                restrictions: keys.restrictions.to_vec(),
+                capabilities: Capabilities {
+                    incremental: true,
+                    deletes: false,
+                    // Also with `attachments = false`: the originals kept before are still read.
+                    attachments: true,
+                    discard: true,
+                    annotate: true,
+                    read: false,
+                },
+                annotator: Some(rules.annotator()),
+            };
+            write(&mut out, &describe)
+        }
+        Op::Fetch => {
+            let cursor = match request.cursor {
+                None | Some(Value::Null) => P::Cursor::default(),
+                Some(value) => (value["v"] == P::CURSOR_VERSION)
+                    .then(|| serde_json::from_value(value).ok())
+                    .flatten()
+                    .ok_or(
+                        "the cursor is not one this plugin wrote; run a full re-ingest (--full)",
+                    )?,
+            };
+            let keep = keys.attachments.then_some(&originals);
+            config.fetch(&request.secrets, cursor, keep, &rules, &mut out)?;
+            write(&mut out, &Record::<Value>::Done)
+        }
+        Op::Attachment => originals.answer(request.reference.as_deref(), &mut out),
+        Op::Discard => write(&mut out, &originals.discard(&request.hashes)?),
+        Op::Annotate => annotate(&rules, &mut out),
+        Op::Read => Err("this plugin reads no text again".to_string()),
+    }
 }
 
 /// The originals of attachments that the plugin owns (ADR 0008): one file per content under
