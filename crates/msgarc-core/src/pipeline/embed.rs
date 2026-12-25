@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use jiff::tz::TimeZone;
 use rusqlite::params;
 
-use super::chunk::{self, chunk_lines, chunk_text};
+use super::chunk;
 use super::{Job, Progress};
 use crate::clock::Clock;
 use crate::config::Config;
@@ -239,16 +239,15 @@ fn run(
         let (batch, rest) = remaining.split_at(take);
         let mut texts = Vec::with_capacity(batch.len());
         let mut chunks = Vec::with_capacity(batch.len());
+        let mut built = chunk::Texts::default();
         for (chunk_id, hash) in batch {
-            let Some((source, container, lines)) = chunk_lines(store, *chunk_id)? else {
-                continue;
-            };
-            match chunk_text(&source, &container, &lines, &config.chunk, tz, hash) {
+            match built.text(store, *chunk_id, &config.chunk, tz, hash)? {
                 Some(text) => {
                     texts.push(text);
                     chunks.push(*hash);
                 }
-                // Its items no longer give this chunk: chunk its container again on the next run.
+                // Its items no longer give this chunk: chunk its container again on the next run. A
+                // chunk that is gone marks nothing.
                 None => {
                     store.conn().execute(
                         "UPDATE containers SET dirty_from_ms = min(coalesce(dirty_from_ms, k.ts_start), k.ts_start)

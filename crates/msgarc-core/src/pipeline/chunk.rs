@@ -2,8 +2,11 @@
 //!
 //! A container's items are cut into sessions at gaps longer than `session_gap`, a session into chunks
 //! of at most `max_chars` characters at item boundaries, and an item longer than that at paragraph,
-//! line and sentence boundaries. The chunk text is not stored: `chunk_text` builds it again from the
-//! chunk's items, and the `text_hash` tells which piece of a split item a chunk is.
+//! line and sentence boundaries. The chunk text is not stored: `Texts` builds it again from the chunk's
+//! items, and the `text_hash` tells which piece of a split item a chunk is.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use jiff::tz::TimeZone;
 use rusqlite::{OptionalExtension, params};
@@ -184,20 +187,40 @@ pub fn plan(
     plans
 }
 
-/// The text of a stored chunk, built again from its items: the plan of those items whose hash is the
-/// chunk's. None when the items no longer give that chunk.
-pub fn chunk_text(
-    source: &str,
-    container: &str,
-    lines: &[Line],
-    config: &ChunkConfig,
-    tz: &TimeZone,
-    hash: &[u8; 32],
-) -> Option<String> {
-    plan(source, container, lines, config, tz)
-        .into_iter()
-        .find(|plan| &plan.hash == hash)
-        .map(|plan| plan.text)
+/// The texts of stored chunks, built again from their items. Each set of items is planned once, so
+/// that the pieces of a split item cost one plan; one value serves one batch of the embed stage and
+/// holds the plans of its chunks.
+#[derive(Default)]
+pub struct Texts {
+    /// By the item ids of a chunk in container order.
+    plans: HashMap<Vec<i64>, Vec<Plan>>,
+}
+
+impl Texts {
+    /// The text of `chunk`: the plan of its items whose hash is `hash`. None when the chunk is gone
+    /// or its items no longer give it.
+    pub fn text(
+        &mut self,
+        store: &Store,
+        chunk: i64,
+        config: &ChunkConfig,
+        tz: &TimeZone,
+        hash: &[u8; 32],
+    ) -> Result<Option<String>> {
+        let plans = match self.plans.entry(chunk_items(store, chunk)?) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let Some((source, container, lines)) = chunk_lines(store, chunk)? else {
+                    return Ok(None);
+                };
+                entry.insert(plan(&source, &container, &lines, config, tz))
+            }
+        };
+        Ok(plans
+            .iter()
+            .find(|plan| &plan.hash == hash)
+            .map(|plan| plan.text.clone()))
+    }
 }
 
 /// The fingerprint of the chunk settings kept in `meta`; a change chunks everything again. The time
@@ -319,6 +342,18 @@ pub fn rechunk(
         done += 1;
     }
     Ok(done)
+}
+
+/// The item ids of a stored chunk in container order.
+fn chunk_items(store: &Store, chunk: i64) -> Result<Vec<i64>> {
+    let mut statement = store.conn().prepare_cached(
+        "SELECT i.id FROM chunk_items ci JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1
+         ORDER BY i.ts_ms, i.seq, i.id",
+    )?;
+    let ids = statement
+        .query_map([chunk], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
 }
 
 /// The source name, container name and lines of a stored chunk, for building its text again.
@@ -503,27 +538,15 @@ mod tests {
         );
         assert_eq!(plans[1].items, [1]);
         let a_piece = &plans[2];
+        let piece_of = |lines: &[Line]| {
+            plan("mail", "견적", lines, &settings(30, 100), &KST)
+                .into_iter()
+                .find(|plan| plan.hash == a_piece.hash)
+                .map(|plan| plan.text)
+        };
+        assert_eq!(piece_of(&[line(9, -1, "앞")]), None);
         assert_eq!(
-            chunk_text(
-                "mail",
-                "견적",
-                &[line(9, -1, "앞")],
-                &settings(30, 100),
-                &KST,
-                &a_piece.hash
-            ),
-            None
-        );
-        let lines = [mail_line()];
-        assert_eq!(
-            chunk_text(
-                "mail",
-                "견적",
-                &lines,
-                &settings(30, 100),
-                &KST,
-                &a_piece.hash
-            ),
+            piece_of(&[mail_line()]),
             Some(a_piece.text.clone()),
             "a piece is found by its hash"
         );
@@ -789,6 +812,67 @@ mod tests {
     }
 
     #[test]
+    fn the_pieces_of_a_split_item_are_built_again_from_one_plan() {
+        let store = Store::open_in_memory().unwrap();
+        let source = store.create_source("mail", "mail", "fake", 0).unwrap().id;
+        let config = settings(30, 100);
+        // "홍길동: " leaves 95 characters, so every sentence of 84 is one piece.
+        let body: String = (0..10)
+            .map(|i| format!("{}{i}. ", "가".repeat(81)))
+            .collect();
+        add(
+            &store,
+            source,
+            &[item("a", 0, "앞"), item("m", 1, &body), item("b", 2, "뒤")],
+        );
+        rechunked(&store, &config);
+        let stored: Vec<(i64, Vec<u8>)> = store
+            .conn()
+            .prepare("SELECT id, text_hash FROM chunks ORDER BY ts_start, part_no")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stored.len(),
+            12,
+            "the item before, ten pieces, the item after"
+        );
+        let container: i64 = store
+            .conn()
+            .query_row("SELECT id FROM containers", [], |row| row.get(0))
+            .unwrap();
+        let lines = lines(&store, container, i64::MIN).unwrap();
+        let planned: Vec<String> = plan("mail", "가족방", &lines, &config, &KST)
+            .into_iter()
+            .map(|plan| plan.text)
+            .collect();
+        let mut texts = Texts::default();
+        let built: Vec<String> = stored
+            .iter()
+            .map(|(chunk, hash)| {
+                texts
+                    .text(
+                        &store,
+                        *chunk,
+                        &config,
+                        &KST,
+                        &hash.clone().try_into().unwrap(),
+                    )
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(built, planned);
+        assert_eq!(
+            texts.plans.len(),
+            3,
+            "one plan for each set of items, not one for each piece"
+        );
+    }
+
+    #[test]
     fn only_the_session_around_a_change_is_chunked_again() {
         let store = Store::open_in_memory().unwrap();
         let source = store
@@ -866,17 +950,17 @@ mod tests {
         assert_eq!(chunks(&store).len(), 1, "both items are one session now");
         assert_eq!(rechunked(&store, &settings(30, 1200)), 1);
         assert_eq!(hashes(&store), first, "the same text, the same hash");
-        let (source, container, lines) = chunk_lines(&store, chunks(&store)[0].0).unwrap().unwrap();
         assert_eq!(
-            chunk_text(
-                &source,
-                &container,
-                &lines,
-                &settings(30, 1200),
-                &KST,
-                &first[0].clone().try_into().unwrap()
-            )
-            .unwrap(),
+            Texts::default()
+                .text(
+                    &store,
+                    chunks(&store)[0].0,
+                    &settings(30, 1200),
+                    &KST,
+                    &first[0].clone().try_into().unwrap()
+                )
+                .unwrap()
+                .unwrap(),
             "[chat-main / 가족방 / 2026-11-27]\n홍길동: 하나"
         );
     }
