@@ -358,7 +358,7 @@ async fn status(
             )?;
             Some(NextLine {
                 entry: entry.name.clone(),
-                at: crate::control::local_time(at.as_millisecond()),
+                at: crate::control::local_time(at.as_millisecond(), &tz),
             })
         })
         .collect();
@@ -368,7 +368,10 @@ async fn status(
         embed,
         running,
         queued,
-        last: last.into_iter().map(LastLine::from_run).collect(),
+        last: last
+            .into_iter()
+            .map(|run| LastLine::from_run(run, &tz))
+            .collect(),
         next,
         unmatched_self_names: unmatched
             .into_iter()

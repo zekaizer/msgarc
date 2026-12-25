@@ -438,7 +438,10 @@ mod tests {
         })
         .unwrap();
         let noon = utc("2026-11-28T03:00:00Z").as_millisecond();
-        assert_eq!(next[0].at, crate::control::local_time(noon));
+        assert_eq!(
+            next[0].at,
+            crate::control::local_time(noon, &TimeZone::system())
+        );
 
         // The scheduler looks at "noon" before "poll", which comes due at the same time.
         daemon.clock.set(utc("2026-11-28T03:00:01Z"));
@@ -480,8 +483,8 @@ mod tests {
         .unwrap();
         let tomorrow = utc("2026-11-02T06:30:00Z");
         assert_eq!(
-            next[0].at,
-            crate::control::local_time(tomorrow.as_millisecond())
+            next[0].at, "2026-11-02T01:30:00-05:00",
+            "in the zone of the clock"
         );
 
         daemon.clock.set(utc("2026-11-02T06:30:01Z"));
@@ -620,7 +623,10 @@ mod tests {
             next,
             [NextLine {
                 entry: "index".to_string(),
-                at: crate::control::local_time(utc("2026-11-28T01:30:00Z").as_millisecond()),
+                at: crate::control::local_time(
+                    utc("2026-11-28T01:30:00Z").as_millisecond(),
+                    &TimeZone::system(),
+                ),
             }],
             "status shows the entries that run"
         );
