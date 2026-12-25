@@ -1,10 +1,14 @@
 //! Starting the process of a plugin and waiting for it.
 
-use std::process::{Command, ExitStatus, Stdio};
+use std::io::BufReader;
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::{PluginError, ProcessPlugin};
+use msgarc_protocol::MAX_LINE_BYTES;
+
+use super::{Cancel, PluginError, ProcessPlugin, read_line};
 use crate::{Error, Result, platform};
 
 impl ProcessPlugin<'_> {
@@ -32,46 +36,112 @@ impl ProcessPlugin<'_> {
         }
         Ok(())
     }
+}
 
-    /// Starts the plugin with its stdin and stdout piped.
-    pub(super) fn start(&self) -> Result<(std::process::Child, platform::ProcessGroup)> {
-        self.check_program()?;
-        let mut command = Command::new(&self.program);
+/// A started plugin: its process tree, the lines it writes and the cancel flag of its calls. Dropped
+/// while a panic of the host unwinds, it ends the plugin's process tree: the job runner goes on after a
+/// panic, and the plugin must not run beside the next one.
+pub(super) struct Process<'a> {
+    child: std::process::Child,
+    group: platform::ProcessGroup,
+    /// The output of the plugin, read by a thread of its own. The thread is not joined: a descendant
+    /// that left the process tree of the plugin can hold the pipe open for as long as it runs. It ends
+    /// with the output, or at the first line after this is dropped.
+    pub(super) lines: mpsc::Receiver<std::result::Result<Option<String>, String>>,
+    cancel: Option<Cancel<'a>>,
+    /// Set once the child was waited for: its group id may name other processes after that.
+    ended: bool,
+}
+
+impl<'a> Process<'a> {
+    /// Starts the plugin with its stdin and stdout piped. At most `ahead` lines of its output wait to
+    /// be taken.
+    pub(super) fn start(
+        plugin: &ProcessPlugin<'a>,
+        ahead: usize,
+    ) -> Result<(Process<'a>, ChildStdin)> {
+        plugin.check_program()?;
+        let mut command = Command::new(&plugin.program);
         command
-            .args(&self.args)
-            .current_dir(&self.working_dir)
+            .args(&plugin.args)
+            .current_dir(&plugin.working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(
-                self.open_log()
-                    .map_err(|e| Error::Io(format!("opening {}", self.log_file.display()), e))?,
+                plugin
+                    .open_log()
+                    .map_err(|e| Error::Io(format!("opening {}", plugin.log_file.display()), e))?,
             )
             .env_clear()
             .env(platform::PYTHONUTF8, "1");
         for name in platform::PLUGIN_ENV
             .iter()
             .copied()
-            .chain(self.extra_env.iter().map(String::as_str))
+            .chain(plugin.extra_env.iter().map(String::as_str))
         {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
         }
-        platform::spawn_grouped(&mut command).map_err(|e| Error::Plugin(PluginError::Start(e)))
+        let (mut child, group) = platform::spawn_grouped(&mut command)
+            .map_err(|e| Error::Plugin(PluginError::Start(e)))?;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let (sender, lines) = mpsc::sync_channel(ahead);
+        let process = Process {
+            child,
+            group,
+            lines,
+            cancel: plugin.cancel.clone(),
+            ended: false,
+        };
+        std::thread::spawn(move || {
+            loop {
+                let line = read_line(&mut stdout, MAX_LINE_BYTES);
+                let last = !matches!(line, Ok(Some(_)));
+                if sender.send(line).is_err() || last {
+                    break;
+                }
+            }
+        });
+        Ok((process, stdin))
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        cancelled(self.cancel.as_ref().map(Cancel::flag))
+    }
+
+    /// Waits for the plugin to exit. None when it is still running at the deadline or once its cancel
+    /// flag is set; no deadline waits for as long as it takes.
+    pub(super) fn wait(&mut self, deadline: Option<Instant>) -> Option<ExitStatus> {
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.ended = true;
+                    return Some(status);
+                }
+                Ok(None)
+                    if deadline.is_none_or(|deadline| Instant::now() < deadline)
+                        && !self.cancelled() =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Ends the plugin's process tree and waits for the plugin.
+    pub(super) fn terminate(&mut self) {
+        self.group.terminate(&mut self.child);
+        self.ended = true;
     }
 }
 
-/// The plugin of one exchange. Dropped while a panic of the host unwinds, it ends the plugin's process
-/// tree: the job runner goes on after a panic, and the plugin must not run beside the next one.
-pub(super) struct Started {
-    pub(super) child: std::process::Child,
-    pub(super) group: platform::ProcessGroup,
-}
-
-impl Drop for Started {
+impl Drop for Process<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.group.terminate(&mut self.child);
+        if std::thread::panicking() && !self.ended {
+            self.terminate();
         }
     }
 }
@@ -81,25 +151,4 @@ pub(super) const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 pub(super) fn cancelled(flag: Option<&AtomicBool>) -> bool {
     flag.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-/// Waits for the child to exit. None when it is still running at the deadline or once `cancel` is
-/// set; no deadline waits for as long as it takes.
-pub(super) fn wait_until(
-    child: &mut std::process::Child,
-    deadline: Option<Instant>,
-    cancel: Option<&AtomicBool>,
-) -> Option<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None)
-                if deadline.is_none_or(|deadline| Instant::now() < deadline)
-                    && !cancelled(cancel) =>
-            {
-                std::thread::sleep(Duration::from_millis(5))
-            }
-            _ => return None,
-        }
-    }
 }

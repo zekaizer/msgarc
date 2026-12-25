@@ -1,16 +1,15 @@
 //! The exchange of one request with a plugin started for it, and the ops that use it.
 
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::sync::mpsc;
 use std::time::Instant;
 
 use base64::Engine;
-use msgarc_protocol::{Annotation, MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Part, Request};
+use msgarc_protocol::{Annotation, Op, PROTOCOL_VERSION, Part, Request};
 
-use super::process::{CANCEL_POLL, Started, cancelled, wait_until};
+use super::process::{CANCEL_POLL, Process};
 use super::{
     Annotated, Describe, Item, Missing, Plugin, PluginError, ProcessPlugin, Record, Value,
-    read_line,
 };
 use crate::{Error, Result};
 
@@ -55,37 +54,21 @@ impl ProcessPlugin<'_> {
         request_line.push(b'\n');
         request_line.extend(input);
 
-        let (child, group) = self.start()?;
-        let mut process = Started { child, group };
-
-        let mut stdin = process.child.stdin.take().expect("stdin is piped");
-        let stdout = process.child.stdout.take().expect("stdout is piped");
-        // A plugin that does not read its request must not block the host on a full pipe. Neither pipe
-        // thread is joined: a descendant that left the process tree of the plugin can hold a pipe open
-        // for as long as it runs. Each thread ends with its pipe, the reader also at the first line
-        // after the call returned.
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&request_line);
-        });
         // The bound gives back-pressure: a plugin cannot outrun the database by more than this many
         // lines. A line of an original may be 8 MB, so only one waits while another is written.
         let ahead = if op == Op::Attachment { 1 } else { 64 };
-        let (sender, receiver) = mpsc::sync_channel(ahead);
+        let (mut process, mut stdin) = Process::start(self, ahead)?;
+        // A plugin that does not read its request must not block the host on a full pipe. The writer
+        // is not joined: a descendant that left the process tree of the plugin can hold the pipe open
+        // for as long as it runs. It ends with its pipe.
         std::thread::spawn(move || {
-            let mut stdout = BufReader::new(stdout);
-            loop {
-                let line = read_line(&mut stdout, MAX_LINE_BYTES);
-                let last = !matches!(line, Ok(Some(_)));
-                if sender.send(line).is_err() || last {
-                    break;
-                }
-            }
+            let _ = stdin.write_all(&request_line);
         });
 
         let mut number = 0;
         let mut last_output = Instant::now();
         let read = loop {
-            if cancelled(self.cancel_flag()) {
+            if process.cancelled() {
                 break Err(Error::Cancelled);
             }
             let idle_left = self.idle_timeout.saturating_sub(last_output.elapsed());
@@ -93,7 +76,7 @@ impl ProcessPlugin<'_> {
                 break Err(Error::Plugin(PluginError::Idle(self.idle_timeout)));
             }
             // Wake regularly to see the cancel flag, which a plugin that writes nothing would hide.
-            match receiver.recv_timeout(idle_left.min(CANCEL_POLL)) {
+            match process.lines.recv_timeout(idle_left.min(CANCEL_POLL)) {
                 Ok(Ok(Some(line))) => {
                     last_output = Instant::now();
                     number += 1;
@@ -112,22 +95,19 @@ impl ProcessPlugin<'_> {
             }
         };
         let status = match read {
-            Ok(()) => wait_until(
-                &mut process.child,
-                Instant::now().checked_add(self.idle_timeout),
-                self.cancel_flag(),
-            )
-            .ok_or_else(|| {
-                if cancelled(self.cancel_flag()) {
-                    Error::Cancelled
-                } else {
-                    Error::Plugin(PluginError::Idle(self.idle_timeout))
-                }
-            }),
+            Ok(()) => process
+                .wait(Instant::now().checked_add(self.idle_timeout))
+                .ok_or_else(|| {
+                    if process.cancelled() {
+                        Error::Cancelled
+                    } else {
+                        Error::Plugin(PluginError::Idle(self.idle_timeout))
+                    }
+                }),
             Err(error) => Err(error),
         };
         if status.is_err() {
-            process.group.terminate(&mut process.child);
+            process.terminate();
         }
         match status? {
             status if status.success() => Ok(()),

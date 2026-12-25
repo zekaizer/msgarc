@@ -1,14 +1,14 @@
 //! The op `read`: one plugin process that answers for the texts of a cold source.
 
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use msgarc_protocol::{MAX_LINE_BYTES, Op, PROTOCOL_VERSION, Request, TextLine, TextRef};
+use msgarc_protocol::{Op, PROTOCOL_VERSION, Request, TextLine, TextRef};
 
-use super::process::{CANCEL_POLL, cancelled, wait_until};
-use super::{Cancel, ProcessPlugin, read_line};
-use crate::{Error, Result, platform};
+use super::ProcessPlugin;
+use super::process::{CANCEL_POLL, Process, cancelled};
+use crate::{Error, Result};
 
 impl<'a> ProcessPlugin<'a> {
     /// What reads texts of the source through the op `read`. The plugin starts with the first text.
@@ -38,13 +38,10 @@ enum Reading<'a> {
 }
 
 struct Running<'a> {
-    cancel: Option<Cancel<'a>>,
-    child: std::process::Child,
-    group: platform::ProcessGroup,
+    process: Process<'a>,
     /// What a thread of its own writes to the plugin - one that does not read must not block the
     /// query past the deadline. None once it is closed, which ends the plugin.
     input: Option<mpsc::Sender<Vec<u8>>>,
-    lines: mpsc::Receiver<std::result::Result<Option<String>, String>>,
     deadline: Instant,
 }
 
@@ -66,20 +63,7 @@ impl<'a> PluginTexts<'a> {
         })
         .expect("a request has only string keys");
         request.push(b'\n');
-        let (mut child, group) = self.plugin.start()?;
-        let mut stdin = child.stdin.take().expect("stdin is piped");
-        let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
-        let (sender, lines) = mpsc::sync_channel(1);
-        // Ends with the output of the plugin, or when the receiver is gone.
-        std::thread::spawn(move || {
-            loop {
-                let line = read_line(&mut stdout, MAX_LINE_BYTES);
-                let last = !matches!(line, Ok(Some(_)));
-                if sender.send(line).is_err() || last {
-                    break;
-                }
-            }
-        });
+        let (process, mut stdin) = Process::start(&self.plugin, 1)?;
         let (input, written) = mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
             while let Ok(bytes) = written.recv() {
@@ -90,11 +74,8 @@ impl<'a> PluginTexts<'a> {
         });
         let _ = input.send(request);
         Ok(Running {
-            cancel: self.plugin.cancel.clone(),
-            child,
-            group,
+            process,
             input: Some(input),
-            lines,
             deadline: Instant::now() + self.limit,
         })
     }
@@ -110,14 +91,14 @@ impl Running<'_> {
         // A failure to write shows as an answer that does not come.
         let _ = self.input.as_ref().expect("open until the drop").send(line);
         loop {
-            if cancelled(self.cancel.as_ref().map(Cancel::flag)) {
+            if self.process.cancelled() {
                 return Err("cancelled".to_string());
             }
             let left = self.deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err("the plugin took too long".to_string());
             }
-            match self.lines.recv_timeout(left.min(CANCEL_POLL)) {
+            match self.process.lines.recv_timeout(left.min(CANCEL_POLL)) {
                 Ok(Ok(Some(line))) => {
                     return serde_json::from_str(&line).map_err(|e| e.to_string());
                 }
@@ -136,9 +117,8 @@ impl Drop for Running<'_> {
         self.input = None;
         // A plugin that answered everything ends with its input; a cancelled one is ended at once.
         let deadline = Instant::now() + Duration::from_secs(1);
-        let cancel = self.cancel.as_ref().map(Cancel::flag);
-        if wait_until(&mut self.child, Some(deadline), cancel).is_none() {
-            self.group.terminate(&mut self.child);
+        if self.process.wait(Some(deadline)).is_none() {
+            self.process.terminate();
         }
     }
 }
