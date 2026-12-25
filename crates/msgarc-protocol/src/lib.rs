@@ -158,8 +158,13 @@ pub fn request() -> Result<Request<Value>, String> {
     std::io::stdin()
         .read_line(&mut line)
         .map_err(|e| format!("reading the request: {e}"))?;
+    parse_request(&line)
+}
+
+/// The request in `line`, as [`request`] takes it.
+fn parse_request(line: &str) -> Result<Request<Value>, String> {
     let request: Request<Value> =
-        serde_json::from_str(&line).map_err(|e| format!("the request is not valid: {e}"))?;
+        serde_json::from_str(line).map_err(|e| format!("the request is not valid: {e}"))?;
     if request.protocol != PROTOCOL_VERSION {
         return Err(format!("protocol {} is not supported", request.protocol));
     }
