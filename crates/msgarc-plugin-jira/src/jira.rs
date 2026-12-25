@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 /// How much of a text that the server sent a message shows.
-const MAX_SHOWN_CHARS: usize = 300;
+const MAX_SERVER_TEXT_CHARS: usize = 300;
 
 /// A text that the server sent, as a message shows it. No message takes such a text another
 /// way: an answer may hold megabytes where a key or a time belongs, or control characters that
@@ -15,7 +15,7 @@ const MAX_SHOWN_CHARS: usize = 300;
 /// and the line and paragraph separators is shown as a space.
 pub(crate) fn cut_server_text(text: &str) -> String {
     text.chars()
-        .take(MAX_SHOWN_CHARS)
+        .take(MAX_SERVER_TEXT_CHARS)
         .map(|c| match c {
             c if c.is_control() => ' ',
             '\u{2028}' | '\u{2029}' => ' ',

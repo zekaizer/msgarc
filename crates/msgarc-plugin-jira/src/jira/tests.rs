@@ -43,7 +43,7 @@ pub(crate) fn search_answer() -> Value {
 }
 
 #[test]
-fn a_control_character_of_a_servers_text_is_shown_as_a_space() {
+fn cut_server_text_turns_each_control_character_into_a_space() {
     for control in [
         '\0', '\u{1}', '\u{7}', '\u{8}', '\t', '\n', '\u{b}', '\u{c}', '\r', '\u{1b}', '\u{1f}',
         '\u{7f}', '\u{80}', '\u{85}', '\u{9b}', '\u{9f}', '\u{2028}', '\u{2029}',
