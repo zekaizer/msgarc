@@ -20,11 +20,17 @@ use super::senders::SenderNames;
 
 /// The index files of the cold sources, as the daemon opens them.
 pub trait ColdFiles {
-    /// Runs `work` on a connection that reads the index file `number`.
+    /// Runs `work` on a connection that reads the index file `number`. A missing file is an
+    /// [`crate::Error::Io`] of the kind `NotFound`, as [`Store::open_read`] gives it.
     fn with(&self, number: i64, work: &mut dyn FnMut(&Store)) -> crate::Result<()>;
 
     /// What reads the texts of the source `name`. Starts nothing before the first text is asked for.
     fn texts(&self, name: &str) -> crate::Result<Box<dyn Texts>>;
+
+    /// Takes note that the index file `number`, which is there, could not be read or was refused
+    /// where the answer goes on without it: the senders and the `cold` of a search, and `sources`.
+    /// A query reports a file once in each of these steps that reads it. The default keeps no note.
+    fn unreadable(&self, _number: i64, _error: &crate::Error) {}
 }
 
 /// A cold source that answers a request.
@@ -77,6 +83,30 @@ fn on_file<T>(
         }
     })?;
     out.expect("the files run the work they are given")
+}
+
+/// What `work` gives on the index file `number` of the cold source `name`, for an answer that goes
+/// on without the file. None where the file is missing; where `work` finds nothing it asks for, such
+/// as a sender; and where the file cannot be read or is refused, which `files` takes note of.
+fn if_readable<T>(
+    files: &dyn ColdFiles,
+    name: &str,
+    number: i64,
+    work: impl FnOnce(&Store) -> QueryResult<T>,
+) -> Option<T> {
+    match on_file(files, name, number, work) {
+        Ok(out) => Some(out),
+        Err(QueryError::Archive(crate::Error::Io(_, error)))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            None
+        }
+        Err(QueryError::Archive(error)) => {
+            files.unreadable(number, &error);
+            None
+        }
+        Err(QueryError::BadArgument(_) | QueryError::NotFound(_)) => None,
+    }
 }
 
 impl Archive<'_> {
@@ -159,7 +189,8 @@ impl Archive<'_> {
 
     /// What the `sender` of `args` resolves against: `names`, and the sender names of the cold
     /// sources of `visible` where a search of `args` covers them and no name of `names` holds the
-    /// sender. Opens no file otherwise. A source whose file cannot be read adds no name.
+    /// sender. Opens no file otherwise. A source whose file cannot be read adds no name, and is
+    /// reported.
     pub(super) fn with_cold_senders(
         &self,
         allow: &Allow,
@@ -177,18 +208,17 @@ impl Archive<'_> {
         let mut cold = Vec::new();
         for source in &visible.sources {
             let Some(number) = source.cold else { continue };
-            let read = on_file(files, &source.name, number, |store| {
+            cold.extend(if_readable(files, &source.name, number, |store| {
                 let archive = self.on(store);
                 let visible = archive.visible(allow)?;
                 archive.sender_names(&visible, args, &[])
-            });
-            cold.extend(read.ok());
+            }));
         }
         Arc::new(names.and(&cold))
     }
 
     /// The cold sources of `visible` that may hold matches of `args`, where a search of it covers
-    /// them. A source whose file cannot be read is left out.
+    /// them. A source whose file cannot be read is left out, and reported.
     pub(super) fn cold_matches(
         &self,
         allow: &Allow,
@@ -205,7 +235,7 @@ impl Archive<'_> {
         for source in &visible.sources {
             let Some(number) = source.cold else { continue };
             // An argument that names nothing in this source, such as a sender, matches nothing.
-            let up_to = on_file(files, &source.name, number, |store| {
+            let up_to = if_readable(files, &source.name, number, |store| {
                 self.on(store).candidates(allow, args)
             })
             .unwrap_or(0);
@@ -235,7 +265,7 @@ impl Archive<'_> {
     }
 
     /// The entry of the cold source `source` in `sources`: what its index holds, and no item where
-    /// its file cannot be read.
+    /// its file cannot be read, which is reported.
     pub(super) fn cold_summary(
         &self,
         allow: &Allow,
@@ -243,10 +273,9 @@ impl Archive<'_> {
         number: i64,
     ) -> SourceSummary {
         let listed = self.cold.and_then(|files| {
-            on_file(files, &source.name, number, |store| {
+            if_readable(files, &source.name, number, |store| {
                 self.on(store).sources(allow)
             })
-            .ok()
         });
         let summary = listed.and_then(|listed| listed.sources.into_iter().next());
         let summary = summary.unwrap_or_else(|| SourceSummary {
@@ -386,6 +415,8 @@ mod tests {
         started: RefCell<Vec<String>>,
         /// The index files opened.
         opened: Cell<usize>,
+        /// The index files reported as unreadable, with the error.
+        reported: RefCell<Vec<(i64, String)>>,
     }
 
     struct Map(Rc<HashMap<String, String>>, Rc<Cell<usize>>);
@@ -410,6 +441,10 @@ mod tests {
         fn texts(&self, name: &str) -> crate::Result<Box<dyn Texts>> {
             self.started.borrow_mut().push(name.to_string());
             Ok(Box::new(Map(self.texts.clone(), self.read.clone())))
+        }
+
+        fn unreadable(&self, number: i64, error: &crate::Error) {
+            self.reported.borrow_mut().push((number, error.to_string()));
         }
     }
 
@@ -453,6 +488,7 @@ mod tests {
                 read: Rc::default(),
                 started: RefCell::default(),
                 opened: Cell::default(),
+                reported: RefCell::default(),
             }
         }
 
@@ -893,6 +929,44 @@ mod tests {
         let answer = world.all(Tool::Sources, json!({}));
         assert_eq!(answer["sources"][0]["name"], "cold");
         assert_eq!(answer["sources"][0]["items"], 0);
+    }
+
+    #[test]
+    fn an_index_file_that_cannot_be_read_is_reported_and_the_answer_goes_on_without_it() {
+        let world = World::new(mails());
+        let path = world.file(1);
+        // As a file whose migration failed.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 1)
+            .unwrap();
+        let failure = Store::open_read(&path).err().unwrap().to_string();
+        assert!(failure.contains(&path.display().to_string()), "{failure}");
+        let reported = || std::mem::take(&mut *world.reported.borrow_mut());
+
+        let found = world.all(Tool::Search, json!({"query": "견적서"}));
+        assert_eq!(found["cold"], json!([{"source": "other", "up_to": 2}]));
+        assert_eq!(reported(), [(1, failure.clone())]);
+        let listed = world.all(Tool::Sources, json!({}));
+        assert_eq!(
+            (
+                &listed["sources"][0]["name"],
+                &listed["sources"][0]["items"]
+            ),
+            (&json!("cold"), &json!(0))
+        );
+        assert_eq!(reported(), [(1, failure.clone())]);
+        let unknown = world.ask(&Allow::All, Tool::Search, json!({"sender": "없는사람"}));
+        assert!(
+            matches!(unknown, Err(QueryError::NotFound(_))),
+            "{unknown:?}"
+        );
+        assert_eq!(reported(), [(1, failure)], "the senders of a search");
+
+        std::fs::remove_file(&path).unwrap();
+        world.all(Tool::Search, json!({"query": "견적서"}));
+        world.all(Tool::Sources, json!({}));
+        assert_eq!(reported(), [], "a missing file is no failure");
     }
 
     #[test]

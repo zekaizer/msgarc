@@ -77,12 +77,20 @@ impl Store {
     }
 
     /// A connection that only reads, beside the writer. The writer has already brought the schema up
-    /// to date; this one refuses any other version.
+    /// to date; this one refuses any other version. A missing file is an [`Error::Io`] of the kind
+    /// `NotFound`.
     pub fn open_read(path: &Path) -> Result<Store> {
         // Without the flag that creates a missing file.
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)?;
+        let conn =
+            Connection::open_with_flags(path, flags).map_err(|error| match path.try_exists() {
+                Ok(false) => Error::Io(
+                    format!("opening {}", path.display()),
+                    std::io::ErrorKind::NotFound.into(),
+                ),
+                _ => error.into(),
+            })?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
