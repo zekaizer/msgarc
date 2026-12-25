@@ -206,7 +206,7 @@ fn serve_until_stopped(
                         // Forget the connections that are done, so that the set does not grow.
                         while connections.try_join_next().is_some() {}
                     }
-                    Err(error) => log.line(&format!("accepting a control connection: {error}")),
+                    Err(error) => accept_failed(&error, "a control connection", &log).await,
                 }
             }
         };

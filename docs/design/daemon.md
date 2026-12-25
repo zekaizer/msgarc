@@ -56,6 +56,7 @@
 - The transport is a local-only channel. On Win11 it is the named pipe `\\.\pipe\msgarc-<user>` with an ACL that grants access to the current user only. On Linux it is the Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`, created with mode 0600 in a directory of mode 0700. The content carried on both channels is the same.
 - An error on one connection (a client that hangs up, a malformed line) ends that connection only. The daemon keeps serving. A line it cannot read is answered with the error code `bad_request`.
 - A client has five seconds after it connects to send its request line; then the daemon closes the connection.
+- An accept error that is not about one connection, such as a process out of file descriptors, is logged, and the daemon waits one second before it accepts again, on the control channel and on HTTP alike.
 - A client that leaves while it waits for a job does not stop the job.
 - The HTTP port is not used for control because changing the bind address to the LAN would expose the control functions as well.
 - The daemon and the CLI each check that the other runs as the same user. The method is in [Authentication and channels](security.md#authentication-and-channels).
