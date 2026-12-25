@@ -927,7 +927,7 @@ fn r53_a_ref_reads_the_text_that_fetch_wrote_also_after_the_file_moved() {
     let answers = pst_read(&config, &refs);
     let expected: Vec<Value> = stored
         .iter()
-        .map(|(_, _, text)| json!({"type": "text", "text": text}))
+        .map(|(_, reference, text)| json!({"type": "text", "text": text, "ref": reference}))
         .collect();
     assert_eq!(answers, expected);
 

@@ -121,17 +121,20 @@ After the request line the host writes one line with a `ref`, waits for its answ
 {"ref": "9f2c:2097188"}
 ```
 
-Answer each line with one line, and flush it at once:
+Answer each line with one line that names the `ref` it answers, and flush it at once:
 
 ```json
-{"type": "text", "text": "주간회의 자료 공유합니다"}
-{"type": "error", "code": "unavailable", "msg": "the file cannot be read now"}
+{"type": "text", "text": "주간회의 자료 공유합니다", "ref": "9f2c:2097188"}
+{"type": "error", "code": "unavailable", "msg": "the file cannot be read now", "ref": "9f2c:2097188"}
 ```
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `text` | `text` | What `fetch` would write as the `text` of the item now |
-| `error` | `code`, `msg` | The text cannot be read: `gone` when it no longer exists, `unavailable` when it cannot be reached now. `msg` names no file and quotes no content |
+| `text` | `text`, `ref` | What `fetch` would write as the `text` of the item now |
+| `error` | `code`, `msg`, `ref` | The text cannot be read: `gone` when it no longer exists, `unavailable` when it cannot be reached now. `msg` names no file and quotes no content |
+
+- `ref` is the `ref` of the line answered, unchanged. The host compares it: at an answer for another `ref`, such as a second line written for one `ref`, it ends the plugin and treats that text and the texts still missing as unavailable.
+- An answer without `ref`, as a plugin of an earlier release writes, is taken for the `ref` the host wrote last.
 
 Exit with code 0 when stdin ends. The host ends a plugin that takes longer than a few seconds, and treats the texts still missing as unavailable.
 

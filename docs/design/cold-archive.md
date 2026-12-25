@@ -30,6 +30,7 @@ A cold source is searched through an index of its own and read from its files. T
 The contract is in [PROTOCOL.md](../../crates/msgarc-protocol/PROTOCOL.md), "Reading a text again": a `ref` in each `item`, and the op `read`, which takes refs one per line and answers each with a text or an error. `msgarc-plugin-pst` and, with `read = true`, `msgarc-plugin-jsonl` answer it.
 
 - One process serves one query. Its start is the larger part of the cost on Windows, about 35 ms; a text then takes a fraction of a millisecond.
+- Each answer names the `ref` it answers ([ADR 0022](../adr/0022-answers-to-read-carry-the-ref-they-answer.md)). An answer for another `ref`, such as a second line that a plugin wrote for one `ref`, ends the process: that text and the rest of the query's texts are unavailable, so that no text is shown as another item's. An answer without a `ref` is taken for the `ref` written last.
 - The `ref` of `msgarc-plugin-pst` names the file by its key ([PST](plugins.md#pst)), so it stays valid when the file is moved or renamed within `paths`. A file that changed has another key: it is read again, and the refs into its old state are `unavailable`, as those into a file that is away.
 - Where a mail is in several files of the group, its copies with the same text are all kept, and another one answers while a file is away.
 - The items of a file that the user took out of the group for good leave the index when the index file is deleted and built again.

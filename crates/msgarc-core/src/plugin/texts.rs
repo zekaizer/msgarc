@@ -4,7 +4,7 @@ use std::io::Write;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use msgarc_protocol::{Op, PROTOCOL_VERSION, Request, TextLine, TextRef};
+use msgarc_protocol::{Op, PROTOCOL_VERSION, Request, TextAnswer, TextLine, TextRef};
 
 use super::ProcessPlugin;
 use super::process::{CANCEL_POLL, Process, cancelled};
@@ -100,7 +100,16 @@ impl Running<'_> {
             }
             match self.process.lines.recv_timeout(left.min(CANCEL_POLL)) {
                 Ok(Ok(Some(line))) => {
-                    return serde_json::from_str(&line).map_err(|e| e.to_string());
+                    let answer: TextAnswer =
+                        serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                    // An answer without a ref is taken for the ref written last (ADR 0022).
+                    if answer
+                        .reference
+                        .is_some_and(|answered| answered != reference)
+                    {
+                        return Err("the answer is for another ref".to_string());
+                    }
+                    return Ok(answer.line);
                 }
                 Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("the plugin ended before it answered".to_string());

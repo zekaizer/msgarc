@@ -448,7 +448,7 @@ pub struct TextRef {
     pub reference: String,
 }
 
-/// One line of the answer to `read`.
+/// What the plugin answers for one ref of `read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum TextLine {
@@ -456,8 +456,19 @@ pub enum TextLine {
     Error { code: Missing, msg: String },
 }
 
-/// Answers `read`: passes each ref on stdin to `text` and writes its answer before the next ref is
-/// read, until stdin ends.
+/// One line of the answer to `read`: the answer for one ref, and that ref (ADR 0022).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextAnswer {
+    #[serde(flatten)]
+    pub line: TextLine,
+    /// The ref the line answers. None from a plugin of an earlier release: the line then answers
+    /// the ref the host wrote last.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+}
+
+/// Answers `read`: passes each ref on stdin to `text` and writes its answer, with the ref, before
+/// the next ref is read, until stdin ends.
 pub fn answer_read(
     out: &mut impl Write,
     mut text: impl FnMut(&str) -> TextLine,
@@ -466,7 +477,11 @@ pub fn answer_read(
         let line = line.map_err(|e| format!("reading the refs: {e}"))?;
         let asked: TextRef =
             serde_json::from_str(&line).map_err(|e| format!("a ref line is not valid: {e}"))?;
-        write(out, &text(&asked.reference))?;
+        let answer = TextAnswer {
+            line: text(&asked.reference),
+            reference: Some(asked.reference),
+        };
+        write(out, &answer)?;
     }
     Ok(())
 }
@@ -875,6 +890,38 @@ mod tests {
         )
         .unwrap();
         assert!(describe.capabilities.discard);
+    }
+
+    #[test]
+    fn an_answer_to_read_names_the_ref_it_answers() {
+        let answer = |line: &str| serde_json::from_str::<TextAnswer>(line);
+        let text = TextAnswer {
+            line: TextLine::Text { text: "t".into() },
+            reference: Some("9f2c:1".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&text).unwrap(),
+            json!({"type": "text", "text": "t", "ref": "9f2c:1"})
+        );
+        assert_eq!(
+            answer(r#"{"type": "error", "code": "gone", "msg": "m", "ref": "9f2c:1"}"#).unwrap(),
+            TextAnswer {
+                line: TextLine::Error {
+                    code: Missing::Gone,
+                    msg: "m".into()
+                },
+                reference: Some("9f2c:1".into()),
+            }
+        );
+        assert_eq!(
+            answer(r#"{"type": "text", "text": "t"}"#)
+                .unwrap()
+                .reference,
+            None,
+            "a plugin of an earlier release names no ref"
+        );
+        assert!(answer(r#"{"type": "done", "ref": "9f2c:1"}"#).is_err());
+        assert!(answer(r#"{"type": "text", "ref": "9f2c:1"}"#).is_err());
     }
 
     #[test]
