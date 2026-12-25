@@ -43,7 +43,7 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 
 - HTTP requires a Bearer token on every request. Loopback is not an exception by default. On Linux, a loopback port is open to every user on the same machine.
 - To accept loopback requests without a token, set `mcp.http.anonymous_loopback_scope` to a scope name. This setting is for a PC used by one person.
-- `msgarc token new --scope <name>` creates a token. It is 32 random bytes and is printed only once. The configuration holds only its SHA-256 (`token_sha256`). The token is not revealed even if the configuration file is read, and the daemon's environment variables hold no secret.
+- `msgarc token new --scope <name>` creates a token. It is 32 random bytes and is printed only once. The configuration holds only its SHA-256 (`token_sha256`). The token is not revealed even if the configuration file is read, and it is in no environment variable of the daemon. The daemon's environment does hold the values of the plugins' `secrets` ([Plugin execution](#plugin-execution)).
 - The daemon compares the hash of a received token in constant time. Authentication failures are written to the audit log.
 - If plaintext HTTP is opened beyond loopback, the daemon warns at startup and in `status`.
 - The control channel verifies its peer. On Linux, the uid obtained with `SO_PEERCRED` must equal the daemon's uid; the CLI checks the daemon's uid the same way before it sends a request. On Win11, the pipe ACL is restricted to the current user and remote clients are rejected. The daemon also reads the client's user SID by impersonating the pipe client and compares it with its own.
