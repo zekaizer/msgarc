@@ -18,7 +18,8 @@
 //! | `R` regexp | string: its pattern |
 //! | `^` back reference | the object it refers to, read again from where it began; unit when the value is skipped |
 //! | any value, read as a newtype struct | the value it wraps |
-//! | `\` host object, and any other tag | `Error::Format` |
+//! | `r` Error, `~` resizable array buffer and a `V` view after it, `\` host object `i` or `e` (Blink's Blob or File of the IndexedDB, by the index of its blob entry) | unit where the value is skipped, an Error's cause walked; else `Error::Format` |
+//! | any other host object, any other tag | `Error::Format` |
 //!
 //! The indices of a sparse array read as a seq ascend and are below its length, else
 //! `Error::Format`; V8 writes them so, before the named properties.
@@ -151,8 +152,9 @@ impl de::Error for Error {
 }
 
 /// Where a value that has an object id began. Ids go to values in the order they begin: objects,
-/// arrays, maps, sets, dates, regexps, array buffers, their views, boxed primitives; strings and
-/// numbers get none. A container gets its id before its contents.
+/// arrays, maps, sets, dates, regexps, errors, array buffers, their views, boxed primitives, host
+/// objects; strings and numbers get none. A container, an error too, gets its id before its
+/// contents.
 #[derive(Clone, Copy)]
 enum Begun {
     /// The offset of the value's tag. For an array buffer: the buffer alone, without a view that
@@ -433,11 +435,23 @@ impl<'de> Deserializer<'de, '_> {
                 }
                 Ok(value)
             }
-            b'B' => {
+            b'B' | b'~' if tag == b'B' || !follow => {
                 self.begin(Begun::Value(at));
-                let length = self.number()?;
-                let buffer = self.take(length)?;
+                let buffer = self.buffer(tag)?;
                 self.view(at, buffer, visitor)
+            }
+            b'r' if !follow => {
+                self.begin(Begun::Value(at));
+                self.depth += 1;
+                self.skip_error()?;
+                self.depth -= 1;
+                visitor.visit_unit()
+            }
+            b'\\' if !follow && matches!(self.input.get(self.pos), Some(b'i' | b'e')) => {
+                self.begin(Begun::Value(at));
+                self.pos += 1;
+                self.number()?;
+                visitor.visit_unit()
             }
             b'^' => {
                 let begun = usize::try_from(self.number()?)
@@ -453,12 +467,12 @@ impl<'de> Deserializer<'de, '_> {
                     depth: self.depth + 1,
                     values: self.values,
                 };
+                let referred = self.input[offset];
                 match begun {
                     // A view may follow the reference, as it may follow the buffer itself.
-                    Begun::Value(_) if self.input[offset] == b'B' => {
+                    Begun::Value(_) if referred == b'B' || (referred == b'~' && !follow) => {
                         again.pos += 1;
-                        let length = again.number()?;
-                        let buffer = again.take(length)?;
+                        let buffer = again.buffer(referred)?;
                         self.view(at, buffer, visitor)
                     }
                     _ if follow => again.value(visitor, read),
@@ -468,6 +482,35 @@ impl<'de> Deserializer<'de, '_> {
             _ => {
                 self.pos = at;
                 Err(self.error(&format!("the tag 0x{tag:02x}, which is not read")))
+            }
+        }
+    }
+
+    /// The bytes of an array buffer after its tag: its length, for `~` (resizable) its maximum length
+    /// next, then the bytes.
+    fn buffer(&mut self, tag: u8) -> Result<&'de [u8], Error> {
+        let length = self.number()?;
+        if tag == b'~' {
+            self.number()?;
+        }
+        self.take(length)
+    }
+
+    /// The rest of an Error after its tag, skipped: varint tags up to `.`, each a prototype (`E`
+    /// `R` `F` `S` `T` `U`), `m` and the message, `s` and the stack, or `c` and the cause.
+    fn skip_error(&mut self) -> Result<(), Error> {
+        loop {
+            match u8::try_from(self.number()?) {
+                Ok(b'.') => return Ok(()),
+                Ok(b'E' | b'R' | b'F' | b'S' | b'T' | b'U') => {}
+                Ok(b'm' | b's') => {
+                    let tag = self.tag()?;
+                    self.string(tag)?;
+                }
+                Ok(b'c') => {
+                    IgnoredAny::deserialize(&mut *self)?;
+                }
+                _ => return Err(self.error("an Error with a tag that is not read")),
             }
         }
     }
@@ -966,6 +1009,53 @@ pub(crate) mod tests {
         assert_eq!(cycle.reads, "keep");
         let kept: Kept = from_slice(&cycle.payload()).unwrap();
         assert_eq!(json!({ "keep": kept.keep }), cycle.expect);
+    }
+
+    #[test]
+    fn an_error_and_a_resizable_buffer_in_fields_nobody_reads_are_skipped_with_their_ids() {
+        #[derive(Deserialize)]
+        struct Kept {
+            keep: Value,
+        }
+        let vector = vector("error and resizable buffer");
+        assert_eq!(vector.reads, "keep");
+        let kept: Kept = from_slice(&vector.payload())
+            .unwrap_or_else(|error| panic!("{}: {error}", vector.name));
+        assert_eq!(json!({ "keep": kept.keep }), vector.expect);
+        // Read where a value is asked for, an Error is not a value this decoder reads.
+        let read = from_slice::<Value>(&vector.payload());
+        assert!(matches!(read, Err(Error::Format(_))), "{read:?}");
+        // Nor is a resizable buffer, also by a reference from a field that is read:
+        // `{a: <~>, keep: ^1}`.
+        let referred = written(15, b"o\"\x01a~\x01\x02\x07\"\x04keep^\x01{\x02");
+        assert!(matches!(
+            from_slice::<Kept>(&referred),
+            Err(Error::Format(_))
+        ));
+        // Skipped, an Error with a tag V8 does not write, or with a message that is no string.
+        for error in [&b"rX."[..], b"rmI\x02."] {
+            let skipped = from_slice::<IgnoredAny>(&written(15, error));
+            assert!(matches!(skipped, Err(Error::Format(_))), "{skipped:?}");
+        }
+    }
+
+    #[test]
+    fn a_blob_or_a_file_of_blink_in_a_field_nobody_reads_is_skipped_with_its_id() {
+        #[derive(Deserialize, Debug)]
+        struct Kept {
+            again: Value,
+        }
+        // `{blob: <Blob 5>, file: <File 7>, keep: {a: 1}, again: ^3}`: Blink writes a Blob or a File
+        // of the IndexedDB as a host object, `\`, then `i` or `e` and the index of its blob entry.
+        let value =
+            b"o\"\x04blob\\i\x05\"\x04file\\e\x07\"\x04keepo\"\x01aI\x02{\x01\"\x05again^\x03{\x04";
+        let kept: Kept = from_slice(&written(15, value)).unwrap();
+        assert_eq!(kept.again, json!({ "a": 1 }));
+        // Read, or skipped with a tag of Blink's that is not read, it is not a value.
+        let read = from_slice::<Value>(&written(15, value));
+        assert!(matches!(read, Err(Error::Format(_))), "{read:?}");
+        let other = from_slice::<Kept>(&written(15, b"o\"\x04blob\\b\x05\"\x05againT{\x02"));
+        assert!(matches!(other, Err(Error::Format(_))), "{other:?}");
     }
 
     /// A varint, as V8 writes lengths.

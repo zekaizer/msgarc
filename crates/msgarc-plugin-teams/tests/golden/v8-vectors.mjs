@@ -41,6 +41,13 @@ const again = (value) => v8.deserialize(v8.serialize(value));
 const buffer = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer;
 const words = new Uint16Array(buffer, 4, 2);
 const later = { after: 'the typed arrays' };
+const grown = new ArrayBuffer(4, { maxByteLength: 8 });
+new Uint8Array(grown).set([1, 2, 3, 4]);
+// The stack of an Error names the file that made it; a stack of its own keeps paths out.
+const failure = new Error('a failure nobody reads', { cause: later });
+failure.stack = 'Error: a failure nobody reads\n    at synthetic (vectors.mjs:1:1)';
+const mistyped = new TypeError('a type nobody reads');
+mistyped.stack = 'TypeError: a type nobody reads';
 
 // `reads` names what the test reads the vector as: `value` a JSON value, `views` the typed arrays
 // of `bytes` and the fields of `expect`, `keep` the field `keep` alone, `nothing` an error, `chain`
@@ -82,6 +89,11 @@ const vectors = [
       date: [5, { after: 'the typed arrays' }, { after: 'the typed arrays' }] } },
   // The object refers to itself in fields that a reader of `keep` alone never follows.
   { name: 'cycle', reads: 'keep', value: cycle, expect: { keep: 'yes' } },
+  // Errors and a resizable buffer with a view, in fields that a reader of `keep` alone skips;
+  // `keep` refers to the cause of the first Error.
+  { name: 'error and resizable buffer', reads: 'keep', plain: true,
+    value: { failure, mistyped, grown, part: new Uint8Array(grown, 1, 2), keep: later },
+    expect: { keep: { after: 'the typed arrays' } } },
   // The view gets an object id after its buffer's: `second` is a reference to the fourth object.
   { name: 'typed array then a back reference', reads: 'views', plain: true,
     value: { bytes: new Uint8Array(buffer, 2, 3), first: later, second: later },
