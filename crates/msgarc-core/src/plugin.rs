@@ -326,10 +326,11 @@ impl<'a> ProcessPlugin<'a> {
         request_line.push(b'\n');
         request_line.extend(input);
 
-        let (mut child, group) = self.start()?;
+        let (child, group) = self.start()?;
+        let mut process = Started { child, group };
 
-        let mut stdin = child.stdin.take().expect("stdin is piped");
-        let stdout = child.stdout.take().expect("stdout is piped");
+        let mut stdin = process.child.stdin.take().expect("stdin is piped");
+        let stdout = process.child.stdout.take().expect("stdout is piped");
         // A plugin that does not read its request must not block the host on a full pipe. Neither pipe
         // thread is joined: a descendant that left the process tree of the plugin can hold a pipe open
         // for as long as it runs. Each thread ends with its pipe, the reader also at the first line
@@ -383,7 +384,7 @@ impl<'a> ProcessPlugin<'a> {
         };
         let status = match read {
             Ok(()) => wait_until(
-                &mut child,
+                &mut process.child,
                 Instant::now().checked_add(self.idle_timeout),
                 self.cancel,
             )
@@ -397,11 +398,26 @@ impl<'a> ProcessPlugin<'a> {
             Err(error) => Err(error),
         };
         if status.is_err() {
-            group.terminate(&mut child);
+            process.group.terminate(&mut process.child);
         }
         match status? {
             status if status.success() => Ok(()),
             status => Err(Error::Plugin(PluginError::Exit(status.code()))),
+        }
+    }
+}
+
+/// The plugin of one exchange. Dropped while a panic of the host unwinds, it ends the plugin's process
+/// tree: the job runner goes on after a panic, and the plugin must not run beside the next one.
+struct Started {
+    child: std::process::Child,
+    group: platform::ProcessGroup,
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.group.terminate(&mut self.child);
         }
     }
 }

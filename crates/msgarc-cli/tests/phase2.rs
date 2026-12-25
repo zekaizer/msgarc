@@ -419,6 +419,46 @@ fn r15_stop_ends_a_plugin_that_closed_its_output_and_does_not_exit() {
     );
 }
 
+/// The job runner goes on after a job that panicked, so the plugin of that job must not outlive it
+/// beside the plugin of the next run.
+#[test]
+fn a_panic_of_the_host_while_a_plugin_runs_ends_the_plugin() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("plugin.pid");
+    let release = world.dir.path().join("release");
+    // The pid is in place before the item is written, so it is there when the host takes the item.
+    let body = format!(
+        "{DESCRIBE}open({pid:?} + \".tmp\", \"w\").write(str(os.getpid()))\nos.replace({pid:?} + \".tmp\", {pid:?})\n{}while not os.path.exists({release:?}):\n    time.sleep(0.01)\n",
+        python_item("1"),
+        pid = pid_file.to_str().unwrap(),
+        release = release.to_str().unwrap(),
+    );
+    let Some(source) = python_source(&world, "outlives", &body, "idle_timeout_minutes = 60") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    let config =
+        msgarc_core::config::Config::load(&world.dir.path().join("config/msgarc/config.toml"))
+            .unwrap();
+    let plugin =
+        msgarc_core::plugin::ProcessPlugin::for_source(&config, &config.sources[0]).unwrap();
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        msgarc_core::plugin::Plugin::fetch(&plugin, None, &mut |_| panic!("the host broke"))
+    }));
+    assert!(panicked.is_err());
+    let pid = plugin_pid(&pid_file);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while process_alive(pid) {
+        if Instant::now() >= deadline {
+            std::fs::write(&release, "").unwrap();
+            panic!("the plugin was left running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn r15_stop_does_not_wait_for_a_descendant_that_left_the_process_group_of_the_plugin() {
     let world = World::new();
