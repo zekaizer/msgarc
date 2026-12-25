@@ -85,11 +85,8 @@ fn line_text(line: &Line) -> String {
 fn split_long(text: &str, max: usize) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut rest = text.trim();
-    while rest.chars().count() > max {
-        let limit = rest
-            .char_indices()
-            .nth(max)
-            .map_or(rest.len(), |(at, _)| at);
+    // `nth(max)` reads `max + 1` characters, not the whole rest, so that the split is linear in the text.
+    while let Some((limit, _)) = rest.char_indices().nth(max) {
         let window = &rest[..limit];
         let cut = ["\n\n", "\n", ". ", "? ", "! ", "。", "다. ", "요. "]
             .iter()
@@ -537,6 +534,57 @@ mod tests {
             [100, 100, 50],
             "no boundary: a hard cut"
         );
+    }
+
+    /// `split_long` as it was when the chunk hashes of existing archives were made.
+    fn split_long_as_stored(text: &str, max: usize) -> Vec<String> {
+        let mut pieces = Vec::new();
+        let mut rest = text.trim();
+        while rest.chars().count() > max {
+            let limit = rest
+                .char_indices()
+                .nth(max)
+                .map_or(rest.len(), |(at, _)| at);
+            let window = &rest[..limit];
+            let cut = ["\n\n", "\n", ". ", "? ", "! ", "。", "다. ", "요. "]
+                .iter()
+                .filter_map(|mark| window.rfind(mark).map(|at| at + mark.len()))
+                .filter(|at| *at > 0)
+                .max()
+                .unwrap_or(limit);
+            pieces.push(rest[..cut].trim().to_string());
+            rest = rest[cut..].trim_start();
+        }
+        if !rest.is_empty() {
+            pieces.push(rest.to_string());
+        }
+        pieces
+    }
+
+    #[test]
+    fn split_long_cuts_every_text_where_it_always_did() {
+        let parts = [
+            "가", "a", " ", "\n", "\n\n", ". ", "? ", "! ", "。", "다. ", "요. ", "😀", "é", "\t",
+            "다.", "요", "  \n ",
+        ];
+        // A fixed linear congruential sequence, so that every run tries the same texts.
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % bound
+        };
+        for _ in 0..2000 {
+            let length = next(200);
+            let text: String = (0..length).map(|_| parts[next(parts.len())]).collect();
+            let max = 1 + next(40);
+            assert_eq!(
+                split_long(&text, max),
+                split_long_as_stored(&text, max),
+                "max {max}: {text:?}"
+            );
+        }
     }
 
     #[test]
