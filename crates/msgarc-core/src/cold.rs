@@ -333,6 +333,38 @@ mod tests {
     }
 
     #[test]
+    fn d2_a_deleted_item_leaves_the_index_and_its_places_and_comes_back_with_its_record() {
+        let fixture = Fixture::new();
+        let text = "내일까지 견적서 부탁드립니다";
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", text)]));
+        fixture.run(
+            "cold-a",
+            &Fake::new(vec![json!({"type": "delete", "id": "m1"})]),
+        );
+        let found = |index: &Store| {
+            one::<i64>(
+                index,
+                "SELECT count(*) FROM items_fts WHERE items_fts MATCH '\"견적 적서\"'",
+            )
+        };
+        let index = fixture.index(1);
+        assert_eq!(
+            one::<i64>(
+                &index,
+                "SELECT count(*) FROM items WHERE deleted_at IS NOT NULL"
+            ),
+            1,
+            "the tombstone stays"
+        );
+        assert_eq!(found(&index), 0);
+        assert!(refs(&index).is_empty());
+
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "b:2", text)]));
+        let index = fixture.index(1);
+        assert_eq!((found(&index), refs(&index)), (1, vec!["b:2".to_string()]));
+    }
+
+    #[test]
     fn an_index_file_that_is_gone_is_built_again_from_the_start() {
         let fixture = Fixture::new();
         let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);

@@ -1557,7 +1557,9 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Marks an item as deleted at the origin. Returns false when there is no such live item.
+    /// Marks an item as deleted at the origin. Returns false when there is no such live item. In the
+    /// index of a cold source the item also loses its FTS row and its refs here - no index stage
+    /// runs there.
     pub fn delete_item(&self, source_id: i64, src_item_id: &str, now_ms: i64) -> Result<bool> {
         let live = self
             .tx
@@ -1581,6 +1583,12 @@ impl Tx<'_> {
             "UPDATE items SET deleted_at = ?2, fts_version = NULL WHERE id = ?1",
             params![id, now_ms],
         )?;
+        if self.cold.is_some() {
+            self.tx
+                .execute("DELETE FROM items_fts WHERE rowid = ?1", [id])?;
+            self.tx
+                .execute("DELETE FROM item_refs WHERE item_id = ?1", [id])?;
+        }
         self.touch_container(container, ts_ms)?;
         Ok(true)
     }
