@@ -415,7 +415,7 @@ A key that is not in the table fails the run.
 | `ts` | `originalArrivalTime`, else `properties.composetime`, each as ISO 8601 text or as milliseconds since 1970, a number or a string of digits. Written in UTC. A message with neither time readable is left out |
 | `title` | `properties.subject`, when not blank, cut at 1,000 characters |
 | `text` | `content` as written when `messageType` is `Text`, else the text of its HTML (below). `contentType` does not tell the two apart, since it is `text` on HTML messages too. Cut at 1,000,000 characters, with a `log` record. With the other fields bounded, the item's line stays under 8 MB |
-| `attachments` | The name of each file in `properties.files`, an array or the JSON text of one: its `fileName`, else its `title`, cut at 255 characters; at most 1,000 files. No type, size or original |
+| `attachments` | The name of each file in `properties.files`, an array or the JSON text of one: its `fileName`, else its `title`, cut at 255 characters; at most 1,000 files. A hole or a `null` among the files is no file. No type, size or original |
 | `category` | `noise/system` for a system message (below), none otherwise |
 | `extra` | `message_type`, Teams' `messageType` |
 | `edited_ts` | `properties.edittime`, read as `ts` is, when it reads and is later than 1970. Written in UTC |
@@ -423,7 +423,7 @@ A key that is not in the table fails the run.
 
 `recipients`, `folder` and `seq` are not written.
 
-- An array that V8 writes as sparse, as it writes one that was read from the IndexedDB and put back, reads as the array of its length, its elements in the order of their indices. A hole in it reads as `undefined`: one in `properties.files` makes the record one of another shape, and one in `emotions` or in its `users` leaves `reactions` out.
+- An array that V8 writes as sparse, as it writes one that was read from the IndexedDB and put back, reads as the array of its length, its elements in the order of their indices. A hole in it reads as `undefined`: one in `properties.files` is no file, and one in `emotions` or in its `users` leaves `reactions` out.
 - A field that the mapping does not read is skipped, also when it holds a value that has no JSON form: an Error, a resizable array buffer, or a Blob or a File that the IndexedDB keeps in a blob file. Any other value that the reader does not know, such as another object of the browser's, makes the record undecodable wherever it stands.
 - The text of an HTML body is what a reader sees. `br` breaks a line. Paragraphs, `div`, list items, table rows, headings, lists, tables, blockquotes, `pre` and Teams' `codeblock` start and end one, and a run of blank lines becomes one blank line, except inside `pre` and `codeblock`. Whitespace collapses to one space as a browser shows it, except inside `pre` and `codeblock`, where it stays but for a line feed right after the start tag of `pre`, which a browser drops. Every line is trimmed at its end, and the text has no blank line at its start or its end. A table cell is set off from the cell before it by a space.
 - An emoji, an `img` whose `itemtype` is `http://schema.skype.com/Emoji` or an `emoji` element, is its `alt` text, and any other image is `[image]`, so that a screenshot sent alone stays a message of its own. A mention and a link are their text. Comments, `script` and `style` are nothing. Character references are decoded after the tags are found, so `&lt;b&gt;` stays text.

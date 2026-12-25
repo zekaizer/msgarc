@@ -836,6 +836,7 @@ mod tests {
             {"title": "plan.docx"},
             {"fileName": " ", "title": "notes.txt"},
             {"fileInfo": {}},
+            null,
         ]);
         let expected = named(&["주간보고.pptx", "plan.docx", "notes.txt"]);
         assert_eq!(attachments(files.clone()), expected);

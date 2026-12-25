@@ -789,7 +789,11 @@ mod tests {
 
     #[test]
     fn a_reply_chain_decodes_from_v8_in_the_forms_teams_writes_a_field() {
-        for name in ["reply chain in other forms", "reply chain of sparse arrays"] {
+        for name in [
+            "reply chain in other forms",
+            "reply chain of sparse arrays",
+            "reply chain with holes in its files",
+        ] {
             let vector = v8::tests::vector(name);
             let chain: ReplyChain =
                 v8::from_slice(&vector.payload()).unwrap_or_else(|error| panic!("{name}: {error}"));
