@@ -147,8 +147,21 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
 | `categories` | `[]` | Rules that give an item its [category](#categories): `{ category = "auto/bot", sender = "..." }` or `text = "..."`, a part of the sender name or of the text, as written. The first rule that matches decides; an item that none matches keeps the `category` of its line. With rules, the plugin answers `annotate`. A category that a rule gave stays when the rule is taken away, because the stored record carries it like one of its own line; `--full` states every item from its line again |
 | `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |
+| `read` | false | The plugin answers `read` ([Cold archive](cold-archive.md)): it gives each item its `id` as its `ref`, and the text it answers is that of the last line with that `id` |
 
-For tests, `blobs` names a folder of originals that the plugin treats as its own, each file named by its hash: it then answers `attachment` for a `ref` that is a hash, and `discard`. `fail_after_records`, `hold_after_records` with `hold_until`, `omit_done`, `line_after_done` and `describe_protocol` make the plugin exit, wait or break the contract at a chosen record. `hold_until` names a file: the plugin writes nothing until the file exists, or forever when the key is absent, so that a test releases it instead of guessing how long a pause must be.
+The keys below are for tests. They make the plugin own originals, or exit, wait or break the contract at a chosen record.
+
+| `[source.config]` key | Default | Meaning |
+|---|---|---|
+| `blobs` | none | A folder of originals that the plugin treats as its own, each file named by its hash: it then answers `attachment` for a `ref` that is a hash, and `discard` |
+| `fail_after_records` | none | The plugin exits with code 3 in place of the record after this many records, or after this many answers of `read` |
+| `hold_after_records` | none | After this many records the plugin writes nothing until the file `hold_until` exists; in an answer to `read` it waits forever |
+| `hold_until` | none | The file that `hold_after_records` waits for, so that a test releases the plugin instead of guessing how long a pause must be. Without it the plugin waits forever |
+| `omit_done` | false | The answer to `fetch` or `annotate` ends without `done` |
+| `line_after_done` | false | The answer to `fetch` has a `log` record after `done` |
+| `describe_protocol` | 2 | The protocol number that `describe` answers |
+
+A key that is in neither table fails every request, `describe` included, so `msgarc plugin check` fails; so do a missing `path`, a value of the wrong type, such as `cursor_every = "10"`, and a `cursor_every` of 0. The message names the key, as in `cursor_every must be a whole number of at least 1, not "10"`, and is in the source's log, `plugin-<source name>.log`. `labels`, the name of `restrictions` in protocol 1, is refused by that name.
 
 ## Originals of attachments
 

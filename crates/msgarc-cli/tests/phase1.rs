@@ -1586,6 +1586,54 @@ fn jsonl_restrictions_that_are_not_a_list_of_names_fail_the_run_before_anything_
 }
 
 #[test]
+fn a_jsonl_key_it_does_not_know_or_a_value_of_the_wrong_type_fails_every_request_by_name() {
+    let world = World::new();
+    for (keys, said) in [
+        (
+            "restriction = ['corp']",
+            "unknown field `restriction`, expected one of `path`, `kind`",
+        ),
+        ("kind = 1", "kind must be text, not 1"),
+        (
+            "cursor_every = '10'",
+            "cursor_every must be a whole number of at least 1, not \"10\"",
+        ),
+        (
+            "cursor_every = 0",
+            "cursor_every must be a whole number of at least 1, not 0",
+        ),
+        (
+            "synthetic_ids = 'yes'",
+            "synthetic_ids must be true or false, not \"yes\"",
+        ),
+        ("read = 1", "read must be true or false, not 1"),
+        (
+            "categories = 'auto/bot'",
+            "categories must be a list of tables, not \"auto/bot\"",
+        ),
+        (
+            "categories = [{ category = 'auto/bot', sendr = 'bot' }]",
+            "categories: rule 1 has the key \"sendr\"; a rule has category, sender and text",
+        ),
+        (
+            "categories = [{ category = 'auto/bot', sender = 1 }]",
+            "categories: rule 1: sender must be text, not 1",
+        ),
+    ] {
+        world.configure("", keys);
+        let checked = world.msgarc(&["plugin", "check", "chat-main"]).failed();
+        assert!(checked.stdout.is_empty(), "{keys}: {}", checked.stdout);
+        let log = std::fs::read_to_string(world.data().join("logs/plugin-chat-main.log")).unwrap();
+        let last = log.lines().last().unwrap_or_default();
+        assert!(
+            last.starts_with("msgarc-plugin-jsonl: [source.config] is not valid: ")
+                && last.contains(said),
+            "{keys}: {log}"
+        );
+    }
+}
+
+#[test]
 fn the_name_restrictions_had_in_protocol_1_is_refused_wherever_it_would_be_ignored() {
     // An item that still says `labels`: ignoring the field would show what it hides.
     let world = World::new();
