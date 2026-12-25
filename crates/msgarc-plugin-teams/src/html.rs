@@ -7,9 +7,11 @@ use std::borrow::Cow;
 /// What a reader sees of `html`, as lines, and the message the body quotes.
 ///
 /// - `br` breaks a line, and `p`, `div`, `li`, `tr`, `h1`…`h6`, `ul`, `ol`, `table`, `blockquote`,
-///   `pre` and Teams' `codeblock` start and end one; a run of blank lines becomes one blank line.
+///   `pre` and Teams' `codeblock` start and end one; a run of blank lines becomes one blank line,
+///   except inside `pre` and `codeblock`, whose blank lines stay.
 /// - Whitespace outside `pre` and `codeblock` collapses to one space, as a browser shows it; inside
-///   them it stays, line breaks included. A table cell is set off from the cell before it by a space.
+///   them it stays, line breaks included, but for a line feed right after the start tag of `pre`,
+///   which a browser drops. A table cell is set off from the cell before it by a space.
 /// - An emoji, an `img` whose `itemtype` is `http://schema.skype.com/Emoji` or an `emoji` element, is
 ///   its `alt` text; any other image is `[image]`.
 /// - A mention, a `span` whose `itemtype` is `http://schema.skype.com/Mention`, is its text.
@@ -24,9 +26,9 @@ use std::borrow::Cow;
 /// - Tags are found as a browser finds them: not in a comment, not inside a quoted attribute value.
 ///   Markup that does not close is text to the end.
 ///
-/// The text has no blank line at its start or its end, and each line is trimmed at its end. The
-/// second value is the `itemid` of the first quoted reply that has one that is not blank: the id of
-/// the quoted message within the conversation.
+/// The text has no blank line at its start or its end, and each line, one of `pre` too, is trimmed
+/// at its end. The second value is the `itemid` of the first quoted reply that has one that is not
+/// blank: the id of the quoted message within the conversation.
 pub(crate) fn text(html: &str) -> (String, Option<String>) {
     let mut page = Page::default();
     let mut rest = html;
@@ -42,6 +44,7 @@ pub(crate) fn text(html: &str) -> (String, Option<String>) {
             Markup::Unclosed => break,
             Markup::Hidden(len) => {
                 page.text(before);
+                page.after_pre = false;
                 len
             }
             Markup::Tag(tag, len) => {
@@ -183,6 +186,12 @@ struct Page {
     space: bool,
     /// How many `pre` and `codeblock` elements are open.
     verbatim: usize,
+    /// Where in `out` the outermost open `pre` or `codeblock` began.
+    opened: usize,
+    /// The ranges of `out` that `pre` and `codeblock` hold, in order.
+    kept: Vec<(usize, usize)>,
+    /// The last token was the start tag of a `pre`.
+    after_pre: bool,
     /// The element whose content is left out, and how many elements of its name are open in it.
     hidden: Option<(&'static str, usize)>,
     quoted: Option<String>,
@@ -190,6 +199,7 @@ struct Page {
 
 impl Page {
     fn tag(&mut self, tag: &Tag<'_>) {
+        self.after_pre = false;
         if let Some((name, open)) = &mut self.hidden {
             if tag.name == *name {
                 *open = if tag.end { *open - 1 } else { *open + 1 };
@@ -226,11 +236,18 @@ impl Page {
             "td" | "th" => self.space = true,
             "pre" | "codeblock" => {
                 self.end_line();
-                self.verbatim = if tag.end {
-                    self.verbatim.saturating_sub(1)
+                if tag.end {
+                    if self.verbatim == 1 {
+                        self.kept.push((self.opened, self.out.len()));
+                    }
+                    self.verbatim = self.verbatim.saturating_sub(1);
                 } else {
-                    self.verbatim + 1
-                };
+                    if self.verbatim == 0 {
+                        self.opened = self.out.len();
+                    }
+                    self.verbatim += 1;
+                    self.after_pre = tag.name == "pre";
+                }
             }
             "p" | "div" | "li" | "tr" | "ul" | "ol" | "table" | "blockquote" | "h1" | "h2"
             | "h3" | "h4" | "h5" | "h6" => self.end_line(),
@@ -246,7 +263,17 @@ impl Page {
     }
 
     fn shown(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         if self.verbatim > 0 {
+            let text = if std::mem::take(&mut self.after_pre) {
+                text.strip_prefix("\r\n")
+                    .or_else(|| text.strip_prefix('\n'))
+                    .unwrap_or(text)
+            } else {
+                text
+            };
             self.out.push_str(text);
             return;
         }
@@ -274,19 +301,34 @@ impl Page {
         self.space = false;
     }
 
-    fn finish(self) -> (String, Option<String>) {
+    /// A blank line is one of `pre` or `codeblock` when the line feed that ends it is.
+    fn finish(mut self) -> (String, Option<String>) {
+        if self.verbatim > 0 {
+            self.kept.push((self.opened, self.out.len()));
+        }
         let mut text = String::with_capacity(self.out.len());
-        let mut blank = false;
-        for line in self.out.split('\n').map(str::trim_end) {
-            if line.is_empty() {
-                blank = true;
+        let mut kept = self.kept.iter().peekable();
+        let mut blanks = 0;
+        let mut at = 0;
+        for line in self.out.split('\n') {
+            let end = at + line.len();
+            at = end + 1;
+            let line = line.trim_end();
+            if !line.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                    text.extend(std::iter::repeat_n('\n', blanks));
+                }
+                blanks = 0;
+                text.push_str(line);
                 continue;
             }
-            if !text.is_empty() {
-                text.push_str(if blank { "\n\n" } else { "\n" });
+            while kept.next_if(|(_, last)| *last <= end).is_some() {}
+            if kept.peek().is_some_and(|(first, _)| *first <= end) {
+                blanks += 1;
+            } else {
+                blanks = blanks.max(1);
             }
-            blank = false;
-            text.push_str(line);
         }
         (text, self.quoted)
     }
@@ -504,6 +546,30 @@ mod tests {
             shown("a</pre>  b   c"),
             "a\nb c",
             "an end tag without its start keeps nothing verbatim"
+        );
+    }
+
+    #[test]
+    fn the_blank_lines_of_pre_and_codeblock_stay_and_a_line_break_after_pre_is_not_shown() {
+        assert_eq!(
+            shown("<pre>def a():\n    pass\n\n\ndef b():  \n</pre><p>after</p>"),
+            "def a():\n    pass\n\n\ndef b():\nafter"
+        );
+        assert_eq!(
+            shown("<codeblock><code>a<br><br><br>b<br><br></code></codeblock><p>c</p>"),
+            "a\n\n\nb\n\nc"
+        );
+        // A browser drops a line feed that follows the start tag of `pre` and nothing else.
+        assert_eq!(shown("<p>Code:</p><pre>\ncode</pre>"), "Code:\ncode");
+        assert_eq!(shown("<p>Code:</p><pre>&#10;\ncode</pre>"), "Code:\n\ncode");
+        assert_eq!(
+            shown("<p>Code:</p><pre><code>\ncode</code></pre>"),
+            "Code:\n\ncode"
+        );
+        assert_eq!(
+            shown("<pre>\n\n\na\n\n\n</pre>"),
+            "a",
+            "no blank line at either end"
         );
     }
 
