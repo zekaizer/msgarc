@@ -807,40 +807,13 @@ fn masked_crc(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::PathBuf;
-
     use super::*;
+    use crate::fixture::{copy, golden};
     use crate::{mutations, v8};
 
     const TABLE_OF_PASS_2: &str = "000005.ldb";
     const TABLE_OF_PASS_3: &str = "000007.ldb";
     const LOG: &str = "000006.log";
-
-    /// The LevelDB folder of the committed cache, which Edge wrote from `tests/golden/dataset.js`.
-    pub(crate) fn golden() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cache/file__0.indexeddb.leveldb")
-    }
-
-    /// A copy of the committed cache for a test to break: the LevelDB folder, with the blob folder
-    /// beside it. The first value keeps the copy on disk.
-    pub(crate) fn copy() -> (tempfile::TempDir, PathBuf) {
-        fn copy_folder(from: &Path, to: &Path) {
-            fs::create_dir_all(to).unwrap();
-            for entry in fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                let to = to.join(entry.file_name());
-                if entry.file_type().unwrap().is_dir() {
-                    copy_folder(&entry.path(), &to);
-                } else {
-                    fs::copy(entry.path(), to).unwrap();
-                }
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        copy_folder(golden().parent().unwrap(), dir.path());
-        let leveldb = dir.path().join("file__0.indexeddb.leveldb");
-        (dir, leveldb)
-    }
 
     /// A snapshot of a folder with `comparator` that holds `entries`, keys with their values.
     pub(crate) fn holding(comparator: &str, entries: &[(&[u8], &[u8])]) -> Snapshot {

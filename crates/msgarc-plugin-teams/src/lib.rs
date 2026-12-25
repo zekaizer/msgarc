@@ -11,6 +11,9 @@
 //! bodies with `html`, and `leveldb`, `idb` and `v8` read numbers with `varint` of this file, as
 //! `leveldb` and `idb` read Snappy streams with its `snappy`. No other module calls another.
 
+#[cfg(test)]
+#[path = "../tests/common/fixture.rs"]
+mod fixture;
 mod html;
 mod idb;
 mod leveldb;
@@ -553,7 +556,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::leveldb::tests::{copy, golden, holding};
+    use crate::fixture::{copy, golden};
+    use crate::leveldb::tests::holding;
     use crate::teams::ReplyChain;
 
     // `A` and `B` of `tests/golden/dataset.js`.
@@ -807,7 +811,7 @@ mod mutations {
     use serde_json::Value;
 
     use super::*;
-    use crate::leveldb::tests::{copy, golden};
+    use crate::fixture::{copy, golden};
 
     /// The message of the panic of `run`, when it panics.
     pub(crate) fn panic_of(run: impl FnOnce()) -> Option<String> {

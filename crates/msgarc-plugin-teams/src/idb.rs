@@ -447,7 +447,8 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
-    use crate::leveldb::tests::{copy, flip, golden, holding};
+    use crate::fixture::{copy, golden, noise};
+    use crate::leveldb::tests::{flip, holding};
     use crate::leveldb::{self, Section};
     use crate::{mutations, v8};
 
@@ -545,26 +546,6 @@ mod tests {
         let (mut chain, _, _) = chain(idb, id).unwrap();
         assert_eq!(chain.message_map.len(), 1);
         chain.message_map.remove(id).unwrap()
-    }
-
-    /// `noise` of the dataset: text that Snappy cannot shrink.
-    fn noise(length: usize, seed: u32) -> String {
-        let mut state = seed;
-        let mut out = String::new();
-        while out.len() < length {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            let mut digits = Vec::new();
-            let mut number = state;
-            while number > 0 {
-                digits.push(char::from_digit(number % 36, 36).unwrap());
-                number /= 36;
-            }
-            out.extend(digits.iter().rev());
-        }
-        out.truncate(length);
-        out
     }
 
     #[test]
