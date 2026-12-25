@@ -279,6 +279,7 @@ impl Queries {
         let semantic = self.semantic.clone();
         let readers = self.readers.clone();
         let stop = self.stop.clone();
+        let tz = self.clock.time_zone();
         let asked = Arc::new(AtomicUsize::new(0));
         let read = asked.clone();
         let outcome = self
@@ -295,7 +296,7 @@ impl Queries {
                 let archive = Archive {
                     store,
                     sources: &sources.sources,
-                    tz: jiff::tz::TimeZone::system(),
+                    tz,
                     semantic: searching
                         .as_ref()
                         .map(|s| s as &dyn crate::query::SemanticSource),
@@ -366,6 +367,7 @@ impl Queries {
         }
         let config = self.config.clone();
         let semantic = self.semantic.clone();
+        let tz = self.clock.time_zone();
         let count = scoped.len();
         let outcome = self
             .readers
@@ -376,7 +378,7 @@ impl Queries {
                     let archive = Archive {
                         store,
                         sources: &config.sources,
-                        tz: jiff::tz::TimeZone::system(),
+                        tz,
                         semantic: searching
                             .as_ref()
                             .map(|s| s as &dyn crate::query::SemanticSource),
@@ -469,7 +471,7 @@ impl Queries {
                 std::io::Error::other(error),
             ))
         };
-        let tz = jiff::tz::TimeZone::system();
+        let tz = self.clock.time_zone();
         let stop = self.stop.clone();
         let outcome: attachment::Result<(serde_json::Value, usize)> = async {
             match command {
@@ -563,15 +565,10 @@ impl Queries {
         by: crate::prune::By,
         limit: u32,
     ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        let tz = self.clock.time_zone();
         let outcome = self
             .selected(selector, move |store, selector| {
-                crate::prune::usage(
-                    store,
-                    &jiff::tz::TimeZone::system(),
-                    selector,
-                    by,
-                    limit as usize,
-                )
+                crate::prune::usage(store, &tz, selector, by, limit as usize)
             })
             .await;
         let audit = |outcome: &str| {
@@ -633,6 +630,75 @@ impl crate::mcp::Backend for Queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_shows_its_times_in_the_time_zone_of_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![crate::config::tests::source("mail", &[])],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        });
+        let store = crate::pipeline::open_store(&config).unwrap();
+        let source = store.create_source("mail", "email", "fake", 0).unwrap().id;
+        let at: jiff::Timestamp = "2026-11-30T20:00:00Z".parse().unwrap();
+        let item = crate::store::NewItem {
+            src_item_id: "m1".to_string(),
+            reference: None,
+            container_id: "thread-1".to_string(),
+            container_aliases: vec![],
+            container_name: None,
+            sender_id: None,
+            sender_name: "Kim Minsu".to_string(),
+            ts_ms: at.as_millisecond(),
+            seq: None,
+            title: None,
+            text: "the plan".to_string(),
+            reply_to: None,
+            attachments: vec![],
+            extra: None,
+            recipients: vec![],
+            folder: None,
+            restriction_mask: 0,
+            category: None,
+            edited_ms: None,
+            reactions: None,
+        };
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item, 0, false).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+        let clock = Arc::new(crate::clock::ManualClock::at(at));
+        // An offset that no system zone of a test machine is likely to have.
+        let kathmandu = jiff::tz::Offset::from_seconds(5 * 3600 + 45 * 60).unwrap();
+        clock.set_zone(jiff::tz::TimeZone::fixed(kathmandu));
+        let queries = Queries::new(
+            config.clone(),
+            Arc::new(Log::open(&config).unwrap()),
+            Arc::new(Log::open_file(&config, "audit.log").unwrap()),
+            clock,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let answer = runtime
+            .block_on(queries.answer(Via::Cli, None, Tool::Sources, serde_json::json!({})))
+            .unwrap();
+        assert_eq!(
+            answer["sources"][0]["ts_start"], "2026-12-01T01:45:00+05:45",
+            "{answer}"
+        );
+    }
 
     #[test]
     fn a_pooled_connection_is_not_served_once_its_file_is_deleted_or_replaced() {

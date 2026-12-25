@@ -354,7 +354,7 @@ pub(super) fn run_jobs(
                 let pruned = crate::prune::prune(
                     store,
                     clock,
-                    &jiff::tz::TimeZone::system(),
+                    &clock.time_zone(),
                     request,
                     &|source| crate::attachment::discarder_of(config, source, &shared.cancel),
                 );
