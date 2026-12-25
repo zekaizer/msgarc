@@ -16,7 +16,7 @@ pub const MAX_TEXT_CHARS: usize = 1_000_000;
 
 /// Limits of the other fields. Even at their worst (every character escaped in JSON) they leave
 /// room in the 8 MB line; the body is cut further when the whole still does not fit.
-const MAX_NAME_CHARS: usize = 1_000;
+pub const MAX_NAME_CHARS: usize = 1_000;
 const MAX_ADDRESSES: usize = 1_000;
 const MAX_ADDRESS_CHARS: usize = 320;
 /// Recipient names are cut shorter than other names: a mail may have 2,000 recipients and its line

@@ -434,6 +434,8 @@ impl Walk<'_> {
                 continue;
             };
             let name = folder.properties().display_name().unwrap_or_default();
+            // Cut as it is read: the path of every folder below holds it.
+            let name: String = name.chars().take(mail::MAX_NAME_CHARS).collect();
             let path = if below.parent.is_empty() {
                 name
             } else {
