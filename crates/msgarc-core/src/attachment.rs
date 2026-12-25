@@ -166,11 +166,14 @@ pub struct Original {
 }
 
 /// The attachments of the selected items that pass `filter`, newest item first, `limit` at most.
+/// `deleted` also takes the items deleted at their source, whose attachments stay until the user
+/// removes them.
 pub fn find(
     store: &Store,
     tz: &jiff::tz::TimeZone,
     selector: &Selector,
     filter: &Filter,
+    deleted: bool,
     limit: usize,
 ) -> Result<Vec<Row>> {
     let (from, to) = bounds(tz, selector)?;
@@ -197,7 +200,8 @@ pub fn find(
         json_list(&selector.container),
         json_list(&selector.item),
         from,
-        to
+        to,
+        deleted
     ])?;
     let mut found = Vec::new();
     while let Some(row) = rows.next()? {
@@ -250,7 +254,8 @@ pub fn find(
     Ok(found)
 }
 
-/// The ids of the selected items, oldest first. A deleted item is not among them.
+/// The ids of the selected items, oldest first, also those deleted at their source. A removed item
+/// is not among them.
 pub fn items(store: &Store, tz: &jiff::tz::TimeZone, selector: &Selector) -> Result<Vec<i64>> {
     let (from, to) = bounds(tz, selector)?;
     let folded = |text: &Option<String>| text.as_deref().map(crate::text::normalize);
@@ -267,7 +272,8 @@ pub fn items(store: &Store, tz: &jiff::tz::TimeZone, selector: &Selector) -> Res
         json_list(&selector.container),
         json_list(&selector.item),
         from,
-        to
+        to,
+        true
     ])?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next()? {
@@ -281,8 +287,9 @@ pub fn items(store: &Store, tz: &jiff::tz::TimeZone, selector: &Selector) -> Res
 }
 
 /// The conditions of a `Selector` that SQL decides, on `items i` and `sources s`. The parameters
-/// are the JSON lists of sources, kinds, containers and items, then the two time bounds.
-const ITEM_CONDITIONS: &str = "i.deleted_at IS NULL
+/// are the JSON lists of sources, kinds, containers and items, the two time bounds, then whether an
+/// item deleted at its source is taken. A removed item never is.
+const ITEM_CONDITIONS: &str = "i.removed_at IS NULL AND (?7 OR i.deleted_at IS NULL)
            AND (?1 IS NULL OR s.name IN (SELECT value FROM json_each(?1)))
            AND (?2 IS NULL OR s.kind IN (SELECT value FROM json_each(?2)))
            AND (?3 IS NULL OR i.container_id IN (SELECT value FROM json_each(?3)))
@@ -491,7 +498,7 @@ pub fn originals(
         stored: true,
         ..Filter::default()
     };
-    find(store, tz, selector, &kept, usize::MAX)?
+    find(store, tz, selector, &kept, false, usize::MAX)?
         .into_iter()
         .map(|row| {
             let original = original(store, row.item_id, row.pos)?;
@@ -754,11 +761,18 @@ mod tests {
     }
 
     fn names(store: &Store, selector: &Selector, filter: &Filter) -> Vec<String> {
-        find(store, &jiff::tz::TimeZone::UTC, selector, filter, 100)
-            .unwrap()
-            .into_iter()
-            .map(|row| row.name)
-            .collect()
+        find(
+            store,
+            &jiff::tz::TimeZone::UTC,
+            selector,
+            filter,
+            false,
+            100,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect()
     }
 
     #[test]
@@ -771,7 +785,7 @@ mod tests {
             ["banner.jpg", "회의록.hwp", "plan.pdf", "logo.png"],
             "newest item first, then the order within the item"
         );
-        let rows = find(&store, &jiff::tz::TimeZone::UTC, &all, &any, 100).unwrap();
+        let rows = find(&store, &jiff::tz::TimeZone::UTC, &all, &any, false, 100).unwrap();
         assert_eq!(
             rows[3],
             Row {
@@ -793,7 +807,7 @@ mod tests {
         );
         assert_eq!(names(&store, &all, &any).len(), 4);
         assert_eq!(
-            find(&store, &jiff::tz::TimeZone::UTC, &all, &any, 2)
+            find(&store, &jiff::tz::TimeZone::UTC, &all, &any, false, 2)
                 .unwrap()
                 .len(),
             2
@@ -860,6 +874,7 @@ mod tests {
                     ..Default::default()
                 },
                 &any,
+                false,
                 10
             ),
             Err(AttachmentError::BadArgument(_))
@@ -954,7 +969,22 @@ mod tests {
         let tx = store.begin().unwrap();
         tx.delete_item(1, "m2", 9).unwrap();
         tx.commit().unwrap();
-        assert_eq!(ids(Selector::default()), [1, 3]);
+        assert_eq!(
+            ids(Selector::default()),
+            [1, 2, 3],
+            "an item deleted at its source keeps its text until the user removes it"
+        );
+        assert_eq!(
+            ids(Selector {
+                sender: Some("park".into()),
+                ..Default::default()
+            }),
+            [2]
+        );
+        let tx = store.begin().unwrap();
+        tx.remove_items(&[2, 3], 10, "advertising").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(ids(Selector::default()), [1]);
     }
 
     #[test]

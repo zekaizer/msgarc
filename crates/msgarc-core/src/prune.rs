@@ -116,7 +116,7 @@ pub fn prune<P: Plugin>(
                 ..filter.clone()
             };
             let keys: Vec<(i64, i64)> =
-                attachment::find(store, tz, &request.selector, &kept, usize::MAX)?
+                attachment::find(store, tz, &request.selector, &kept, true, usize::MAX)?
                     .into_iter()
                     .map(|row| (row.item_id, row.pos))
                     .collect();
@@ -254,7 +254,7 @@ pub fn usage(
     by: By,
     limit: usize,
 ) -> attachment::Result<Usage> {
-    let rows = attachment::find(store, tz, selector, &Filter::default(), usize::MAX)?;
+    let rows = attachment::find(store, tz, selector, &Filter::default(), true, usize::MAX)?;
     let mut groups: std::collections::HashMap<String, (UsageRow, std::collections::HashSet<i64>)> =
         std::collections::HashMap::new();
     let mut total = UsageRow {
@@ -307,7 +307,7 @@ mod tests {
 
     use super::*;
     use crate::plugin::{Describe, Missing, Record, Value};
-    use crate::store::NewItem;
+    use crate::store::{NewItem, Upsert};
 
     struct FixedClock(i64);
 
@@ -582,6 +582,93 @@ mod tests {
             attachment::items(&store, &jiff::tz::TimeZone::UTC, &Selector::default()).unwrap(),
             [3, 4]
         );
+    }
+
+    #[test]
+    fn an_item_deleted_at_its_source_is_removed_with_its_originals_for_good() {
+        let (store, mail, news) = archive();
+        let tz = jiff::tz::TimeZone::UTC;
+        let tx = store.begin().unwrap();
+        assert!(tx.delete_item(1, "m3", 40).unwrap());
+        tx.commit().unwrap();
+        let kim = Selector {
+            sender: Some("kim".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            usage(&store, &tz, &kim, By::Sender, 10).unwrap().rows,
+            [UsageRow {
+                key: "Kim Minsu".to_string(),
+                items: 1,
+                attachments: 2,
+                kept: 1,
+                bytes: PLAN.len() as u64,
+            }],
+            "its attachments still take the space"
+        );
+        let mut originals = request(Target::Attachments(Filter::default()), kim.clone());
+        originals.dry_run = true;
+        assert_eq!(
+            run(&store, &mail, &news, &originals).unwrap(),
+            Report {
+                dry_run: true,
+                attachments: 2,
+                originals: 1,
+                bytes: PLAN.len() as i64,
+                referenced: 1,
+                ..Report::default()
+            }
+        );
+        let report = run(&store, &mail, &news, &request(Target::Items, kim.clone())).unwrap();
+        assert_eq!(
+            report,
+            Report {
+                items: 1,
+                attachments: 2,
+                originals: 1,
+                bytes: PLAN.len() as i64,
+                referenced: 1,
+                freed: Some(PLAN.len() as u64),
+                ..Report::default()
+            }
+        );
+        assert!(!mail.held.borrow().contains_key(&hash(PLAN)));
+
+        // The source sends the item again, and its plugin kept the plan once more.
+        mail.held.borrow_mut().insert(hash(PLAN), PLAN.len() as u64);
+        let month = 31 * 24 * 3600 * 1000;
+        let again = super::tests::mail(
+            "m3",
+            month + 3_000,
+            "Kim Minsu",
+            "INBOX",
+            vec![owned("plan.pdf", "application/pdf", PLAN)],
+        );
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(1, &again, 60, false).unwrap(),
+            Upsert::Removed
+        );
+        tx.commit().unwrap();
+        let (text, sender, removed_at): (String, Option<String>, Option<i64>) = store
+            .conn()
+            .query_row(
+                "SELECT text, sender_name, removed_at FROM items WHERE id = 3",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((text.as_str(), sender, removed_at), ("", None, Some(50)));
+        let three = Selector {
+            item: vec![3],
+            ..Default::default()
+        };
+        assert!(attachment::items(&store, &tz, &three).unwrap().is_empty());
+        let drained = drain(&store, Some("mail"), &|source| {
+            Ok(if source == "mail" { &mail } else { &news })
+        })
+        .unwrap();
+        assert_eq!(drained.freed, PLAN.len() as u64);
     }
 
     #[test]

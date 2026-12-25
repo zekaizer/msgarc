@@ -439,7 +439,7 @@ impl Queries {
                 } => {
                     let rows = self
                         .selected(selector, move |store, selector| {
-                            attachment::find(store, &tz, selector, &filter, limit as usize)
+                            attachment::find(store, &tz, selector, &filter, false, limit as usize)
                         })
                         .await?;
                     Ok((serde_json::json!({"attachments": rows}), rows.len()))
