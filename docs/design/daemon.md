@@ -119,6 +119,7 @@ WantedBy=default.target
 - A daemon stopped with `msgarc stop` exits with exit code 0, so systemd does not restart it. systemd restarts it only after an abnormal exit.
 - If the unit is registered, `msgarc start` calls `systemctl --user start msgarc`. This keeps the daemon from being started separately outside systemd.
 - A user service runs while that user has a login session. Running without a login requires `loginctl enable-linger <user>`. `autostart enable` only prints this command as guidance and does not run it.
+- A daemon that `msgarc start` starts in an SSH session without the unit stays reachable after the session ends while logind's `KillUserProcesses` is `no`, the default of Debian and Ubuntu: logind keeps the session, and with it `XDG_RUNTIME_DIR` and the socket, until the daemon stops ([Linux checks](phase0-results.md#linux-checks)). With `yes`, logind ends the processes of the session at logout, as `logind.conf(5)` says, and the daemon with them.
 - A system service is not used for the same reason as a Windows service. The configuration, the data and the control channel are all owned by the user.
 
 ## Logs

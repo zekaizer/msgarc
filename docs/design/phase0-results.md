@@ -214,12 +214,12 @@ The daemon side was Linux and the remote side was Windows.
 
 - `sqlite3` 3.40.1 (Debian 12) opened a DB written by SQLite 3.54.1 that contains a contentless-delete FTS5 table. `items` and `v_items` could be queried and `.tables` listed everything. A query on `items_fts` failed with `unrecognized option: "contentless_delete"`.
 - The systemd user service and the socket lookup without `XDG_RUNTIME_DIR` are in the sections above.
+- On Ubuntu 26.04.1 with systemd 259 and the default `KillUserProcesses=no` (2026-12-25), `sshd` sets `XDG_RUNTIME_DIR=/run/user/<uid>` in a non-interactive session. A daemon that `msgarc start` started in such a session, without linger or the unit, kept the session in the state `closing` after the connection ended: `/run/user/<uid>` and the socket stayed for the 60 s observed, and `msgarc status` and `msgarc stop` from a later session reached the daemon. Once it had stopped, logind removed the user and the directory.
 
 ## Not run
 
 | Item | Reason | What is known instead |
 |---|---|---|
-| Whether `sshd` on Linux sets `XDG_RUNTIME_DIR` in a non-interactive session | No Linux host with SSH login was available | The fallback to `/run/user/<uid>` works when the variable is absent |
 | A share on another machine | Only the loopback share was available | The loopback share goes through the SMB client |
 | A network drop during a remote plugin run | Only the end of the local `ssh` process was produced | - |
 | A non-elevated process and an elevated process of the same administrator account | The scheduled task with limited run level still received an elevated token | With the owner named in the descriptor, both tokens carry the same user SID |
