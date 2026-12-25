@@ -105,7 +105,7 @@ The numbers are Proposed values.
 | HTTP request body | 1MB | Rejected with 413. The body of a refused request is read and dropped, up to 16 MB and for 5 seconds, so that the client gets the answer and not a reset connection |
 | Head of an HTTP request | 30 seconds from the connection, or from the end of the previous answer on that connection | The connection is closed |
 | Concurrent HTTP connections | 64 | A further connection is closed unanswered and leaves a refusal in the audit log |
-| One control channel request line | 1MB | The connection is closed |
+| One control channel request line | 1MB | The rest of the line is not read. A request that the limit cuts is answered with `bad_request` |
 | Concurrent queries | 4, the number of read connections | Waits |
 
 ## Audit log

@@ -15,7 +15,7 @@ pub(crate) fn call(
     request: &Request,
     on_answer: &mut dyn FnMut(Answer) -> Result<(), Error>,
 ) -> Result<Option<ExitCode>, Error> {
-    // The daemon reads one request line of limited length and closes the connection on a longer one.
+    // The daemon reads one request line of limited length and answers a longer one with bad_request.
     let size = serde_json::to_string(request)
         .expect("a request serializes")
         .len();
