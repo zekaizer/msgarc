@@ -20,6 +20,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v8.sql"),
     include_str!("store/schema_v9.sql"),
     include_str!("store/schema_v10.sql"),
+    include_str!("store/schema_v11.sql"),
 ];
 
 /// The key in `meta` of an index file's number.
@@ -28,6 +29,13 @@ const COLD_NO: &str = "cold_no";
 /// The key in `meta` of the highest row id given to a container. A new container gets a higher one,
 /// so that the id of a container that went in a merge names nothing afterwards (ADR 0020).
 const LAST_CONTAINER_ID: &str = "last_container_id";
+
+/// A page of [`Tx::stored_items`]: the items of the source `?1` after the row id `?2`.
+const STORED_ITEMS: &str = "SELECT i.id, i.src_item_id, c.src_container_id, c.name, i.sender_id, coalesce(i.sender_name, ''),
+        i.ts_ms, i.seq, i.title, i.text, i.reply_to, i.extra, i.folder, i.restriction_mask,
+        i.category || '/' || i.category_name
+     FROM items i JOIN containers c ON c.id = i.container_id
+     WHERE i.source_id = ?1 AND i.id > ?2 AND i.deleted_at IS NULL ORDER BY i.id";
 
 /// The refs kept for an item of a cold source: the same text in this many places.
 const MAX_REFS: i64 = 8;
@@ -891,13 +899,7 @@ impl Tx<'_> {
         after: i64,
         max_bytes: usize,
     ) -> Result<Vec<(i64, StoredItem)>> {
-        let mut select = self.tx.prepare_cached(
-            "SELECT i.id, i.src_item_id, c.src_container_id, c.name, i.sender_id, coalesce(i.sender_name, ''),
-                    i.ts_ms, i.seq, i.title, i.text, i.reply_to, i.extra, i.folder, i.restriction_mask,
-                    i.category || '/' || i.category_name
-             FROM items i JOIN containers c ON c.id = i.container_id
-             WHERE i.source_id = ?1 AND i.id > ?2 AND i.deleted_at IS NULL ORDER BY i.id",
-        )?;
+        let mut select = self.tx.prepare_cached(STORED_ITEMS)?;
         let mut recipients = self.tx.prepare_cached(
             "SELECT role, name, address FROM item_recipients WHERE item_id = ?1 ORDER BY pos",
         )?;
@@ -1656,7 +1658,7 @@ mod tests {
         let path = dir.path().join("archive.db");
         {
             let store = Store::open(&path).unwrap();
-            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
+            assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
             assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
             assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
             let tables: i64 = one(
@@ -2241,7 +2243,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
         assert_eq!(
             one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
             None
@@ -2319,7 +2321,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
         assert_eq!(
             attachment_rows(&store),
             [
@@ -3186,6 +3188,28 @@ mod tests {
     }
 
     #[test]
+    fn a_page_of_stored_items_reads_the_source_in_row_order_through_an_index_without_sorting() {
+        let (store, _) = store_with_source();
+        let mut explained = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {STORED_ITEMS}"))
+            .unwrap();
+        let plan: Vec<String> = explained
+            .query_map(params![1, 0], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan[0].contains("USING INDEX items_source_id (source_id=? AND id>?)"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
     fn a_source_remembers_the_annotator_of_its_categories() {
         let (store, source) = store_with_source();
         assert_eq!(store.source("chat-main").unwrap().unwrap().annotator, None);
@@ -3222,7 +3246,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
         assert_eq!(category_of(&store, "m1"), (None, None));
         assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
         assert_eq!(
@@ -3252,7 +3276,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
         assert_eq!(store.source("s").unwrap().unwrap().restriction_mask, 1);
         assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 2);
         let tx = store.begin().unwrap();
@@ -3283,7 +3307,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 10);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
         let last = store.last_runs().unwrap();
         assert_eq!(
             (last[0].source.as_deref(), last[0].items, last[0].warnings),

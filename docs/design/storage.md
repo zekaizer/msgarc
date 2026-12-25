@@ -95,6 +95,7 @@ CREATE INDEX items_container_ts ON items (container_id, ts_ms, seq, id);
 CREATE INDEX items_reply ON items (source_id, reply_to) WHERE reply_to IS NOT NULL;
 CREATE INDEX items_ts ON items (ts_ms);
 CREATE INDEX items_pending_fts ON items (id) WHERE fts_version IS NULL;
+CREATE INDEX items_source_id ON items (source_id, id);  -- schema 11: a replay of the stored items reads a source in row order
 
 -- Schema 8 (ADR 0019): the reactions to an item, as the plugin last stated them.
 CREATE TABLE item_reactions (
@@ -252,7 +253,7 @@ WHERE i.deleted_at IS NULL;
 
 ## Migrations
 
-- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 10.
+- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 11.
 - The index files of cold sources ([Cold archive](cold-archive.md#storage)) are migrated when the daemon starts, right after `archive.db`, and by each ingest of their source. A file that fails is named in `daemon.log` and left as it is; the queries that read it fail with an error that names it. A missing file is not created: the next ingest of its source builds it.
 - Derived index versions are kept in `meta`: `tokenizer_version`, and `chunk_fingerprint`, which holds the chunker version with the chunk settings. If one differs from what the code and the configuration give, only that index is rebuilt.
 
