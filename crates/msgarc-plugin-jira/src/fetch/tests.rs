@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use serde_json::json;
 
+use super::plan::{Seen, Sweep};
 use super::*;
 use crate::jira::{Comment, Comments, Stamp};
 
