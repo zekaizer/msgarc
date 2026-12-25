@@ -74,17 +74,11 @@ impl Tx<'_> {
             None => {
                 // The new container has `id` as its own, wherever else the record names it.
                 unknown.retain(|key| *key != id);
-                // The cast is needed: `meta.value` is text, which SQLite orders after every integer.
-                let container: i64 = self.tx.query_row(
-                    "INSERT INTO containers (id, source_id, src_container_id, name)
-                     VALUES (max((SELECT coalesce(max(id), ?4) FROM containers),
-                                 (SELECT coalesce(max(CAST(value AS INTEGER)), ?4) FROM meta WHERE key = ?5)) + 1,
-                             ?1, ?2, ?3)
-                     RETURNING id",
-                    params![source_id, id, name, self.first_id(), LAST_CONTAINER_ID],
-                    |row| row.get(0),
+                let container = self.next_id("containers", Some(LAST_CONTAINER_ID))?;
+                self.tx.execute(
+                    "INSERT INTO containers (id, source_id, src_container_id, name) VALUES (?1, ?2, ?3, ?4)",
+                    params![container, source_id, id, name],
                 )?;
-                self.set_meta(LAST_CONTAINER_ID, &container.to_string())?;
                 container
             }
         };

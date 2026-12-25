@@ -189,9 +189,28 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// The id that the first item and the first container come after.
-    fn first_id(&self) -> i64 {
-        self.cold.unwrap_or(0) * crate::cold::ID_SPAN
+    /// The row id of a new row of `table`, `items` or `containers`: one above every row of the table,
+    /// and above `n * ID_SPAN` in the index file `n` of a cold source. With `last`, also above the id
+    /// that `meta` holds under that key, which this id replaces in the transaction. Items keep their
+    /// rows, so they need no such key.
+    fn next_id(&self, table: &str, last: Option<&str>) -> Result<i64> {
+        let first = self.cold.unwrap_or(0) * crate::cold::ID_SPAN;
+        let mut id: i64 = self
+            .tx
+            .prepare_cached(&format!("SELECT coalesce(max(id), ?1) + 1 FROM {table}"))?
+            .query_row([first], |row| row.get(0))?;
+        if let Some(key) = last {
+            // The cast is needed: `meta.value` is text.
+            let above: i64 = self
+                .tx
+                .prepare_cached(
+                    "SELECT coalesce(max(CAST(value AS INTEGER)), ?1) + 1 FROM meta WHERE key = ?2",
+                )?
+                .query_row(rusqlite::params![first, key], |row| row.get(0))?;
+            id = id.max(above);
+            self.set_meta(key, &id.to_string())?;
+        }
+        Ok(id)
     }
 }
 

@@ -272,12 +272,12 @@ impl Tx<'_> {
         let Some((id, old_hash, old_mask, deleted, old_container, old_ts, removed, old_category)) =
             stored
         else {
+            let id = self.next_id("items", None)?;
             self.tx.execute(
                 "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
                                     text, reply_to, extra, content_hash, ingested_at, restriction_mask, folder,
                                     category, category_name, id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                         (SELECT coalesce(max(id), ?18) + 1 FROM items))",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     source_id,
                     container,
@@ -296,10 +296,9 @@ impl Tx<'_> {
                     item.folder,
                     class,
                     name,
-                    self.first_id()
+                    id
                 ],
             )?;
-            let id = self.tx.last_insert_rowid();
             self.write_recipients(id, &item.recipients)?;
             self.amend(id, item, now_ms)?;
             let attachments: Vec<_> = item
