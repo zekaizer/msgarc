@@ -303,22 +303,10 @@ pub(crate) fn print_line(line: &query::Line, container: &str) -> Result<(), Erro
 /// string of the archive or of a plugin goes through it before it is printed for people; `--json`
 /// prints the strings as stored.
 pub(crate) fn printable(text: &str) -> String {
-    text.split(|c: char| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(
-                c,
-                '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{200e}'
-                    | '\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )
-    })
-    .filter(|word| !word.is_empty())
-    .collect::<Vec<_>>()
-    .join(" ")
+    text.split(|c: char| c.is_whitespace() || msgarc_core::text::is_display_control(c))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

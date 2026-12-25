@@ -582,7 +582,7 @@ pub fn safe_name(name: &str) -> String {
         .chars()
         .map(|c| match c {
             '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
+            c if crate::text::is_display_control(c) => '_',
             c => c,
         })
         .collect();
@@ -1136,6 +1136,12 @@ mod tests {
             (r"C:\Users\me\a.txt", "C__Users_me_a.txt"),
             ("a<b>c:d\"e|f?g*h", "a_b_c_d_e_f_g_h"),
             ("line\nbreak\t.txt", "line_break_.txt"),
+            ("보고서\u{202e}fdp.exe", "보고서_fdp.exe"),
+            ("a\u{2028}b\u{2029}c.txt", "a_b_c.txt"),
+            (
+                "\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}x",
+                "__________x",
+            ),
             ("CON", "_CON"),
             ("nul.txt", "_nul.txt"),
             ("com1.log", "_com1.log"),
