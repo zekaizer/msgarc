@@ -436,7 +436,7 @@ async fn gate(
 }
 
 /// The HTTP application: `/mcp` behind the token gate, with the `Host` and `Origin` checks of the SDK.
-/// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`.
+/// Each request carries the peer as a `ConnectInfo<SocketAddr>` extension.
 pub fn http_router(
     backend: Arc<dyn Backend>,
     http: &crate::config::HttpConfig,

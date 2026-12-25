@@ -3,6 +3,7 @@
 //! Threads: the job runner owns the write connection and runs one job at a time. A tokio runtime on
 //! the calling thread serves the control channel and runs the scheduler.
 
+mod http;
 mod jobs;
 mod log;
 mod queries;
@@ -171,20 +172,17 @@ fn serve_until_stopped(
                 .as_ref()
                 .expect("bound because it is configured");
             let backend: Arc<dyn crate::mcp::Backend> = queries.clone();
-            let router = crate::mcp::http_router(backend, http, &config.mcp.scopes);
+            let router = crate::mcp::http_router(backend.clone(), http, &config.mcp.scopes);
             let http_stop = http_stop.clone();
-            let log = log.clone();
-            tokio::spawn(async move {
-                let served = axum::serve(
-                    listener,
-                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move { http_stop.notified().await })
-                .await;
-                if let Err(error) = served {
-                    log.line(&format!("mcp http server failed: {error}"));
-                }
-            })
+            tokio::spawn(http::serve(
+                listener,
+                router,
+                backend,
+                log.clone(),
+                http::HEADER_READ_TIMEOUT,
+                http::MAX_CONNECTIONS,
+                async move { http_stop.notified().await },
+            ))
         });
         let scheduler = tokio::spawn(schedule::schedule_loop(
             shared.clone(),
@@ -268,6 +266,24 @@ fn check_permissions(config: &Config) -> Result<Vec<String>> {
     }
     Ok(warnings)
 }
+
+/// Logs an accept error and pauses before the next accept, unless the error is one of a single
+/// connection - out of descriptors (EMFILE), a listener fails again at once and would fill the log.
+async fn accept_failed(error: &std::io::Error, what: &str, log: &Log) {
+    use std::io::ErrorKind;
+
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+    ) {
+        return;
+    }
+    log.line(&format!("accepting {what}: {error}"));
+    tokio::time::sleep(ACCEPT_PAUSE).await;
+}
+
+/// As `axum::serve` and hyper 0.14 wait.
+const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 
 fn timestamp(ms: i64) -> jiff::Timestamp {
     jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH)

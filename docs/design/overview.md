@@ -280,7 +280,7 @@ Tests that need a real plugin process live in `crates/msgarc-cli/tests/`, those 
 | SQLite + FTS5 | `rusqlite` (`bundled`) |
 | Async runtime, named pipe, Unix socket | `tokio` |
 | MCP | `rmcp`. A version that supports 2026-07-28 |
-| HTTP | `axum` |
+| HTTP | `axum`. A loop of its own serves the connections with `hyper` and `hyper-util` (and `tower` to wrap the router), because `axum::serve` sets no timer and so no header read timeout |
 | Calling the embedding endpoint | `ureq` with rustls ([ADR 0003](../adr/0003-embeddings-from-an-openai-compatible-endpoint.md)) |
 | The mail plugins (crate `msgarc-plugin-mail`, binaries `msgarc-plugin-imap`, `msgarc-plugin-pop3` and `msgarc-plugin-pst`) | `imap` (exact alpha version, no default features), `rustls` with ring, `webpki-roots`, `mail-parser` with `full_encoding`, `jiff` to check times as the host reads them; POP3 by a client of its own; `outlook-pst` for PST, `encoding_rs` for its code pages, and `pstsmith` to write test files ([ADR 0004](../adr/0004-imap-mail-plugin-on-rust-imap-and-mail-parser.md), [ADR 0005](../adr/0005-pop3-plugin-beside-imap-in-one-mail-plugin-crate.md), [ADR 0006](../adr/0006-pst-plugin-on-outlook-pst-with-pstsmith-fixtures.md)) |
 | The Teams plugin (crate `msgarc-plugin-teams`, binary `msgarc-plugin-teams`) | `snap` for Snappy, `crc32c` for the LevelDB checksums, `jiff` to check times as the host reads them; LevelDB files, IndexedDB records and V8 values by readers of its own ([ADR 0016](../adr/0016-teams-plugin-reads-the-desktop-cache-with-a-parser-of-its-own.md)) |

@@ -98,6 +98,8 @@ The numbers are Proposed values.
 | Item body, title and sender, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated`. A body shows the part that matched, or the part from the `offset` of `context`, and says where to read on (R44) |
 | Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |
 | HTTP request body | 1MB | Rejected with 413. The body of a refused request is read and dropped, up to 16 MB and for 5 seconds, so that the client gets the answer and not a reset connection |
+| Head of an HTTP request | 30 seconds from the connection, or from the end of the previous answer on that connection | The connection is closed |
+| Concurrent HTTP connections | 64 | A further connection is closed unanswered and leaves a refusal in the audit log |
 | One control channel request line | 1MB | The connection is closed |
 | Concurrent queries | 4, the number of read connections | Waits |
 
@@ -108,7 +110,7 @@ The numbers are Proposed values.
 - Authentication failures and `--reset-restrictions` runs are recorded as well.
 - A removal leaves `via=cli scope=(unrestricted) tool=prune_items|prune_attachments|prune_dry_run items=<n> attachments=<n> originals=<n> freed=<bytes> reason="<text>"`, written before the answer, so that a client that went away still leaves it. `usage` leaves `tool=usage results=<groups>`.
 - The attachment commands leave a line each: `via=cli scope=(unrestricted) tool=attachment_find|attachment_get|attachment_check results=<count>`, or `error=<code>`. No file name is recorded.
-- A line is `<time> via=<cli|stdio|http> scope=<name> tool=<tool> results=<count>`, or `error=<code>` in place of `results`. The CLI's scope is `(unrestricted)`, and stdio without a configured default scope is `(default)`. A refused request is `via=http refused="<status> <reason>" peer=<address>`; at most 60 of them are written in a 60-second window counted from its first refusal, and when some went unlogged, the first line of the next window carries `unlogged_before=<count>`. A reset is `via=cli run reset_restrictions source=<name or *>`, and `msgarc eval` is `via=cli scope=(per question) tool=eval results=<questions>`. With `log_queries`, a search line ends with `query=<the query as a JSON string>`.
+- A line is `<time> via=<cli|stdio|http> scope=<name> tool=<tool> results=<count>`, or `error=<code>` in place of `results`. The CLI's scope is `(unrestricted)`, and stdio without a configured default scope is `(default)`. A refused request is `via=http refused="<status> <reason>" peer=<address>`, and a connection over the limit is `via=http refused="over 64 connections" peer=<address>`; at most 60 of them are written in a 60-second window counted from its first refusal, and when some went unlogged, the first line of the next window carries `unlogged_before=<count>`. A reset is `via=cli run reset_restrictions source=<name or *>`, and `msgarc eval` is `via=cli scope=(per question) tool=eval results=<questions>`. With `log_queries`, a search line ends with `query=<the query as a JSON string>`.
 - If a wide-scope request arrives from an unexpected access path, the configuration or the placement of credentials is wrong. This log is how that is found.
 
 ## Supply chain
