@@ -77,7 +77,8 @@ fn serve_until_stopped(
         log.line(&format!("warning: {warning}"));
     }
     let store = pipeline::open_store(&config)?;
-    let interrupted = store.fail_interrupted_jobs(clock.now_ms())?;
+    // Runs that a killed process left in `running`.
+    let interrupted = store.fail_running_jobs(clock.now_ms(), "interrupted")?;
 
     let schedule = schedule::register(&store, &config, clock.as_ref(), &log)?;
 

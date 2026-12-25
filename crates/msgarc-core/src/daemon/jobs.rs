@@ -290,7 +290,9 @@ pub(super) fn run_jobs(
                 message: error.to_string(),
             }
         };
-        let result = match &work {
+        // A panic ends the job, not the runner. The transaction it had open rolls back as it is
+        // dropped, and the store holds no other state of the job.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &work {
             Work::Run(options) => match run_stages(store, config, clock, options, &job, pace) {
                 Ok(report) => {
                     let report = Report::from(&report);
@@ -375,7 +377,22 @@ pub(super) fn run_jobs(
                     Err(error) => Err(failed(&error)),
                 }
             }
-        };
+        }))
+        .unwrap_or_else(|panic| {
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+            let reason = match message {
+                Some(message) => format!("the job panicked: {message}"),
+                None => "the job panicked".to_string(),
+            };
+            // Only the runner writes `job_runs`, so a run still marked running is this job's.
+            if let Err(error) = store.fail_running_jobs(clock.now_ms(), &reason) {
+                log.line(&format!("recording the end of the job's runs: {error}"));
+            }
+            Err(failed(&reason))
+        });
 
         let finished = {
             let mut queue = shared.queue.lock().expect("the queue lock is not poisoned");
@@ -449,4 +466,159 @@ pub(super) async fn run_work(
         }
     }
     Err(failed("the daemon stopped before the job ended"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    /// A clock that panics on its `at`th reading and on no other.
+    struct PanicsOnce {
+        readings: AtomicUsize,
+        at: usize,
+    }
+
+    impl Clock for PanicsOnce {
+        fn now_ms(&self) -> i64 {
+            if self.readings.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+                panic!("the clock broke");
+            }
+            1_000
+        }
+    }
+
+    /// Ends the wait with an error when the runner thread ends, so that a runner that dies fails the
+    /// test instead of leaving it waiting.
+    struct RunnerEnded(mpsc::UnboundedSender<Event>);
+
+    impl Drop for RunnerEnded {
+        fn drop(&mut self) {
+            let _ = self.0.send(Event::Done(Err(ErrorBody {
+                code: "runner_ended".to_string(),
+                message: "the job runner thread ended".to_string(),
+            })));
+        }
+    }
+
+    fn index_job(
+        entries: Vec<(String, i64)>,
+    ) -> (
+        Pending,
+        mpsc::UnboundedSender<Event>,
+        mpsc::UnboundedReceiver<Event>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let pending = Pending {
+            work: Work::Run(RunOptions {
+                stages: vec![Stage::Index],
+                ..RunOptions::default()
+            }),
+            trigger: "schedule",
+            entries,
+            waiters: vec![sender.clone()],
+        };
+        (pending, sender, receiver)
+    }
+
+    fn outcome(
+        receiver: &mut mpsc::UnboundedReceiver<Event>,
+    ) -> std::result::Result<Outcome, ErrorBody> {
+        loop {
+            match receiver.blocking_recv().expect("the job ends") {
+                Event::Progress(_) => {}
+                Event::Done(done) => return done,
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_that_panics_fails_and_the_runner_goes_on_with_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        };
+        let store = pipeline::open_store(&config).unwrap();
+        let log = Log::open(&config).unwrap();
+        let pace = Arc::new(Pace::new(0));
+        let shared = Shared::new(HashMap::new(), None, None);
+        // Readings: the attempt of the job, the start of its index run, the end of that run.
+        let clock = PanicsOnce {
+            readings: AtomicUsize::new(0),
+            at: 3,
+        };
+        shared
+            .in_flight
+            .lock()
+            .unwrap()
+            .insert("nightly".to_string());
+        let (first, first_waiter, mut first_events) = index_job(vec![("nightly".to_string(), 0)]);
+        let ended = RunnerEnded(first_waiter);
+
+        std::thread::scope(|scope| {
+            let (shared, config, clock, log, pace) = (&shared, &config, &clock, &log, &pace);
+            let runner = scope.spawn(move || {
+                let _ended = ended;
+                run_jobs(shared, &store, config, clock, log, pace);
+            });
+
+            assert!(matches!(shared.submit(first), Ok(false)));
+            let failure = outcome(&mut first_events).unwrap_err();
+            assert_eq!(failure.code, "failed");
+            assert_eq!(failure.message, "the job panicked: the clock broke");
+            assert!(shared.activity().0.is_none(), "nothing runs");
+            assert!(shared.in_flight.lock().unwrap().is_empty());
+
+            let (second, _, mut second_events) = index_job(vec![]);
+            assert!(matches!(shared.submit(second), Ok(false)));
+            match outcome(&mut second_events) {
+                Ok(Outcome::Report(report)) => assert!(!report.failed()),
+                other => panic!("the next job did not run: {other:?}"),
+            }
+            assert!(
+                matches!(shared.activity(), (None, 0)),
+                "nothing runs or waits"
+            );
+
+            shared.stop();
+            runner.join().unwrap();
+        });
+
+        let archive = rusqlite::Connection::open(&config.db).unwrap();
+        let mut runs = archive
+            .prepare("SELECT status, error FROM job_runs ORDER BY id")
+            .unwrap();
+        let runs = runs
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            runs,
+            vec![
+                (
+                    "failed".to_string(),
+                    Some("the job panicked: the clock broke".to_string())
+                ),
+                ("ok".to_string(), None),
+            ]
+        );
+        let logged =
+            std::fs::read_to_string(config.data_dir.join("logs").join("daemon.log")).unwrap();
+        assert!(
+            logged.contains("job failed: the job panicked: the clock broke"),
+            "{logged}"
+        );
+    }
 }

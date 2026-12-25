@@ -564,11 +564,11 @@ impl Store {
         Ok(())
     }
 
-    /// Marks runs that a killed process left in `running` as failed. Returns how many there were.
-    pub fn fail_interrupted_jobs(&self, now_ms: i64) -> Result<usize> {
+    /// Marks runs left in `running` as failed with `error`. Returns how many there were.
+    pub fn fail_running_jobs(&self, now_ms: i64, error: &str) -> Result<usize> {
         Ok(self.conn.execute(
-            "UPDATE job_runs SET status = 'failed', error = 'interrupted', finished_at = ?1 WHERE status = 'running'",
-            [now_ms],
+            "UPDATE job_runs SET status = 'failed', error = ?2, finished_at = ?1 WHERE status = 'running'",
+            params![now_ms, error],
         )?)
     }
 
@@ -3406,7 +3406,7 @@ mod tests {
         store
             .finish_job(done, JobStatus::Failed, 7, 0, Some("broken line"), 120)
             .unwrap();
-        assert_eq!(store.fail_interrupted_jobs(130).unwrap(), 1);
+        assert_eq!(store.fail_running_jobs(130, "interrupted").unwrap(), 1);
         let status = |id: i64| -> (String, Option<i64>, Option<String>) {
             store
                 .conn
