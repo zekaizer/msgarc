@@ -149,8 +149,8 @@ pub fn item(
     };
     let headers = parsed.root_part().raw_headers().to_vec();
     // From the message as mail-parser reads it alone, so that the ids made before stay the same.
+    let date = parsed.date().map(|d| d.to_rfc3339());
     let fallback = [
-        parsed.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
         addresses(parsed.from()).join(","),
         parsed.subject().unwrap_or_default().to_string(),
         parsed.body_text(0).unwrap_or_default().into_owned(),
@@ -178,6 +178,14 @@ pub fn item(
     let Some(ts) = ts else {
         return Ok(None);
     };
+    // Without `Date`, the time of the item tells apart mails that are otherwise the same.
+    let [from_addresses, subject, body_text] = fallback;
+    let fallback = [
+        date.unwrap_or_else(|| ts.clone()),
+        from_addresses,
+        subject,
+        body_text,
+    ];
     let mut attachments = Vec::new();
     for part in message.attachments().take(MAX_ATTACHMENTS) {
         let hash = match originals {
@@ -909,6 +917,36 @@ mod tests {
         assert!(found.id.starts_with("sha:"), "{}", found.id);
         assert_eq!(found.container.id, "t1@example.com");
         assert_eq!(found.reply_to, None);
+    }
+
+    #[test]
+    fn a_mail_without_message_id_or_date_is_told_apart_by_its_time() {
+        let undated = b"From: scanner@example.com\r\nSubject: Scan\r\n\r\nScanned.\r\n";
+        let id = |raw: &[u8], internal: &str| {
+            item(raw, "INBOX", Some(internal), None)
+                .unwrap()
+                .unwrap()
+                .0
+                .id
+        };
+        let monday = id(undated, "2026-11-23T09:00:00+09:00");
+        assert!(monday.starts_with("sha:"), "{monday}");
+        assert_ne!(
+            monday,
+            id(undated, "2026-11-24T09:00:00+09:00"),
+            "two scans on two days"
+        );
+        assert_eq!(
+            monday,
+            id(undated, "2026-11-23T09:00:00+09:00"),
+            "one scan read twice"
+        );
+        let dated = b"From: scanner@example.com\r\nSubject: Scan\r\nDate: Mon, 23 Nov 2026 09:00:00 +0900\r\n\r\nScanned.\r\n";
+        assert_eq!(
+            id(dated, "2026-11-24T09:00:00+09:00"),
+            "sha:2e3611c8ec5ca95bc5d24e5daa579ef3",
+            "a mail with Date keeps the id it was stored with"
+        );
     }
 
     /// A `Thread-Index` of Outlook: a header of 22 bytes that ends with the GUID of the

@@ -276,7 +276,7 @@ restrictions = ["corp"]
 
 | Item field | From the mail |
 |---|---|
-| `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, `From`, `Subject` and the first text part of its body. An id longer than 1,000 characters is replaced by `sha:` and its BLAKE3, here and in `container.id` and `reply_to` alike, so that a thread holds |
+| `id` | `Message-ID` without the angle brackets. A mail without one gets `sha:` and the BLAKE3 of its `Date`, else of its `ts`, and of its `From`, `Subject` and the first text part of its body, so that mails without `Date` that a device sends with the same text on many days stay apart. Mail without `Message-ID` and `Date` stored before this rule has another id, and `--full` stores it a second time. An id longer than 1,000 characters is replaced by `sha:` and its BLAKE3, here and in `container.id` and `reply_to` alike, so that a thread holds |
 | `container.id` | The thread root: the first id of `References`, else `In-Reply-To`, else the mail's own `id` |
 | `container.aliases` | What else names the thread, each once and at most 100: the mail's own `id`, the first id of `In-Reply-To`, `thread-index:` with the conversation of `Thread-Index` in hex, and the ids of `References` in their order. The id that is `container.id` is left out. See [The thread of a mail](#the-thread-of-a-mail) |
 | `container.name` | `Subject` without its leading reply and forward prefixes, however many: one of the words `Re`, `AW`, `SV`, `회신`, `답장`, `답변`, `Fw`, `Fwd`, `WG` and `전달` in any case, an optional count such as `[2]` or `(2)`, and a colon, also after a space and also the full-width `：`. A tag in brackets such as `[EXTERNAL]` is part of the name, and so is a prefix after it |
