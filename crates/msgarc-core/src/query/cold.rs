@@ -1,6 +1,8 @@
 //! Queries on cold sources (ADR 0021): which file answers a request, and what the archive says of the
 //! cold sources it did not search.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::cold::{Texts, number_of};
@@ -14,6 +16,7 @@ use super::contract::{
 };
 use super::plan::Plan;
 use super::scope::{Allow, SourceInfo, Visible};
+use super::senders::SenderNames;
 
 /// The index files of the cold sources, as the daemon opens them.
 pub trait ColdFiles {
@@ -49,6 +52,12 @@ fn named(tool: Tool, args: &Value) -> Option<(Vec<String>, Vec<i64>)> {
         Tool::Range => (Vec::new(), vec![read::<RangeArgs>(args)?.container_id]),
         Tool::Sources => return None,
     })
+}
+
+/// A search of `args` covers the cold sources that the scope sees: it names no source, no container
+/// and no cursor.
+fn covers_cold(args: &SearchArgs) -> bool {
+    args.source.is_none() && args.container_id.is_none() && args.cursor.is_none()
 }
 
 impl Archive<'_> {
@@ -133,8 +142,38 @@ impl Archive<'_> {
         answer.expect("the files run the work they are given")
     }
 
-    /// The cold sources of `visible` that may hold matches of `args`, where it restricts the search
-    /// to no source and no container. A source whose file cannot be read is left out.
+    /// What the `sender` of `args` resolves against: `names`, and the sender names of the cold
+    /// sources of `visible` where a search of `args` covers them and no name of `names` holds the
+    /// sender. Opens no file otherwise. A source whose file cannot be read adds no name.
+    pub(super) fn with_cold_senders(
+        &self,
+        allow: &Allow,
+        visible: &Visible,
+        names: &Arc<SenderNames>,
+        args: &SearchArgs,
+    ) -> Arc<SenderNames> {
+        let (Some(files), Some(sender)) = (self.cold, args.sender.as_deref()) else {
+            return names.clone();
+        };
+        let part = crate::text::normalize(sender.trim());
+        if !covers_cold(args) || names.holding(&part).next().is_some() {
+            return names.clone();
+        }
+        let mut cold = Vec::new();
+        for number in visible.sources.iter().filter_map(|source| source.cold) {
+            let _ = files.with(number, &mut |store| {
+                let archive = self.on(store);
+                let read = archive
+                    .visible(allow)
+                    .and_then(|visible| archive.sender_names(&visible, args, &[]));
+                cold.extend(read.ok());
+            });
+        }
+        Arc::new(names.and(&cold))
+    }
+
+    /// The cold sources of `visible` that may hold matches of `args`, where a search of it covers
+    /// them. A source whose file cannot be read is left out.
     pub(super) fn cold_matches(
         &self,
         allow: &Allow,
@@ -144,7 +183,7 @@ impl Archive<'_> {
         let Some(files) = self.cold else {
             return Vec::new();
         };
-        if args.source.is_some() || args.container_id.is_some() || args.cursor.is_some() {
+        if !covers_cold(args) {
             return Vec::new();
         }
         let mut matches = Vec::new();
@@ -330,6 +369,8 @@ mod tests {
         /// The texts asked for.
         read: Rc<Cell<usize>>,
         started: RefCell<Vec<String>>,
+        /// The index files opened.
+        opened: Cell<usize>,
     }
 
     struct Map(Rc<HashMap<String, String>>, Rc<Cell<usize>>);
@@ -346,6 +387,7 @@ mod tests {
 
     impl ColdFiles for World {
         fn with(&self, number: i64, work: &mut dyn FnMut(&Store)) -> crate::Result<()> {
+            self.opened.set(self.opened.get() + 1);
             work(&Store::open_read(&self.file(number))?);
             Ok(())
         }
@@ -395,6 +437,7 @@ mod tests {
                 texts: Rc::new(texts),
                 read: Rc::default(),
                 started: RefCell::default(),
+                opened: Cell::default(),
             }
         }
 
@@ -555,6 +598,68 @@ mod tests {
             let answer = world.all(Tool::Search, request.clone());
             assert_eq!(answer.get("cold"), None, "{request}");
         }
+        assert!(world.started.borrow().is_empty(), "no plugin starts");
+    }
+
+    #[test]
+    fn r54_a_sender_that_only_a_cold_source_has_selects_nothing_in_the_archive() {
+        let mut world = World::new(mails());
+        let mut hidden = mail(8, "t6", "최지우", "계약", "계약 조건은 비밀입니다");
+        hidden["restrictions"] = json!(["corp"]);
+        let seen = mail(7, "t5", "박지훈", "계약", "계약서 검토 부탁드립니다");
+        let options = IngestOptions::default();
+        let plugin = Replay(vec![seen, hidden]);
+        let report = cold::ingest(
+            &world.archive,
+            world.dir.path(),
+            &At,
+            "cold",
+            &plugin,
+            options,
+            &Job::cli(),
+        )
+        .unwrap();
+        assert_eq!(report.error, None);
+        for request in [
+            json!({"query": "계약", "sender": "지훈"}),
+            json!({"sender": "박지훈"}),
+        ] {
+            let answer = world.ask(&Allow::All, Tool::Search, request.clone());
+            let error = answer.as_ref().err().map(ToString::to_string);
+            assert_eq!(error, None, "{request}");
+            let answer = answer.unwrap();
+            assert_eq!(answer["hits"], json!([]), "{request}");
+            assert_eq!(
+                answer["cold"],
+                json!([{"source": "cold", "up_to": 1}]),
+                "{request}"
+            );
+        }
+        let opened = |request: Value| {
+            let before = world.opened.get();
+            world.all(Tool::Search, request);
+            world.opened.get() - before
+        };
+        assert_eq!(
+            opened(json!({"query": "견적서", "sender": "홍길동"})),
+            opened(json!({"query": "견적서"})),
+            "the archive resolves the sender"
+        );
+        let nothing = Allow::of_restrictions(&[]);
+        let refused = |world: &World, allow: &Allow, sender: &str| {
+            let request = json!({"query": "계약", "sender": sender});
+            let error = world.ask(allow, Tool::Search, request).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "there is no sender whose name holds {sender:?}; sender matches a part of the name as the lines of hits show it"
+                )
+            );
+        };
+        refused(&world, &Allow::All, "없는사람");
+        refused(&world, &nothing, "최지우");
+        world.configured[1] = crate::config::tests::source("cold", &["corp"]);
+        refused(&world, &nothing, "박지훈");
         assert!(world.started.borrow().is_empty(), "no plugin starts");
     }
 

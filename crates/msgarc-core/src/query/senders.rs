@@ -44,12 +44,23 @@ impl SenderNames {
                 names.push((name, normalized));
             }
         }
+        Ok(SenderNames::sorted(names))
+    }
+
+    /// These names and those of `more`, each once, in the order of `read`.
+    pub(super) fn and(&self, more: &[Arc<SenderNames>]) -> SenderNames {
+        let names = self.0.iter().chain(more.iter().flat_map(|names| &names.0));
+        SenderNames::sorted(names.cloned().collect())
+    }
+
+    fn sorted(mut names: Vec<(String, String)>) -> SenderNames {
         // The order of `SELECT DISTINCT` follows the plan, and `words_in_sender_names` shows names
         // in this order.
         names.sort_by(|(stored, normalized), (other, other_normalized)| {
             (normalized, stored).cmp(&(other_normalized, other))
         });
-        Ok(SenderNames(names))
+        names.dedup();
+        SenderNames(names)
     }
 
     /// The names of the items of `sources` that the restrictions `deny` leave visible, by source id,

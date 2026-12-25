@@ -555,7 +555,10 @@ impl Archive<'_> {
         let query = plan.query();
         let words = query.map_or_else(Vec::new, |query| query_words(query.text));
         let names = self.sender_names(&visible, args, &words)?;
-        let filter = self.item_filter(&visible, &names, args)?;
+        // `sender` may name someone of a cold source that the search covers; the words of the query
+        // are looked up in the names of the archive alone.
+        let senders = self.with_cold_senders(allow, &visible, &names, args);
+        let filter = self.item_filter(&visible, &senders, args)?;
         let searched = query.map(|query| &query.words);
         let (semantic, hits, page) = match &plan {
             Plan::Relevance { query, limit } => {
@@ -620,7 +623,7 @@ impl Archive<'_> {
                 } => Some((*direction, bound)),
                 _ => None,
             };
-            self.would_match(&visible, &names, args, listing)?
+            self.would_match(&visible, &senders, args, listing)?
         } else {
             Vec::new()
         };

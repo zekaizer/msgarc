@@ -50,6 +50,7 @@ The contract is in [PROTOCOL.md](../../crates/msgarc-protocol/PROTOCOL.md), "Rea
 - `matches` is `at_least` where a check stopped at its bound, and a page in time order then goes on with `next_cursor`.
 - A line whose text cannot be read has `text: ""` and `text_unavailable: true`. In a check such an item counts as a match, since the index took it for one.
 - A search that names no source, no container and no cursor carries `cold`, the cold sources that the scope sees and that may hold matches, each with `up_to`, the number of items the index takes for matches, counted up to 10,000. It starts no plugin.
+- Such a search resolves a `sender` that no sender of the archive holds against the senders of those cold sources as well ([Senders](search.md#senders)), so a sender whom only a cold source has is no tool error: the archive gives no hit, and `cold` names the source.
 - `would_match` of a cold source offers no change that leaves out what names the source: the archive would answer it.
 - `sources` marks a cold source with `cold: true`. Its counts come from the index file, and are 0 where the file is missing.
 - `msgarc attachment find`, `get` and `check`, and `msgarc usage`, work on a cold source that a condition names, or whose ids it names.
