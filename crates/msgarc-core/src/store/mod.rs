@@ -10,17 +10,17 @@ use crate::{Error, Result};
 
 /// Applied in order; the index of the last applied entry plus one is `PRAGMA user_version`.
 pub(crate) const MIGRATIONS: &[&str] = &[
-    include_str!("store/schema_v1.sql"),
-    include_str!("store/schema_v2.sql"),
-    include_str!("store/schema_v3.sql"),
-    include_str!("store/schema_v4.sql"),
-    include_str!("store/schema_v5.sql"),
-    include_str!("store/schema_v6.sql"),
-    include_str!("store/schema_v7.sql"),
-    include_str!("store/schema_v8.sql"),
-    include_str!("store/schema_v9.sql"),
-    include_str!("store/schema_v10.sql"),
-    include_str!("store/schema_v11.sql"),
+    include_str!("schema_v1.sql"),
+    include_str!("schema_v2.sql"),
+    include_str!("schema_v3.sql"),
+    include_str!("schema_v4.sql"),
+    include_str!("schema_v5.sql"),
+    include_str!("schema_v6.sql"),
+    include_str!("schema_v7.sql"),
+    include_str!("schema_v8.sql"),
+    include_str!("schema_v9.sql"),
+    include_str!("schema_v10.sql"),
+    include_str!("schema_v11.sql"),
 ];
 
 /// The key in `meta` of an index file's number.
