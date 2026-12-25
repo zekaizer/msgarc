@@ -399,20 +399,25 @@ fn failed(error: ureq::Error, what: &str, route: Route, issues: Option<u32>) -> 
 
 /// What `transport` tells the faults of the libraries by. ureq passes on the errors of rustls and
 /// of the lookup of std as io errors and exports no type of rustls, so their text and the code of
-/// the system are what there is to match.
+/// the system are what there is to match. A test meets each as the library gives it.
 mod probe {
-    /// rustls, of a record that is no TLS.
+    /// rustls, of a record that is no TLS. Test:
+    /// `a_server_that_answers_tls_with_plain_http_is_asked_about_base_url`.
     pub(super) const NOT_TLS: &str = "InvalidContentType";
-    /// rustls, of a certificate whose issuer no root names.
+    /// rustls, of a certificate whose issuer no root names. Test:
+    /// `a_certificate_that_rustls_refuses_gets_its_advice`.
     pub(super) const UNKNOWN_ISSUER: &str = "invalid peer certificate: UnknownIssuer";
-    /// webpki through rustls, of a server's certificate marked as a CA.
+    /// webpki through rustls, of a server's certificate marked as a CA. Test: the one above.
     pub(super) const CA_AS_SERVER: &str = "CaUsedAsEndEntity";
-    /// std on Unix, of a lookup that failed.
+    /// std on Unix, of a lookup that failed. Test:
+    /// `a_name_that_the_system_cannot_look_up_is_told_apart`.
     pub(super) const LOOKUP_FAILED: &str = "failed to lookup address information";
     /// The socket errors of a lookup that failed on Windows, WSAHOST_NOT_FOUND to WSANO_DATA,
-    /// which std passes on as they are.
+    /// which std passes on as they are. Test: the one above, run on Windows.
     pub(super) const LOOKUP_FAILED_CODES: std::ops::RangeInclusive<i32> = 11001..=11004;
-    /// ureq, before the status of the proxy's answer to `CONNECT`.
+    /// ureq, before the status of the proxy's answer to `CONNECT`. Tests: those of a fake proxy
+    /// in `tests/jira.rs`, such as
+    /// `a_proxy_that_fails_is_tried_again_and_one_that_wants_credentials_is_named`.
     pub(super) const PROXY_ANSWERED: &str = "proxy server responded ";
 }
 
@@ -1390,6 +1395,27 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_the_system_cannot_look_up_is_told_apart() {
+        // RFC 6761 reserves `invalid`: a resolver gives no address for a name under it. The dot at
+        // the end keeps the search domains of the system off the name.
+        let config = config(json!({"base_url": "https://msgarc-test.invalid."}));
+        let mut http = Http::connect(
+            &config,
+            |name| Err(SecretError::NotSet(name.to_string())),
+            None,
+        )
+        .unwrap();
+        match http.server_info() {
+            // Only a failed lookup names the way, and `HostNotFound` is no failure of the system.
+            Err(Failure::Transient(message)) => assert!(
+                message.ends_with(", without a proxy") && !message.contains("host not found"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn a_request_goes_through_the_proxy_of_the_environment_unless_no_proxy_names_the_host() {
         let base = |url: &str| config(json!({"base_url": url})).base_url;
         let proxy = ureq::Proxy::new("http://proxy.example.com:3128").unwrap();
@@ -1758,6 +1784,38 @@ mod tests {
         assert_eq!(
             refused("Expired"),
             format!("{PATH}: io: invalid peer certificate: Expired")
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_rustls_refuses_gets_its_advice() {
+        let refused = |certificate: &tls::Certificate, trusted: Option<&tls::Certificate>| {
+            let (address, server) = tls::serve(certificate, vec![], vec![]);
+            let (mut http, config) = tls_client(address, trusted);
+            let result = http.search(&search_of(&config, 100));
+            server.join().unwrap();
+            match result {
+                Err(Failure::Fatal(message)) => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        // No public root signed a certificate that the test makes.
+        let error = refused(&tls::Certificate::new(false), None);
+        assert!(
+            error.contains(probe::UNKNOWN_ISSUER)
+                && error.ends_with(
+                    "; set ca_file to the PEM certificate of the CA that signed the server's certificate, with the intermediate certificates if the server does not send them"
+                ),
+            "{error}"
+        );
+        let ca = tls::Certificate::new(true);
+        let error = refused(&ca, Some(&ca));
+        assert!(
+            error.contains(probe::CA_AS_SERVER)
+                && error.ends_with(
+                    "; the server's certificate is marked as a CA, and rustls refuses such a certificate as a server certificate"
+                ),
+            "{error}"
         );
     }
 
