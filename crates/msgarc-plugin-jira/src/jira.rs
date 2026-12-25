@@ -1,6 +1,8 @@
 //! What Jira answers, as domain types. The JSON is parsed here and nowhere else; later stages
 //! trust these types.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -115,11 +117,12 @@ pub(crate) struct Comments {
 impl Comments {
     /// Adds the comments of `page` that are not here yet.
     pub(crate) fn absorb(&mut self, page: CommentPage) {
-        for comment in page.comments {
-            if !self.list.iter().any(|known| known.id == comment.id) {
-                self.list.push(comment);
-            }
-        }
+        let mut known: HashSet<u64> = self.list.iter().map(|comment| comment.id).collect();
+        self.list.extend(
+            page.comments
+                .into_iter()
+                .filter(|comment| known.insert(comment.id)),
+        );
         self.list
             .sort_by_key(|comment| (comment.created.ms, comment.id));
         self.total = page.total;
@@ -556,6 +559,8 @@ mod wire {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeSet;
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -995,6 +1000,47 @@ pub(crate) mod tests {
         assert_eq!(ids(&issue), [20003, 20001, 20002]);
         issue.comments.absorb(page);
         assert_eq!(ids(&issue), [20003, 20001, 20002]);
+    }
+
+    #[test]
+    fn comments_of_overlapping_pages_are_kept_once_each_as_first_read_and_in_order() {
+        // Two comments to each time, so that the id orders those of one time. Pages of 1,000
+        // that overlap by 500, each in reverse and with one comment twice.
+        const COUNT: u64 = 5_000;
+        let comment = |id: u64, body: &str| Comment {
+            id,
+            author: None,
+            body: body.to_string(),
+            created: Stamp {
+                ms: Ms(1_796_000_000_000 + (id * 7_919 % (COUNT / 2)) as i64 * 1000),
+                text: String::new(),
+            },
+            visibility: None,
+        };
+        let mut comments = Comments::default();
+        let mut read = BTreeSet::new();
+        for start in (0..COUNT).step_by(500) {
+            let mut page: Vec<Comment> = (start..(start + 1000).min(COUNT))
+                .map(|id| comment(id, if read.insert(id) { "first" } else { "again" }))
+                .collect();
+            page.reverse();
+            page.push(comment(start, "again"));
+            comments.absorb(CommentPage {
+                total: COUNT as u32,
+                comments: page,
+            });
+        }
+        assert_eq!(comments.total, COUNT as u32);
+        let ids: Vec<u64> = comments.list.iter().map(|c| c.id).collect();
+        assert_eq!(BTreeSet::from_iter(ids.clone()), (0..COUNT).collect());
+        assert_eq!(ids.len(), COUNT as usize);
+        assert!(comments.list.iter().all(|c| c.body == "first"));
+        assert!(
+            comments
+                .list
+                .windows(2)
+                .all(|w| (w[0].created.ms, w[0].id) < (w[1].created.ms, w[1].id))
+        );
     }
 
     #[test]
