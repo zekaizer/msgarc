@@ -15,7 +15,7 @@ mod leveldb;
 mod teams;
 mod v8;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -87,16 +87,28 @@ impl Cache {
     /// than IndexedDB's, an I/O error other than a missing file. Damage does not fail it: it is in
     /// the result, scoped to the object stores whose records it may hide.
     pub fn read(leveldb: &Path) -> Result<Cache, String> {
-        Cache::read_pinning(leveldb, &mut || {})
+        Cache::read_pinning(leveldb, Decoding::All, &mut || {})
     }
 
-    /// As `read`, with `pinning` run in every read of the folder where `leveldb::read` runs it.
-    fn read_pinning(leveldb: &Path, pinning: &mut dyn FnMut()) -> Result<Cache, String> {
+    /// As `read`, for `fetch` with the same `account`: the records of the account it answers for
+    /// are decoded, and those of every other account are not. The other accounts are known by
+    /// their keys and databases alone, so `stats` counts no message of them.
+    pub fn read_for(leveldb: &Path, account: Option<&str>) -> Result<Cache, String> {
+        Cache::read_pinning(leveldb, Decoding::For(account), &mut || {})
+    }
+
+    /// As `read`, decoding the records of the accounts `decoding` names, with `pinning` run in every
+    /// read of the folder where `leveldb::read` runs it.
+    fn read_pinning(
+        leveldb: &Path,
+        decoding: Decoding<'_>,
+        pinning: &mut dyn FnMut(),
+    ) -> Result<Cache, String> {
         let blobs = leveldb.with_extension("blob");
         let mut reads = 1;
         loop {
             let snapshot = leveldb::read(leveldb, idb::kept, pinning)?;
-            let cache = Cache::decode(&snapshot, &blobs, reads)?;
+            let cache = Cache::decode(&snapshot, &blobs, reads, decoding)?;
             let whole = cache
                 .damage
                 .iter()
@@ -118,6 +130,8 @@ impl Cache {
     /// damage touches a store or metadata the account's messages, titles or sender names are read
     /// from: a record of the account could then be missing, older than the one the archive has, or
     /// without the deletion it has.
+    ///
+    /// On a cache that `read_for` read, `account` is the one the read was given.
     ///
     /// `cursor` is the cursor the host returned, `{"v": 1, "newer": {...}}` (`teams::Guard`), or
     /// none. The answer ends with the cursor for the next run, which holds at most `GUARD_BYTES` of
@@ -213,8 +227,25 @@ impl Cache {
         Stats(self)
     }
 
-    /// Decodes one snapshot into accounts and scoped damage.
-    fn decode(snapshot: &leveldb::Snapshot, blobs: &Path, reads: usize) -> Result<Cache, String> {
+    /// What the read went through, as (name, count): the files and the bytes read, the reads, and
+    /// the unfinished log records. The first lines of `stats`; no account is mapped for them.
+    pub fn read_counts(&self) -> [(&'static str, u64); 4] {
+        [
+            ("files", self.files.tables + self.files.logs),
+            ("bytes", self.files.bytes),
+            ("reads", self.reads as u64),
+            ("unfinished log records", self.files.unfinished),
+        ]
+    }
+
+    /// Decodes one snapshot into accounts and scoped damage, the records of the accounts that
+    /// `decoding` names only.
+    fn decode(
+        snapshot: &leveldb::Snapshot,
+        blobs: &Path,
+        reads: usize,
+        decoding: Decoding<'_>,
+    ) -> Result<Cache, String> {
         let idb = idb::Idb::open(snapshot, blobs)?;
         let mut damage: Vec<Damage> = snapshot
             .damage()
@@ -230,18 +261,14 @@ impl Cache {
                 reason: format!("{}: {}", damage.place, damage.reason),
             })
             .collect();
+        let keys: BTreeSet<String> = families(&idb)
+            .map(|(_, db, _, _)| db.account.to_ascii_lowercase())
+            .collect();
         let mut accounts = BTreeMap::<String, Sourced>::new();
-        for database in idb.databases() {
-            let Some(db) = TeamsDb::parse(&database.name) else {
-                continue;
-            };
-            let family = FAMILIES
-                .iter()
-                .find(|((manager, _), _)| *manager == db.manager);
-            let Some(((_, family), offer)) = family else {
-                continue;
-            };
-            let sourced = accounts.entry(db.account.to_ascii_lowercase()).or_default();
+        for (database, db, family, offer) in families(&idb) {
+            let key = db.account.to_ascii_lowercase();
+            let decoded = decoding.decodes(&key, keys.len());
+            let sourced = accounts.entry(key).or_default();
             sourced.account.database(&db);
             sourced
                 .stores
@@ -251,6 +278,9 @@ impl Cache {
                     continue;
                 }
                 sourced.stores.push(store.id);
+                if !decoded {
+                    continue;
+                }
                 for stored in idb.records(store.id) {
                     let (kind, reason) = match stored.payload {
                         Ok(payload) => {
@@ -323,6 +353,41 @@ impl Cache {
     }
 }
 
+/// The accounts whose records a read decodes.
+#[derive(Clone, Copy)]
+enum Decoding<'a> {
+    /// Every account, as `stats` counts them.
+    All,
+    /// The account that `fetch` answers for with this key: the one it names, or the only one.
+    For(Option<&'a str>),
+}
+
+impl Decoding<'_> {
+    /// Whether the records of the account `key`, in lower case, are decoded in a cache of
+    /// `accounts` accounts.
+    fn decodes(self, key: &str, accounts: usize) -> bool {
+        match self {
+            Decoding::All => true,
+            Decoding::For(Some(named)) => named.eq_ignore_ascii_case(key),
+            Decoding::For(None) => accounts == 1,
+        }
+    }
+}
+
+/// The databases of `idb` that a family is read from, each with its parsed name, the store name
+/// of its family and how a record of it is offered.
+fn families<'i>(
+    idb: &'i idb::Idb<'_>,
+) -> impl Iterator<Item = (&'i idb::Database, TeamsDb<'i>, &'static str, Offer)> {
+    idb.databases().iter().filter_map(|database| {
+        let db = TeamsDb::parse(&database.name)?;
+        let ((_, family), offer) = FAMILIES
+            .iter()
+            .find(|((manager, _), _)| *manager == db.manager)?;
+        Some((database, db, *family, *offer))
+    })
+}
+
 /// A section the read could not see, and the stores whose records it may hide.
 struct Damage {
     kind: Kind,
@@ -381,10 +446,9 @@ struct Stats<'a>(&'a Cache);
 impl fmt::Display for Stats<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cache = self.0;
-        writeln!(f, "files: {}", cache.files.tables + cache.files.logs)?;
-        writeln!(f, "bytes: {}", cache.files.bytes)?;
-        writeln!(f, "reads: {}", cache.reads)?;
-        writeln!(f, "unfinished log records: {}", cache.files.unfinished)?;
+        for (name, count) in cache.read_counts() {
+            writeln!(f, "{name}: {count}")?;
+        }
         let all: Vec<&Damage> = cache.damage.iter().collect();
         for (name, count, first) in by_kind(&all) {
             writeln!(f, "{name}: {count}")?;
@@ -499,7 +563,7 @@ mod tests {
         let table = leveldb.join("000007.ldb");
         let aside = leveldb.join("aside");
         let mut pinnings = 0;
-        let cache = Cache::read_pinning(&leveldb, &mut || {
+        let cache = Cache::read_pinning(&leveldb, Decoding::All, &mut || {
             pinnings += 1;
             match pinnings {
                 1 => fs::rename(&table, &aside).unwrap(),
@@ -547,7 +611,13 @@ mod tests {
                 })
                 .collect();
             let snapshot = holding("idb_cmp1", &entries);
-            let cache = Cache::decode(&snapshot, &golden().with_extension("blob"), 1).unwrap();
+            let cache = Cache::decode(
+                &snapshot,
+                &golden().with_extension("blob"),
+                1,
+                Decoding::All,
+            )
+            .unwrap();
 
             let error = cache.fetch(Some(SECOND), None).unwrap_err();
             assert!(error.contains(&format!("{kind}: 1")), "{error}");
@@ -563,6 +633,57 @@ mod tests {
                 .collect();
             assert_eq!(touched, ["damage touching it: 0", "damage touching it: 1"]);
         }
+    }
+
+    /// The lines of `stats` that follow `account N:`, up to the next account.
+    fn section(stats: &str, number: usize) -> Vec<&str> {
+        stats
+            .lines()
+            .skip_while(|line| *line != format!("account {number}:"))
+            .skip(1)
+            .take_while(|line| !line.starts_with("account "))
+            .collect()
+    }
+
+    #[test]
+    fn a_read_for_one_account_decodes_no_record_of_another() {
+        let whole = Cache::read(&golden()).unwrap();
+        let whole_stats = whole.stats().to_string();
+        let held = |lines: &[&str], what: &str| {
+            lines
+                .iter()
+                .find_map(|line| line.strip_prefix(&format!("{what}: ")))
+                .map(|count| count.to_owned())
+        };
+        for named in [SECOND.to_owned(), SECOND.to_uppercase()] {
+            let cache = Cache::read_for(&golden(), Some(&named)).unwrap();
+            let stats = cache.stats().to_string();
+            // The first account is known by its key and its databases, and holds nothing.
+            let first = section(&stats, 1);
+            assert_eq!(held(&first, "databases").as_deref(), Some("5"), "{stats}");
+            assert_eq!(held(&first, "messages").as_deref(), Some("0"), "{stats}");
+            assert!(
+                !first.iter().any(|line| line.starts_with("conversations ")),
+                "{stats}"
+            );
+            assert_eq!(section(&stats, 2), section(&whole_stats, 2));
+            assert_eq!(
+                cache.fetch(Some(&named), None).unwrap(),
+                whole.fetch(Some(SECOND), None).unwrap()
+            );
+        }
+        // Without a key, a cache of two accounts decodes neither, and the fetch names both.
+        let cache = Cache::read_for(&golden(), None).unwrap();
+        let stats = cache.stats().to_string();
+        for number in [1, 2] {
+            assert_eq!(
+                held(&section(&stats, number), "messages").as_deref(),
+                Some("0"),
+                "{stats}"
+            );
+        }
+        let error = cache.fetch(None, None).unwrap_err();
+        assert!(error.contains(FIRST) && error.contains(SECOND), "{error}");
     }
 
     /// Times as instants: the same time has more than one text.

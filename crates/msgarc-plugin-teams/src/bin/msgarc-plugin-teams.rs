@@ -73,9 +73,12 @@ fn serve() -> Result<(), String> {
             eprintln!("msgarc-plugin-teams: fetch");
             // The whole cache is read and checked before the first line: a run that fails writes
             // nothing.
-            let cache = Cache::read(Path::new(&config.path))?;
-            let stats = cache.stats().to_string();
-            let read: Vec<&str> = stats.lines().take(4).collect();
+            let cache = Cache::read_for(Path::new(&config.path), config.account.as_deref())?;
+            let read: Vec<String> = cache
+                .read_counts()
+                .iter()
+                .map(|(name, count)| format!("{name}: {count}"))
+                .collect();
             eprintln!("msgarc-plugin-teams: read {}", read.join(", "));
             let records = cache.fetch(config.account.as_deref(), request.cursor.as_ref())?;
             for record in &records {
