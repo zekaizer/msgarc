@@ -409,6 +409,7 @@ A key that is not in the table fails the run.
 
 `recipients`, `folder` and `seq` are not written.
 
+- An array that V8 writes as sparse, as it writes one that was read from the IndexedDB and put back, reads as the array of its length, its elements in the order of their indices. A hole in it reads as `undefined`: one in `properties.files` makes the record one of another shape, and one in `emotions` or in its `users` leaves `reactions` out.
 - The text of an HTML body is what a reader sees. `br` breaks a line. Paragraphs, `div`, list items, table rows, headings, lists, tables, blockquotes, `pre` and Teams' `codeblock` start and end one, and a run of blank lines becomes one blank line. Whitespace collapses to one space as a browser shows it, except inside `pre` and `codeblock`. A table cell is set off from the cell before it by a space.
 - An emoji, an `img` whose `itemtype` is `http://schema.skype.com/Emoji` or an `emoji` element, is its `alt` text, and any other image is `[image]`, so that a screenshot sent alone stays a message of its own. A mention and a link are their text. Comments, `script` and `style` are nothing. Character references are decoded after the tags are found, so `&lt;b&gt;` stays text.
 - A quoted reply, a `blockquote` whose `itemtype` is `http://schema.skype.com/Reply`, is left out with everything it holds. The quoted message is an item of its own when the cache holds it, and `reply_to` names it. A quote that does not end takes the rest of the body. Any other `blockquote` stays.

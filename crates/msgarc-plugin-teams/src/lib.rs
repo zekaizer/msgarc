@@ -555,13 +555,16 @@ mod tests {
 
     #[test]
     fn a_reply_chain_decodes_from_v8_in_the_forms_teams_writes_a_field() {
-        let vector = v8::tests::vector("reply chain in other forms");
-        let chain: ReplyChain = v8::from_slice(&vector.payload()).unwrap();
-        let mut account = Account::default();
-        account.offer_chain(1, chain);
-        let records =
-            serde_json::to_value(account.fetch(&teams::Guard::default()).records).unwrap();
-        assert_eq!(instants(records), instants(vector.expect));
+        for name in ["reply chain in other forms", "reply chain of sparse arrays"] {
+            let vector = v8::tests::vector(name);
+            let chain: ReplyChain =
+                v8::from_slice(&vector.payload()).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut account = Account::default();
+            account.offer_chain(1, chain);
+            let records =
+                serde_json::to_value(account.fetch(&teams::Guard::default()).records).unwrap();
+            assert_eq!(instants(records), instants(vector.expect), "{name}");
+        }
     }
 }
 

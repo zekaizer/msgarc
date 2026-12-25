@@ -10,14 +10,18 @@
 //! | `N` double, `D` date (ms since 1970) | f64 |
 //! | `Z` bigint | string of its decimal digits; one of more than `MAX_BIGINT_BYTES` bytes is `Error::Shape` |
 //! | `"` one-byte (Latin-1), `c` two-byte (UTF-16LE), `S` UTF-8 | string; an unpaired surrogate becomes U+FFFD |
-//! | `o`…`{` object, `;`…`:` map, `a`…`@` sparse array | map; an integer key as its decimal text |
-//! | `A`…`$` dense array, `'`…`,` set | seq; a dense array's named properties are dropped |
+//! | `o`…`{` object, `;`…`:` map | map; an integer key as its decimal text |
+//! | `a`…`@` sparse array | seq of its length, a hole read as `-` is; map of its entries, as an object, where a map is asked for or the value is skipped |
+//! | `A`…`$` dense array, `'`…`,` set | seq; an array's named properties are dropped |
 //! | `B` array buffer, a `V` view after it | bytes: the buffer's, or the view's range of them |
 //! | `y` `x` `n` `s` `z` boxed primitive | the primitive |
 //! | `R` regexp | string: its pattern |
 //! | `^` back reference | the object it refers to, read again from where it began; unit when the value is skipped |
 //! | any value, read as a newtype struct | the value it wraps |
 //! | `\` host object, and any other tag | `Error::Format` |
+//!
+//! The indices of a sparse array read as a seq ascend and are below its length, else
+//! `Error::Format`; V8 writes them so, before the named properties.
 //!
 //! A `\0` is padding wherever a tag may stand. `?` (verify object count) and its varint are skipped.
 //! The version of the header is read and not compared with a newest one: 15 and 16 differ from 14
@@ -43,7 +47,8 @@ const MAX_DEPTH: u32 = 64;
 
 /// How many values one payload may give beyond its length in bytes. Without back references a
 /// payload holds fewer values than bytes; following them repeats their objects, and references to
-/// references repeat in powers of two.
+/// references repeat in powers of two. A hole of a sparse array read as a seq counts as a value: its
+/// length, up to 2^32 - 1, costs no bytes.
 const EXTRA_VALUES: u64 = 1_000_000;
 
 /// The longest bigint read, in bytes of magnitude. Turning one into decimal digits takes time in the
@@ -155,6 +160,17 @@ enum Begun {
     Value(usize),
     /// The offset of the tag of the array buffer, or of the reference to one, that the view follows.
     View(usize),
+}
+
+/// How `value` reads a value.
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    /// As it is: a sparse array is a seq.
+    Any,
+    /// As a map: a sparse array is its entries.
+    Map,
+    /// Skipped: a back reference is not followed, a sparse array is its entries.
+    Skip,
 }
 
 struct Deserializer<'de, 'o> {
@@ -280,6 +296,13 @@ impl<'de> Deserializer<'de, '_> {
         visitor.visit_string(digits.iter().rev().collect())
     }
 
+    /// Takes one from the count of values left.
+    fn count(&self, what: &str) -> Result<(), Error> {
+        let left = self.values.get().checked_sub(1);
+        self.values.set(left.ok_or_else(|| self.error(what))?);
+        Ok(())
+    }
+
     /// Records that the object with the next id began at `begun`, unless it has its id already.
     fn begin(&mut self, begun: Begun) {
         if self.assigning {
@@ -288,15 +311,14 @@ impl<'de> Deserializer<'de, '_> {
     }
 
     /// Reads the next value into `visitor`. A back reference is read again from where its object
-    /// began when `follow` holds; a value that is skipped passes false and gets unit for it, so
-    /// that a cycle nobody reads costs nothing.
-    fn value<V: Visitor<'de>>(&mut self, visitor: V, follow: bool) -> Result<V::Value, Error> {
+    /// began unless `read` is `Skip`; a value that is skipped gets unit for it, so that a cycle
+    /// nobody reads costs nothing.
+    fn value<V: Visitor<'de>>(&mut self, visitor: V, read: Read) -> Result<V::Value, Error> {
         if self.depth >= MAX_DEPTH {
             return Err(self.error("values nested too deep"));
         }
-        let left = self.values.get().checked_sub(1);
-        self.values
-            .set(left.ok_or_else(|| self.error("more values than its references may repeat"))?);
+        self.count("more values than its references may repeat")?;
+        let follow = read != Read::Skip;
         let tag = self.tag()?;
         let at = self.pos - 1;
         match tag {
@@ -329,6 +351,10 @@ impl<'de> Deserializer<'de, '_> {
                     self.number()?;
                 }
                 visit_text(text, visitor)
+            }
+            b'a' if read == Read::Any => {
+                self.begin(Begun::Value(at));
+                self.sparse(visitor)
             }
             b'o' | b'a' | b';' => {
                 self.begin(Begun::Value(at));
@@ -435,7 +461,7 @@ impl<'de> Deserializer<'de, '_> {
                         let buffer = again.take(length)?;
                         self.view(at, buffer, visitor)
                     }
-                    _ if follow => again.value(visitor, true),
+                    _ if follow => again.value(visitor, read),
                     _ => visitor.visit_unit(),
                 }
             }
@@ -444,6 +470,35 @@ impl<'de> Deserializer<'de, '_> {
                 Err(self.error(&format!("the tag 0x{tag:02x}, which is not read")))
             }
         }
+    }
+
+    /// The rest of a sparse array after its tag, as a seq: its length, then its elements and named
+    /// properties, keyed, up to `@`, the count of them and the length again.
+    fn sparse<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, Error> {
+        let length = self.number()?;
+        self.depth += 1;
+        let mut elements = Sparse {
+            de: self,
+            length,
+            next: 0,
+            pending: None,
+            read: 0,
+        };
+        let value = visitor.visit_seq(&mut elements)?;
+        if elements.next != length {
+            return Err(Error::Shape(
+                "an array with elements left unread".to_owned(),
+            ));
+        }
+        // The named properties left: an index among them is past the length, which `index` refuses.
+        elements.index()?;
+        let read = elements.read;
+        self.depth -= 1;
+        self.pos += 1;
+        if self.number()? != read || self.number()? != length {
+            return Err(self.error("a count that its array does not match"));
+        }
+        Ok(value)
     }
 
     /// Visits `buffer`, or the range of it that a view after it names: `V`, the kind of the view,
@@ -488,11 +543,15 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de, '_> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.value(visitor, true)
+        self.value(visitor, Read::Any)
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.value(visitor, false)
+        self.value(visitor, Read::Skip)
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.value(visitor, Read::Map)
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -526,13 +585,13 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de, '_> {
                 let name = self.string(tag)?.into_owned();
                 visitor.visit_enum(name.into_deserializer())
             }
-            _ => self.value(visitor, true),
+            _ => self.value(visitor, Read::Any),
         }
     }
 
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
-        unit_struct seq tuple tuple_struct map struct identifier
+        unit_struct seq tuple tuple_struct struct identifier
     }
 }
 
@@ -560,6 +619,89 @@ impl<'de> MapAccess<'de> for Entries<'_, 'de, '_> {
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
         seed.deserialize(&mut *self.de)
+    }
+}
+
+/// The elements of a sparse array, `length` of them, in the order of their indices.
+struct Sparse<'a, 'de, 'o> {
+    de: &'a mut Deserializer<'de, 'o>,
+    length: u64,
+    /// The index of the next element.
+    next: u64,
+    /// The index of the entry whose key is read and whose value is not.
+    pending: Option<u64>,
+    /// Entries read, for the count after `@`.
+    read: u64,
+}
+
+impl Sparse<'_, '_, '_> {
+    /// Reads keys up to the next one that is an index, skipping each named property with its
+    /// value; None at `@`.
+    fn index(&mut self) -> Result<Option<u64>, Error> {
+        while self.de.peek() != Some(b'@') {
+            self.read += 1;
+            match de::Deserializer::deserialize_any(Key(&mut *self.de), Index)? {
+                Some(index) if index >= self.next && index < self.length => return Ok(Some(index)),
+                Some(_) => {
+                    return Err(self
+                        .de
+                        .error("an index of a sparse array out of order or past its length"));
+                }
+                None => {
+                    IgnoredAny::deserialize(&mut *self.de)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<'de> SeqAccess<'de> for Sparse<'_, 'de, '_> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Error> {
+        if self.next == self.length {
+            return Ok(None);
+        }
+        if self.pending.is_none() {
+            self.pending = self.index()?;
+        }
+        let index = self.next;
+        self.next += 1;
+        if self.pending == Some(index) {
+            self.pending = None;
+            return seed.deserialize(&mut *self.de).map(Some);
+        }
+        self.de
+            .count("more holes than the count of values allows")?;
+        seed.deserialize(IntoDeserializer::<Error>::into_deserializer(()))
+            .map(Some)
+    }
+}
+
+/// A property key as an array index: an integer below 2^32 - 1, as a number or as its decimal text
+/// without a sign or leading zeros. None for a named property.
+struct Index;
+
+impl Visitor<'_> for Index {
+    type Value = Option<u64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a property key")
+    }
+
+    fn visit_str<E>(self, key: &str) -> Result<Option<u64>, E> {
+        let index = key.parse::<u32>().ok().filter(|index| *index != u32::MAX);
+        Ok(index
+            .filter(|index| index.to_string() == key)
+            .map(u64::from))
+    }
+
+    fn visit_f64<E>(self, _key: f64) -> Result<Option<u64>, E> {
+        Ok(None)
     }
 }
 
@@ -615,13 +757,13 @@ impl<'de> de::Deserializer<'de> for Key<'_, 'de, '_> {
                 }
                 number as i64
             }
-            _ => return de.value(visitor, true),
+            _ => return de.value(visitor, Read::Any),
         };
         visitor.visit_string(integer.to_string())
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.0.value(visitor, false)
+        self.0.value(visitor, Read::Skip)
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -739,7 +881,7 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|vector| vector.reads == "value")
             .collect();
-        assert_eq!(vectors.len(), 13);
+        assert_eq!(vectors.len(), 14);
         for vector in vectors {
             let value: Value = from_slice(&vector.payload())
                 .unwrap_or_else(|error| panic!("{}: {error}", vector.name));
@@ -984,6 +1126,50 @@ pub(crate) mod tests {
         // `S` is UTF-8.
         let text: String = from_slice(&written(15, b"S\x06\xea\xb9\x80 ok")).unwrap();
         assert_eq!(text, "김 ok");
+    }
+
+    #[test]
+    fn a_sparse_array_reads_as_a_sequence_of_its_length_unless_a_map_is_asked_for() {
+        let sparse = vector("sparse array").payload();
+        let elements: Vec<Option<String>> = from_slice(&sparse).unwrap();
+        let (y, x) = (Some("y".to_owned()), Some("x".to_owned()));
+        assert_eq!(elements, [None, None, y, None, None, x]);
+        // A hole is unit where no `Option` is asked for.
+        let strings = from_slice::<Vec<String>>(&sparse);
+        assert!(matches!(strings, Err(Error::Shape(_))), "{strings:?}");
+        let entries: BTreeMap<String, String> = from_slice(&sparse).unwrap();
+        let entry = |index: &str, text: &str| (index.to_owned(), text.to_owned());
+        assert_eq!(entries, BTreeMap::from([entry("2", "y"), entry("5", "x")]));
+        // A named property is dropped, as from a dense array.
+        let named: Vec<Option<String>> =
+            from_slice(&vector("sparse array with a named property").payload()).unwrap();
+        assert_eq!(named, [Some("a".to_owned()), None, Some("c".to_owned())]);
+    }
+
+    #[test]
+    fn the_holes_of_a_sparse_array_count_as_values() {
+        // `a`, the length 2^32 - 2, no entries, `@`, no properties, the length.
+        let length = varint_of(u64::from(u32::MAX) - 1);
+        let empty = written(15, &[&b"a"[..], &length, b"@\x00", &length].concat());
+        let read = from_slice::<Value>(&empty).map(|_| "a value");
+        assert!(matches!(read, Err(Error::Format(_))), "{read:?}");
+        // Skipped or read as a map, it is its entries: none.
+        from_slice::<IgnoredAny>(&empty).unwrap();
+        let entries: BTreeMap<String, Value> = from_slice(&empty).unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn indices_of_a_sparse_array_that_do_not_ascend_below_its_length_are_a_format_error() {
+        for value in [
+            // Index 2, then index 0.
+            &b"a\x03I\x04\"\x01cI\x00\"\x01a@\x02\x03"[..],
+            // Index 3 of an array of 3.
+            b"a\x03I\x06\"\x01d@\x01\x03",
+        ] {
+            let read = from_slice::<Vec<Option<String>>>(&written(15, value));
+            assert!(matches!(read, Err(Error::Format(_))), "{value:?}: {read:?}");
+        }
     }
 
     #[test]

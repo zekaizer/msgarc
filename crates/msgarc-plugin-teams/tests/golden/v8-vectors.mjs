@@ -4,8 +4,9 @@
 //   node v8-vectors.mjs
 //
 // `expect` is stated by hand as JSON: undefined and null are null, a Date is its milliseconds, a
-// BigInt its decimal digits, a Map or a sparse array an object, a Set an array, a boxed primitive
-// the primitive, a regular expression its pattern. `bytes` states the bytes of typed arrays.
+// BigInt its decimal digits, a Map an object, a sparse array an array of its length with null for
+// a hole, a Set an array, a boxed primitive the primitive, a regular expression its pattern. `bytes`
+// states the bytes of typed arrays.
 import { writeFileSync } from 'node:fs';
 import v8 from 'node:v8';
 
@@ -31,6 +32,12 @@ sparse[2] = 'y';
 sparse[5] = 'x';
 const named = [1, 2];
 named.label = 'two numbers';
+const holey = new Array(3);
+holey[0] = 'a';
+holey[2] = 'c';
+holey.label = 'three letters';
+// V8 writes an array it read back as sparse, as Teams would one it reads from the cache and puts.
+const again = (value) => v8.deserialize(v8.serialize(value));
 const buffer = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer;
 const words = new Uint16Array(buffer, 4, 2);
 const later = { after: 'the typed arrays' };
@@ -52,8 +59,9 @@ const vectors = [
   { name: 'nested', reads: 'value',
     value: { list: [1, 'two', [3, [4]], { five: 5 }], empty: [], object: { inner: { deep: {} } } },
     expect: { list: [1, 'two', [3, [4]], { five: 5 }], empty: [], object: { inner: { deep: {} } } } },
-  { name: 'sparse array', reads: 'value', value: sparse, expect: { 2: 'y', 5: 'x' } },
+  { name: 'sparse array', reads: 'value', value: sparse, expect: [null, null, 'y', null, null, 'x'] },
   { name: 'dense array with a named property', reads: 'value', value: named, expect: [1, 2] },
+  { name: 'sparse array with a named property', reads: 'value', value: holey, expect: ['a', null, 'c'] },
   { name: 'date', reads: 'value', value: { at: new Date(1790000100002) }, expect: { at: 1790000100002 } },
   { name: 'map', reads: 'value',
     value: new Map([['text', 1], [2, 'number'], [-3, shared]]),
@@ -108,6 +116,20 @@ const vectors = [
         ts: new Date(1790000500002).toISOString(), text: 'No properties', reply_to: MEETING + '/1790000500001',
         extra: { message_type: 'Text' }, reactions: [] },
       { type: 'delete', id: MEETING + '/1790000500003' },
+    ] },
+  // Every array of the chain is sparse: `files`, `emotions` and `users`.
+  { name: 'reply chain of sparse arrays', reads: 'chain',
+    value: again({ conversationId: MEETING, replyChainId: '1790000600001', latestDeliveryTime: 1790000600001, messageMap: {
+      1790000600001: { id: '1790000600001', version: 1790000600001, originalArrivalTime: '1790000600001', creator: DANA,
+        imDisplayName: 'Dana Example', messageType: 'RichText/Html', content: '<p>자료 첨부</p>',
+        properties: { files: [{ fileName: 'agenda.docx' }, { title: '회의록.txt' }],
+          emotions: [{ key: 'like', users: [{ mri: DANA, time: 1790000600002 }] }] } },
+    } }),
+    expect: [
+      { type: 'item', id: MEETING + '/1790000600001', container: { id: MEETING }, sender: { id: DANA, name: 'Dana Example' },
+        ts: new Date(1790000600001).toISOString(), text: '자료 첨부',
+        attachments: [{ name: 'agenda.docx' }, { name: '회의록.txt' }], extra: { message_type: 'RichText/Html' },
+        reactions: [{ key: 'like', sender: { id: DANA }, ts: new Date(1790000600002).toISOString() }] },
     ] },
   // `v8.serialize` writes the typed array as a host object.
   { name: 'host object', reads: 'nothing',
