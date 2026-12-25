@@ -709,7 +709,7 @@ fn a_missing_or_wrong_password_fails_without_showing_it() {
     let missing = plugin_with("fetch", &server.config(), &Value::Null, &[], &[]);
     assert!(!missing.success);
     assert!(
-        missing.stderr.contains(&format!("the password variable {PASSWORD_ENV} is set neither in the request's secrets nor in the environment; list it in the source's secrets")),
+        missing.stderr.contains("the variable that password_env names is set neither in the request's secrets nor in the environment; list it in the source's secrets"),
         "{}",
         missing.stderr
     );
@@ -724,6 +724,26 @@ fn a_missing_or_wrong_password_fails_without_showing_it() {
     assert!(wrong.stderr.contains("login"), "{}", wrong.stderr);
     assert!(!wrong.stderr.contains("not it"), "{}", wrong.stderr);
     assert!(wrong.records.is_empty());
+}
+
+#[test]
+fn a_password_written_in_password_env_is_not_shown() {
+    let server = server();
+    // Built at run time: one that has the form of a variable name, and one that has not.
+    let named = ["Spring", "Tide", "2026"].concat();
+    let unnamed = ["tide", " pool-", "2026"].concat();
+    for (value, says) in [
+        (&named, "list it in the source's secrets"),
+        (&unnamed, "password_env is not a variable name"),
+    ] {
+        let mut config = server.config();
+        config["password_env"] = json!(value);
+        let run = plugin_with("fetch", &config, &Value::Null, &[], &[]);
+        assert!(!run.success);
+        assert!(!run.stderr.contains(value.as_str()), "{}", run.stderr);
+        assert!(run.stderr.contains(says), "{}", run.stderr);
+        assert!(run.records.is_empty());
+    }
 }
 
 #[test]

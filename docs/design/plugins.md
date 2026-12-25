@@ -212,7 +212,7 @@ password_env = "MSGARC_IMAP_PASSWORD"
 | `tls` | `true` | TLS from the first byte (IMAPS, POP3S). `false` is accepted for a loopback `host` only, for tests and local bridges |
 | `ca_file` | none | A PEM file of certificates trusted in addition to the public roots |
 | `user` | required | The login name |
-| `password_env` | required | The name of the variable that holds the password; list it in the source's `secrets`. The plugin looks the name up in the request's `secrets` first, letter case aside when no name matches exactly, and in its environment second, so a source that lists it in `env` keeps working |
+| `password_env` | required | The name of the variable that holds the password; list it in the source's `secrets`. The plugin looks the name up in the request's `secrets` first, letter case aside when no name matches exactly, and in its environment second, so a source that lists it in `env` keeps working. A message names the variable only once it is found, so that a password written in `password_env` in place of the name of its variable is in no message; the message of a variable that is not found says also when its name is not one of letters, digits and `_` not starting with a digit |
 | `mailboxes` | `INBOX` and every mailbox the server marks `\Sent` | IMAP only. The mailboxes to read, in this order. A server with the capability `SPECIAL-USE` is asked for the marks with `LIST "" "*" RETURN (SPECIAL-USE)` (RFC 6154), any other with a plain `LIST`, which may give them. When no mailbox is marked, every run writes a `log` warning that no sent mail is read |
 | `restrictions` | `[]` | The restrictions that `describe` answers |
 | `timeout_seconds` | 60 | How long one read from the server may wait |
