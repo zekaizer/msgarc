@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::collections::HashSet;
+
 use common::*;
 use serde_json::{Value, json};
 
@@ -386,6 +388,38 @@ fn loop_folder(path: &std::path::Path, id: u32) {
     let rows = rows.unwrap();
     edit_entries(&mut file, NODE_TREE, |entry| {
         if entry[..4] == table(id).to_le_bytes() {
+            entry[8..24].copy_from_slice(&rows);
+        }
+    });
+    std::fs::write(path, file).unwrap();
+}
+
+/// Gives every folder that holds a mail the hierarchy table of the folder above them, so that each
+/// lists all of them: the walk goes down one level from each to the next it has not read.
+fn chain_folders(path: &std::path::Path) {
+    let mut file = std::fs::read(path).unwrap();
+    let nodes = nodes(&mut file);
+    let folders: HashSet<u32> = nodes
+        .iter()
+        .filter(|n| n.id & 0x1f == MESSAGE_NODE)
+        .map(|n| n.parent)
+        .collect();
+    let top = nodes
+        .iter()
+        .find(|n| folders.contains(&n.id))
+        .unwrap()
+        .parent;
+    let table = |folder: u32| (folder & !0x1f) | 0x0d;
+    let mut rows = None;
+    edit_entries(&mut file, NODE_TREE, |entry| {
+        if entry[..4] == table(top).to_le_bytes() {
+            rows = Some(entry[8..24].to_vec());
+        }
+    });
+    let rows = rows.unwrap();
+    let tables: HashSet<u32> = folders.iter().map(|folder| table(*folder)).collect();
+    edit_entries(&mut file, NODE_TREE, |entry| {
+        if tables.contains(&u32::from_le_bytes(entry[..4].try_into().unwrap())) {
             entry[8..24].copy_from_slice(&rows);
         }
     });
@@ -786,6 +820,55 @@ fn a_folder_that_is_its_own_subfolder_is_read_once() {
     assert_eq!(
         run.ids(),
         ["t1@example.com", "t2@example.com", "k1@example.com"]
+    );
+}
+
+#[test]
+fn folders_deeper_than_the_limit_are_not_readable_and_the_others_are_read() {
+    const DEPTH: usize = 300;
+    let mails: Vec<String> = (0..DEPTH + 2)
+        .map(|i| {
+            format!(
+                "Message-ID: <c{i}@example.com>\nFrom: a@example.com\nSubject: 단계\n\
+                 Date: Fri, 27 Nov 2026 09:00:00 +0900\n\n{i}\n"
+            )
+        })
+        .collect();
+    // Names of two characters, so that the path of the deepest folder is not cut at 1,000.
+    let digit = |d: usize| char::from_digit(d as u32, 36).unwrap();
+    let names: Vec<String> = (0..mails.len())
+        .map(|i| [digit(i / 36), digit(i % 36)].iter().collect())
+        .collect();
+    let mails: Vec<[&str; 1]> = mails.iter().map(|mail| [mail.as_str()]).collect();
+    let folders: Vec<(&str, &[&str])> = names
+        .iter()
+        .zip(&mails)
+        .map(|(name, mails)| (name.as_str(), mails.as_slice()))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pst");
+    pst_file(&a, &folders);
+    chain_folders(&a);
+    pst_file(&dir.path().join("b.pst"), &[("Inbox", &[LEGACY])]);
+    let run = pst("fetch", &config(&[dir.path()]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let ids = run.ids();
+    assert_eq!(ids.len(), DEPTH + 1, "{ids:?}");
+    assert_eq!(ids.last(), Some(&"k1@example.com"), "the next file");
+    let mut levels: Vec<usize> = run.items()[..DEPTH]
+        .iter()
+        .map(|item| item["folder"].as_str().unwrap().split('/').count())
+        .collect();
+    levels.sort_unstable();
+    assert_eq!(
+        levels,
+        (1..=DEPTH).collect::<Vec<_>>(),
+        "one folder on each level"
+    );
+    assert!(
+        warnings(&run).contains(&"2 folders in a.pst are not readable; passed over"),
+        "{:?}",
+        warnings(&run)
     );
 }
 

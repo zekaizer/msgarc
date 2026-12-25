@@ -500,7 +500,7 @@ fn folders(pst: &mut Guarded) -> Result<(Vec<MailFolder>, usize), String> {
         out: Vec::new(),
         unreadable: 0,
     };
-    walk.folder(&top, "", false);
+    walk.walk(&top);
     Ok((walk.out, walk.unreadable))
 }
 
@@ -514,6 +514,10 @@ fn open_folder(pst: &Pst, node: NodeId) -> std::io::Result<Rc<dyn Folder>> {
     Ok(folder)
 }
 
+/// The deepest folder that is read, in levels below the top of the file: the deepest folder
+/// hierarchy of an Exchange Online mailbox.
+const MAX_FOLDER_DEPTH: usize = 300;
+
 /// The walk through the folders of a file. A folder is entered once, so that a hierarchy table that
 /// lists a folder above it ends.
 struct Walk<'a> {
@@ -524,8 +528,56 @@ struct Walk<'a> {
     unreadable: usize,
 }
 
+/// A folder that a hierarchy table lists, still to be read: its node, the path of the folder that
+/// lists it, whether that one is in Deleted Items, and its level below the top of the file.
+struct Below {
+    node: u32,
+    parent: String,
+    deleted: bool,
+    depth: usize,
+}
+
 impl Walk<'_> {
-    fn folder(&mut self, folder: &Rc<dyn Folder>, path: &str, deleted: bool) {
+    /// Reads `top` and the folders below it, each before its subfolders and in the order its parent
+    /// lists them. The folders still to be read are on a stack of the walk's own, since a broken
+    /// file can chain folders deeper than the thread's stack goes. A folder deeper than
+    /// `MAX_FOLDER_DEPTH` is not readable, with its subfolders.
+    fn walk(&mut self, top: &Rc<dyn Folder>) {
+        let mut next = Vec::new();
+        self.enter(top, String::new(), false, 0, &mut next);
+        while let Some(below) = next.pop() {
+            if !self.seen.insert(below.node) {
+                continue;
+            }
+            let node = NodeId::from(below.node);
+            let opened = match below.depth {
+                ..=MAX_FOLDER_DEPTH => self.pst.read(|pst| open_folder(pst, node)).ok(),
+                _ => None,
+            };
+            let Some(folder) = opened else {
+                self.unreadable += 1;
+                continue;
+            };
+            let name = folder.properties().display_name().unwrap_or_default();
+            let path = if below.parent.is_empty() {
+                name
+            } else {
+                format!("{}/{name}", below.parent)
+            };
+            let deleted = below.deleted || self.wastebasket == Some(node);
+            self.enter(&folder, path, deleted, below.depth, &mut next);
+        }
+    }
+
+    /// Takes `folder` when it holds mail, and puts its subfolders on `next`, the first on top.
+    fn enter(
+        &mut self,
+        folder: &Rc<dyn Folder>,
+        path: String,
+        deleted: bool,
+        depth: usize,
+        next: &mut Vec<Below>,
+    ) {
         let class = folder
             .properties()
             .get(tag::CONTAINER_CLASS)
@@ -534,34 +586,24 @@ impl Walk<'_> {
             let class = class.to_ascii_lowercase();
             class.starts_with("ipf.note") || class.starts_with("ipf.imap")
         });
+        if let Some(hierarchy) = folder.hierarchy_table() {
+            let below: Vec<u32> = hierarchy
+                .rows_matrix()
+                .map(|row| u32::from(row.id()))
+                .collect();
+            next.extend(below.into_iter().rev().map(|node| Below {
+                node,
+                parent: path.clone(),
+                deleted,
+                depth: depth + 1,
+            }));
+        }
         if mail && folder.contents_table().is_some() {
             self.out.push(MailFolder {
-                path: path.to_string(),
+                path,
                 folder: folder.clone(),
                 deleted,
             });
-        }
-        let Some(hierarchy) = folder.hierarchy_table() else {
-            return;
-        };
-        for row in hierarchy.rows_matrix() {
-            let id = u32::from(row.id());
-            if !self.seen.insert(id) {
-                continue;
-            }
-            let node = NodeId::from(id);
-            let Ok(child) = self.pst.read(|pst| open_folder(pst, node)) else {
-                self.unreadable += 1;
-                continue;
-            };
-            let name = child.properties().display_name().unwrap_or_default();
-            let child_path = if path.is_empty() {
-                name
-            } else {
-                format!("{path}/{name}")
-            };
-            let child_deleted = deleted || self.wastebasket == Some(node);
-            self.folder(&child, &child_path, child_deleted);
         }
     }
 }
