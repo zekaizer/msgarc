@@ -62,6 +62,19 @@ pub struct LastRun {
     pub error: Option<String>,
 }
 
+/// The latest finished run of every stage and source: one lookup through `job_runs_last` for each
+/// stage of [`Stage`] and each source, and for no source.
+const LAST_RUNS: &str =
+    "SELECT j.stage, s.name, j.status, j.trigger, j.finished_at, j.items_in, j.warnings, j.error
+     FROM (VALUES ('ingest'), ('index'), ('embed')) AS stages
+     CROSS JOIN (SELECT id FROM sources UNION ALL SELECT NULL) AS keys
+     JOIN job_runs j ON j.id = (
+         SELECT id FROM job_runs
+         WHERE stage = stages.column1 AND source_id IS keys.id AND status != 'running'
+         ORDER BY id DESC LIMIT 1)
+     LEFT JOIN sources s ON s.id = j.source_id
+     ORDER BY j.stage, s.name";
+
 impl Store {
     /// Sets the source of a run that started before the source row existed.
     pub fn set_job_source(&self, id: i64, source_id: i64) -> Result<()> {
@@ -139,12 +152,7 @@ impl Store {
 
     /// The latest finished run of every stage and source, ordered by stage name and source name.
     pub fn last_runs(&self) -> Result<Vec<LastRun>> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT j.stage, s.name, j.status, j.trigger, j.finished_at, j.items_in, j.warnings, j.error
-             FROM job_runs j LEFT JOIN sources s ON s.id = j.source_id
-             WHERE j.id IN (SELECT max(id) FROM job_runs WHERE status != 'running' GROUP BY stage, source_id)
-             ORDER BY j.stage, s.name",
-        )?;
+        let mut statement = self.conn.prepare_cached(LAST_RUNS)?;
         let rows = statement.query_map([], |row| {
             Ok(LastRun {
                 stage: row.get(0)?,

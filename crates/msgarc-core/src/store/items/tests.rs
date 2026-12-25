@@ -538,7 +538,7 @@ fn an_archive_of_schema_1_gains_recipients_and_folders_and_keeps_its_items() {
         .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
+    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 12);
     assert_eq!(
         one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
         None
@@ -909,7 +909,7 @@ fn an_archive_of_schema_4_gains_categories_and_keeps_its_items() {
         .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
+    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 12);
     assert_eq!(category_of(&store, "m1"), (None, None));
     assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
     assert_eq!(

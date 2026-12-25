@@ -43,7 +43,7 @@ fn a_new_archive_has_the_schema_and_reopens() {
     let path = dir.path().join("archive.db");
     {
         let store = Store::open(&path).unwrap();
-        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
+        assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 12);
         assert_eq!(one::<String>(&store, "PRAGMA journal_mode"), "wal");
         assert_eq!(one::<i64>(&store, "PRAGMA foreign_keys"), 1);
         let tables: i64 = one(

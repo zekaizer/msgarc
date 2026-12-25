@@ -22,7 +22,7 @@ fn an_archive_of_schema_6_keeps_its_runs_with_no_warnings() {
         .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
+    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 12);
     let last = store.last_runs().unwrap();
     assert_eq!(
         (last[0].source.as_deref(), last[0].items, last[0].warnings),
@@ -143,5 +143,74 @@ fn schedule_state_and_last_runs() {
             last[0].warnings
         ),
         ("index", "cancelled", 31, 0)
+    );
+}
+
+#[test]
+fn the_last_runs_are_looked_up_through_an_index_without_reading_every_run() {
+    let (store, _) = store_with_source();
+    let mut explained = store
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {LAST_RUNS}"))
+        .unwrap();
+    let plan: Vec<String> = explained
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|detail| detail
+            == "SEARCH job_runs USING INDEX job_runs_last (stage=? AND source_id=?)"),
+        "{plan:?}"
+    );
+    let scanned: Vec<&str> = plan
+        .iter()
+        .filter_map(|detail| detail.strip_prefix("SCAN "))
+        .map(|rest| rest.split(' ').next().unwrap_or_default())
+        .collect();
+    assert!(
+        scanned
+            .iter()
+            .all(|table| !["job_runs", "j"].contains(table)),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn the_last_runs_hold_the_latest_finished_run_of_each_stage_and_source_and_of_none() {
+    let (store, source) = store_with_source();
+    let other = store.create_source("other", "chat", "jsonl", 1).unwrap().id;
+    let run = |stage: Stage, source: Option<i64>, at: i64| {
+        let id = store.start_job(stage, source, "cli", at).unwrap();
+        store
+            .finish_job(id, JobStatus::Ok, 0, 0, None, at + 1)
+            .unwrap();
+    };
+    // As the run of a new source whose plugin failed before the source row was made.
+    run(Stage::Ingest, None, 10);
+    run(Stage::Ingest, Some(source), 20);
+    run(Stage::Ingest, Some(source), 30);
+    run(Stage::Ingest, Some(other), 40);
+    run(Stage::Embed, None, 50);
+    store
+        .start_job(Stage::Ingest, Some(other), "cli", 60)
+        .unwrap();
+    let last: Vec<(String, Option<String>, i64)> = store
+        .last_runs()
+        .unwrap()
+        .into_iter()
+        .map(|run| (run.stage, run.source, run.finished_at))
+        .collect();
+    let row = |stage: &str, source: Option<&str>, at: i64| {
+        (stage.to_string(), source.map(str::to_string), at)
+    };
+    assert_eq!(
+        last,
+        [
+            row("embed", None, 51),
+            row("ingest", None, 11),
+            row("ingest", Some("chat-main"), 31),
+            row("ingest", Some("other"), 41),
+        ]
     );
 }

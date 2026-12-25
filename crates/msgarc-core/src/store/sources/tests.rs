@@ -42,7 +42,7 @@ fn an_archive_of_schema_5_keeps_its_labels_as_restrictions() {
         .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
+    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 12);
     assert_eq!(store.source("s").unwrap().unwrap().restriction_mask, 1);
     assert_eq!(one::<i64>(&store, "SELECT restriction_mask FROM items"), 2);
     let tx = store.begin().unwrap();
