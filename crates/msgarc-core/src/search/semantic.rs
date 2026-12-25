@@ -90,8 +90,14 @@ impl SemanticService {
     }
 
     /// Forgets the index when no semantic search used it for `idle` until `now`. Returns whether it did.
+    /// Never waits, as the daemon calls it on its runtime thread: while the index lock is taken, a
+    /// search uses or loads the index, or `drop_index` forgets it, and this forgets nothing.
     pub fn drop_if_idle(&self, now: Instant, idle: Duration) -> bool {
-        let mut held = self.index.lock().expect("the index lock is not poisoned");
+        let mut held = match self.index.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("the index lock is not poisoned"),
+        };
         if held
             .loaded
             .as_ref()
@@ -351,6 +357,39 @@ mod tests {
         service.index(&store, "m", 0).unwrap();
         service.drop_index();
         assert!(!service.holds_index());
+    }
+
+    #[test]
+    fn the_idle_check_does_not_wait_for_a_search_that_holds_the_index() {
+        let embedder = Embedder::new(
+            Box::new(Truncating {
+                limit: usize::MAX,
+                reject: false,
+                calls: Mutex::new(0),
+            }),
+            &config("http://127.0.0.1:1/v1"),
+        );
+        let service = SemanticService::new(embedder);
+        let store = Store::open_in_memory().unwrap();
+        service.index(&store, "m", 0).unwrap();
+        let used = service.index.lock().unwrap().loaded.as_ref().unwrap().used;
+        let idle = Duration::from_secs(600);
+
+        // As a search that loads the index holds the lock.
+        let loading = service.index.lock().unwrap();
+        let (sender, checked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let service = &service;
+            scope.spawn(move || sender.send(service.drop_if_idle(used + idle, idle)));
+            let answer = checked.recv_timeout(Duration::from_secs(60));
+            drop(loading);
+            assert_eq!(answer, Ok(false), "the check passed over the held index");
+        });
+        assert!(service.holds_index());
+        assert!(
+            service.drop_if_idle(used + idle, idle),
+            "the next check drops it"
+        );
     }
 
     #[test]
