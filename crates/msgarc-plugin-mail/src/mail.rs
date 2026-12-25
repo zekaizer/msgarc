@@ -301,7 +301,7 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
     let lead = subject.as_deref().and_then(first_prefix);
     // The mail a forward carries is usually not in the archive as an item of its own.
     let forward = lead == Some(Prefix::Forward);
-    // Outside a reply a blockquote is text: a newsletter quotes with one.
+    // Outside a reply a quote is text: a newsletter or an announcement quotes with one.
     let reply = !forward && (answers || lead == Some(Prefix::Reply));
     let body: Vec<String> = parts
         .body
@@ -312,14 +312,14 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         })
         .collect();
     let body = body.join("\n");
-    let mut text = if forward {
+    let mut text = if reply {
+        strip_quotes(&body)
+    } else {
         body.lines()
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
             .to_string()
-    } else {
-        strip_quotes(&body)
     };
     let mut cut = text.chars().count() > MAX_TEXT_CHARS;
     if cut {
@@ -1154,7 +1154,11 @@ mod tests {
             ("[EXTERNAL] 주간 보고", "FYI"),
             ("[EXTERNAL FW: 주간 보고", "FYI"),
         ] {
-            let found = mail(&format!("Subject: {subject}"), body);
+            // Every one answers a mail, so that only a forward keeps its quotes.
+            let found = mail(
+                &format!("Subject: {subject}\r\nIn-Reply-To: <t1@example.com>"),
+                body,
+            );
             assert_eq!(found.text, text, "{subject}");
         }
     }
@@ -1318,10 +1322,31 @@ mod tests {
                 "{headers}"
             );
         }
+    }
+
+    #[test]
+    fn plain_quoted_mail_is_removed_only_from_a_reply() {
+        let bodies = [
+            "정책 원문은 다음과 같습니다:\r\n> 모든 직원은 보안 교육을 받는다.\r\n준수 부탁드립니다.\r\n",
+            "참고하세요.\r\n\r\n-----Original Message-----\r\nFrom: Kim\r\n원문\r\n",
+            "참고하세요.\r\n\r\nFrom: Kim <kim@example.com>\r\nSent: Tuesday, December 1, 2026 10:00 AM\r\nTo: Lee <lee@example.com>\r\n\r\n원문\r\n",
+        ];
+        for body in bodies {
+            let whole = body.replace("\r\n", "\n").trim().to_string();
+            for headers in ["Subject: 주간 소식", "Subject: [EXTERNAL] 주간 소식"] {
+                assert_eq!(mail(headers, body).text, whole, "{headers}: {body}");
+            }
+            for headers in [
+                "Subject: 주간 소식\r\nIn-Reply-To: <t1@example.com>",
+                "Subject: 주간 소식\r\nReferences: <t1@example.com>",
+                "Subject: RE: 주간 소식",
+            ] {
+                assert_ne!(mail(headers, body).text, whole, "{headers}: {body}");
+            }
+        }
         assert_eq!(
-            mail("Subject: 주간 소식", "소식입니다.\r\n> 인용\r\n").text,
-            "소식입니다.",
-            "a > line goes in any mail but a forward, as before"
+            mail("Subject: RE: 주간 소식", bodies[0]).text,
+            "준수 부탁드립니다."
         );
     }
 
