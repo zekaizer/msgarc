@@ -454,7 +454,11 @@ fn stats_count_the_cache_without_showing_any_of_it() {
          edited: 1\nwith reactions: 0\nreactions: 0\nreactions that do not read: 0\n\
          messages without version: 0\nmessages without originalArrivalTime: 0\n\
          messages without properties.deletetime: 19\nmessages without properties.emotions: 20\n\
-         first day: 2026-09-21\nlast day: 2026-09-29\nmonth 2026-09: 18\ndamage touching it: 0\n"
+         first day: 2026-09-21\nlast day: 2026-09-29\nmonth 2026-09: 18\n\
+         values left unread with the V8 tag r (Error): 0\n\
+         values left unread with the V8 tag ~ (resizable array buffer): 0\n\
+         values left unread with the Blink tag i (Blob): 0\n\
+         values left unread with the Blink tag e (File): 0\ndamage touching it: 0\n"
     );
     // `B`: its notes conversation and `noteB`.
     assert_eq!(
@@ -465,7 +469,11 @@ fn stats_count_the_cache_without_showing_any_of_it() {
          edited: 0\nwith reactions: 0\nreactions: 0\nreactions that do not read: 0\n\
          messages without version: 0\nmessages without originalArrivalTime: 0\n\
          messages without properties.deletetime: 1\nmessages without properties.emotions: 1\n\
-         first day: 2026-09-23\nlast day: 2026-09-23\nmonth 2026-09: 1\ndamage touching it: 0\n"
+         first day: 2026-09-23\nlast day: 2026-09-23\nmonth 2026-09: 1\n\
+         values left unread with the V8 tag r (Error): 0\n\
+         values left unread with the V8 tag ~ (resizable array buffer): 0\n\
+         values left unread with the Blink tag i (Blob): 0\n\
+         values left unread with the Blink tag e (File): 0\ndamage touching it: 0\n"
     );
 
     // Names, ids, titles, file names and words of the texts of the dataset.
