@@ -253,6 +253,7 @@ WHERE i.deleted_at IS NULL;
 ## Migrations
 
 - The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 10.
+- The index files of cold sources ([Cold archive](cold-archive.md#storage)) are migrated when the daemon starts, right after `archive.db`, and by each ingest of their source. A file that fails is named in `daemon.log` and left as it is; the queries that read it fail with an error that names it. A missing file is not created: the next ingest of its source builds it.
 - Derived index versions are kept in `meta`: `tokenizer_version`, and `chunk_fingerprint`, which holds the chunker version with the chunk settings. If one differs from what the code and the configuration give, only that index is rebuilt.
 
 ## Querying with the sqlite3 CLI (R9, IC1)

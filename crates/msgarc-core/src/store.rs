@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{Error, Result};
 
 /// Applied in order; the index of the last applied entry plus one is `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("store/schema_v1.sql"),
     include_str!("store/schema_v2.sql"),
     include_str!("store/schema_v3.sql"),
@@ -360,7 +360,8 @@ impl Store {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != MIGRATIONS.len() as i64 {
             return Err(Error::Config(format!(
-                "the archive has schema version {version}, this build reads {}",
+                "{} has schema version {version}, this build reads {}",
+                path.display(),
                 MIGRATIONS.len()
             )));
         }
@@ -513,6 +514,15 @@ impl Store {
             [source_id],
             |row| row.get(0),
         )?)
+    }
+
+    /// The numbers of the index files of the cold sources.
+    pub fn cold_numbers(&self) -> Result<Vec<i64>> {
+        let mut select = self
+            .conn
+            .prepare("SELECT cold_no FROM sources WHERE cold_no IS NOT NULL ORDER BY cold_no")?;
+        let numbers = select.query_map([], |row| row.get(0))?;
+        Ok(numbers.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The refs of an item of a cold source, the one stated last first.

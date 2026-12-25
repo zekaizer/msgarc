@@ -76,7 +76,7 @@ fn serve_until_stopped(
     for warning in check_permissions(&config)? {
         log.line(&format!("warning: {warning}"));
     }
-    let store = pipeline::open_store(&config)?;
+    let store = open_archive(&config, &log)?;
     // Runs that a killed process left in `running`.
     let interrupted = store.fail_running_jobs(clock.now_ms(), "interrupted")?;
 
@@ -235,6 +235,28 @@ fn serve_until_stopped(
     Ok(())
 }
 
+/// Opens the archive and brings it and the index file of every cold source to the schema of this
+/// build, as their writers do. An index file that fails is logged and left as it is.
+fn open_archive(config: &Config, log: &Log) -> Result<crate::store::Store> {
+    let store = pipeline::open_store(config)?;
+    for number in store.cold_numbers()? {
+        let path = crate::cold::file(&config.data_dir, number);
+        let migrated = match path.try_exists() {
+            // The next ingest of the source builds a missing file.
+            Ok(false) => continue,
+            Ok(true) => crate::store::Store::open_cold(&path, number).map(drop),
+            Err(error) => Err(Error::Io(format!("checking {}", path.display()), error)),
+        };
+        if let Err(error) = migrated {
+            log.line(&format!(
+                "warning: the index file {} is not migrated: {error}",
+                path.display()
+            ));
+        }
+    }
+    Ok(store)
+}
+
 /// Refuses to start when another user can change the configuration, the data folder or the archive,
 /// and returns a warning for each of them another user can read.
 fn check_permissions(config: &Config) -> Result<Vec<String>> {
@@ -295,4 +317,69 @@ async fn signalled(enabled: bool) {
         return std::future::pending().await;
     }
     crate::platform::stop_signal().await
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::*;
+    use crate::cold;
+    use crate::store::{MIGRATIONS, Store};
+
+    #[test]
+    fn the_index_files_of_cold_sources_are_migrated_at_the_start_and_one_that_fails_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        };
+        let archive = pipeline::open_store(&config).unwrap();
+        for name in ["older", "newer", "deleted"] {
+            let source = archive.create_source(name, "email", "fake", 1).unwrap();
+            archive.make_cold(source.id).unwrap();
+        }
+        drop(archive);
+        std::fs::create_dir_all(config.data_dir.join("cold")).unwrap();
+        let older = cold::file(&config.data_dir, 1);
+        {
+            let conn = Connection::open(&older).unwrap();
+            let previous = MIGRATIONS.len() as i64 - 1;
+            for schema in &MIGRATIONS[..MIGRATIONS.len() - 1] {
+                conn.execute_batch(schema).unwrap();
+            }
+            conn.pragma_update(None, "user_version", previous).unwrap();
+            conn.execute("INSERT INTO meta (key, value) VALUES ('cold_no', '1')", [])
+                .unwrap();
+        }
+        let newer = cold::file(&config.data_dir, 2);
+        Connection::open(&newer)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        let refused = Store::open_read(&older).err().unwrap().to_string();
+        assert!(
+            refused.contains(&older.display().to_string()),
+            "names the file: {refused}"
+        );
+
+        let log = Log::open(&config).unwrap();
+        open_archive(&config, &log).unwrap();
+        let index = Store::open_read(&older).map(|index| index.is_cold());
+        assert_eq!(index.map_err(|error| error.to_string()), Ok(true));
+        assert!(
+            !cold::file(&config.data_dir, 3).exists(),
+            "the next ingest builds a missing file"
+        );
+        let logged =
+            std::fs::read_to_string(config.data_dir.join("logs").join("daemon.log")).unwrap();
+        assert!(logged.contains(&newer.display().to_string()), "{logged}");
+    }
 }
