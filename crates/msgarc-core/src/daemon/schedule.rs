@@ -29,7 +29,7 @@ pub(super) fn register(
 ) -> Result<HashMap<String, ScheduleState>> {
     // A new entry is done up to its latest scheduled time: it runs from the next one on.
     let now = timestamp(clock.now_ms());
-    let tz = jiff::tz::TimeZone::system();
+    let tz = clock.time_zone();
     let mut schedule = HashMap::new();
     for entry in config.schedules.iter() {
         if !config.runs(entry) {
@@ -64,7 +64,6 @@ pub(super) async fn schedule_loop(
     clock: Arc<dyn Clock + Send + Sync>,
     log: Arc<Log>,
 ) {
-    let tz = jiff::tz::TimeZone::system();
     let mut first = true;
     loop {
         if let (Some(semantic), Some(settings)) = (&shared.semantic, &config.embed)
@@ -73,6 +72,8 @@ pub(super) async fn schedule_loop(
             log.line("vector index released after index_idle_minutes without a semantic search");
         }
         let now = timestamp(clock.now_ms());
+        // At every look: the time zone of the system can change while the daemon runs.
+        let tz = clock.time_zone();
         let mut wake = now
             .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
             .unwrap_or(now);
@@ -406,6 +407,53 @@ mod tests {
             daemon.done_due_at("nightly"),
             Some(local(day(date, 3), 12, 0, 0).as_millisecond())
         );
+    }
+
+    #[test]
+    fn at_times_follow_a_change_of_the_time_zone_while_the_daemon_runs() {
+        let mut daemon = Fixture::new(
+            vec![
+                entry("noon", vec![Stage::Index]),
+                every("poll", 15, None, vec![Stage::Index]),
+            ],
+            vec![],
+            utc("2026-11-28T01:00:00Z"),
+        );
+        daemon.clock.set_zone(TimeZone::UTC);
+        daemon.start();
+        assert_eq!(
+            daemon.done_due_at("noon"),
+            Some(utc("2026-11-27T12:00:00Z").as_millisecond())
+        );
+
+        // In Seoul noon is 03:00 UTC, and yesterday's is older than the one done.
+        daemon
+            .clock
+            .set_zone(TimeZone::fixed(jiff::tz::Offset::constant(9)));
+        let mut next = vec![];
+        send_at(daemon.address.clone(), &Request::Status, &mut |answer| {
+            if let Answer::Ok {
+                data: Data::Status(status),
+                ..
+            } = answer
+            {
+                next = status.next;
+            }
+        })
+        .unwrap();
+        let noon = utc("2026-11-28T03:00:00Z").as_millisecond();
+        assert_eq!(next[0].at, crate::control::local_time(noon));
+
+        // The scheduler looks at "noon" before "poll", which comes due at the same time.
+        daemon.clock.set(utc("2026-11-28T03:00:01Z"));
+        daemon.wait_for(
+            &format!(
+                "SELECT count(*) FROM schedule_state WHERE entry = 'poll' AND done_due_at = {noon}"
+            ),
+            1,
+        );
+        assert_eq!(daemon.done_due_at("noon"), Some(noon), "noon in Seoul ran");
+        daemon.stop();
     }
 
     #[test]

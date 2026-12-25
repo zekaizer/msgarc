@@ -340,7 +340,7 @@ async fn status(
         )
     })??;
     let now = timestamp(clock.now_ms());
-    let tz = jiff::tz::TimeZone::system();
+    let tz = clock.time_zone();
     let entries = shared
         .entries
         .lock()
