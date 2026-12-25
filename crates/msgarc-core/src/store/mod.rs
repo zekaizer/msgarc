@@ -8,10 +8,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{Error, Result};
 
+mod cold;
 mod fts;
 mod jobs;
 mod sources;
 
+use cold::{COLD_NO, Reading};
 pub use fts::PendingItem;
 pub use jobs::{JobStatus, LastRun, ScheduleState, Stage};
 pub use sources::SourceRow;
@@ -31,9 +33,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("schema_v11.sql"),
 ];
 
-/// The key in `meta` of an index file's number.
-const COLD_NO: &str = "cold_no";
-
 /// The key in `meta` of the highest row id given to a container. A new container gets a higher one,
 /// so that the id of a container that went in a merge names nothing afterwards (ADR 0020).
 const LAST_CONTAINER_ID: &str = "last_container_id";
@@ -44,9 +43,6 @@ const STORED_ITEMS: &str = "SELECT i.id, i.src_item_id, c.src_container_id, c.na
         i.category || '/' || i.category_name
      FROM items i JOIN containers c ON c.id = i.container_id
      WHERE i.source_id = ?1 AND i.id > ?2 AND i.deleted_at IS NULL ORDER BY i.id";
-
-/// The refs kept for an item of a cold source: the same text in this many places.
-const MAX_REFS: i64 = 8;
 
 /// The file names of the attachments of the item `i`, in their order, as a JSON array: every
 /// attachment the item arrived with, inline ones and those whose original the user removed among
@@ -75,17 +71,6 @@ pub struct Store {
     /// archive and the scope are the same.
     pub(crate) sender_names: std::cell::RefCell<Option<crate::query::KeptNames>>,
 }
-
-struct Reading {
-    texts: Box<dyn crate::cold::Texts>,
-    /// The texts read so far, by item: a check, an excerpt and a line ask for the same one.
-    kept: std::collections::HashMap<i64, Option<String>>,
-    /// The length of the kept texts.
-    bytes: usize,
-}
-
-/// Kept texts longer than this together are let go, and read again if they are asked for again.
-const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// A stored item as the record its plugin wrote.
 pub type StoredItem = msgarc_protocol::Item<serde_json::Value>;
@@ -220,70 +205,6 @@ impl Store {
         Store::configure(conn)
     }
 
-    /// Opens the index file `number` of a cold source as [`Store::open`] opens the archive. A new
-    /// file takes the number; a file of another number is refused.
-    pub fn open_cold(path: &Path, number: i64) -> Result<Store> {
-        let mut store = Store::open(path)?;
-        if let Some(found) = store.meta(COLD_NO)?
-            && found != number.to_string()
-        {
-            return Err(Error::Config(format!(
-                "{} is the index file of cold source number {found:?}, not {number}; delete it, and the next ingest of the source builds it again",
-                path.display()
-            )));
-        }
-        if store.cold.is_none() {
-            let tx = store.begin()?;
-            tx.set_meta(COLD_NO, &number.to_string())?;
-            tx.commit()?;
-            store.cold = Some(number);
-        }
-        Ok(store)
-    }
-
-    /// Whether this is the index of a cold source, which holds no text.
-    pub fn is_cold(&self) -> bool {
-        self.cold.is_some()
-    }
-
-    /// Has `work` read texts through `texts`, on the index of a cold source.
-    pub fn reading<T>(&self, texts: Box<dyn crate::cold::Texts>, work: impl FnOnce() -> T) -> T {
-        *self.reading.borrow_mut() = Some(Reading {
-            texts,
-            kept: Default::default(),
-            bytes: 0,
-        });
-        let out = work();
-        *self.reading.borrow_mut() = None;
-        out
-    }
-
-    /// The text of the item `id`, whose row holds `stored`. None for an item of a cold source whose
-    /// text cannot be read now.
-    pub(crate) fn text(&self, id: i64, stored: String) -> Result<Option<String>> {
-        if !self.is_cold() {
-            return Ok(Some(stored));
-        }
-        let mut reading = self.reading.borrow_mut();
-        let Some(reading) = reading.as_mut() else {
-            return Ok(None);
-        };
-        if let Some(text) = reading.kept.get(&id) {
-            return Ok(text.clone());
-        }
-        let text = self
-            .refs(id)?
-            .iter()
-            .find_map(|reference| reading.texts.text(reference));
-        reading.bytes += text.as_ref().map_or(0, String::len);
-        if reading.bytes > MAX_KEPT_BYTES {
-            reading.kept.clear();
-            reading.bytes = 0;
-        }
-        reading.kept.insert(id, text.clone());
-        Ok(text)
-    }
-
     /// A connection that only reads, beside the writer. The writer has already brought the schema up
     /// to date; this one refuses any other version.
     pub fn open_read(path: &Path) -> Result<Store> {
@@ -388,35 +309,6 @@ impl Store {
                 row.get(0)
             })
             .optional()?)
-    }
-
-    /// Gives the source an index file of its own and returns the number: the next one, which no
-    /// source had before, since sources are never deleted.
-    pub fn make_cold(&self, source_id: i64) -> Result<i64> {
-        Ok(self.conn.query_row(
-            "UPDATE sources SET cold_no = coalesce(cold_no, (SELECT coalesce(max(cold_no), 0) + 1 FROM sources))
-             WHERE id = ?1 RETURNING cold_no",
-            [source_id],
-            |row| row.get(0),
-        )?)
-    }
-
-    /// The numbers of the index files of the cold sources.
-    pub fn cold_numbers(&self) -> Result<Vec<i64>> {
-        let mut select = self
-            .conn
-            .prepare("SELECT cold_no FROM sources WHERE cold_no IS NOT NULL ORDER BY cold_no")?;
-        let numbers = select.query_map([], |row| row.get(0))?;
-        Ok(numbers.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// The refs of an item of a cold source, the one stated last first.
-    pub fn refs(&self, item: i64) -> Result<Vec<String>> {
-        let mut select = self
-            .conn
-            .prepare_cached("SELECT ref FROM item_refs WHERE item_id = ?1 ORDER BY id DESC")?;
-        let rows = select.query_map([item], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -843,34 +735,6 @@ impl Tx<'_> {
     /// The id that the first item and the first container come after.
     fn first_id(&self) -> i64 {
         self.cold.unwrap_or(0) * crate::cold::ID_SPAN
-    }
-
-    /// Keeps `item.reference` as a place of the stored item's text, and drops the places of another
-    /// text. Returns the id of the item when its index row is due under `version`. For the index of
-    /// a cold source.
-    pub fn keep_ref(&self, source_id: i64, item: &NewItem, version: i64) -> Result<Option<i64>> {
-        let (id, indexed): (i64, Option<i64>) = self.tx.query_row(
-            "SELECT id, fts_version FROM items WHERE source_id = ?1 AND src_item_id = ?2",
-            params![source_id, item.src_item_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let hash = blake3::hash(item.text.as_bytes());
-        self.tx
-            .prepare_cached("DELETE FROM item_refs WHERE item_id = ?1 AND text_hash IS NOT ?2")?
-            .execute(params![id, hash.as_bytes()])?;
-        self.tx
-            .prepare_cached(
-                "INSERT INTO item_refs (item_id, ref, text_hash) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (item_id, ref) DO NOTHING",
-            )?
-            .execute(params![id, item.reference, hash.as_bytes()])?;
-        self.tx
-            .prepare_cached(
-                "DELETE FROM item_refs WHERE item_id = ?1 AND id NOT IN
-                     (SELECT id FROM item_refs WHERE item_id = ?1 ORDER BY id DESC LIMIT ?2)",
-            )?
-            .execute([id, MAX_REFS])?;
-        Ok((indexed != Some(version)).then_some(id))
     }
 
     /// Stores the edit time and the reactions of `item` where it states them. A reaction stated
