@@ -198,7 +198,7 @@ pub fn drain<P: Plugin>(
                     let tx = store.begin()?;
                     tx.forget_discards(id, batch)?;
                     tx.commit()?;
-                    drained.freed += bytes;
+                    drained.freed = drained.freed.saturating_add(bytes);
                 }
                 Err(error) => {
                     drained.pending += hashes.len() - sent * DISCARD_BATCH;
@@ -289,7 +289,7 @@ pub fn usage(
             counted.items += i64::from(first);
             counted.attachments += 1;
             counted.kept += i64::from(owned);
-            counted.bytes += bytes;
+            counted.bytes = counted.bytes.saturating_add(bytes);
         }
     }
     let mut rows: Vec<UsageRow> = groups.into_values().map(|(row, _)| row).collect();
@@ -847,6 +847,68 @@ mod tests {
         assert_eq!(drained.freed, COUPON.len() as u64);
         assert_eq!(mail.asked.borrow().as_slice(), [vec![hash(COUPON)]]);
         assert!(mail.held.borrow().contains_key(&hash(BANNER)));
+    }
+
+    #[test]
+    fn byte_counts_stop_at_the_largest_number_rather_than_wrap() {
+        let store = Store::open_in_memory().unwrap();
+        let mail_source = store.create_source("mail", "email", "imap", 0).unwrap().id;
+        let news_source = store.create_source("news", "email", "imap", 0).unwrap().id;
+        let huge = |name: &str, bytes: &[u8]| Attachment {
+            size: Some(i64::MAX as u64),
+            ..owned(name, "application/pdf", bytes)
+        };
+        let tx = store.begin().unwrap();
+        for (source, item) in [
+            (
+                mail_source,
+                mail(
+                    "m1",
+                    1_000,
+                    "Shop News",
+                    "Promotions",
+                    vec![huge("banner.pdf", BANNER), huge("coupon.pdf", COUPON)],
+                ),
+            ),
+            (
+                news_source,
+                mail(
+                    "n1",
+                    2_000,
+                    "Shop News",
+                    "INBOX",
+                    vec![huge("plan.pdf", PLAN)],
+                ),
+            ),
+        ] {
+            tx.upsert_item(source, &item, 0, false).unwrap();
+        }
+        tx.commit().unwrap();
+        let copies = |list: &[(&[u8], u64)]| Copies {
+            held: RefCell::new(
+                list.iter()
+                    .map(|(bytes, freed)| (hash(bytes), *freed))
+                    .collect(),
+            ),
+            ..Copies::default()
+        };
+        let mail = copies(&[(BANNER, u64::MAX), (COUPON, 0)]);
+        let news = copies(&[(PLAN, u64::MAX)]);
+
+        let all = Selector::default();
+        let total = usage(&store, &jiff::tz::TimeZone::UTC, &all, By::Source, 10)
+            .unwrap()
+            .total;
+        assert_eq!(total.bytes, u64::MAX);
+        let everything = Selector {
+            sender: Some("shop".to_string()),
+            ..Default::default()
+        };
+        let report = run(&store, &mail, &news, &request(Target::Items, everything)).unwrap();
+        assert_eq!(
+            (report.originals, report.bytes, report.freed),
+            (3, i64::MAX, Some(u64::MAX))
+        );
     }
 
     #[test]

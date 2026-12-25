@@ -1497,7 +1497,7 @@ impl Tx<'_> {
                 removal.shared += 1;
             } else if self.queue_discard(source, &hash)? {
                 removal.originals += 1;
-                removal.bytes += size;
+                removal.bytes = removal.bytes.saturating_add(size);
             }
         }
         Ok(())
