@@ -123,6 +123,34 @@ fn containers_that_share_an_alias_become_the_one_stored_first() {
 }
 
 #[test]
+fn a_container_made_after_a_merge_gets_an_id_above_every_earlier_one() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &in_thread("a", 1_000, "a", &[]), 1, false)
+        .unwrap();
+    tx.upsert_item(source, &in_thread("b", 2_000, "b", &[]), 1, false)
+        .unwrap();
+    tx.commit().unwrap();
+    let highest: i64 = one(&store, "SELECT max(id) FROM containers");
+
+    // The one stored last goes in the merge, which leaves its id above every row.
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &in_thread("c", 3_000, "a", &["b"]), 1, false)
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(one::<i64>(&store, "SELECT max(id) FROM containers") < highest);
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &in_thread("d", 4_000, "d", &[]), 1, false)
+        .unwrap();
+    tx.commit().unwrap();
+    let made: i64 = one(
+        &store,
+        "SELECT id FROM containers WHERE src_container_id = 'd'",
+    );
+    assert!(made > highest, "{made} is not above {highest}");
+}
+
+#[test]
 fn a_chain_of_parents_becomes_one_container_in_every_order_of_arrival() {
     // Each mail names its parent alone, as a reply with `In-Reply-To` and no `References` does.
     let chain = [
