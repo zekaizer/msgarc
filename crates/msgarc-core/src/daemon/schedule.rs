@@ -325,6 +325,18 @@ mod tests {
             }
         }
 
+        /// Waits until the entry `name` is done up to `due`. The runner saves that after the runs of
+        /// the job have their status, so it is the end of the job.
+        fn wait_done(&self, name: &str, due: Timestamp) {
+            self.wait_for(
+                &format!(
+                    "SELECT count(*) FROM schedule_state WHERE entry = '{name}' AND done_due_at = {}",
+                    due.as_millisecond()
+                ),
+                1,
+            );
+        }
+
         fn done_due_at(&self, name: &str) -> Option<i64> {
             self.db()
                 .query_row(
@@ -364,26 +376,18 @@ mod tests {
         assert_eq!(daemon.count(INDEX_RUNS), 0);
 
         daemon.clock.set(local(date, 12, 0, 1));
-        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'", 1);
+        daemon.wait_done("nightly", local(date, 12, 0, 0));
         assert_eq!(
-            daemon.done_due_at("nightly"),
-            Some(local(date, 12, 0, 0).as_millisecond())
+            daemon.count("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'"),
+            1
         );
 
         // The next run comes with the next day's time; nothing ran for today's time a second time.
         daemon.clock.set(local(date, 18, 0, 0));
         daemon.clock.set(local(day(date, 1), 12, 0, 1));
-        // A row appears when a job starts; its status is set when it ends.
-        daemon.wait_for(
-            "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
-            2,
-        );
+        daemon.wait_done("nightly", local(day(date, 1), 12, 0, 0));
         daemon.stop();
         assert_eq!(daemon.count(INDEX_RUNS), 2);
-        assert_eq!(
-            daemon.done_due_at("nightly"),
-            Some(local(day(date, 1), 12, 0, 0).as_millisecond())
-        );
     }
 
     #[test]
@@ -400,13 +404,13 @@ mod tests {
         // Down for three scheduled times.
         daemon.clock.set(local(day(date, 3), 12, 0, 1));
         daemon.start();
-        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'catchup' AND status = 'ok'", 1);
+        daemon.wait_done("nightly", local(day(date, 3), 12, 0, 0));
         daemon.stop();
-        assert_eq!(daemon.count(INDEX_RUNS), 1, "caught up once");
         assert_eq!(
-            daemon.done_due_at("nightly"),
-            Some(local(day(date, 3), 12, 0, 0).as_millisecond())
+            daemon.count("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'catchup' AND status = 'ok'"),
+            1
         );
+        assert_eq!(daemon.count(INDEX_RUNS), 1, "caught up once");
     }
 
     #[test]
@@ -446,12 +450,7 @@ mod tests {
 
         // The scheduler looks at "noon" before "poll", which comes due at the same time.
         daemon.clock.set(utc("2026-11-28T03:00:01Z"));
-        daemon.wait_for(
-            &format!(
-                "SELECT count(*) FROM schedule_state WHERE entry = 'poll' AND done_due_at = {noon}"
-            ),
-            1,
-        );
+        daemon.wait_done("poll", utc("2026-11-28T03:00:00Z"));
         assert_eq!(daemon.done_due_at("noon"), Some(noon), "noon in Seoul ran");
         daemon.stop();
     }
@@ -501,24 +500,17 @@ mod tests {
         assert_eq!(daemon.count(INDEX_RUNS), 0);
 
         daemon.clock.set(utc("2026-11-28T01:15:01Z"));
-        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'", 1);
+        daemon.wait_done("poll", utc("2026-11-28T01:15:00Z"));
         assert_eq!(
-            daemon.done_due_at("poll"),
-            Some(utc("2026-11-28T01:15:00Z").as_millisecond())
+            daemon.count("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'"),
+            1
         );
 
         // Asleep over three multiples: one run, for the latest of them.
         daemon.clock.set(utc("2026-11-28T02:05:00Z"));
-        daemon.wait_for(
-            "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
-            2,
-        );
+        daemon.wait_done("poll", utc("2026-11-28T02:00:00Z"));
         daemon.stop();
         assert_eq!(daemon.count(INDEX_RUNS), 2);
-        assert_eq!(
-            daemon.done_due_at("poll"),
-            Some(utc("2026-11-28T02:00:00Z").as_millisecond())
-        );
     }
 
     #[test]

@@ -44,6 +44,6 @@ A test whose outcome depends on how fast something runs passes on one machine an
 
 - Let the steps order themselves. A fake peer accepts, reads and closes; a plugin waits for a file the test creates (`hold_until` of `msgarc-plugin-jsonl`); a file is renamed into place once it is whole.
 - Move the clock instead of waiting for it. Schedule behavior is tested in `msgarc-core` with a clock the test sets, which wakes the scheduler.
-- Observe ends, not starts. A `job_runs` row appears when a job starts; wait for its status.
+- Observe ends, not starts. A `job_runs` row appears when a job starts; wait for its status. A scheduled job ends later still, when the runner saves `schedule_state` after the status of its runs: wait for that before reading it.
 - When the test can only observe the result, poll for it with a deadline of a minute, never sleep for a fixed time.
 - A timeout is the one thing a test may wait for, when the timeout itself is under test. Give it a margin far from both the time a step takes and the time the step is held.
