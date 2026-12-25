@@ -403,7 +403,7 @@ struct Library<'a> {
     config: &'a Config,
     /// The files of the configuration by key, listed when the first ref comes.
     files: Option<HashMap<String, PathBuf>>,
-    open: HashMap<String, Rc<Pst>>,
+    open: HashMap<String, Guarded>,
 }
 
 /// Why a ref cannot be read. The reason names no file.
@@ -418,9 +418,9 @@ impl Library<'_> {
         }
     }
 
-    fn pst(&mut self, key: &str) -> Result<Rc<Pst>, Unread> {
-        if let Some(pst) = self.open.get(key) {
-            return Ok(pst.clone());
+    fn pst(&mut self, key: &str) -> Result<&mut Guarded, Unread> {
+        if self.open.contains_key(key) {
+            return Ok(self.open.get_mut(key).expect("looked up above"));
         }
         let config = self.config;
         let files = self.files.get_or_insert_with(|| {
@@ -437,10 +437,8 @@ impl Library<'_> {
         let file = files
             .get(key)
             .ok_or_else(|| unavailable("the file is not among the paths, or it changed"))?;
-        let pst = Pst::open(file).map_err(|_| unavailable("the file cannot be read now"))?;
-        let pst = Rc::new(pst);
-        self.open.insert(key.to_string(), pst.clone());
-        Ok(pst)
+        let pst = Guarded::open(file).map_err(|_| unavailable("the file cannot be read now"))?;
+        Ok(self.open.entry(key.to_string()).or_insert(pst))
     }
 
     fn text(&mut self, reference: &str) -> Result<String, Unread> {
@@ -450,10 +448,9 @@ impl Library<'_> {
         let node = message
             .parse()
             .map_err(|_| gone("the ref names no message".to_string()))?;
-        let message = pst
-            .message(node)
-            .map_err(|e| gone(format!("the message is not readable: {e}")))?;
-        let (item, _, _) = item(&message, "", "", Vec::new())
+        let read = pst.read(|pst| Ok(item(&pst.message(node)?, "", "", Vec::new())));
+        let (item, _, _) = read
+            .map_err(|e| gone(format!("the message is not readable: {e}")))?
             .ok_or_else(|| gone("the message has no time".to_string()))?;
         Ok(item.text)
     }
@@ -472,7 +469,7 @@ impl Library<'_> {
             return Err(gone("the ref names no attachment"));
         };
         let attachment = pst
-            .attachment(message, attachment)
+            .read(|pst| pst.attachment(message, attachment))
             .map_err(|e| gone(&format!("the attachment is not readable: {e}")))?;
         match attachment.data() {
             Some(AttachmentData::Binary(data)) => Ok(send(data.buffer())),

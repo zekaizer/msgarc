@@ -874,6 +874,55 @@ fn r55_a_ref_whose_file_or_mail_is_not_there_says_so() {
 }
 
 #[test]
+fn a_ref_whose_mail_makes_the_reader_panic_is_gone_and_the_other_refs_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.pst");
+    pst_file(&file, &[("Inbox", &[HTML, LEGACY])]);
+    let config = config(&[dir.path()]);
+    let whole = pst("fetch", &config, &Value::Null);
+    let attachment = whole.items()[0]["attachments"][0]["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let broken = first_mail(&file).id;
+    overrun_heap(&file, broken);
+    // The file has another key now; its mails keep their nodes.
+    let run = pst("fetch", &config, &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    let legacy = item(&run, "k1@example.com")["ref"].as_str().unwrap();
+    let (key, _) = legacy.split_once(':').unwrap();
+    let (_, nodes) = attachment.split_once(':').unwrap();
+
+    // A file whose store makes the reader panic as it opens, named by its key.
+    let file_key = |path: &std::path::Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let head = blake3::hash(&bytes[..64 * 1024]).to_hex()[..32].to_string();
+        let key = blake3::hash(format!("{}:{head}", bytes.len()).as_bytes());
+        key.to_hex()[..16].to_string()
+    };
+    assert_eq!(file_key(&file), key);
+    let other = dir.path().join("b.pst");
+    pst_file(&other, &[("Inbox", &[REPLY])]);
+    overrun_heap(&other, MESSAGE_STORE);
+    let other_key = file_key(&other);
+
+    let answers = pst_read(
+        &config,
+        &[
+            &format!("{key}:{broken}"),
+            &format!("{other_key}:{broken}"),
+            legacy,
+        ],
+    );
+    assert_eq!(answers[0]["code"], "gone", "{}", answers[0]);
+    assert_eq!(answers[1]["code"], "unavailable", "{}", answers[1]);
+    assert_eq!(answers[2]["type"], "text", "{}", answers[2]);
+    let answer = pst_attachment(&config, &format!("{key}:{nodes}"));
+    assert!(answer.success, "{}", answer.stderr);
+    assert_eq!(answer.records[0]["code"], "gone", "{:?}", answer.records);
+}
+
+#[test]
 fn r35_an_attachment_is_described_exactly_and_read_from_the_pst() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("a.pst");
