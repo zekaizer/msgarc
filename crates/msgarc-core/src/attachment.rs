@@ -1150,6 +1150,7 @@ mod tests {
             ("line\nbreak\t.txt", "line_break_.txt"),
             ("보고서\u{202e}fdp.exe", "보고서_fdp.exe"),
             ("a\u{2028}b\u{2029}c.txt", "a_b_c.txt"),
+            ("보고서\u{61c}fdp.exe", "보고서_fdp.exe"),
             (
                 "\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}x",
                 "__________x",

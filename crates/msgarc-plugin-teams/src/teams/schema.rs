@@ -68,8 +68,8 @@ pub(crate) struct ReplyChain {
 pub(super) struct Message {
     /// Absent: the key of `messageMap` is the id.
     pub(super) id: Option<Text>,
-    #[serde(default)]
-    pub(super) version: Version,
+    /// None when absent, `null` or `undefined`.
+    pub(super) version: Option<Version>,
     pub(super) original_arrival_time: Option<Instant>,
     pub(super) creator: Option<String>,
     pub(super) im_display_name: Option<String>,
@@ -163,7 +163,8 @@ pub(super) struct EmotionUser {
     pub(super) time: Option<Instant>,
 }
 
-/// `properties.files`: an array of file references, or the same array as JSON text.
+/// `properties.files`: an array of file references, or the same array as JSON text. A hole or a
+/// `null` among them is no reference and is dropped.
 #[derive(Default)]
 pub(super) struct Files(pub(super) Vec<FileRef>);
 
@@ -175,22 +176,23 @@ impl<'de> Deserialize<'de> for Files {
             expecting = "an array of file references or the JSON text of one"
         )]
         enum Written {
-            Array(Vec<FileRef>),
+            Array(Vec<Option<FileRef>>),
             Json(String),
         }
-        match Written::deserialize(deserializer)? {
-            Written::Array(files) => Ok(Files(files)),
-            Written::Json(text) if blank(&text) => Ok(Files::default()),
+        let files: Vec<Option<FileRef>> = match Written::deserialize(deserializer)? {
+            Written::Array(files) => files,
+            Written::Json(text) if blank(&text) => Vec::new(),
             // Not serde_json's own text: for a value of another type it quotes the value.
-            Written::Json(text) => serde_json::from_str(&text).map(Files).map_err(|error| {
+            Written::Json(text) => serde_json::from_str(&text).map_err(|error| {
                 de::Error::custom(format_args!(
                     "properties.files is not the JSON text of an array of file references: {:?} error at line {}, column {}",
                     error.classify(),
                     error.line(),
                     error.column()
                 ))
-            }),
-        }
+            })?,
+        };
+        Ok(Files(files.into_iter().flatten().collect()))
     }
 }
 
@@ -289,9 +291,8 @@ impl Instant {
 }
 
 /// A message's `version`: the stamp Teams raises when the message is edited or deleted, a number
-/// or a string of digits. 0 when it is absent, blank or anything else, so that such a message is
-/// ordered by the sequence of its record alone.
-#[derive(Default)]
+/// or a string of digits. 0 when it is blank or anything else, as for a message without one, so
+/// that such a message is ordered by the sequence of its record alone.
 pub(super) struct Version(pub(super) u64);
 
 impl<'de> Deserialize<'de> for Version {

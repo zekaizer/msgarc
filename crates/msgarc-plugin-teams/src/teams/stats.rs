@@ -7,25 +7,47 @@ use jiff::tz::Offset;
 
 use super::mapping::Mapped;
 use super::merge::Account;
+use super::schema::{Lenient, Message};
 
 impl Account {
     /// The account's lines of `--stats`, one `key: value` per line: databases, display languages,
     /// conversations by type, reply chains, messages and messages by type, copies merged away,
     /// deleted, without a time, left out as empty, left out for their ids, sender names from a
     /// profile, items edited, items with reactions, reactions, items whose reactions do not read,
-    /// the first and the last day, and items by month.
+    /// messages without `version`, `originalArrivalTime`, `properties.deletetime` and
+    /// `properties.emotions`, the first and the last day, and items by month.
     ///
     /// `messages` is the sum of `deleted`, `without a time`, `left out as empty`, `left out for their
     /// ids` and the months:
-    /// days and months are those, in UTC, of the items `fetch` writes. Every count is derived from
-    /// the merged data but `copies merged away`, which counts what the merge dropped. Never a name,
-    /// an id, a title or a text: message and conversation types are Teams' own constants.
+    /// days and months are those, in UTC, of the items `fetch` writes. A message is without a field
+    /// that is absent, `null` or `undefined`. Every count is derived from the merged data but
+    /// `copies merged away`, which counts what the merge dropped. Never a name, an id, a title or a
+    /// text: message and conversation types are Teams' own constants.
     pub(crate) fn stats(&self) -> impl fmt::Display + '_ {
         Stats(self)
     }
 }
 
 struct Stats<'a>(&'a Account);
+
+/// Whether a message is without a field.
+type Without = fn(&Message) -> bool;
+
+/// The fields whose absence `--stats` counts, each with whether a message is without it, so that a
+/// Teams update that renames one shows: a message without `properties.emotions` is written with
+/// `reactions: []`, which removes the reactions stored for it.
+const FIELDS: [(&str, Without); 4] = [
+    ("version", |message| message.version.is_none()),
+    ("originalArrivalTime", |message| {
+        message.original_arrival_time.is_none()
+    }),
+    ("properties.deletetime", |message| {
+        message.properties.deletetime.is_none()
+    }),
+    ("properties.emotions", |message| {
+        matches!(message.properties.emotions, Lenient::Absent)
+    }),
+];
 
 impl fmt::Display for Stats<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -48,8 +70,12 @@ impl fmt::Display for Stats<'_> {
         let (mut deleted, mut without_time, mut empty, mut unnamed, mut named_by_profile) =
             (0, 0, 0, 0, 0);
         let (mut edited, mut reacted, mut reactions, mut unread_reactions) = (0, 0, 0, 0);
+        let mut without = [0u64; FIELDS.len()];
         for (key, (_, posted)) in &account.messages.map {
             chains.insert((&key.conversation, &posted.chain));
+            for (count, (_, absent)) in without.iter_mut().zip(FIELDS) {
+                *count += u64::from(absent(&posted.message));
+            }
             match account.record(key, posted) {
                 Mapped::Item {
                     item,
@@ -92,6 +118,9 @@ impl fmt::Display for Stats<'_> {
         writeln!(f, "with reactions: {reacted}")?;
         writeln!(f, "reactions: {reactions}")?;
         writeln!(f, "reactions that do not read: {unread_reactions}")?;
+        for ((field, _), count) in FIELDS.iter().zip(without) {
+            writeln!(f, "messages without {field}: {count}")?;
+        }
         if let (Some(first), Some(last)) = (days.first(), days.last()) {
             writeln!(f, "first day: {first}")?;
             writeln!(f, "last day: {last}")?;
@@ -187,12 +216,13 @@ mod tests {
             json!({
                 "creator": DANA, "imDisplayName": null,
                 "originalArrivalTime": "2026-10-02T09:00:00.000Z",
+                "properties": {"emotions": []},
             }),
         );
         let reply = message(
             "2002",
             json!({
-                "messageType": "Text", "content": "Sounds right",
+                "version": null, "messageType": "Text", "content": "Sounds right",
                 "originalArrivalTime": "2026-11-01T08:30:00+09:00",
             }),
         );
@@ -220,6 +250,10 @@ mod tests {
              with reactions: 0\n\
              reactions: 0\n\
              reactions that do not read: 0\n\
+             messages without version: 1\n\
+             messages without originalArrivalTime: 1\n\
+             messages without properties.deletetime: 5\n\
+             messages without properties.emotions: 5\n\
              first day: 2026-09-21\n\
              last day: 2026-10-31\n\
              month 2026-09: 1\n\
@@ -244,7 +278,11 @@ mod tests {
              edited: 0\n\
              with reactions: 0\n\
              reactions: 0\n\
-             reactions that do not read: 0\n"
+             reactions that do not read: 0\n\
+             messages without version: 0\n\
+             messages without originalArrivalTime: 0\n\
+             messages without properties.deletetime: 0\n\
+             messages without properties.emotions: 0\n"
         );
     }
 }

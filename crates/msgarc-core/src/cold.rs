@@ -25,9 +25,9 @@ pub fn file(data_dir: &Path, number: i64) -> PathBuf {
     data_dir.join("cold").join(format!("{number}.db"))
 }
 
-/// The number of the index file that holds what `selector` selects; None for the archive, also where it
-/// names no source and no id.
-pub fn selected(archive: &Store, selector: &Selector) -> attachment::Result<Option<i64>> {
+/// The number of the index file that holds what `selector` selects, with the name of its source; None
+/// for the archive, also where it names no source and no id.
+pub fn selected(archive: &Store, selector: &Selector) -> attachment::Result<Option<(i64, String)>> {
     let mut files: Vec<Option<i64>> = selector
         .item
         .iter()
@@ -39,8 +39,13 @@ pub fn selected(archive: &Store, selector: &Selector) -> attachment::Result<Opti
     }
     files.dedup();
     match files.as_slice() {
-        [] => Ok(None),
-        [file] => Ok(*file),
+        [] | [None] => Ok(None),
+        [Some(number)] => match archive.cold_source(*number)? {
+            Some(name) => Ok(Some((*number, name))),
+            None => Err(AttachmentError::NotFound(format!(
+                "no source has the index file {number} of these ids"
+            ))),
+        },
         _ => Err(AttachmentError::BadArgument(
             "the items of a cold source are selected apart from those of other sources".to_string(),
         )),
@@ -116,15 +121,22 @@ fn open(
         options.reset_restrictions,
     )?;
     tx.commit()?;
-    let number = archive.make_cold(source.id)?;
+    let exists = |path: &Path| {
+        path.try_exists()
+            .map_err(|e| Error::Io(format!("checking {}", path.display()), e))
+    };
+    let mut number = archive.make_cold(source.id)?;
+    let renumbered = source.cold_no.is_some() && !exists(&file(data_dir, number))?;
+    if renumbered {
+        // A file that is gone is built again under a number of its own, which no id of the
+        // deleted file holds.
+        number = archive.cold_numbers()?.last().map_or(1, |last| last + 1);
+    }
     let path = file(data_dir, number);
     let folder = path.parent().expect("the file is in a folder");
     std::fs::create_dir_all(folder)
         .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
-    let exists = path
-        .try_exists()
-        .map_err(|e| Error::Io(format!("checking {}", path.display()), e))?;
-    if !exists {
+    if !exists(&path)? {
         // SQLite opens these by the name of the file: a new file must not share them with a
         // connection that still reads the deleted one.
         for suffix in ["-wal", "-shm"] {
@@ -139,7 +151,13 @@ fn open(
             }
         }
     }
-    Store::open_cold(&path, number)
+    let index = Store::open_cold(&path, number)?;
+    index.check_cold(number, name)?;
+    if renumbered {
+        // Once the file is there: a run that cannot make it gives away no number.
+        archive.set_cold_no(source.id, number)?;
+    }
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -370,6 +388,46 @@ mod tests {
     }
 
     #[test]
+    fn usage_counts_the_attachments_of_an_item_deleted_at_the_source() {
+        let fixture = Fixture::new();
+        let hash = blake3::hash(b"synthetic photo").to_hex().to_string();
+        let mut kept = item("m1", "a:1", "견적서 첨부합니다");
+        kept["attachments"] =
+            json!([{"name": "견적서.pdf", "size": 300, "stored": "referenced", "ref": "a:1/0"}]);
+        let mut gone = item("m2", "a:2", "회의록 첨부합니다");
+        gone["attachments"] = json!([
+            {"name": "회의록.pdf", "size": 200, "stored": "referenced", "ref": "a:2/0"},
+            {"name": "사진.png", "size": 100, "stored": "owned", "ref": hash, "hash": hash},
+        ]);
+        fixture.run("cold-a", &Fake::new(vec![kept, gone]));
+        fixture.run(
+            "cold-a",
+            &Fake::new(vec![json!({"type": "delete", "id": "m2"})]),
+        );
+
+        let selector = Selector {
+            source: vec!["cold-a".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            selected(&fixture.archive, &selector).unwrap(),
+            Some((1, "cold-a".to_string()))
+        );
+        let tz = jiff::tz::TimeZone::UTC;
+        let by = crate::prune::By::Source;
+        let usage = crate::prune::usage(&fixture.index(1), &tz, &selector, by, 10).unwrap();
+        // As in any source: the item comes back when the source sends it again.
+        let counted = crate::prune::UsageRow {
+            key: "total".to_string(),
+            items: 2,
+            attachments: 3,
+            kept: 1,
+            bytes: 100,
+        };
+        assert_eq!(usage.total, counted);
+    }
+
+    #[test]
     fn an_index_file_that_is_gone_is_built_again_from_the_start() {
         let fixture = Fixture::new();
         let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);
@@ -382,10 +440,34 @@ mod tests {
             [None, Some(json!(5)), None],
             "the cursor goes with the file"
         );
-        assert_eq!(
-            fixture.archive.source("cold-a").unwrap().unwrap().cold_no,
-            Some(1)
-        );
+    }
+
+    #[test]
+    fn an_index_file_built_again_gives_no_id_of_the_deleted_one_again() {
+        let fixture = Fixture::new();
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", "본문")]));
+        let ids = |index: &Store| -> Vec<i64> {
+            let mut select = index
+                .conn()
+                .prepare("SELECT id FROM items UNION ALL SELECT id FROM containers")
+                .unwrap();
+            let rows = select.query_map([], |row| row.get(0)).unwrap();
+            rows.map(|id| id.unwrap()).collect()
+        };
+        let old = ids(&fixture.index(1));
+        std::fs::remove_file(file(fixture.dir.path(), 1)).unwrap();
+
+        let plugin = Fake::new(vec![item("m2", "a:2", "회의"), item("m1", "a:1", "본문")]);
+        assert_eq!(fixture.run("cold-a", &plugin).error, None);
+        let number = |name: &str| fixture.archive.source(name).unwrap().unwrap().cold_no;
+        assert_eq!(number("cold-a"), Some(2), "a number of its own");
+        let new = ids(&fixture.index(2));
+        let highest = old.iter().max().unwrap();
+        assert!(new.iter().all(|id| id > highest), "{old:?} {new:?}");
+        assert!(!file(fixture.dir.path(), 1).exists());
+
+        fixture.run("cold-b", &Fake::new(vec![item("n1", "b:1", "회의")]));
+        assert_eq!(number("cold-b"), Some(3), "1 is not used again");
     }
 
     #[test]
@@ -414,6 +496,55 @@ mod tests {
     }
 
     #[test]
+    fn an_index_file_of_another_source_is_refused_and_keeps_its_items() {
+        // As an archive restored from a backup older than its cold sources: the number of cold-b
+        // goes to cold-a.
+        let earlier = Fixture::new();
+        earlier.run("cold-b", &Fake::new(vec![item("n1", "b:1", "회의")]));
+        let fixture = Fixture::new();
+        let path = file(fixture.dir.path(), 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(file(earlier.dir.path(), 1), &path).unwrap();
+
+        let error = fixture
+            .run("cold-a", &Fake::new(vec![item("m1", "a:1", "본문")]))
+            .error
+            .unwrap_or_default();
+        assert!(
+            error.contains(&path.display().to_string()) && error.contains("\"cold-b\""),
+            "{error}"
+        );
+        let index = fixture.index(1);
+        assert_eq!(
+            one::<String>(&index, "SELECT group_concat(name) FROM sources"),
+            "cold-b"
+        );
+        assert_eq!(refs(&index), ["b:1"]);
+    }
+
+    #[test]
+    fn the_ids_of_an_index_file_select_its_source_and_those_of_no_source_select_nothing() {
+        let fixture = Fixture::new();
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", "본문")]));
+        let ids = |item: i64| Selector {
+            item: vec![item],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            selected(&fixture.archive, &ids(ID_SPAN + 1)).unwrap(),
+            Some((1, "cold-a".to_string()))
+        );
+        assert!(
+            matches!(
+                selected(&fixture.archive, &ids(5 * ID_SPAN + 1)),
+                Err(AttachmentError::NotFound(_))
+            ),
+            "no source has the index file 5"
+        );
+    }
+
+    #[test]
     fn an_index_file_built_again_shares_no_wal_or_shm_with_a_reader_of_the_deleted_one() {
         let fixture = Fixture::new();
         let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);
@@ -432,10 +563,15 @@ mod tests {
             std::fs::metadata(&wal).unwrap().len() > 0,
             "the WAL holds frames"
         );
-        std::fs::remove_file(&path).unwrap();
+        let removed = std::fs::remove_file(&path);
+        if !crate::platform::testing::OPEN_DATABASES_CAN_BE_REMOVED {
+            assert!(removed.is_err(), "the reader keeps the file");
+            return;
+        }
+        removed.unwrap();
 
         assert_eq!(fixture.run("cold-a", &plugin).error, None);
-        let index = fixture.index(1);
+        let index = fixture.index(2);
         assert_eq!(one::<String>(&index, "PRAGMA integrity_check"), "ok");
         assert_eq!(refs(&index), ["a:1"]);
         assert_eq!(*plugin.cursors.borrow(), [None, None]);

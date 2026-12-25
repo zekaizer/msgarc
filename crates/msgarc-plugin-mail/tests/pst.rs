@@ -873,6 +873,28 @@ fn folders_deeper_than_the_limit_are_not_readable_and_the_others_are_read() {
 }
 
 #[test]
+fn a_folder_name_is_cut_at_the_bound_of_a_name_where_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pst");
+    let long = "폴".repeat(1_500);
+    let mut converter = pstsmith::convert::mail::Converter::create(
+        pstsmith::convert::Output::File(a.clone()),
+        &pstsmith::convert::ManifestOptions::default(),
+    )
+    .unwrap();
+    converter
+        .add_eml(&["Inbox", &long], FIRST.replace('\n', "\r\n").as_bytes())
+        .unwrap();
+    converter.finish().unwrap();
+    let run = pst("fetch", &config(&[&a]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        item(&run, "t1@example.com")["extra"]["mailbox"],
+        format!("Inbox/{}", "폴".repeat(1_000))
+    );
+}
+
+#[test]
 fn r42_annotate_states_the_category_of_a_stored_mail() {
     let config = json!({"paths": ["/nowhere"]});
     let run = annotate(
@@ -927,7 +949,7 @@ fn r53_a_ref_reads_the_text_that_fetch_wrote_also_after_the_file_moved() {
     let answers = pst_read(&config, &refs);
     let expected: Vec<Value> = stored
         .iter()
-        .map(|(_, _, text)| json!({"type": "text", "text": text}))
+        .map(|(_, reference, text)| json!({"type": "text", "text": text, "ref": reference}))
         .collect();
     assert_eq!(answers, expected);
 

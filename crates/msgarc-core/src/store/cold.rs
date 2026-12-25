@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::{NewItem, Store, Tx};
 use crate::{Error, Result};
@@ -29,22 +29,55 @@ impl Store {
     /// Opens the index file `number` of a cold source as [`Store::open`] opens the archive. A new
     /// file takes the number; a file of another number is refused.
     pub fn open_cold(path: &Path, number: i64) -> Result<Store> {
-        let mut store = Store::open(path)?;
-        if let Some(found) = store.meta(COLD_NO)?
-            && found != number.to_string()
-        {
-            return Err(Error::Config(format!(
-                "{} is the index file of cold source number {found:?}, not {number}; delete it, and the next ingest of the source builds it again",
-                path.display()
-            )));
-        }
-        if store.cold.is_none() {
+        let mut store = Store::open_as(path, &format!("the index file {}", path.display()))?;
+        if store.meta(COLD_NO)?.is_none() {
             let tx = store.begin()?;
             tx.set_meta(COLD_NO, &number.to_string())?;
             tx.commit()?;
             store.cold = Some(number);
         }
+        store.check_number(number)?;
         Ok(store)
+    }
+
+    /// Refuses this file unless it is the index file `number` of the cold source `name`: it holds
+    /// that number and no source of another name. The error names the file.
+    pub fn check_cold(&self, number: i64, name: &str) -> Result<()> {
+        self.check_number(number)?;
+        let other: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM sources WHERE name IS NOT ?1 LIMIT 1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match other {
+            Some(other) => Err(self.refused(&format!(
+                "the index file of cold source {other:?}, not {name:?}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn check_number(&self, number: i64) -> Result<()> {
+        match self.meta(COLD_NO)? {
+            Some(found) if found == number.to_string() => Ok(()),
+            Some(found) => Err(self.refused(&format!(
+                "the index file of cold source number {found:?}, not {number}"
+            ))),
+            None => Err(self.refused(&format!(
+                "not the index file of cold source number {number}"
+            ))),
+        }
+    }
+
+    /// This file is refused for being `what`.
+    fn refused(&self, what: &str) -> Error {
+        Error::Config(format!(
+            "{} is {what}; delete it, and the next ingest of the source builds it again",
+            self.path.display()
+        ))
     }
 
     /// Whether this is the index of a cold source, which holds no text.
@@ -91,7 +124,8 @@ impl Store {
     }
 
     /// Gives the source an index file of its own and returns the number: the next one, which no
-    /// source had before, since sources are never deleted.
+    /// source had before, since sources are never deleted and a number is only ever replaced by a
+    /// higher one. A source that has a number keeps it.
     pub fn make_cold(&self, source_id: i64) -> Result<i64> {
         Ok(self.conn.query_row(
             "UPDATE sources SET cold_no = coalesce(cold_no, (SELECT coalesce(max(cold_no), 0) + 1 FROM sources))
@@ -99,6 +133,27 @@ impl Store {
             [source_id],
             |row| row.get(0),
         )?)
+    }
+
+    /// Makes the file `number`, higher than every number of a source, the index file of the source.
+    pub fn set_cold_no(&self, source_id: i64, number: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sources SET cold_no = ?2 WHERE id = ?1",
+            [source_id, number],
+        )?;
+        Ok(())
+    }
+
+    /// The name of the source whose index file is `number`.
+    pub fn cold_source(&self, number: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name FROM sources WHERE cold_no = ?1",
+                [number],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// The numbers of the index files of the cold sources.

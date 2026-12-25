@@ -527,6 +527,41 @@ fn mails_of_exactly_the_size_limit_are_one_fetch() {
 }
 
 #[test]
+fn a_mail_over_the_bound_of_one_mail_is_passed_over_before_its_body_is_asked_for() {
+    const MAX: u64 = 256 * 1024 * 1024;
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.add("INBOX", SECOND_REPLY);
+    server.add("INBOX", LEGACY);
+    // The sizes the server gives; the mails it would send are small.
+    server.state.lock().unwrap().mailboxes[0].claimed = vec![(2, MAX), (4, MAX + 1)];
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        ["t1@example.com", "t2@example.com", "t3@example.com"]
+    );
+    assert_eq!(body_fetches(&server), [vec![1], vec![2], vec![3]]);
+    let warnings: Vec<&str> = run
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("INBOX UID 4") && warnings[0].contains(&(MAX + 1).to_string()),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        run.last_cursor()["mailboxes"]["INBOX"],
+        json!({"uidvalidity": 7, "uid": 4}),
+        "the cursor passes it"
+    );
+}
+
+#[test]
 fn a_mail_left_out_of_the_answer_of_sizes_is_still_read() {
     let server = server();
     server.add("INBOX", FIRST);
@@ -709,7 +744,7 @@ fn a_missing_or_wrong_password_fails_without_showing_it() {
     let missing = plugin_with("fetch", &server.config(), &Value::Null, &[], &[]);
     assert!(!missing.success);
     assert!(
-        missing.stderr.contains(&format!("the password variable {PASSWORD_ENV} is set neither in the request's secrets nor in the environment; list it in the source's secrets")),
+        missing.stderr.contains("the variable that password_env names is set neither in the request's secrets nor in the environment; list it in the source's secrets"),
         "{}",
         missing.stderr
     );
@@ -724,6 +759,26 @@ fn a_missing_or_wrong_password_fails_without_showing_it() {
     assert!(wrong.stderr.contains("login"), "{}", wrong.stderr);
     assert!(!wrong.stderr.contains("not it"), "{}", wrong.stderr);
     assert!(wrong.records.is_empty());
+}
+
+#[test]
+fn a_password_written_in_password_env_is_not_shown() {
+    let server = server();
+    // Built at run time: one that has the form of a variable name, and one that has not.
+    let named = ["Spring", "Tide", "2026"].concat();
+    let unnamed = ["tide", " pool-", "2026"].concat();
+    for (value, says) in [
+        (&named, "list it in the source's secrets"),
+        (&unnamed, "password_env is not a variable name"),
+    ] {
+        let mut config = server.config();
+        config["password_env"] = json!(value);
+        let run = plugin_with("fetch", &config, &Value::Null, &[], &[]);
+        assert!(!run.success);
+        assert!(!run.stderr.contains(value.as_str()), "{}", run.stderr);
+        assert!(run.stderr.contains(says), "{}", run.stderr);
+        assert!(run.records.is_empty());
+    }
 }
 
 #[test]

@@ -18,7 +18,7 @@
 //! | `R` regexp | string: its pattern |
 //! | `^` back reference | the object it refers to, read again from where it began; unit when the value is skipped |
 //! | any value, read as a newtype struct | the value it wraps |
-//! | `r` Error, `~` resizable array buffer and a `V` view after it, `\` host object `i` or `e` (Blink's Blob or File of the IndexedDB, by the index of its blob entry) | unit where the value is skipped, an Error's cause walked; else `Error::Format` |
+//! | `r` Error, `~` resizable array buffer and a `V` view after it, `\` host object `i` or `e` (Blink's Blob or File of the IndexedDB, by the index of its blob entry) | unit where the value is skipped, counted in `Skipped`, an Error's cause walked; else `Error::Format` |
 //! | any other host object, any other tag | `Error::Format` |
 //!
 //! The indices of a sparse array read as a seq ascend and are below its length, else
@@ -56,8 +56,11 @@ pub(crate) const EXTRA_VALUES: u64 = 1_000_000;
 /// square of its length; Teams writes none.
 const MAX_BIGINT_BYTES: u64 = 64;
 
-/// Decodes one payload, which starts with its header `FF <version>`, as `T`.
-pub(crate) fn from_slice<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result<T, Error> {
+/// Decodes one payload, which starts with its header `FF <version>`, as `T`, with the values that
+/// the decoding skipped without reading them.
+pub(crate) fn from_slice_skipping<'de, T: Deserialize<'de>>(
+    payload: &'de [u8],
+) -> Result<(T, Skipped), Error> {
     let header = match payload {
         [0xFF, version @ ..] => varint(version),
         _ => None,
@@ -72,6 +75,7 @@ pub(crate) fn from_slice<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result
     }
     let objects = RefCell::new(Vec::new());
     let values = Cell::new(payload.len() as u64 + EXTRA_VALUES);
+    let skipped = Cell::new(Skipped::default());
     let mut deserializer = Deserializer {
         input: payload,
         pos: 1 + length,
@@ -79,12 +83,54 @@ pub(crate) fn from_slice<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result
         assigning: true,
         depth: 0,
         values: &values,
+        skipped: &skipped,
     };
     let value = T::deserialize(&mut deserializer)?;
     if deserializer.peek().is_some() {
         return Err(deserializer.error("bytes after the value"));
     }
-    Ok(value)
+    Ok((value, skipped.get()))
+}
+
+/// As `from_slice_skipping`, without the values skipped.
+#[cfg(test)]
+pub(crate) fn from_slice<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result<T, Error> {
+    from_slice_skipping(payload).map(|(value, _)| value)
+}
+
+/// The values of a payload that its decoding skipped without reading them, by their tag: those
+/// that have no JSON form and stand where nobody reads, an Error, a resizable array buffer, a Blob
+/// or a File of Blink's. Each value counts once, however many back references reach it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Skipped {
+    pub(crate) errors: u64,
+    pub(crate) resizable_buffers: u64,
+    pub(crate) blobs: u64,
+    pub(crate) files: u64,
+}
+
+impl Skipped {
+    /// The counts with their tags, as `--stats` names them.
+    pub(crate) fn by_tag(&self) -> [(&'static str, u64); 4] {
+        [
+            ("the V8 tag r (Error)", self.errors),
+            (
+                "the V8 tag ~ (resizable array buffer)",
+                self.resizable_buffers,
+            ),
+            ("the Blink tag i (Blob)", self.blobs),
+            ("the Blink tag e (File)", self.files),
+        ]
+    }
+}
+
+impl std::ops::AddAssign for Skipped {
+    fn add_assign(&mut self, other: Skipped) {
+        self.errors += other.errors;
+        self.resizable_buffers += other.resizable_buffers;
+        self.blobs += other.blobs;
+        self.files += other.files;
+    }
 }
 
 /// Why a payload did not decode. Never holds a decoded string: the text reaches stderr, the plugin
@@ -186,6 +232,9 @@ struct Deserializer<'de, 'o> {
     /// How many more values may be read, back references followed included; one count for the
     /// payload, shared with the readers of its references.
     values: &'o Cell<u64>,
+    /// The values skipped without reading them; one count for the payload, shared with the readers
+    /// of its references.
+    skipped: &'o Cell<Skipped>,
 }
 
 impl<'de> Deserializer<'de, '_> {
@@ -303,6 +352,16 @@ impl<'de> Deserializer<'de, '_> {
         let left = self.values.get().checked_sub(1);
         self.values.set(left.ok_or_else(|| self.error(what))?);
         Ok(())
+    }
+
+    /// Counts a value skipped without reading it in the count that `of` picks, unless a back
+    /// reference reads it again.
+    fn pass(&self, of: fn(&mut Skipped) -> &mut u64) {
+        if self.assigning {
+            let mut skipped = self.skipped.get();
+            *of(&mut skipped) += 1;
+            self.skipped.set(skipped);
+        }
     }
 
     /// Records that the object with the next id began at `begun`, unless it has its id already.
@@ -437,11 +496,15 @@ impl<'de> Deserializer<'de, '_> {
             }
             b'B' | b'~' if tag == b'B' || !follow => {
                 self.begin(Begun::Value(at));
+                if tag == b'~' {
+                    self.pass(|skipped| &mut skipped.resizable_buffers);
+                }
                 let buffer = self.buffer(tag)?;
                 self.view(at, buffer, visitor)
             }
             b'r' if !follow => {
                 self.begin(Begun::Value(at));
+                self.pass(|skipped| &mut skipped.errors);
                 self.depth += 1;
                 self.skip_error()?;
                 self.depth -= 1;
@@ -449,6 +512,11 @@ impl<'de> Deserializer<'de, '_> {
             }
             b'\\' if !follow && matches!(self.input.get(self.pos), Some(b'i' | b'e')) => {
                 self.begin(Begun::Value(at));
+                if self.input[self.pos] == b'i' {
+                    self.pass(|skipped| &mut skipped.blobs);
+                } else {
+                    self.pass(|skipped| &mut skipped.files);
+                }
                 self.pos += 1;
                 self.number()?;
                 visitor.visit_unit()
@@ -466,6 +534,7 @@ impl<'de> Deserializer<'de, '_> {
                     assigning: false,
                     depth: self.depth + 1,
                     values: self.values,
+                    skipped: self.skipped,
                 };
                 let referred = self.input[offset];
                 match begun {
@@ -1019,9 +1088,16 @@ pub(crate) mod tests {
         }
         let vector = vector("error and resizable buffer");
         assert_eq!(vector.reads, "keep");
-        let kept: Kept = from_slice(&vector.payload())
+        let (kept, skipped): (Kept, _) = from_slice_skipping(&vector.payload())
             .unwrap_or_else(|error| panic!("{}: {error}", vector.name));
         assert_eq!(json!({ "keep": kept.keep }), vector.expect);
+        // Two Errors and a buffer; the view of the buffer refers to it.
+        let expected = Skipped {
+            errors: 2,
+            resizable_buffers: 1,
+            ..Skipped::default()
+        };
+        assert_eq!(skipped, expected);
         // Read where a value is asked for, an Error is not a value this decoder reads.
         let read = from_slice::<Value>(&vector.payload());
         assert!(matches!(read, Err(Error::Format(_))), "{read:?}");
@@ -1049,13 +1125,45 @@ pub(crate) mod tests {
         // of the IndexedDB as a host object, `\`, then `i` or `e` and the index of its blob entry.
         let value =
             b"o\"\x04blob\\i\x05\"\x04file\\e\x07\"\x04keepo\"\x01aI\x02{\x01\"\x05again^\x03{\x04";
-        let kept: Kept = from_slice(&written(15, value)).unwrap();
+        let (kept, skipped): (Kept, _) = from_slice_skipping(&written(15, value)).unwrap();
         assert_eq!(kept.again, json!({ "a": 1 }));
+        let expected = Skipped {
+            blobs: 1,
+            files: 1,
+            ..Skipped::default()
+        };
+        assert_eq!(skipped, expected);
         // Read, or skipped with a tag of Blink's that is not read, it is not a value.
         let read = from_slice::<Value>(&written(15, value));
         assert!(matches!(read, Err(Error::Format(_))), "{read:?}");
         let other = from_slice::<Kept>(&written(15, b"o\"\x04blob\\b\x05\"\x05againT{\x02"));
         assert!(matches!(other, Err(Error::Format(_))), "{other:?}");
+    }
+
+    #[test]
+    fn a_value_left_unread_counts_once_whatever_reads_its_object_again() {
+        #[derive(Deserialize)]
+        struct Inner {}
+        #[derive(Deserialize)]
+        struct Twice {
+            a: Inner,
+            b: Inner,
+        }
+        // `{a: {e: <Error "x">}, b: ^1}`: the reference reads the object of `a` again, and skips
+        // its Error again.
+        let value = b"o\"\x01ao\"\x01erm\"\x01x.{\x01\"\x01b^\x01{\x02";
+        let (
+            Twice {
+                a: Inner {},
+                b: Inner {},
+            },
+            skipped,
+        ) = from_slice_skipping(&written(15, value)).unwrap();
+        let expected = Skipped {
+            errors: 1,
+            ..Skipped::default()
+        };
+        assert_eq!(skipped, expected);
     }
 
     /// A varint, as V8 writes lengths.

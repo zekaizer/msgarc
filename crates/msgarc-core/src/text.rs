@@ -25,13 +25,14 @@ pub struct Term {
 
 /// Whether `c` changes how a terminal or a file manager shows the text around it: a control
 /// character (C0, DEL, C1), a line or paragraph separator (U+2028, U+2029) or a bidirectional
-/// control (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069).
+/// control (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069).
 pub fn is_display_control(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{2028}'
                 | '\u{2029}'
+                | '\u{61c}'
                 | '\u{200e}'
                 | '\u{200f}'
                 | '\u{202a}'..='\u{202e}'

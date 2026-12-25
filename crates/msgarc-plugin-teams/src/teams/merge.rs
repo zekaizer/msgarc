@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::mapping::Mapped;
-use super::schema::{Conversation, Message, Profile, ReplyChain, TeamsDb, Text, blank};
+use super::schema::{Conversation, Message, Profile, ReplyChain, TeamsDb, Text, Version, blank};
 
 /// The data of one account, merged over its database sets (one per display language) and over the
 /// numbered copies of a store (`replychains`, `replychains-2`, …).
@@ -53,7 +53,11 @@ impl Account {
                 chain: chain.reply_chain_id.clone(),
                 message,
             };
-            let version = posted.message.version.0;
+            let version = posted
+                .message
+                .version
+                .as_ref()
+                .map_or(0, |Version(stamp)| *stamp);
             if let Some(((held, _), _)) = self.messages.map.get(&key)
                 && *held != version
             {

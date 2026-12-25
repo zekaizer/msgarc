@@ -102,7 +102,7 @@ pub(crate) fn status(json: bool) -> Result<ExitCode, Error> {
                     let error = last
                         .error
                         .as_deref()
-                        .map(|error| format!(": {error}"))
+                        .map(|error| format!(": {}", printable(error)))
                         .unwrap_or_default();
                     out!(
                         "last: {}{source} {} ({}) at {}{items}{warnings}{error}",

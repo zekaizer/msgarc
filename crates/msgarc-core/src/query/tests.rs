@@ -3,12 +3,13 @@ use serde_json::json;
 use super::*;
 use crate::clock::Clock;
 use crate::pipeline::index::index;
+use crate::search;
 use crate::store::NewItem;
 use budget::MAX_RESPONSE_CHARS;
 use contract::{
-    ContainerSummary, MAX_ADDRESS_CHARS, MAX_ATTACHMENT_NAME_CHARS, MAX_ATTACHMENTS,
-    MAX_NAME_CHARS, MAX_QUERY_CHARS, MAX_QUERY_WORDS, MAX_RECIPIENTS, MAX_TEXT_CHARS,
-    SourceSummary,
+    ContainerSummary, HitTooLarge, MAX_ADDRESS_CHARS, MAX_ATTACHMENT_NAME_CHARS, MAX_ATTACHMENTS,
+    MAX_NAME_CHARS, MAX_QUERY_CHARS, MAX_QUERY_WORDS, MAX_RECIPIENTS, MAX_TEXT_CHARS, Matched,
+    Semantic, SourceSummary,
 };
 use excerpt::LEAD_CHARS;
 use std::collections::BTreeSet;
@@ -2101,6 +2102,7 @@ fn r45_an_answer_whose_hits_were_all_cut_names_no_change() {
             "semantic": "disabled",
             "hits": [],
             "matches": {"total": 1},
+            "hits_too_large": [{"anchor_item_id": f.id("q2")}],
             "truncated": true
         });
         if !words_in_no_text.is_null() {
@@ -3657,7 +3659,85 @@ fn long_bodies_are_cut_and_long_answers_lose_trailing_items_without_gaps() {
         .search(&Allow::All, &with("회의", json!({"limit": 50})))
         .unwrap();
     assert!(result.truncated);
+    assert!(
+        result.hits_too_large.is_empty(),
+        "each hit fits alone, so the answer keeps the leading ones"
+    );
     assert!(serde_json::to_string(&result).unwrap().chars().count() <= MAX_RESPONSE_CHARS);
+}
+
+#[test]
+fn a_hit_larger_than_an_answer_is_left_out_by_name_and_the_hits_after_it_stay() {
+    // 200 reactors of 300 characters each: about 61,000 characters a line, so the window of `big`,
+    // with a line of that size on each side, is larger than an answer may be.
+    let crowded = |id: &str, at: &str| {
+        let mut crowded = item(id, ("c1", "방1"), at, "홍길동", "응");
+        crowded.reactions = Some(
+            (0..200)
+                .map(|i| {
+                    let name = format!("{i}{}", "가".repeat(300));
+                    reacted(
+                        &format!("k{}", i % 10),
+                        Some(&format!("{id}{i}")),
+                        Some(&name),
+                        None,
+                    )
+                })
+                .collect(),
+        );
+        crowded
+    };
+    let mut f = Fixture::new();
+    f.source(
+        "chat",
+        "chat",
+        vec![
+            crowded("before", "27T09:00"),
+            item("big", ("c1", "방1"), "27T09:01", "홍길동", "회의"),
+            crowded("after", "27T09:02"),
+            item(
+                "small",
+                ("c2", "방2"),
+                "27T10:00",
+                "김철수",
+                "회의 자료는 내일 보냅니다",
+            ),
+        ],
+        &[],
+    );
+    let a = f.archive();
+    let found = a.search(&Allow::All, &search_args("회의")).unwrap();
+    assert_eq!(
+        found.hits_too_large,
+        [HitTooLarge {
+            anchor_item_id: f.id("big")
+        }],
+        "{:?}",
+        f.names(found.hits.iter().map(|hit| hit.anchor_item_id))
+    );
+    assert_eq!(
+        f.names(found.hits.iter().map(|hit| hit.anchor_item_id)),
+        ["small"]
+    );
+    assert!(found.truncated);
+    let size = serde_json::to_string(&found).unwrap().chars().count();
+    assert!(size <= MAX_RESPONSE_CHARS, "{size}");
+
+    let context = a
+        .context(
+            &Allow::All,
+            &ContextArgs {
+                item_id: f.id("big"),
+                before: None,
+                after: None,
+                thread: false,
+                offset: None,
+            },
+        )
+        .unwrap();
+    assert!(context.items.iter().any(|line| line.item_id == f.id("big")));
+    let size = serde_json::to_string(&context).unwrap().chars().count();
+    assert!(size <= MAX_RESPONSE_CHARS, "{size}");
 }
 
 /// Mails each alone in a thread of their own, as `(id, title, text)`.

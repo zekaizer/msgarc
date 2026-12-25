@@ -1,6 +1,8 @@
 //! The query operations the daemon answers for the CLI and MCP: scopes, the pool of read connections
 //! and the audit lines of queries.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -45,17 +47,22 @@ impl Readers {
     /// Runs `work` on a read connection to `file`, which goes back to the idle ones.
     fn on<T>(&self, file: &std::path::Path, work: impl FnOnce(&Store) -> T) -> Result<T> {
         // A connection reads the file it opened also after that file is deleted, or another took its
-        // path, as an index file that is built again.
+        // path. Such connections close on every path, also one that is not asked for again, as that
+        // of an index file built again under another number.
         let current = crate::platform::file_id(file).ok();
-        let pooled = self
-            .idle
-            .lock()
-            .expect("the reader lock is not poisoned")
-            .get_mut(file)
-            .and_then(|kept| {
-                kept.retain(|(_, opened)| current.is_some() && *opened == current);
-                kept.pop()
+        let pooled = {
+            let mut idle = self.idle.lock().expect("the reader lock is not poisoned");
+            idle.retain(|path, kept| {
+                let now = if path == file {
+                    current
+                } else {
+                    crate::platform::file_id(path).ok()
+                };
+                kept.retain(|(_, opened)| now.is_some() && *opened == now);
+                !kept.is_empty()
             });
+            idle.get_mut(file).and_then(Vec::pop)
+        };
         let (store, opened) = match pooled {
             Some(pooled) => pooled,
             // The identity is taken before the open: a file that takes the path in between costs
@@ -102,6 +109,10 @@ struct Files<'a> {
     asked: Arc<AtomicUsize>,
     /// The daemon's stop, which ends the plugins.
     stop: &'a Arc<AtomicBool>,
+    /// `daemon.log`, which names an index file that the query could not read.
+    log: &'a Log,
+    /// The index files that `log` named for this query.
+    reported: RefCell<HashSet<i64>>,
 }
 
 /// How long the plugin of a cold source may take for the texts of one query.
@@ -111,6 +122,16 @@ impl ColdFiles for Files<'_> {
     fn with(&self, number: i64, work: &mut dyn FnMut(&Store)) -> Result<()> {
         let file = cold::file(&self.config.data_dir, number);
         self.readers.on(&file, |store| work(store))
+    }
+
+    fn unreadable(&self, number: i64, error: &Error) {
+        if self.reported.borrow_mut().insert(number) {
+            let file = cold::file(&self.config.data_dir, number);
+            self.log.line(&format!(
+                "the index file {} is left out of a query: {error}",
+                file.display()
+            ));
+        }
     }
 
     fn texts(&self, name: &str) -> Result<Box<dyn Texts>> {
@@ -279,6 +300,8 @@ impl Queries {
         let semantic = self.semantic.clone();
         let readers = self.readers.clone();
         let stop = self.stop.clone();
+        let log = self.log.clone();
+        let tz = self.clock.time_zone();
         let asked = Arc::new(AtomicUsize::new(0));
         let read = asked.clone();
         let outcome = self
@@ -289,13 +312,15 @@ impl Queries {
                     config: &sources,
                     asked,
                     stop: &stop,
+                    log: &log,
+                    reported: RefCell::default(),
                 };
                 // Before the call opens its read transaction.
                 let searching = semantic.as_deref().map(SemanticService::searching);
                 let archive = Archive {
                     store,
                     sources: &sources.sources,
-                    tz: jiff::tz::TimeZone::system(),
+                    tz,
                     semantic: searching
                         .as_ref()
                         .map(|s| s as &dyn crate::query::SemanticSource),
@@ -366,6 +391,7 @@ impl Queries {
         }
         let config = self.config.clone();
         let semantic = self.semantic.clone();
+        let tz = self.clock.time_zone();
         let count = scoped.len();
         let outcome = self
             .readers
@@ -376,7 +402,7 @@ impl Queries {
                     let archive = Archive {
                         store,
                         sources: &config.sources,
-                        tz: jiff::tz::TimeZone::system(),
+                        tz,
                         semantic: searching
                             .as_ref()
                             .map(|s| s as &dyn crate::query::SemanticSource),
@@ -446,7 +472,8 @@ impl Queries {
         self.readers
             .with(move |store| match cold::selected(store, &selector)? {
                 None => work(store, &selector),
-                Some(number) => readers.on(&cold::file(&data_dir, number), |store| {
+                Some((number, name)) => readers.on(&cold::file(&data_dir, number), |store| {
+                    store.check_cold(number, &name)?;
                     work(store, &selector)
                 })?,
             })
@@ -469,7 +496,7 @@ impl Queries {
                 std::io::Error::other(error),
             ))
         };
-        let tz = jiff::tz::TimeZone::system();
+        let tz = self.clock.time_zone();
         let stop = self.stop.clone();
         let outcome: attachment::Result<(serde_json::Value, usize)> = async {
             match command {
@@ -563,15 +590,10 @@ impl Queries {
         by: crate::prune::By,
         limit: u32,
     ) -> std::result::Result<serde_json::Value, ErrorBody> {
+        let tz = self.clock.time_zone();
         let outcome = self
             .selected(selector, move |store, selector| {
-                crate::prune::usage(
-                    store,
-                    &jiff::tz::TimeZone::system(),
-                    selector,
-                    by,
-                    limit as usize,
-                )
+                crate::prune::usage(store, &tz, selector, by, limit as usize)
             })
             .await;
         let audit = |outcome: &str| {
@@ -635,6 +657,212 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_query_shows_its_times_in_the_time_zone_of_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![crate::config::tests::source("mail", &[])],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        });
+        let store = crate::pipeline::open_store(&config).unwrap();
+        let source = store.create_source("mail", "email", "fake", 0).unwrap().id;
+        let at: jiff::Timestamp = "2026-11-30T20:00:00Z".parse().unwrap();
+        let item = crate::store::NewItem {
+            src_item_id: "m1".to_string(),
+            reference: None,
+            container_id: "thread-1".to_string(),
+            container_aliases: vec![],
+            container_name: None,
+            sender_id: None,
+            sender_name: "Kim Minsu".to_string(),
+            ts_ms: at.as_millisecond(),
+            seq: None,
+            title: None,
+            text: "the plan".to_string(),
+            reply_to: None,
+            attachments: vec![],
+            extra: None,
+            recipients: vec![],
+            folder: None,
+            restriction_mask: 0,
+            category: None,
+            edited_ms: None,
+            reactions: None,
+        };
+        let tx = store.begin().unwrap();
+        tx.upsert_item(source, &item, 0, false).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+        let clock = Arc::new(crate::clock::ManualClock::at(at));
+        // An offset that no system zone of a test machine is likely to have.
+        let kathmandu = jiff::tz::Offset::from_seconds(5 * 3600 + 45 * 60).unwrap();
+        clock.set_zone(jiff::tz::TimeZone::fixed(kathmandu));
+        let queries = Queries::new(
+            config.clone(),
+            Arc::new(Log::open(&config).unwrap()),
+            Arc::new(Log::open_file(&config, "audit.log").unwrap()),
+            clock,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let answer = runtime
+            .block_on(queries.answer(Via::Cli, None, Tool::Sources, serde_json::json!({})))
+            .unwrap();
+        assert_eq!(
+            answer["sources"][0]["ts_start"], "2026-12-01T01:45:00+05:45",
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn an_index_file_a_query_cannot_read_is_named_in_daemon_log_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        };
+        let log = Log::open(&config).unwrap();
+        let readers = Readers::new(config.db.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let files = Files {
+            readers: &readers,
+            config: &config,
+            asked: Arc::new(AtomicUsize::new(0)),
+            stop: &stop,
+            log: &log,
+            reported: RefCell::default(),
+        };
+        let broken = Error::Io(
+            "reading the index file".to_string(),
+            std::io::Error::other("file is not a database"),
+        );
+
+        files.unreadable(1, &broken);
+        files.unreadable(1, &broken);
+        files.unreadable(2, &broken);
+
+        let logged =
+            std::fs::read_to_string(config.data_dir.join("logs").join("daemon.log")).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        for (line, number) in lines.iter().zip([1, 2]) {
+            let file = cold::file(&config.data_dir, number);
+            assert!(line.contains(&file.display().to_string()), "{line}");
+            assert!(line.contains("file is not a database"), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_cli_commands_on_a_cold_source_refuse_an_index_file_of_another_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        });
+        let archive = crate::pipeline::open_store(&config).unwrap();
+        let source = archive
+            .create_source("cold-a", "email", "fake", 0)
+            .unwrap()
+            .id;
+        assert_eq!(archive.make_cold(source).unwrap(), 1);
+        drop(archive);
+        // As an archive restored from a backup older than its cold sources.
+        let path = cold::file(&config.data_dir, 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let index = Store::open_cold(&path, 1).unwrap();
+        index.create_source("cold-b", "email", "fake", 0).unwrap();
+        drop(index);
+        let queries = Queries::new(
+            config.clone(),
+            Arc::new(Log::open(&config).unwrap()),
+            Arc::new(Log::open_file(&config, "audit.log").unwrap()),
+            Arc::new(crate::clock::ManualClock::at(jiff::Timestamp::UNIX_EPOCH)),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let selector = || attachment::Selector {
+            source: vec!["cold-a".to_string()],
+            ..Default::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let usage = runtime.block_on(queries.usage(selector(), crate::prune::By::Source, 10));
+        let find = runtime.block_on(
+            queries.attachments(crate::control::AttachmentCommand::Find {
+                selector: selector(),
+                filter: Default::default(),
+                limit: 10,
+            }),
+        );
+
+        for refused in [usage.map(|_| ()), find.map(|_| ())] {
+            let error = refused.unwrap_err();
+            assert_eq!(error.code, "failed", "{}", error.message);
+            assert!(error.message.contains("\"cold-b\""), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn the_pooled_connections_of_a_deleted_file_close_at_the_next_use_of_any_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |path: &std::path::Path| {
+            let writer = Store::open_cold(path, 1).unwrap();
+            let tx = writer.begin().unwrap();
+            tx.set_meta("built", "yes").unwrap();
+            tx.commit().unwrap();
+        };
+        let (deleted, other) = (dir.path().join("1.db"), dir.path().join("2.db"));
+        build(&deleted);
+        build(&other);
+        let readers = Readers::new(dir.path().join("archive.db"));
+        readers.on(&deleted, |_| ()).unwrap();
+        let removed = std::fs::remove_file(&deleted);
+        if !crate::platform::testing::OPEN_DATABASES_CAN_BE_REMOVED {
+            assert!(removed.is_err(), "the pooled connection keeps the file");
+            return;
+        }
+        removed.unwrap();
+
+        // As an index file built again under another number: its old path is not asked for again.
+        readers.on(&other, |_| ()).unwrap();
+        let idle = readers.idle.lock().unwrap();
+        assert!(
+            !idle.contains_key(&deleted),
+            "{:?}",
+            idle.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(idle[&other].len(), 1);
+    }
+
+    #[test]
     fn a_pooled_connection_is_not_served_once_its_file_is_deleted_or_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("1.db");
@@ -649,7 +877,14 @@ mod tests {
         let readers = Readers::new(dir.path().join("archive.db"));
         assert_eq!(readers.on(&path, built).unwrap().as_deref(), Some("first"));
 
-        for suffix in ["", "-wal", "-shm"] {
+        let removed = std::fs::remove_file(&path);
+        if !crate::platform::testing::OPEN_DATABASES_CAN_BE_REMOVED {
+            assert!(removed.is_err(), "the pooled connection keeps the file");
+            assert_eq!(readers.on(&path, built).unwrap().as_deref(), Some("first"));
+            return;
+        }
+        removed.unwrap();
+        for suffix in ["-wal", "-shm"] {
             let mut name = path.clone().into_os_string();
             name.push(suffix);
             let _ = std::fs::remove_file(name);

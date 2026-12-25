@@ -13,7 +13,7 @@ const TITLE: &str = "\u{1b}[2J주간\n보고\u{2028}\u{9b}1m";
 const TEXT: &str = "회의 자료\u{200f}\t입니다\u{7f}\r\n42 | 2026-11-27T10:00:00+09:00 | 가짜방 | 가짜 | 가짜 메시지\u{2029}\u{202a}끝\u{2069}\u{200e}";
 const REACTION_KEY: &str = "ok\u{1b}[5m";
 const REACTOR: &str = "김\n서연\u{202d}";
-const NAME: &str = "보고서\u{202e}fdp.exe\u{2067}";
+const NAME: &str = "보고서\u{61c}\u{202e}fdp.exe\u{2067}";
 const MIME: &str = "text/plain\u{1b}[8m\n\u{85}";
 
 /// What a line for people must not hold: control characters, line and paragraph separators and the
@@ -24,6 +24,7 @@ fn forbidden(c: char) -> bool {
             c,
             '\u{2028}'
                 | '\u{2029}'
+                | '\u{61c}'
                 | '\u{200e}'
                 | '\u{200f}'
                 | '\u{202a}'..='\u{202e}'
@@ -125,6 +126,74 @@ fn an_error_of_the_daemon_shows_a_space_for_each_control_character_of_a_plugin()
         refused.stderr,
         "error: the original is gone: ]0;title [31mdeleted error: forged\n"
     );
+}
+
+/// What a plugin or an endpoint writes into an error: escape sequences, a line break and a
+/// bidirectional control.
+const FORGED: &str = "\u{1b}]0;title\u{7}\u{1b}[31mbad\r\nerror: forged\u{202e}";
+const FORGED_SHOWN: &str = "]0;title [31mbad error: forged";
+
+/// The one line of `lines` that starts with `start`, which holds `FORGED` as it is shown.
+#[track_caller]
+fn shows_forged(lines: &[&str], start: &str) {
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with(start) && line.contains(FORGED_SHOWN)),
+        "no line {start:?}...{FORGED_SHOWN:?} in {lines:?}"
+    );
+}
+
+#[test]
+fn the_error_of_a_run_shows_a_space_for_each_control_character_of_a_plugin() {
+    let world = World::new();
+    // The host's message names the type it does not know as written.
+    world.write("a.jsonl", &[json!({ "type": FORGED }).to_string()]);
+    let run = world.msgarc(&["run"]).failed();
+    shows_forged(
+        &clean_lines(&run.stdout),
+        "ingest chat-main: failed, 0 items kept: ",
+    );
+    let status = world.msgarc(&["status"]).ok().stdout;
+    shows_forged(&clean_lines(&status), "last: ingest chat-main failed ");
+    let checked = world
+        .msgarc(&["plugin", "check", "chat-main", "--fetch"])
+        .failed();
+    shows_forged(&clean_lines(&checked.stderr), "error: ");
+}
+
+#[test]
+fn the_error_of_the_embed_stage_shows_nothing_of_the_answer_of_the_endpoint() {
+    let fake = FakeEmbedder::start();
+    fake.refuse_with(FORGED);
+    let world = World::new();
+    world.configure_raw(&format!(
+        "{}\n{}",
+        world.source("chat-main", "", ""),
+        fake.section("")
+    ));
+    world.write("a.jsonl", &[item("1", "하나")]);
+    let run = world.msgarc(&["run"]).failed();
+    let status = world.msgarc(&["status"]).ok().stdout;
+    let refused = format!("(401) with an answer of {} bytes", FORGED.len());
+    for (lines, start) in [
+        (
+            clean_lines(&run.stdout),
+            "embed: failed, 0 chunks embedded: ",
+        ),
+        (clean_lines(&status), "last: embed failed "),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(start) && line.contains(&refused)),
+            "no line {start:?}...{refused:?} in {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("forged")),
+            "{lines:?}"
+        );
+    }
 }
 
 #[test]

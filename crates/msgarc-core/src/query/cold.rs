@@ -20,11 +20,17 @@ use super::senders::SenderNames;
 
 /// The index files of the cold sources, as the daemon opens them.
 pub trait ColdFiles {
-    /// Runs `work` on a connection that reads the index file `number`.
+    /// Runs `work` on a connection that reads the index file `number`. A missing file is an
+    /// [`crate::Error::Io`] of the kind `NotFound`, as [`Store::open_read`] gives it.
     fn with(&self, number: i64, work: &mut dyn FnMut(&Store)) -> crate::Result<()>;
 
     /// What reads the texts of the source `name`. Starts nothing before the first text is asked for.
     fn texts(&self, name: &str) -> crate::Result<Box<dyn Texts>>;
+
+    /// Takes note that the index file `number`, which is there, could not be read or was refused
+    /// where the answer goes on without it: the senders and the `cold` of a search, and `sources`.
+    /// A query reports a file once in each of these steps that reads it. The default keeps no note.
+    fn unreadable(&self, _number: i64, _error: &crate::Error) {}
 }
 
 /// A cold source that answers a request.
@@ -58,6 +64,49 @@ fn named(tool: Tool, args: &Value) -> Option<(Vec<String>, Vec<i64>)> {
 /// and no cursor.
 fn covers_cold(args: &SearchArgs) -> bool {
     args.source.is_none() && args.container_id.is_none() && args.cursor.is_none()
+}
+
+/// Runs `work` on the index file `number` of the cold source `name`, which is refused where it is
+/// not that file.
+fn on_file<T>(
+    files: &dyn ColdFiles,
+    name: &str,
+    number: i64,
+    work: impl FnOnce(&Store) -> QueryResult<T>,
+) -> QueryResult<T> {
+    let mut work = Some(work);
+    let mut out = None;
+    files.with(number, &mut |store| {
+        if let Some(work) = work.take() {
+            let checked = store.check_cold(number, name).map_err(QueryError::from);
+            out = Some(checked.and_then(|()| work(store)));
+        }
+    })?;
+    out.expect("the files run the work they are given")
+}
+
+/// What `work` gives on the index file `number` of the cold source `name`, for an answer that goes
+/// on without the file. None where the file is missing; where `work` finds nothing it asks for, such
+/// as a sender; and where the file cannot be read or is refused, which `files` takes note of.
+fn if_readable<T>(
+    files: &dyn ColdFiles,
+    name: &str,
+    number: i64,
+    work: impl FnOnce(&Store) -> QueryResult<T>,
+) -> Option<T> {
+    match on_file(files, name, number, work) {
+        Ok(out) => Some(out),
+        Err(QueryError::Archive(crate::Error::Io(_, error)))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            None
+        }
+        Err(QueryError::Archive(error)) => {
+            files.unreadable(number, &error);
+            None
+        }
+        Err(QueryError::BadArgument(_) | QueryError::NotFound(_)) => None,
+    }
 }
 
 impl Archive<'_> {
@@ -132,19 +181,16 @@ impl Archive<'_> {
         let files = self
             .cold
             .expect("a cold source was found through the files");
-        let mut texts = Some(files.texts(&source.name)?);
-        let mut answer = None;
-        files.with(source.number, &mut |store| {
-            let Some(texts) = texts.take() else { return };
-            let call = || self.on(store).call(allow, tool, args.clone());
-            answer = Some(store.reading(texts, call));
-        })?;
-        answer.expect("the files run the work they are given")
+        let texts = files.texts(&source.name)?;
+        on_file(files, &source.name, source.number, |store| {
+            store.reading(texts, || self.on(store).call(allow, tool, args.clone()))
+        })
     }
 
     /// What the `sender` of `args` resolves against: `names`, and the sender names of the cold
     /// sources of `visible` where a search of `args` covers them and no name of `names` holds the
-    /// sender. Opens no file otherwise. A source whose file cannot be read adds no name.
+    /// sender. Opens no file otherwise. A source whose file cannot be read adds no name, and is
+    /// reported.
     pub(super) fn with_cold_senders(
         &self,
         allow: &Allow,
@@ -160,20 +206,19 @@ impl Archive<'_> {
             return names.clone();
         }
         let mut cold = Vec::new();
-        for number in visible.sources.iter().filter_map(|source| source.cold) {
-            let _ = files.with(number, &mut |store| {
+        for source in &visible.sources {
+            let Some(number) = source.cold else { continue };
+            cold.extend(if_readable(files, &source.name, number, |store| {
                 let archive = self.on(store);
-                let read = archive
-                    .visible(allow)
-                    .and_then(|visible| archive.sender_names(&visible, args, &[]));
-                cold.extend(read.ok());
-            });
+                let visible = archive.visible(allow)?;
+                archive.sender_names(&visible, args, &[])
+            }));
         }
         Arc::new(names.and(&cold))
     }
 
     /// The cold sources of `visible` that may hold matches of `args`, where a search of it covers
-    /// them. A source whose file cannot be read is left out.
+    /// them. A source whose file cannot be read is left out, and reported.
     pub(super) fn cold_matches(
         &self,
         allow: &Allow,
@@ -189,11 +234,11 @@ impl Archive<'_> {
         let mut matches = Vec::new();
         for source in &visible.sources {
             let Some(number) = source.cold else { continue };
-            let mut up_to = 0;
             // An argument that names nothing in this source, such as a sender, matches nothing.
-            let _ = files.with(number, &mut |store| {
-                up_to = self.on(store).candidates(allow, args).unwrap_or(0);
-            });
+            let up_to = if_readable(files, &source.name, number, |store| {
+                self.on(store).candidates(allow, args)
+            })
+            .unwrap_or(0);
             if up_to > 0 {
                 matches.push(ColdMatches {
                     source: source.name.clone(),
@@ -220,20 +265,19 @@ impl Archive<'_> {
     }
 
     /// The entry of the cold source `source` in `sources`: what its index holds, and no item where
-    /// its file cannot be read.
+    /// its file cannot be read, which is reported.
     pub(super) fn cold_summary(
         &self,
         allow: &Allow,
         source: &SourceInfo,
         number: i64,
     ) -> SourceSummary {
-        let mut summary = None;
-        if let Some(files) = self.cold {
-            let _ = files.with(number, &mut |store| {
-                let listed = self.on(store).sources(allow).ok();
-                summary = listed.and_then(|listed| listed.sources.into_iter().next());
-            });
-        }
+        let listed = self.cold.and_then(|files| {
+            if_readable(files, &source.name, number, |store| {
+                self.on(store).sources(allow)
+            })
+        });
+        let summary = listed.and_then(|listed| listed.sources.into_iter().next());
         let summary = summary.unwrap_or_else(|| SourceSummary {
             name: source.name.clone(),
             kind: source.kind.clone(),
@@ -371,6 +415,8 @@ mod tests {
         started: RefCell<Vec<String>>,
         /// The index files opened.
         opened: Cell<usize>,
+        /// The index files reported as unreadable, with the error.
+        reported: RefCell<Vec<(i64, String)>>,
     }
 
     struct Map(Rc<HashMap<String, String>>, Rc<Cell<usize>>);
@@ -395,6 +441,10 @@ mod tests {
         fn texts(&self, name: &str) -> crate::Result<Box<dyn Texts>> {
             self.started.borrow_mut().push(name.to_string());
             Ok(Box::new(Map(self.texts.clone(), self.read.clone())))
+        }
+
+        fn unreadable(&self, number: i64, error: &crate::Error) {
+            self.reported.borrow_mut().push((number, error.to_string()));
         }
     }
 
@@ -438,6 +488,7 @@ mod tests {
                 read: Rc::default(),
                 started: RefCell::default(),
                 opened: Cell::default(),
+                reported: RefCell::default(),
             }
         }
 
@@ -815,6 +866,107 @@ mod tests {
             "the texts not read may hold it"
         );
         assert!(world.read.get() <= 2_000, "{}", world.read.get());
+    }
+
+    #[test]
+    fn an_index_file_of_another_number_is_refused_with_its_name_and_left_out() {
+        let world = World::new(mails());
+        let (first, second) = (world.file(1), world.file(2));
+        std::fs::remove_file(&first).unwrap();
+        std::fs::copy(&second, &first).unwrap();
+
+        let request = json!({"query": "견적서", "source": "cold"});
+        let error = world.ask(&Allow::All, Tool::Search, request).unwrap_err();
+        let QueryError::Archive(detail) = &error else {
+            panic!("{error:?}")
+        };
+        let detail = detail.to_string();
+        assert!(
+            detail.contains(&first.display().to_string()) && detail.contains("number \"2\""),
+            "{detail}"
+        );
+        assert_eq!(
+            world.all(Tool::Search, json!({"query": "견적서"}))["cold"],
+            json!([{"source": "other", "up_to": 2}])
+        );
+        let answer = world.all(Tool::Sources, json!({}));
+        let names: Vec<(&str, i64)> = answer["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["name"].as_str().unwrap(), s["items"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(names, [("cold", 0), ("hot", 6), ("other", 6)]);
+    }
+
+    #[test]
+    fn an_index_file_of_another_source_is_refused_with_its_name_and_left_out() {
+        let world = World::new(mails());
+        let (first, second) = (world.file(1), world.file(2));
+        std::fs::remove_file(&first).unwrap();
+        std::fs::copy(&second, &first).unwrap();
+        // The file of `other` with the number of `cold`, as one restored from another archive.
+        let index = Store::open(&first).unwrap();
+        let tx = index.begin().unwrap();
+        tx.set_meta("cold_no", "1").unwrap();
+        tx.commit().unwrap();
+        drop(index);
+
+        let request = json!({"query": "견적서", "source": "cold"});
+        let error = world.ask(&Allow::All, Tool::Search, request).unwrap_err();
+        let QueryError::Archive(detail) = &error else {
+            panic!("{error:?}")
+        };
+        let detail = detail.to_string();
+        assert!(
+            detail.contains(&first.display().to_string()) && detail.contains("\"other\""),
+            "{detail}"
+        );
+        assert_eq!(
+            world.all(Tool::Search, json!({"query": "견적서"}))["cold"],
+            json!([{"source": "other", "up_to": 2}])
+        );
+        let answer = world.all(Tool::Sources, json!({}));
+        assert_eq!(answer["sources"][0]["name"], "cold");
+        assert_eq!(answer["sources"][0]["items"], 0);
+    }
+
+    #[test]
+    fn an_index_file_that_cannot_be_read_is_reported_and_the_answer_goes_on_without_it() {
+        let world = World::new(mails());
+        let path = world.file(1);
+        // As a file whose migration failed.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 1)
+            .unwrap();
+        let failure = Store::open_read(&path).err().unwrap().to_string();
+        assert!(failure.contains(&path.display().to_string()), "{failure}");
+        let reported = || std::mem::take(&mut *world.reported.borrow_mut());
+
+        let found = world.all(Tool::Search, json!({"query": "견적서"}));
+        assert_eq!(found["cold"], json!([{"source": "other", "up_to": 2}]));
+        assert_eq!(reported(), [(1, failure.clone())]);
+        let listed = world.all(Tool::Sources, json!({}));
+        assert_eq!(
+            (
+                &listed["sources"][0]["name"],
+                &listed["sources"][0]["items"]
+            ),
+            (&json!("cold"), &json!(0))
+        );
+        assert_eq!(reported(), [(1, failure.clone())]);
+        let unknown = world.ask(&Allow::All, Tool::Search, json!({"sender": "없는사람"}));
+        assert!(
+            matches!(unknown, Err(QueryError::NotFound(_))),
+            "{unknown:?}"
+        );
+        assert_eq!(reported(), [(1, failure)], "the senders of a search");
+
+        std::fs::remove_file(&path).unwrap();
+        world.all(Tool::Search, json!({"query": "견적서"}));
+        world.all(Tool::Sources, json!({}));
+        assert_eq!(reported(), [], "a missing file is no failure");
     }
 
     #[test]

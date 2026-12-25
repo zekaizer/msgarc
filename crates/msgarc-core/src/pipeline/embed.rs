@@ -223,6 +223,13 @@ fn run(
 
     // 4. The chunks that may be sent and have no vector of this model, the most recent first.
     let pending = pending(store, config, &model_id)?;
+    // The models marked changed, such as the one before a change of dimension: their vectors and
+    // marks go in the transaction of the first new vectors.
+    let mut changed: Vec<String> = store
+        .conn()
+        .prepare("SELECT substr(key, length(?1) + 1) FROM meta WHERE key GLOB ?1 || '*'")?
+        .query_map([meta_key("changed", "")], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     report.remaining = pending.len() as i64;
     let mut remaining = pending.as_slice();
     let mut batch_size = settings.batch_size;
@@ -264,7 +271,7 @@ fn run(
         }
         let vectors: Vec<Option<Vec<f32>>> = match embedder.embed_docs(&refs) {
             Ok(vectors) => vectors.into_iter().map(Some).collect(),
-            Err(EmbedError::TooLarge(_)) if batch_size > 1 && refs.len() > 1 => {
+            Err(EmbedError::TooLarge { .. }) if batch_size > 1 && refs.len() > 1 => {
                 // For the rest of this run.
                 batch_size = (batch_size / 2).max(1);
                 continue;
@@ -273,6 +280,16 @@ fn run(
             Err(_) => isolate(embedder, &refs)?,
         };
         let tx = store.begin()?;
+        if vectors.iter().any(Option::is_some) {
+            for model in changed.drain(..) {
+                tx.conn()
+                    .execute("DELETE FROM vecs WHERE model_id = ?1", [&model])?;
+                tx.conn().execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    [meta_key("changed", &model)],
+                )?;
+            }
+        }
         for (hash, vector) in chunks.iter().zip(&vectors) {
             match vector {
                 Some(vector) => {
@@ -315,9 +332,9 @@ fn isolate(embedder: &Embedder, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>>
         .iter()
         .map(|text| match embedder.embed_docs(&[text]) {
             Ok(mut vector) => Ok(vector.pop()),
-            Err(EmbedError::Rejected { .. } | EmbedError::TooLarge(_) | EmbedError::Invalid(_)) => {
-                Ok(None)
-            }
+            Err(
+                EmbedError::Rejected { .. } | EmbedError::TooLarge { .. } | EmbedError::Invalid(_),
+            ) => Ok(None),
             Err(error) => {
                 let up =
                     *healthy.get_or_insert_with(|| embedder.embed_docs(&CANARIES[..1]).is_ok());
@@ -420,19 +437,22 @@ mod tests {
             }
             let max = b.max_batch.load(Ordering::SeqCst);
             if max > 0 && inputs.len() > max {
-                return Err(EmbedError::TooLarge("batch".into()));
+                return Err(EmbedError::TooLarge {
+                    status: 413,
+                    length: 0,
+                });
             }
             if inputs.iter().any(|input| input.contains("REFUSE")) {
                 return Err(EmbedError::Rejected {
                     status: 422,
-                    message: "no".into(),
+                    length: 2,
                 });
             }
             // Input-specific failures: a 500 for one text, a zero vector for another.
             if inputs.iter().any(|input| input.contains("BOOM")) {
                 return Err(EmbedError::Server {
                     status: 500,
-                    message: "boom".into(),
+                    length: 4,
                 });
             }
             if inputs.iter().any(|input| input.contains("ZERO")) {
@@ -446,7 +466,7 @@ mod tests {
                     if b.refuse_long.load(Ordering::SeqCst) && length > limit {
                         return Err(EmbedError::Server {
                             status: 500,
-                            message: "too large".into(),
+                            length: 9,
                         });
                     }
                     let seen: String = input.chars().take(limit).collect();
@@ -858,6 +878,54 @@ mod tests {
             world.run(EmbedOptions::default()).is_ok(),
             "the new canaries hold"
         );
+    }
+
+    #[test]
+    fn r30_the_vectors_of_a_model_marked_changed_go_when_the_new_vectors_are_written() {
+        let mut world = World::new();
+        five(&world);
+        world.run(EmbedOptions::default()).unwrap();
+        let old = world.store.meta("embed.model_id").unwrap().unwrap();
+        world.behaviour.swapped.store(true, Ordering::SeqCst);
+        world.behaviour.width.store(48, Ordering::SeqCst);
+        assert!(world.run(EmbedOptions::default()).is_err());
+        let rows = |world: &World, model: &str| -> (i64, bool) {
+            let vectors: i64 = world
+                .store
+                .conn()
+                .query_row(
+                    "SELECT count(*) FROM vecs WHERE model_id = ?1",
+                    [model],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let marked = world
+                .store
+                .meta(&meta_key("changed", model))
+                .unwrap()
+                .is_some();
+            (vectors, marked)
+        };
+        assert_eq!(rows(&world, &old), (5, true));
+
+        // The clock passes the runtime limit before the first batch: no new vector is written.
+        world.behaviour.tick_ms.store(10 * 60_000, Ordering::SeqCst);
+        world.config.embed.as_mut().unwrap().max_runtime = Some(Duration::from_secs(60));
+        let report = world.run(EmbedOptions { reembed: true }).unwrap();
+        assert!(report.limited && report.embedded == 0, "{report:?}");
+        assert_eq!(
+            rows(&world, &old),
+            (5, true),
+            "the old vectors stay until new ones replace them"
+        );
+
+        world.config.embed.as_mut().unwrap().max_runtime = None;
+        assert_eq!(world.run(EmbedOptions::default()).unwrap().embedded, 5);
+        let new = world.store.meta("embed.model_id").unwrap().unwrap();
+        assert_ne!(new, old);
+        assert_eq!(rows(&world, &old), (0, false));
+        assert_eq!(rows(&world, &new), (5, false));
+        assert_eq!(world.count("SELECT count(*) FROM vecs"), 5);
     }
 
     #[test]

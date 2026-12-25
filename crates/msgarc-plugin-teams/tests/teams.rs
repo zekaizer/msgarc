@@ -452,7 +452,13 @@ fn stats_count_the_cache_without_showing_any_of_it() {
          messages ThreadActivity/AddMember: 1\ncopies merged away: 3\ndeleted: 1\n\
          without a time: 0\nleft out as empty: 1\nleft out for their ids: 0\nsender names from a profile: 0\n\
          edited: 1\nwith reactions: 0\nreactions: 0\nreactions that do not read: 0\n\
-         first day: 2026-09-21\nlast day: 2026-09-29\nmonth 2026-09: 18\ndamage touching it: 0\n"
+         messages without version: 0\nmessages without originalArrivalTime: 0\n\
+         messages without properties.deletetime: 19\nmessages without properties.emotions: 20\n\
+         first day: 2026-09-21\nlast day: 2026-09-29\nmonth 2026-09: 18\n\
+         values left unread with the V8 tag r (Error): 0\n\
+         values left unread with the V8 tag ~ (resizable array buffer): 0\n\
+         values left unread with the Blink tag i (Blob): 0\n\
+         values left unread with the Blink tag e (File): 0\ndamage touching it: 0\n"
     );
     // `B`: its notes conversation and `noteB`.
     assert_eq!(
@@ -461,7 +467,13 @@ fn stats_count_the_cache_without_showing_any_of_it() {
          messages: 1\nmessages RichText/Html: 1\ncopies merged away: 0\ndeleted: 0\n\
          without a time: 0\nleft out as empty: 0\nleft out for their ids: 0\nsender names from a profile: 0\n\
          edited: 0\nwith reactions: 0\nreactions: 0\nreactions that do not read: 0\n\
-         first day: 2026-09-23\nlast day: 2026-09-23\nmonth 2026-09: 1\ndamage touching it: 0\n"
+         messages without version: 0\nmessages without originalArrivalTime: 0\n\
+         messages without properties.deletetime: 1\nmessages without properties.emotions: 1\n\
+         first day: 2026-09-23\nlast day: 2026-09-23\nmonth 2026-09: 1\n\
+         values left unread with the V8 tag r (Error): 0\n\
+         values left unread with the V8 tag ~ (resizable array buffer): 0\n\
+         values left unread with the Blink tag i (Blob): 0\n\
+         values left unread with the Blink tag e (File): 0\ndamage touching it: 0\n"
     );
 
     // Names, ids, titles, file names and words of the texts of the dataset.
@@ -853,7 +865,7 @@ fn a_fetch_tells_its_log_how_far_it_got_without_any_content() {
 #[test]
 fn a_request_the_plugin_cannot_answer_fails_with_its_reason() {
     let config = json!({"path": golden(), "account": FIRST});
-    let other_protocol = json!({"protocol": 1, "op": "describe", "source": "teams", "cursor": null, "state_dir": ".", "config": config}).to_string();
+    let other_protocol = json!({"protocol": 1, "op": "fetch", "source": "teams", "cursor": null, "state_dir": ".", "config": config}).to_string();
     let attachment = json!({"protocol": 2, "op": "attachment", "source": "teams", "cursor": null, "state_dir": ".", "config": config, "ref": "x"}).to_string();
     let no_path = request("describe", json!({"account": FIRST}));
     for (line, reason) in [

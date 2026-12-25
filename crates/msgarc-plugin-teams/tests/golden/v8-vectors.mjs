@@ -143,6 +143,24 @@ const vectors = [
         attachments: [{ name: 'agenda.docx' }, { name: '회의록.txt' }], extra: { message_type: 'RichText/Html' },
         reactions: [{ key: 'like', sender: { id: DANA }, ts: new Date(1790000600002).toISOString() }] },
     ] },
+  // A hole and a null among the files: V8 writes an array with a hole as sparse, one without as
+  // dense.
+  { name: 'reply chain with holes in its files', reads: 'chain',
+    value: { conversationId: MEETING, replyChainId: '1790000700001', latestDeliveryTime: 1790000700002, messageMap: {
+      1790000700001: { id: '1790000700001', originalArrivalTime: '1790000700001', creator: DANA, imDisplayName: 'Dana Example',
+        messageType: 'RichText/Html', content: '<p>자료 두 개</p>',
+        properties: { files: [, null, { fileName: 'agenda.docx' }, , { title: '회의록.txt' }] } },
+      1790000700002: { id: '1790000700002', originalArrivalTime: '1790000700002', creator: DANA, imDisplayName: 'Dana Example',
+        messageType: 'RichText/Html', content: '<p>회의록</p>', properties: { files: [null, { fileName: 'minutes.docx' }] } },
+    } },
+    expect: [
+      { type: 'item', id: MEETING + '/1790000700001', container: { id: MEETING }, sender: { id: DANA, name: 'Dana Example' },
+        ts: new Date(1790000700001).toISOString(), text: '자료 두 개',
+        attachments: [{ name: 'agenda.docx' }, { name: '회의록.txt' }], extra: { message_type: 'RichText/Html' }, reactions: [] },
+      { type: 'item', id: MEETING + '/1790000700002', container: { id: MEETING }, sender: { id: DANA, name: 'Dana Example' },
+        ts: new Date(1790000700002).toISOString(), text: '회의록', reply_to: MEETING + '/1790000700001',
+        attachments: [{ name: 'minutes.docx' }], extra: { message_type: 'RichText/Html' }, reactions: [] },
+    ] },
   // `v8.serialize` writes the typed array as a host object.
   { name: 'host object', reads: 'nothing',
     value: { secret: 'a text nobody may print', bytes: new Uint8Array([1, 2, 3]) }, expect: null },

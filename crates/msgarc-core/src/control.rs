@@ -288,13 +288,13 @@ pub struct LastLine {
 }
 
 impl LastLine {
-    pub fn from_run(run: LastRun) -> LastLine {
+    pub fn from_run(run: LastRun, tz: &jiff::tz::TimeZone) -> LastLine {
         LastLine {
             stage: run.stage,
             source: run.source,
             status: run.status,
             trigger: run.trigger,
-            finished_at: local_time(run.finished_at),
+            finished_at: local_time(run.finished_at, tz),
             items: run.items,
             warnings: run.warnings,
             error: run.error,
@@ -385,11 +385,11 @@ impl From<&crate::pipeline::RunReport> for Report {
     }
 }
 
-/// Milliseconds since the epoch as RFC 3339 in the system time zone.
-pub fn local_time(ms: i64) -> String {
+/// Milliseconds since the epoch as RFC 3339 in `tz`.
+pub fn local_time(ms: i64, tz: &jiff::tz::TimeZone) -> String {
     match jiff::Timestamp::from_millisecond(ms) {
         Ok(ts) => ts
-            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .to_zoned_datetime(tz.clone())
             .strftime("%Y-%m-%dT%H:%M:%S%:z")
             .to_string(),
         Err(_) => ms.to_string(),

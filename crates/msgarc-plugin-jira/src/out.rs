@@ -89,3 +89,6 @@ fn hide(message: &str, secret: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;

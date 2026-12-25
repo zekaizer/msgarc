@@ -158,6 +158,112 @@ fn a_plugin_that_reads_texts_is_asked_nothing_more_once_its_cancel_flag_is_set()
     assert_eq!(texts.text("m2"), None);
 }
 
+/// A plugin that answers `read` with the text `text of <ref>`, as `answer` of its configuration
+/// says: `without` writes no ref, `wrong` another ref, and `twice` the ref asked, two times.
+const READS: &str = r#"
+if request["op"] == "describe":
+    print(json.dumps({"protocol": 2, "name": "script", "kind": "email", "capabilities": {"read": True}}))
+    sys.exit(0)
+answer = request["config"]["answer"]
+for line in iter(sys.stdin.readline, ""):
+    asked = json.loads(line)["ref"]
+    text = {"type": "text", "text": "text of " + asked}
+    if answer == "wrong":
+        text["ref"] = "other"
+    elif answer == "twice":
+        text["ref"] = asked
+    print(json.dumps(text), flush=True)
+    if answer == "twice":
+        print(json.dumps(text), flush=True)
+"#;
+
+/// The texts of m1, m2 and m3 that the plugin `READS` gives, and its log. None without Python.
+fn read_three(answer: &str) -> Option<(Vec<Option<String>>, String)> {
+    let world = World::new();
+    let keys = format!("[source.config]\nanswer = '{answer}'\n");
+    let Some(source) = python_source(&world, "reads", READS, &keys) else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return None;
+    };
+    world.configure_raw(&source);
+    let config = Config::load(&world.dir.path().join("config/msgarc/config.toml")).unwrap();
+    let plugin = ProcessPlugin::for_source(&config, &config.sources[0]).unwrap();
+    let mut texts = plugin.texts(Duration::from_secs(60));
+    let read = ["m1", "m2", "m3"].map(|reference| texts.text(reference));
+    drop(texts);
+    let log = std::fs::read_to_string(world.data().join("logs/plugin-reads.log")).unwrap();
+    Some((read.to_vec(), log))
+}
+
+#[test]
+fn r55_an_answer_for_another_ref_ends_the_read() {
+    let Some((texts, log)) = read_three("wrong") else {
+        return;
+    };
+    assert_eq!(texts, [None, None, None]);
+    assert!(
+        log.contains("[error] read: the answer is for another ref"),
+        "{log}"
+    );
+}
+
+#[test]
+fn r55_a_second_answer_for_one_ref_ends_the_read_at_the_next_ref() {
+    let Some((texts, log)) = read_three("twice") else {
+        return;
+    };
+    assert_eq!(texts, [Some("text of m1".to_string()), None, None]);
+    assert!(
+        log.contains("[error] read: the answer is for another ref"),
+        "{log}"
+    );
+}
+
+#[test]
+fn an_answer_without_a_ref_answers_the_ref_asked_last() {
+    let Some((texts, _)) = read_three("without") else {
+        return;
+    };
+    let expected = ["m1", "m2", "m3"].map(|reference| Some(format!("text of {reference}")));
+    assert_eq!(texts, expected);
+}
+
+#[test]
+fn the_jsonl_plugin_answers_each_ref_with_the_ref() {
+    use std::io::Write;
+    let world = World::new();
+    world.write(
+        "a.jsonl",
+        &[mail("m2", "02", "이영희", "견적", "견적서 첨부합니다")],
+    );
+    let request = json!({"protocol": 2, "op": "read", "source": "old", "cursor": null,
+                         "state_dir": world.dir.path(), "config": {"path": world.input(), "read": true}});
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_msgarc-plugin-jsonl"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for line in [request, json!({"ref": "m2"}), json!({"ref": "m9"})] {
+        writeln!(stdin, "{line}").unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let answers: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            json!({"type": "text", "text": "견적서 첨부합니다", "ref": "m2"}),
+            json!({"type": "error", "code": "gone", "msg": "no line has this id", "ref": "m9"})
+        ]
+    );
+}
+
 #[test]
 fn r26_a_scope_learns_nothing_of_a_cold_source_it_does_not_see() {
     let world = world("restrictions = ['corp']", "");

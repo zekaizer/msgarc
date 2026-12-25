@@ -121,7 +121,8 @@ Shared serving can swap the model under the same name. When vectors from differe
 - With `dim = 0` the endpoint decides the dimension. When the stored `model_id` names the same model and prefixes with another dimension than the endpoint now answers with, the stage marks the stored `model_id` as changed before it stores anything for the new one. `meta` keeps the `dim` setting that the stored `model_id` was made with, so that setting `dim` in the configuration still makes a different space, which the stage embeds without `--reembed`. An archive from before that setting was kept counts as made with `dim = 0`.
 - Once marked as changed, the embed stage ends in failure, semantic search falls back to `unavailable`, and `status` shows the reason.
 - `msgarc run embed --reembed` deletes the vectors of that `model_id` and builds them again; after a change of dimension it builds those of the new `model_id`. They are not rebuilt automatically, so that a full re-embedding load is never put on a shared server without the user knowing.
-- The daemon makes the same comparison before the first semantic search after startup and after each job that ran the embed stage, in one request, and keeps the result until the next such job. A comparison that is not answered, or not sent for want of a turn, is made again by the next search.
+- The vectors of a `model_id` marked as changed, and its mark, are deleted in the transaction that stores the first new vectors of another `model_id`, such as the first batch after a change of dimension. Until then they stay, so a re-embedding that stops before its first batch leaves them. Its stored fixed sentences stay as well, so the comparison still holds if the endpoint serves that `model_id` again.
+- The daemon makes the same comparison before the first semantic search after startup and after each job that ran the embed stage, in one request, and keeps the result until the next such job. A comparison that is not answered, or not sent for want of a turn, is made again by the next search. With `dim = 0` the endpoint can answer it with another dimension than the stored vectors have: that is a changed model, whatever the cosine of the dimensions both have.
 
 ### Content sent to the endpoint (R29)
 
@@ -152,6 +153,7 @@ A failed request is handled as follows.
 - 429 is retried after waiting for the `Retry-After` of the response.
 - On a response saying the batch is too large, the batch size is halved for the rest of that run.
 - Other 4xx responses are not retried. When a batch is refused, its chunks are sent one by one; a chunk the endpoint refuses alone is skipped, counted in the run's report, and tried again on the next run.
+- The error of a refused or failed request gives the status and the length of the answer in bytes, never its body: a server may echo the chunk text or the query there, and the error goes to `job_runs`, `daemon.log` and `status`. An answer of success that is not JSON of the expected shape is described by its length and the line and column where it went wrong, without the values it holds.
 
 ### Backfill and request rate (NFR5)
 

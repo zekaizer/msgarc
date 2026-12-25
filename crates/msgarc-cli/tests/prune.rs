@@ -296,6 +296,61 @@ fn pruned_items_are_gone_from_search_and_stay_gone_when_the_source_sends_them_ag
 }
 
 #[test]
+fn an_item_deleted_at_its_source_is_pruned_and_stays_removed_through_a_full_reingest() {
+    let archive = Archive::new();
+    // The source deleted the first mail of Shop News; its text and originals stay in the archive.
+    archive.world.append(
+        "a.jsonl",
+        &[json!({"type": "delete", "id": "s1"}).to_string()],
+    );
+    archive.world.msgarc(&["run"]).ok();
+    let deleted = "SELECT count(*) FROM items WHERE src_item_id = 's1' AND deleted_at IS NOT NULL AND removed_at IS NULL AND text <> ''";
+    assert_eq!(archive.world.count(deleted), 1);
+    assert_eq!(archive.found("쿠폰"), 0, "a deleted item is not found");
+    assert_eq!(archive.kept().len(), 3);
+
+    let report = archive.json(&[
+        "prune",
+        "items",
+        "--sender",
+        "shop",
+        "--reason",
+        "advertising",
+    ]);
+    assert_eq!(
+        report,
+        json!({"dry_run": false, "items": 2, "attachments": 3, "originals": 2, "bytes": BANNER.len() + COUPON.len(),
+               "shared": 0, "referenced": 0, "freed": BANNER.len() + COUPON.len(), "pending": 0}),
+        "the deleted item is selected like the other"
+    );
+    assert_eq!(archive.kept(), Archive::hashes(&[PLAN]));
+
+    // A full re-ingest sends both mails and the delete again, and the plugin has kept the originals
+    // again: the mails stay removed, and only the mail of Kim stays in the archive.
+    archive.keep(&[BANNER, COUPON]);
+    archive.world.msgarc(&["run", "--full"]).ok();
+    let removed = "SELECT count(*) FROM items WHERE src_item_id IN ('s1', 's2') AND removed_at IS NOT NULL AND deleted_at IS NOT NULL AND text = '' AND title IS NULL AND sender_name IS NULL";
+    assert_eq!(archive.world.count(removed), 2);
+    assert_eq!(archive.world.count("SELECT count(*) FROM items"), 3);
+    assert_eq!(archive.world.count("SELECT count(*) FROM v_items"), 1);
+    assert_eq!(archive.found("특가"), 0);
+    assert_eq!(archive.found("쿠폰"), 0);
+    assert_eq!(archive.found("계획서"), 1);
+    assert_eq!(
+        archive.kept(),
+        Archive::hashes(&[PLAN]),
+        "what was kept again is discarded again"
+    );
+    assert!(
+        archive
+            .audit()
+            .contains("tool=prune_items items=2 attachments=3 originals=2"),
+        "{}",
+        archive.audit()
+    );
+}
+
+#[test]
 fn a_removal_needs_a_condition_and_a_reason() {
     let archive = Archive::new();
     let refused = |args: &[&str]| {

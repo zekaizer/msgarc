@@ -179,7 +179,7 @@ fn a_missing_or_wrong_password_and_a_foreign_cursor_fail_the_run() {
     let missing = pop3_with("fetch", &server.config(), &Value::Null, &[], &[]);
     assert!(!missing.success);
     assert!(
-        missing.stderr.contains(&format!("the password variable {PASSWORD_ENV} is set neither in the request's secrets nor in the environment; list it in the source's secrets")),
+        missing.stderr.contains("the variable that password_env names is set neither in the request's secrets nor in the environment; list it in the source's secrets"),
         "{}",
         missing.stderr
     );

@@ -28,7 +28,7 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 
 | Field | Meaning |
 |---|---|
-| `protocol` | Always `2` for this version |
+| `protocol` | `2` for this version. A plugin answers `describe` whatever number it holds; see [Versions](#versions) |
 | `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, for one with `discard` also `discard`, for one with `annotate` also `annotate`, and for one with `read` also `read` |
 | `source` | The name of the source in the configuration |
 | `cursor` | The `value` of the last cursor the host committed for this source, unchanged. `null` on the first run and on a full re-ingest |
@@ -48,7 +48,7 @@ One line.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `protocol` | yes | `2`. The host refuses any other number |
+| `protocol` | yes | The number the plugin speaks, `2` for this version, whatever number the request holds. The host refuses any other number |
 | `name` | yes | The name of the plugin. It must not be empty |
 | `kind` | yes | The kind of source, such as `chat` or `email`. It must not be empty |
 | `restrictions` | no | Restrictions that every item of the source carries. Default `[]` |
@@ -121,17 +121,20 @@ After the request line the host writes one line with a `ref`, waits for its answ
 {"ref": "9f2c:2097188"}
 ```
 
-Answer each line with one line, and flush it at once:
+Answer each line with one line that names the `ref` it answers, and flush it at once:
 
 ```json
-{"type": "text", "text": "주간회의 자료 공유합니다"}
-{"type": "error", "code": "unavailable", "msg": "the file cannot be read now"}
+{"type": "text", "text": "주간회의 자료 공유합니다", "ref": "9f2c:2097188"}
+{"type": "error", "code": "unavailable", "msg": "the file cannot be read now", "ref": "9f2c:2097188"}
 ```
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `text` | `text` | What `fetch` would write as the `text` of the item now |
-| `error` | `code`, `msg` | The text cannot be read: `gone` when it no longer exists, `unavailable` when it cannot be reached now. `msg` names no file and quotes no content |
+| `text` | `text`, `ref` | What `fetch` would write as the `text` of the item now |
+| `error` | `code`, `msg`, `ref` | The text cannot be read: `gone` when it no longer exists, `unavailable` when it cannot be reached now. `msg` names no file and quotes no content |
+
+- `ref` is the `ref` of the line answered, unchanged. The host compares it: at an answer for another `ref`, such as a second line written for one `ref`, it ends the plugin and treats that text and the texts still missing as unavailable.
+- An answer without `ref`, as a plugin of an earlier release writes, is taken for the `ref` the host wrote last.
 
 Exit with code 0 when stdin ends. The host ends a plugin that takes longer than a few seconds, and treats the texts still missing as unavailable.
 
@@ -301,4 +304,6 @@ A plugin can run on another machine when the configured `plugin` is `ssh` and `a
 
 Version 2 names the restrictions of a source and of an item `restrictions`; version 1 called them `labels`. The host refuses a plugin that answers `1`, and any line that carries a field `labels`: ignored, it would show the items it hides.
 
-A change that an existing plugin cannot satisfy gets a new protocol number. New optional fields do not: the host ignores fields it does not know, and a plugin should do the same with the request.
+A change that an existing plugin cannot satisfy gets a new protocol number. So does a new value of a closed set, which a reader of the earlier number refuses: the `role` of a recipient, `stored` of an attachment, the `code` of an `error`, and the `type` of a line. New optional fields do not: the host ignores fields it does not know, and a plugin should do the same with the request.
+
+Answer `describe` whatever number the request holds, with the number the plugin speaks, so that a later host can learn the plugin's number before it sends other ops; it then sends that number. Refuse every other op of a number the plugin does not speak. A later number keeps the request of `describe` readable for a plugin of this one: it may add fields to it, and keeps those of [The request](#the-request) as they are.

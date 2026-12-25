@@ -24,6 +24,9 @@ use serde_json::Value;
 /// A cursor follows at most this many mails.
 pub const CURSOR_EVERY: usize = 100;
 
+/// The bytes of one mail that a plugin holds; a larger mail is passed over.
+pub const MAX_MAIL_BYTES: usize = 256 * 1024 * 1024;
+
 pub trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
@@ -272,10 +275,10 @@ pub fn annotate(rules: &category::Rules, out: &mut impl Write) -> Result<(), Str
 /// sends none, the environment. Both the password and `user` go into a command line, so neither
 /// may hold a line break.
 pub fn password(user: &str, password_env: &str, secrets: &Secrets) -> Result<String, String> {
+    // A message names the variable only once it is found: password_env may hold the password.
     let password = secrets.var(password_env).map_err(|e| match e {
-        SecretError::NotSet(_) => {
-            format!("the password variable {e}; list it in the source's secrets")
-        }
+        SecretError::NotSet(_) if is_variable_name(password_env) => "the variable that password_env names is set neither in the request's secrets nor in the environment; list it in the source's secrets".to_string(),
+        SecretError::NotSet(_) => "the variable that password_env names is set neither in the request's secrets nor in the environment, and password_env is not a variable name (letters, digits and _): it holds the name of the variable, not the password".to_string(),
         SecretError::NotUnicode(_) => format!("the password variable {e}"),
     })?;
     let breaks = |text: &str| text.contains(['\r', '\n', '\0']);
@@ -286,6 +289,13 @@ pub fn password(user: &str, password_env: &str, secrets: &Secrets) -> Result<Str
         return Err(format!("the password in {password_env} holds a line break"));
     }
     Ok(password)
+}
+
+/// Whether `name` has the form of a variable name: letters, digits and `_`, not starting with a
+/// digit.
+fn is_variable_name(name: &str) -> bool {
+    name.starts_with(|c: char| !c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// A connection to `server`: TLS from the first byte, or plain text to a loopback host only. Reads

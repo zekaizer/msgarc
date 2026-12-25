@@ -10,8 +10,9 @@ pub trait Clock {
         None
     }
 
-    /// The local time zone, in which the scheduler and `status` read `at` times. The system's can
-    /// change while the daemon runs.
+    /// The local time zone: the scheduler reads `at` times in it, and queries, `prune`, the embed
+    /// stage and `status` read and show local times in it. The system's can change while the daemon
+    /// runs.
     fn time_zone(&self) -> jiff::tz::TimeZone {
         jiff::tz::TimeZone::system()
     }

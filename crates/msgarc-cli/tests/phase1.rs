@@ -525,6 +525,29 @@ fn plugin_list_and_check() {
 }
 
 #[test]
+fn plugin_check_shows_every_field_of_the_describe_answer() {
+    let world = World::new();
+    world.configure("", "restrictions = ['corp', 'hr']\nread = true");
+    let checked = world.msgarc(&["plugin", "check", "chat-main"]).ok().stdout;
+    assert_eq!(
+        checked,
+        "plugin jsonl (protocol 2)\nkind chat\nrestrictions corp hr\nincremental true\ndeletes true\nattachments true\ndiscard false\nannotate false\nread true\nannotator -\n"
+    );
+    world.configure(
+        "",
+        &format!(
+            "kind = 'email'\nblobs = {}\ncategories = [{{ category = 'auto/bot', sender = 'bot' }}]",
+            literal(world.dir.path())
+        ),
+    );
+    let checked = world.msgarc(&["plugin", "check", "chat-main"]).ok().stdout;
+    assert_eq!(
+        checked,
+        "plugin jsonl (protocol 2)\nkind email\nrestrictions \nincremental true\ndeletes true\nattachments true\ndiscard true\nannotate true\nread false\nannotator [{\"category\":\"auto/bot\",\"sender\":\"bot\"}]\n"
+    );
+}
+
+#[test]
 fn plugin_check_with_fetch_reads_to_the_first_cursor_and_stores_nothing() {
     let world = World::new();
     std::fs::write(
@@ -803,11 +826,61 @@ fn plugin_isolation_an_unset_secret_fails_the_run_before_the_plugin_starts() {
         world.last_ingest(),
         (
             "failed".to_string(),
-            "the plugin could not be started: the secret MSGARC_TEST_UNSET_SECRET of source \"scripted\" is not set in the environment of msgarc".to_string()
+            "the plugin could not be started: name 1 in secrets of source \"scripted\" is not set in the environment of msgarc".to_string()
         )
     );
     assert!(started(&world, "scripted", "describe"));
     assert!(!started(&world, "scripted", "fetch"));
+}
+
+#[test]
+fn plugin_isolation_a_value_written_in_secrets_reaches_no_message_and_no_log() {
+    // As a user might paste a token in place of the name of its variable; built here so that no
+    // literal of the repository looks like a credential. Without `=` it passes for a name.
+    let value = ["dG9r", "ZW5f", "dmFs", "dWVf", "MTIz"].concat();
+    let world = World::new();
+    let Some(source) = secret_source(
+        &world,
+        "scripted",
+        &format!("secrets = ['MSGARC_TEST_SECRET', '{value}']"),
+    ) else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.daemon_env("MSGARC_TEST_SECRET", "v");
+    world.configure_raw(&source);
+    let run = world.msgarc(&["run", "ingest"]).failed();
+    let unset = "name 2 in secrets of source \"scripted\" is not set in the environment of msgarc";
+    assert_eq!(
+        world.last_ingest(),
+        (
+            "failed".to_string(),
+            format!("the plugin could not be started: {unset}")
+        )
+    );
+    let status = world.msgarc(&["status"]).ok();
+    let checked = Run::from(
+        world
+            .command(&["plugin", "check", "scripted", "--fetch"])
+            .env("MSGARC_TEST_SECRET", "v")
+            .output()
+            .unwrap(),
+    )
+    .failed();
+    assert!(checked.stderr.contains(unset), "{}", checked.stderr);
+    let mut said = vec![
+        run.stdout,
+        run.stderr,
+        status.stdout,
+        checked.stdout,
+        checked.stderr,
+    ];
+    for log in std::fs::read_dir(world.data().join("logs")).unwrap() {
+        said.push(std::fs::read_to_string(log.unwrap().path()).unwrap());
+    }
+    for text in said {
+        assert!(!text.contains(&value), "{text}");
+    }
 }
 
 #[test]
@@ -839,7 +912,7 @@ fn plugin_isolation_plugin_check_needs_a_secret_only_to_fetch() {
     let refused = check(&["plugin", "check", "scripted", "--fetch"], None).failed();
     assert!(
         refused.stderr.contains(
-            "the secret MSGARC_TEST_UNSET_SECRET of source \"scripted\" is not set in the environment of msgarc"
+            "name 1 in secrets of source \"scripted\" is not set in the environment of msgarc"
         ),
         "{}",
         refused.stderr
@@ -877,7 +950,7 @@ fn plugin_isolation_a_secret_that_is_not_utf8_fails_a_fetch_before_the_plugin_st
     .failed();
     assert!(
         refused.stderr.contains(
-            "the secret MSGARC_TEST_BYTES_SECRET of source \"scripted\" is set in the environment of msgarc, but its value is not UTF-8"
+            "name 1 in secrets of source \"scripted\" is set in the environment of msgarc, but its value is not UTF-8"
         ),
         "{}",
         refused.stderr
@@ -1508,6 +1581,54 @@ fn jsonl_restrictions_that_are_not_a_list_of_names_fail_the_run_before_anything_
         assert_eq!(
             world.count("SELECT restriction_mask FROM sources"),
             world.count("SELECT 1 << id FROM restrictions WHERE name = 'corp'")
+        );
+    }
+}
+
+#[test]
+fn a_jsonl_key_it_does_not_know_or_a_value_of_the_wrong_type_fails_every_request_by_name() {
+    let world = World::new();
+    for (keys, said) in [
+        (
+            "restriction = ['corp']",
+            "unknown field `restriction`, expected one of `path`, `kind`",
+        ),
+        ("kind = 1", "kind must be text, not 1"),
+        (
+            "cursor_every = '10'",
+            "cursor_every must be a whole number of at least 1, not \"10\"",
+        ),
+        (
+            "cursor_every = 0",
+            "cursor_every must be a whole number of at least 1, not 0",
+        ),
+        (
+            "synthetic_ids = 'yes'",
+            "synthetic_ids must be true or false, not \"yes\"",
+        ),
+        ("read = 1", "read must be true or false, not 1"),
+        (
+            "categories = 'auto/bot'",
+            "categories must be a list of tables, not \"auto/bot\"",
+        ),
+        (
+            "categories = [{ category = 'auto/bot', sendr = 'bot' }]",
+            "categories: rule 1 has the key \"sendr\"; a rule has category, sender and text",
+        ),
+        (
+            "categories = [{ category = 'auto/bot', sender = 1 }]",
+            "categories: rule 1: sender must be text, not 1",
+        ),
+    ] {
+        world.configure("", keys);
+        let checked = world.msgarc(&["plugin", "check", "chat-main"]).failed();
+        assert!(checked.stdout.is_empty(), "{keys}: {}", checked.stdout);
+        let log = std::fs::read_to_string(world.data().join("logs/plugin-chat-main.log")).unwrap();
+        let last = log.lines().last().unwrap_or_default();
+        assert!(
+            last.starts_with("msgarc-plugin-jsonl: [source.config] is not valid: ")
+                && last.contains(said),
+            "{keys}: {log}"
         );
     }
 }

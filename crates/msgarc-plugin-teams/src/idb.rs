@@ -1081,18 +1081,7 @@ mod tests {
             for entry in snapshot.live(&prefix) {
                 let key = &entry.key[prefix.len()..];
                 let whole = idb.payload(store.id, key, entry.value).unwrap().len();
-                // The length a Snappy stream declares is left as it is: the decoder allocates it
-                // before it reads the stream.
-                let (_, version) = varint(entry.value).unwrap();
-                let declared = match entry.value[version..] {
-                    [0xFF, 0x11, 0x02, ref stream @ ..] => {
-                        version + 2..version + 3 + varint(stream).unwrap().1
-                    }
-                    _ => 0..0,
-                };
-                let offsets = mutations::ends(entry.value.len(), 32)
-                    .into_iter()
-                    .filter(|at| !declared.contains(at));
+                let offsets = mutations::ends(entry.value.len(), 32);
                 for (what, broken) in mutations::mutants(entry.value, offsets) {
                     tried += 1;
                     let panicked = mutations::panic_of(|| {

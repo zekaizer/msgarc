@@ -1336,6 +1336,27 @@ fn the_daemon_refuses_a_folder_of_the_archive_and_files_beside_it_that_others_ca
 
 #[cfg(unix)]
 #[test]
+fn an_archive_lock_that_others_can_change_is_refused_before_it_is_taken() {
+    let world = World::new();
+    world.write("a.jsonl", &[item("1", "하나")]);
+    std::fs::create_dir_all(world.data()).unwrap();
+    chmod(&world.data(), 0o700);
+    // Every user may write the lock, and the test holds it as another user's process would.
+    let lock = world.data().join("archive.db.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    chmod(&lock, 0o666);
+    held.try_lock().unwrap();
+
+    let refused = daemon_refused(&world);
+    assert!(
+        refused.contains("another user") && refused.contains("archive.db.lock"),
+        "the permissions, not the lock: {refused}"
+    );
+    drop(held);
+}
+
+#[cfg(unix)]
+#[test]
 fn plugin_check_keeps_the_folders_and_the_log_it_creates_private() {
     let world = World::new();
     world.write("a.jsonl", &[item("1", "하나")]);

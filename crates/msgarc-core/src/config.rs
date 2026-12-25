@@ -376,7 +376,7 @@ struct RawSource {
     state_dir: Option<String>,
     #[serde(default)]
     env: Vec<String>,
-    #[serde(default, deserialize_with = "secret_names")]
+    #[serde(default)]
     secrets: Vec<String>,
     #[serde(default)]
     config: toml::Table,
@@ -397,36 +397,6 @@ fn self_names<'de, D: serde::Deserializer<'de>>(
         .any(|name| crate::text::normalize(name).trim().is_empty())
     {
         return Err(serde::de::Error::custom("a name in self_names is blank"));
-    }
-    Ok(names)
-}
-
-/// Refused while the file is read, so that the error names the line: a name `std::env::var` cannot
-/// look up, one that every plugin receives in its environment anyway, and one listed twice.
-fn secret_names<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Vec<String>, D::Error> {
-    let names = Vec::<String>::deserialize(deserializer)?;
-    for (at, name) in names.iter().enumerate() {
-        if name.is_empty() || name.contains(['=', '\0']) {
-            return Err(serde::de::Error::custom(format!(
-                "{name:?} in secrets is not a variable name (not empty, no = and no NUL character)"
-            )));
-        }
-        if platform::PLUGIN_ENV
-            .iter()
-            .chain([&platform::PYTHONUTF8])
-            .any(|every| same_variable(every, name))
-        {
-            return Err(serde::de::Error::custom(format!(
-                "{name:?} in secrets is a variable that every plugin receives; it cannot be a secret"
-            )));
-        }
-        if let Some(first) = names[..at].iter().find(|first| same_variable(first, name)) {
-            return Err(serde::de::Error::custom(format!(
-                "{first:?} and {name:?} in secrets name the same variable; list it once"
-            )));
-        }
     }
     Ok(names)
 }
@@ -522,16 +492,41 @@ impl Config {
                     "{restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _)"
                 )));
             }
-            if let Some((env, secret)) = source.env.iter().find_map(|env| {
-                source
-                    .secrets
+            // A name `std::env::var` cannot look up, one that every plugin receives in its
+            // environment anyway, one listed twice and one also in `env`. A message names an entry
+            // by its position, counted from 1: a value written in place of a name must reach no
+            // message and no log.
+            for (at, secret) in source.secrets.iter().enumerate() {
+                let nth = at + 1;
+                if secret.is_empty() || secret.contains(['=', '\0']) {
+                    return Err(fail(format!(
+                        "name {nth} in secrets is not a variable name (not empty, no = and no NUL character)"
+                    )));
+                }
+                if let Some(every) = platform::PLUGIN_ENV
                     .iter()
-                    .find(|secret| same_variable(env, secret))
-                    .map(|secret| (env, secret))
-            }) {
-                return Err(fail(format!(
-                    "{env:?} in env and {secret:?} in secrets name the same variable; list a secret in secrets only"
-                )));
+                    .chain([&platform::PYTHONUTF8])
+                    .find(|every| same_variable(every, secret))
+                {
+                    return Err(fail(format!(
+                        "name {nth} in secrets is {every}, a variable that every plugin receives; it cannot be a secret"
+                    )));
+                }
+                if let Some(first) = source.secrets[..at]
+                    .iter()
+                    .position(|first| same_variable(first, secret))
+                {
+                    return Err(fail(format!(
+                        "names {} and {nth} in secrets name the same variable; list it once",
+                        first + 1
+                    )));
+                }
+                if let Some(env) = source.env.iter().position(|env| same_variable(env, secret)) {
+                    return Err(fail(format!(
+                        "name {} in env and name {nth} in secrets name the same variable; list a secret in secrets only",
+                        env + 1
+                    )));
+                }
             }
             let idle_timeout = Duration::try_from_secs_f64(source.idle_timeout_minutes * 60.0)
                 .ok()
@@ -816,14 +811,28 @@ fn schedule(
                 .collect::<Result<Vec<_>>>()?;
             When::At(times)
         }
-        (None, Some(minutes)) => Duration::try_from_secs_f64(minutes * 60.0)
-            .ok()
-            .filter(|every| *every >= Duration::from_secs(60))
-            .filter(|every| i64::try_from(every.as_millis()).is_ok())
-            .map(When::Every)
-            .ok_or_else(|| {
-                fail("every_minutes must be a number of minutes, 1 or more".to_string())
-            })?,
+        (None, Some(minutes)) => {
+            // Multiplied after the conversion, as `retry_after_minutes`. The scheduler counts in
+            // milliseconds of an i64.
+            let every = Duration::try_from_secs_f64(minutes)
+                .ok()
+                .and_then(|minutes| minutes.checked_mul(60))
+                .filter(|every| i64::try_from(every.as_millis()).is_ok());
+            match every {
+                Some(every) if every >= Duration::from_secs(60) => When::Every(every),
+                None if minutes > 1.0 => {
+                    return Err(fail(format!(
+                        "every_minutes is too large: at most {} minutes",
+                        i64::MAX / 60_000
+                    )));
+                }
+                _ => {
+                    return Err(fail(
+                        "every_minutes must be a number of minutes, 1 or more".to_string(),
+                    ));
+                }
+            }
+        }
         _ => {
             return Err(fail(
                 "exactly one of at or every_minutes must be set".to_string(),
@@ -858,12 +867,24 @@ fn schedule(
             ));
         }
     }
-    let retry_after = Duration::try_from_secs_f64(raw.retry_after_minutes * 60.0)
-        .ok()
-        .filter(|retry| !retry.is_zero())
-        .ok_or_else(|| {
-            fail("retry_after_minutes must be a positive number of minutes".to_string())
-        })?;
+    // Multiplied after the conversion: the f64 product of a number of minutes near the bound rounds
+    // past the range of seconds.
+    let retry_after = match Duration::try_from_secs_f64(raw.retry_after_minutes)
+        .map(|minutes| minutes.checked_mul(60))
+    {
+        Ok(Some(retry)) if !retry.is_zero() => retry,
+        Ok(None) | Err(_) if raw.retry_after_minutes > 0.0 => {
+            return Err(fail(format!(
+                "retry_after_minutes is too large: at most {} minutes",
+                u64::MAX / 60
+            )));
+        }
+        _ => {
+            return Err(fail(
+                "retry_after_minutes must be a positive number of minutes".to_string(),
+            ));
+        }
+    };
     Ok(ScheduleConfig {
         name,
         when,
@@ -1034,42 +1055,50 @@ nested = {{ on = true, names = ['a'] }}
     #[test]
     fn a_secret_is_a_name_that_no_plugin_receives_in_its_environment() {
         let text = |lists: &str| format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\n{lists}\n");
+        let refused = |lists: &str| {
+            let message = config_error(&text(lists));
+            message
+                .strip_prefix("source \"s\": ")
+                .unwrap_or_else(|| panic!("{lists}: {message}"))
+                .to_string()
+        };
         for name in ["''", "'A=B'", "\"A\\u0000B\""] {
-            let message = config_error(&text(&format!("secrets = [{name}]")));
-            assert!(
-                message.contains(
-                    "in secrets is not a variable name (not empty, no = and no NUL character)"
-                ) && message.contains("line 6"),
-                "{name}: {message}"
+            assert_eq!(
+                refused(&format!("secrets = ['B', {name}]")),
+                "name 2 in secrets is not a variable name (not empty, no = and no NUL character)",
+                "{name}"
             );
         }
-        for name in ["'PATH'", "'path'", "'PYTHONUTF8'", "'PythonUtf8'"] {
-            let message = config_error(&text(&format!("secrets = [{name}]")));
-            assert!(
-                message.contains(
-                    "in secrets is a variable that every plugin receives; it cannot be a secret"
-                ) && message.contains("line 6"),
-                "{name}: {message}"
+        for (name, every) in [
+            ("'PATH'", "PATH"),
+            ("'path'", "PATH"),
+            ("'PYTHONUTF8'", "PYTHONUTF8"),
+            ("'PythonUtf8'", "PYTHONUTF8"),
+        ] {
+            assert_eq!(
+                refused(&format!("secrets = [{name}]")),
+                format!(
+                    "name 1 in secrets is {every}, a variable that every plugin receives; it cannot be a secret"
+                ),
+                "{name}"
             );
         }
         for secret in ["MSGARC_IMAP_PASSWORD", "msgarc_imap_password"] {
-            let message = config_error(&text(&format!(
-                "env = ['MSGARC_IMAP_PASSWORD']\nsecrets = ['{secret}']"
-            )));
             assert_eq!(
-                message,
-                format!(
-                    "source \"s\": \"MSGARC_IMAP_PASSWORD\" in env and \"{secret}\" in secrets name the same variable; list a secret in secrets only"
-                )
+                refused(&format!(
+                    "env = ['MSGARC_IMAP_PASSWORD']\nsecrets = ['{secret}']"
+                )),
+                "name 1 in env and name 1 in secrets name the same variable; list a secret in secrets only",
+                "{secret}"
             );
         }
-        for (names, first, second) in [("'A', 'a'", "A", "a"), ("'B', 'C', 'B'", "B", "B")] {
-            let message = config_error(&text(&format!("secrets = [{names}]")));
-            assert!(
-                message.contains(&format!(
-                    "{first:?} and {second:?} in secrets name the same variable; list it once"
-                )) && message.contains("line 6"),
-                "{names}: {message}"
+        for (names, first, second) in [("'A', 'a'", 1, 2), ("'B', 'C', 'B'", 1, 3)] {
+            assert_eq!(
+                refused(&format!("secrets = [{names}]")),
+                format!(
+                    "names {first} and {second} in secrets name the same variable; list it once"
+                ),
+                "{names}"
             );
         }
         let source = &parse(&text("env = ['HTTPS_PROXY']\nsecrets = ['JIRA_TOKEN']"))
@@ -1077,6 +1106,40 @@ nested = {{ on = true, names = ['a'] }}
             .sources[0];
         assert_eq!(source.env, ["HTTPS_PROXY"]);
         assert_eq!(source.secrets, ["JIRA_TOKEN"]);
+    }
+
+    #[test]
+    fn a_value_written_in_secrets_is_in_no_message() {
+        // As a user might paste a token in place of the name of its variable; built here so that
+        // no literal of the repository looks like a credential.
+        let value = ["dG9r", "ZW5f", "dmFs", "dWVf", "MTIz"].concat();
+        let upper = value.to_uppercase();
+        let text = |lists: &str| format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\n{lists}\n");
+        for (lists, expected) in [
+            (
+                format!("secrets = ['{value}==']"),
+                "name 1 in secrets is not a variable name (not empty, no = and no NUL character)",
+            ),
+            (
+                format!("secrets = ['pythonutf8', '{value}==']"),
+                "name 1 in secrets is PYTHONUTF8, a variable that every plugin receives; it cannot be a secret",
+            ),
+            (
+                format!("secrets = ['A', '{value}', '{upper}']"),
+                "names 2 and 3 in secrets name the same variable; list it once",
+            ),
+            (
+                format!("env = ['HTTPS_PROXY', '{value}']\nsecrets = ['{upper}']"),
+                "name 2 in env and name 1 in secrets name the same variable; list a secret in secrets only",
+            ),
+        ] {
+            let message = config_error(&text(&lists));
+            assert!(
+                !message.contains(&value) && !message.contains(&upper),
+                "{lists}: {message}"
+            );
+            assert_eq!(message, format!("source \"s\": {expected}"), "{lists}");
+        }
     }
 
     #[test]
@@ -1382,9 +1445,10 @@ nested = {{ on = true, names = ['a'] }}
             ("every_minutes = 0.5", "every_minutes"),
             ("every_minutes = -5", "every_minutes"),
             ("every_minutes = nan", "every_minutes"),
-            ("every_minutes = inf", "every_minutes"),
-            ("every_minutes = 1e17", "every_minutes"),
-            ("every_minutes = 1e300", "every_minutes"),
+            ("every_minutes = 0.5", "1 or more"),
+            ("every_minutes = inf", "every_minutes is too large"),
+            ("every_minutes = 1e17", "every_minutes is too large"),
+            ("every_minutes = 1e300", "every_minutes is too large"),
             ("every_minutes = 15\nsource = 'chat'", "chat"),
             (
                 "every_minutes = 15\nsource = 'mail'\nstages = ['index']",
@@ -1394,8 +1458,15 @@ nested = {{ on = true, names = ['a'] }}
             let message = config_error(&entry(keys));
             assert!(message.contains(expected), "{keys}: {message}");
         }
-        // The smallest interval is one minute.
+        // The smallest interval is one minute, and the largest one whose milliseconds an i64 holds.
         assert!(parse(&entry("every_minutes = 1")).is_ok());
+        let largest = i64::MAX / 60_000;
+        assert!(parse(&entry(&format!("every_minutes = {largest}"))).is_ok());
+        let message = config_error(&entry(&format!("every_minutes = {}", largest + 1)));
+        assert!(
+            message.contains(&format!("at most {largest} minutes")),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1426,6 +1497,39 @@ nested = {{ on = true, names = ['a'] }}
         assert!(
             config_error(&format!("{BASE}[[schedule]]\nname = ''\nat = ['02:30']\n"))
                 .contains("name")
+        );
+    }
+
+    #[test]
+    fn a_retry_wait_past_its_bound_is_refused_as_too_large() {
+        let entry = |minutes: &str| {
+            format!(
+                "{BASE}[[schedule]]\nname = 'n'\nat = ['02:30']\nretry_after_minutes = {minutes}\n"
+            )
+        };
+        let bound = u64::MAX / 60;
+        for minutes in ["3.1e17", "1e300", "inf"] {
+            let message = config_error(&entry(minutes));
+            assert!(
+                message.contains(&format!(
+                    "retry_after_minutes is too large: at most {bound} minutes"
+                )),
+                "{minutes}: {message}"
+            );
+        }
+        for minutes in ["0", "-1", "-inf", "nan", "1e-12"] {
+            let message = config_error(&entry(minutes));
+            assert!(
+                message.contains("retry_after_minutes must be a positive number of minutes"),
+                "{minutes}: {message}"
+            );
+        }
+        let largest =
+            parse(&entry(&bound.to_string())).map(|config| config.schedules[0].retry_after);
+        // The bound in minutes, as the f64 that it is read as.
+        assert_eq!(
+            largest.map_err(|error| error.to_string()),
+            Ok(Duration::from_secs((bound as f64 as u64) * 60))
         );
     }
 

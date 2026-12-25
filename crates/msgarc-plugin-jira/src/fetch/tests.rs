@@ -619,17 +619,6 @@ impl Sleeper for Recorder {
     }
 }
 
-fn lines(timeline: &Timeline) -> Vec<Value> {
-    timeline
-        .borrow()
-        .iter()
-        .filter_map(|event| match event {
-            Event::Line(value) => Some(value.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 fn sleeps(timeline: &Timeline) -> Vec<u64> {
     timeline
         .borrow()
@@ -664,51 +653,6 @@ fn out(timeline: &Timeline, die_at: Option<usize>) -> Out<Lines> {
         written: 0,
         die_at,
     })
-}
-
-#[test]
-fn a_blocking_operation_follows_a_line() {
-    let timeline = Timeline::default();
-    let mut out = out(&timeline, None);
-    out.before_blocking(|| "first".to_string()).unwrap();
-    assert!(lines(&timeline).is_empty());
-    out.before_blocking(|| "second".to_string()).unwrap();
-    out.before_blocking(|| "third".to_string()).unwrap();
-    out.log("info", "progress").unwrap();
-    out.before_blocking(|| "fourth".to_string()).unwrap();
-    let msgs: Vec<String> = lines(&timeline)
-        .iter()
-        .map(|line| line["msg"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(msgs.len(), 3);
-    assert!(msgs[0].contains("second") && msgs[1].contains("third"));
-    assert_eq!(msgs[2], "progress");
-}
-
-#[test]
-fn no_log_record_holds_the_token_or_the_start_of_it_that_a_cut_left() {
-    let timeline = Timeline::default();
-    let token = "pat-6f1d0e2c9b8a";
-    let mut out = out(&timeline, None).hiding(Some(token.to_string()));
-    out.log(
-        "warn",
-        &format!("403: Authorization: Bearer {token}; again {token}{token}, cut pat-6f, short pat-6 stays"),
-    )
-    .unwrap();
-    assert_eq!(
-        lines(&timeline)[0]["msg"],
-        "403: Authorization: Bearer ***; again ******, cut ***, short pat-6 stays"
-    );
-    assert_eq!(
-        out.hide(&format!("{token} at the start")),
-        "*** at the start"
-    );
-    assert_eq!(out.hide("한글 pat-6f1d0e 끝"), "한글 *** 끝");
-    out.record(&json!({"type": "item", "text": token})).unwrap();
-    assert_eq!(lines(&timeline)[1]["text"], token, "an item is Jira's data");
-
-    let plain = Out::new(Vec::new());
-    assert_eq!(plain.hide("pat-6f1d0e2c9b8a"), "pat-6f1d0e2c9b8a");
 }
 
 /// A request that answers from a script and records itself on the timeline.

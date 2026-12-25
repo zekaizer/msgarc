@@ -573,6 +573,8 @@ struct FakeEmbedState {
     swapped: std::sync::atomic::AtomicBool,
     /// Every request is refused with 401, as with a wrong API key.
     refusing: std::sync::atomic::AtomicBool,
+    /// The body of a refusal, when it is not the default one.
+    refusal: std::sync::Mutex<Option<String>>,
 }
 
 const TOPICS: [&[&str]; 4] = [
@@ -646,7 +648,12 @@ impl FakeEmbedder {
                     state.inputs.lock().unwrap().extend(inputs.iter().cloned());
                     let mut stream = reader.into_inner();
                     if state.refusing.load(Ordering::SeqCst) {
-                        let answer = r#"{"error": "invalid api key"}"#;
+                        let answer = state
+                            .refusal
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| r#"{"error": "invalid api key"}"#.to_string());
                         let _ = write!(
                             stream,
                             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
@@ -680,6 +687,12 @@ impl FakeEmbedder {
     /// Refuses every request from now on, or answers again.
     pub fn refuse(&self, refusing: bool) {
         self.state.refusing.store(refusing, Ordering::SeqCst);
+    }
+
+    /// Refuses every request from now on, with `body` as the text of the answer.
+    pub fn refuse_with(&self, body: &str) {
+        *self.state.refusal.lock().unwrap() = Some(body.to_string());
+        self.refuse(true);
     }
 
     /// Every text it was asked to embed.

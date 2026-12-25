@@ -450,8 +450,18 @@ pub struct SearchResult {
     /// The cold sources that the request did not search and that may hold matches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cold: Vec<ColdMatches>,
+    /// By relevance: the hits left out because each alone is larger than an answer may be, in the
+    /// order of the ranking. `context` reads each from its `anchor_item_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hits_too_large: Vec<HitTooLarge>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+/// A hit that no answer can hold, by the item that `context` reads it from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HitTooLarge {
+    pub anchor_item_id: i64,
 }
 
 /// What the index of a cold source says of a request that did not search it.

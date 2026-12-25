@@ -64,7 +64,7 @@ fn an_archive_of_schema_2_keeps_its_attachments_as_rows() {
         .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
+    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 12);
     assert_eq!(
         attachment_rows(&store),
         [

@@ -197,6 +197,7 @@ CREATE TABLE job_runs (
   error       TEXT,
   warnings    INTEGER NOT NULL DEFAULT 0  -- `log` records of level 'warn' that the plugin of the run wrote
 );
+CREATE INDEX job_runs_last ON job_runs (stage, source_id);  -- schema 12: `status` reads the latest run of each stage and source
 
 CREATE TABLE schedule_state (
   entry           TEXT PRIMARY KEY,
@@ -234,7 +235,7 @@ WHERE i.deleted_at IS NULL;
 - `item_attachments`: one row per attachment. Before schema 3 the list was a JSON column of `items`; the migration turns it into rows, and drops a list that is not a JSON array and an element that is not an object, so that a damaged column cannot keep the archive from opening. The rows are not part of `content_hash`: an item that arrives again with the same text and another attachment list gets the new rows and is not chunked again. It is indexed again when the names of its attachments changed, since the index holds them ([What is indexed](indexing.md#what-is-indexed)). `ref` means something to the plugin of the source only.
 - `items.removed_at`: set when the user removed the item. The row then holds an empty `text`, no title, sender, folder, `extra` or `reply_to`, an empty `content_hash`, and `deleted_at`; its recipients, attachments, reactions and `edited_ms` are gone. What stays, `src_item_id`, the container and `ts_ms`, recognizes the item when its source sends it again, and it is then not stored. A `deleted_at` without `removed_at` is a deletion at the source, which a later `item` record undoes. Such a row keeps its text and attachments, so `msgarc prune` and `msgarc usage` select it by the same conditions as any other item; the queries and `msgarc attachment` leave it out.
 - `item_attachments.removed_at`: set when the user removed the original. `stored` and `ref` are then NULL and `hash` stays, so that the same file is recognized when the item arrives again; it stays removed.
-- `discards`: an owned original goes here in the transaction that removes its last attachment in the source, and leaves when the plugin answered `discard`. An attachment of an item deleted at the source still counts as one that needs the original.
+- `discards`: an owned original goes here in the transaction that removes its last attachment in the source, and leaves when the plugin answered `discard`. An attachment of an item deleted at the source still counts as one that needs the original. A known limit: an ingest that replaces the attachment list of an item puts nothing here, so an owned original that no attachment of the source names afterwards stays with its plugin. `msgarc usage` does not count it, and a removal of the item does not reach it, since the item no longer names it.
 - `item_reactions` and `items.edited_ms` (R52): what the source shows of the reactions to an item and of its last edit. Neither is part of `content_hash`, the index or a chunk. A record with `reactions` replaces the rows of its item: a row stated again keeps its `observed_ms`, which is when the run that first stored it ran, so `observed_ms` bounds from above when the reaction was made. `pos` is the place of the reaction in the record that last stated it; a line orders reactions by `coalesce(ts_ms, observed_ms)` and then `pos`. A record with `edited_ts` replaces `edited_ms`. A removed item has neither.
 - `items.seq`: the order within one timestamp. The order within a container is always determined by `(ts_ms, seq, id)`. This avoids relying on insertion order for sources that give only minute-resolution timestamps.
 - `items.reply_to`: the `src_item_id` of the parent item. If the parent is not in the archive, the link is left broken. Child lookups use the `items_reply` index.
@@ -253,7 +254,7 @@ WHERE i.deleted_at IS NULL;
 
 ## Migrations
 
-- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 11.
+- The schema version is managed with `PRAGMA user_version`, and migrations are applied in order when the daemon starts. The version is 12.
 - The index files of cold sources ([Cold archive](cold-archive.md#storage)) are migrated when the daemon starts, right after `archive.db`, and by each ingest of their source. A file that fails is named in `daemon.log` and left as it is; the queries that read it fail with an error that names it. A missing file is not created: the next ingest of its source builds it.
 - Derived index versions are kept in `meta`: `tokenizer_version`, and `chunk_fingerprint`, which holds the chunker version with the chunk settings. If one differs from what the code and the configuration give, only that index is rebuilt.
 

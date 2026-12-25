@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use super::contract::{Matched, SearchHit, Semantic};
 use super::*;
 use crate::clock::Clock;
 use crate::config::{ChunkConfig, Config};
@@ -215,6 +216,21 @@ impl World {
             .0
     }
 
+    /// Indexes and embeds what was stored since.
+    fn index_and_embed(&self) {
+        index(&self.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+        embed(
+            &self.store,
+            &self.config,
+            &self.source.embedder,
+            &Fixed,
+            &KST,
+            EmbedOptions::default(),
+            &crate::pipeline::Job::cli(),
+        )
+        .unwrap();
+    }
+
     fn text(&self, id: i64) -> String {
         self.store
             .conn()
@@ -234,6 +250,32 @@ fn of(items: &[(String, String, bool, bool)]) -> Vec<(&str, &str, bool, bool)> {
         .iter()
         .map(|(a, b, c, d)| (a.as_str(), b.as_str(), *c, *d))
         .collect()
+}
+
+/// An item of 홍길동 in the container `container` named `name`.
+fn item(container: &str, name: &str, id: &str, ts_ms: i64, text: &str) -> NewItem {
+    NewItem {
+        container_aliases: Vec::new(),
+        reference: None,
+        src_item_id: id.into(),
+        container_id: container.into(),
+        container_name: Some(name.into()),
+        sender_id: None,
+        sender_name: "홍길동".into(),
+        ts_ms,
+        seq: None,
+        title: None,
+        text: text.into(),
+        reply_to: None,
+        attachments: vec![],
+        extra: None,
+        recipients: vec![],
+        folder: None,
+        restriction_mask: 0,
+        category: None,
+        edited_ms: None,
+        reactions: None,
+    }
 }
 
 #[test]
@@ -472,6 +514,85 @@ fn r33_semantic_hits_meet_the_recipient_and_folder_filters() {
 }
 
 #[test]
+fn r7_semantic_hits_meet_the_container_id_source_and_kind_filters() {
+    // `진료` is in no text, so every hit is found by meaning: `a` in `room` and `b` in `room2` of the
+    // chat, `c` in a mail of another source and kind.
+    let mut w = world(&of(&[plain("a", "정형외과 예약함")]));
+    let chat = w.store.source("chat-main").unwrap().unwrap().id;
+    let mail = w
+        .store
+        .create_source("mail-main", "email", "fake", 0)
+        .unwrap()
+        .id;
+    w.config
+        .sources
+        .push(crate::config::tests::source("mail-main", &[]));
+    let tx = w.store.begin().unwrap();
+    tx.upsert_item(
+        chat,
+        &item("room2", "회사방", "b", DAY + HOUR, "치과 다녀옴"),
+        0,
+        false,
+    )
+    .unwrap();
+    tx.upsert_item(
+        mail,
+        &item("thread", "검진 안내", "c", DAY + 2 * HOUR, "검진 결과 나옴"),
+        0,
+        false,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    w.index_and_embed();
+    let container = |id: &str| -> i64 {
+        w.store
+            .conn()
+            .query_row(
+                "SELECT id FROM containers WHERE src_container_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let found = |args: serde_json::Value| -> Vec<String> {
+        let mut anchors = meaning_anchors(&w, args);
+        anchors.sort();
+        anchors
+    };
+    assert_eq!(found(json!({"query": "진료"})), ["a", "b", "c"]);
+    assert_eq!(
+        found(json!({"query": "진료", "source": "mail-main"})),
+        ["c"]
+    );
+    assert_eq!(
+        found(json!({"query": "진료", "source": ["chat-main"]})),
+        ["a", "b"]
+    );
+    assert_eq!(found(json!({"query": "진료", "kind": "email"})), ["c"]);
+    assert_eq!(found(json!({"query": "진료", "kind": "chat"})), ["a", "b"]);
+    assert_eq!(
+        found(json!({"query": "진료", "container_id": container("room2")})),
+        ["b"]
+    );
+    assert_eq!(
+        found(json!({
+            "query": "진료",
+            "container_id": [container("room"), container("thread")]
+        })),
+        ["a", "c"]
+    );
+    assert!(
+        found(json!({
+            "query": "진료",
+            "kind": "chat",
+            "container_id": container("thread")
+        }))
+        .is_empty(),
+        "the container is in a source of another kind"
+    );
+}
+
+#[test]
 fn r5_a_question_in_other_words_is_found_by_meaning() {
     let items = [
         plain("a", "아빠 정형외과 예약 화요일 4시로 바꿨어"),
@@ -707,30 +828,6 @@ fn the_matches_of_one_chunk_take_one_keyword_rank() {
 
 #[test]
 fn chunks_of_the_same_text_are_one_unit_with_one_rank_in_each_ranking() {
-    fn item(container: &str, name: &str, id: &str, ts_ms: i64, text: &str) -> NewItem {
-        NewItem {
-            container_aliases: Vec::new(),
-            reference: None,
-            src_item_id: id.into(),
-            container_id: container.into(),
-            container_name: Some(name.into()),
-            sender_id: None,
-            sender_name: "홍길동".into(),
-            ts_ms,
-            seq: None,
-            title: None,
-            text: text.into(),
-            reply_to: None,
-            attachments: vec![],
-            extra: None,
-            recipients: vec![],
-            folder: None,
-            restriction_mask: 0,
-            category: None,
-            edited_ms: None,
-            reactions: None,
-        }
-    }
     // By meaning to `회의`: the same text in three rooms of one name first, then `미팅 끝나고 저녁`,
     // then the two keyword matches, which hold two more topics.
     let same = "미팅 일정 잡자";
@@ -752,17 +849,7 @@ fn chunks_of_the_same_text_are_one_unit_with_one_rank_in_each_ranking() {
         .unwrap();
     }
     tx.commit().unwrap();
-    index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
-    embed(
-        &w.store,
-        &w.config,
-        &w.source.embedder,
-        &Fixed,
-        &KST,
-        EmbedOptions::default(),
-        &crate::pipeline::Job::cli(),
-    )
-    .unwrap();
+    w.index_and_embed();
     let copies: i64 = w
         .store
         .conn()

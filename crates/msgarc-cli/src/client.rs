@@ -42,7 +42,8 @@ pub(crate) fn call(
             Ok(Some(ExitCode::from(NOT_RUNNING)))
         }
         Err(error) => {
-            eprintln!("error: {error}");
+            // A garbled answer is quoted, and the answer may hold what a plugin wrote.
+            eprintln!("error: {}", printable(&error.to_string()));
             Ok(Some(ExitCode::FAILURE))
         }
     }

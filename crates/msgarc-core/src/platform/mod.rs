@@ -341,6 +341,10 @@ pub(crate) mod testing {
     /// The start of an absolute path, as a literal for `concat!`: a drive on Windows, nothing on Unix.
     pub(crate) use imp::root;
 
+    /// Whether a database file that a connection holds open can be removed. Windows refuses it:
+    /// SQLite opens the file without `FILE_SHARE_DELETE`.
+    pub(crate) const OPEN_DATABASES_CAN_BE_REMOVED: bool = imp::OPEN_DATABASES_CAN_BE_REMOVED;
+
     /// A control address that no other test of this process uses: a socket in `dir` on Unix, a pipe
     /// named after the process on Windows.
     pub(crate) fn control_address(dir: &Path) -> super::control::Address {

@@ -2,7 +2,7 @@
 //!
 //! `items` is the canonical data. `items_fts` is derived from it and can be rebuilt.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -37,10 +37,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("schema_v9.sql"),
     include_str!("schema_v10.sql"),
     include_str!("schema_v11.sql"),
+    include_str!("schema_v12.sql"),
 ];
 
 pub struct Store {
     conn: Connection,
+    /// The file, as the caller named it.
+    path: PathBuf,
     /// The number of this file where it is the index of a cold source (ADR 0021).
     cold: Option<i64>,
     /// What reads the texts of a cold source, for the length of one query.
@@ -56,26 +59,39 @@ impl Store {
     /// A DB on a network filesystem is opened with an exclusive lock, which makes WAL work without
     /// shared memory; no other process can open it while this one runs.
     pub fn open(path: &Path) -> Result<Store> {
-        let exclusive = crate::platform::is_network_path(path);
-        Store::open_with(path, exclusive)
+        Store::open_as(path, "the archive")
     }
 
-    fn open_with(path: &Path, exclusive: bool) -> Result<Store> {
+    /// Opens `path` as [`Store::open`] does; `what` names the file in an error.
+    fn open_as(path: &Path, what: &str) -> Result<Store> {
+        let exclusive = crate::platform::is_network_path(path);
+        Store::open_with(path, exclusive, what)
+    }
+
+    fn open_with(path: &Path, exclusive: bool, what: &str) -> Result<Store> {
         let conn = Connection::open(path)?;
         if exclusive {
             // Must precede the first access to the file.
             conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         }
-        Store::configure(conn)
+        Store::configure(conn, path, what)
     }
 
     /// A connection that only reads, beside the writer. The writer has already brought the schema up
-    /// to date; this one refuses any other version.
+    /// to date; this one refuses any other version. A missing file is an [`Error::Io`] of the kind
+    /// `NotFound`.
     pub fn open_read(path: &Path) -> Result<Store> {
         // Without the flag that creates a missing file.
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)?;
+        let conn =
+            Connection::open_with_flags(path, flags).map_err(|error| match path.try_exists() {
+                Ok(false) => Error::Io(
+                    format!("opening {}", path.display()),
+                    std::io::ErrorKind::NotFound.into(),
+                ),
+                _ => error.into(),
+            })?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
@@ -88,15 +104,19 @@ impl Store {
                 MIGRATIONS.len()
             )));
         }
-        Store::of(conn)
+        Store::of(conn, path)
     }
 
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> Result<Store> {
-        Store::configure(Connection::open_in_memory()?)
+        Store::configure(
+            Connection::open_in_memory()?,
+            Path::new(":memory:"),
+            "the archive",
+        )
     }
 
-    fn configure(mut conn: Connection) -> Result<Store> {
+    fn configure(mut conn: Connection, path: &Path, what: &str) -> Result<Store> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -108,7 +128,7 @@ impl Store {
         let version = usize::try_from(version).unwrap_or(usize::MAX);
         if version > MIGRATIONS.len() {
             return Err(Error::Config(format!(
-                "the archive has schema version {version}, newer than this build supports ({})",
+                "{what} has schema version {version}, newer than this build supports ({})",
                 MIGRATIONS.len()
             )));
         }
@@ -118,12 +138,13 @@ impl Store {
             tx.pragma_update(None, "user_version", index as i64 + 1)?;
             tx.commit()?;
         }
-        Store::of(conn)
+        Store::of(conn, path)
     }
 
-    fn of(conn: Connection) -> Result<Store> {
+    fn of(conn: Connection, path: &Path) -> Result<Store> {
         let mut store = Store {
             conn,
+            path: path.to_path_buf(),
             cold: None,
             reading: Default::default(),
             sender_names: Default::default(),

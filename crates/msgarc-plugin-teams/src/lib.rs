@@ -60,25 +60,30 @@ struct Sourced {
     /// Global metadata, the metadata of each of the account's databases, and every store read.
     /// Damage that touches one of them fails `fetch` for the account.
     stores: Vec<StoreId>,
+    /// The values of the records decoded that the decoding skipped without reading them.
+    skipped: v8::Skipped,
 }
 
 /// How a record of a store of the family is decoded and merged into its account, from its sequence
-/// and its V8 payload.
-type Offer = fn(&mut Account, u64, &[u8]) -> Result<(), v8::Error>;
+/// and its V8 payload, with the values the decoding skipped without reading them.
+type Offer = fn(&mut Account, u64, &[u8]) -> Result<v8::Skipped, v8::Error>;
 
 /// The stores read, each family with what its records are.
 const FAMILIES: [((&str, &str), Offer); 3] = [
     (CHAINS, |account, sequence, payload| {
-        account.offer_chain(sequence, v8::from_slice(payload)?);
-        Ok(())
+        let (chain, skipped) = v8::from_slice_skipping(payload)?;
+        account.offer_chain(sequence, chain);
+        Ok(skipped)
     }),
     (CONVERSATIONS, |account, sequence, payload| {
-        account.offer_conversation(sequence, v8::from_slice(payload)?);
-        Ok(())
+        let (conversation, skipped) = v8::from_slice_skipping(payload)?;
+        account.offer_conversation(sequence, conversation);
+        Ok(skipped)
     }),
     (PROFILES, |account, sequence, payload| {
-        account.offer_profile(sequence, v8::from_slice(payload)?);
-        Ok(())
+        let (profile, skipped) = v8::from_slice_skipping(payload)?;
+        account.offer_profile(sequence, profile);
+        Ok(skipped)
     }),
 ];
 
@@ -246,8 +251,8 @@ impl Cache {
     /// The counts that `--stats` prints, one `key: value` per line: files and bytes read, reads,
     /// unfinished log records, damage by kind, each kind that has any followed by the reason of its
     /// first; then for each account, as `account 1`, `account 2` in the order of their keys, the
-    /// lines of `Account::stats` and the damage that touches it. Never a name, an id, a title or a
-    /// text.
+    /// lines of `Account::stats`, the values of its records left unread by their tag, and the
+    /// damage that touches it. Never a name, an id, a title or a text.
     pub fn stats(&self) -> impl fmt::Display + '_ {
         Stats(self)
     }
@@ -306,7 +311,10 @@ impl Cache {
                     let (kind, reason) = match stored.payload {
                         Ok(payload) => {
                             match (family.offer)(&mut sourced.account, stored.sequence, &payload) {
-                                Ok(()) => continue,
+                                Ok(skipped) => {
+                                    sourced.skipped += skipped;
+                                    continue;
+                                }
                                 Err(error @ v8::Error::Format(_)) => {
                                     (Kind::Value, error.to_string())
                                 }
@@ -511,6 +519,9 @@ impl fmt::Display for Stats<'_> {
         for (number, sourced) in (1..).zip(cache.accounts.values()) {
             writeln!(f, "account {number}:")?;
             write!(f, "{}", sourced.account.stats())?;
+            for (tag, count) in sourced.skipped.by_tag() {
+                writeln!(f, "values left unread with {tag}: {count}")?;
+            }
             writeln!(f, "damage touching it: {}", cache.touching(sourced).len())?;
         }
         Ok(())
@@ -638,12 +649,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_record_that_does_not_decode_fails_its_account_and_no_other() {
+    /// The committed cache with `value` in place of the record of `noteB`, the one chain of the
+    /// second account.
+    fn with_second_note(value: &[u8]) -> Cache {
         let blobs = golden().with_extension("blob");
         let whole = Cache::snapshot(&golden(), &blobs, Decoding::All, &mut || {}).unwrap();
-        // A value of IndexedDB version 0 in Blink's envelope of version 20, which has no trailer.
-        let enveloped = |v8: &[u8]| [&[0, 0xFF, 20][..], v8].concat();
+        let note = "Note in the second tenant".as_bytes();
+        let entries: Vec<(&[u8], &[u8])> = whole
+            .live(&[])
+            .map(|entry| {
+                let of_note = entry.value.windows(note.len()).any(|bytes| bytes == note);
+                (entry.key, if of_note { value } else { entry.value })
+            })
+            .collect();
+        let snapshot = holding("idb_cmp1", &entries);
+        Cache::decode(&snapshot, &blobs, 1, Decoding::All).unwrap()
+    }
+
+    /// A value of IndexedDB version 0 in Blink's envelope of version 20, which has no trailer.
+    fn enveloped(v8: &[u8]) -> Vec<u8> {
+        [&[0, 0xFF, 20][..], v8].concat()
+    }
+
+    #[test]
+    fn a_record_that_does_not_decode_fails_its_account_and_no_other() {
         for (value, kind) in [
             // A string where a reply chain is an object.
             (
@@ -654,18 +683,7 @@ mod tests {
             (enveloped(&[0xFF, 15, b'\\']), "undecodable values"),
             (vec![0, 0], "undecodable values"),
         ] {
-            // The record of `noteB`: the one chain of the second account.
-            let note = "Note in the second tenant".as_bytes();
-            let entries: Vec<(&[u8], &[u8])> = whole
-                .live(&[])
-                .map(|entry| {
-                    let of_note = entry.value.windows(note.len()).any(|bytes| bytes == note);
-                    (entry.key, if of_note { &value[..] } else { entry.value })
-                })
-                .collect();
-            let snapshot = holding("idb_cmp1", &entries);
-            let cache = Cache::decode(&snapshot, &blobs, 1, Decoding::All).unwrap();
-
+            let cache = with_second_note(&value);
             let error = cache.fetch(Some(SECOND), None).unwrap_err();
             assert!(error.contains(&format!("{kind}: 1")), "{error}");
             assert_eq!(
@@ -680,6 +698,33 @@ mod tests {
                 .collect();
             assert_eq!(touched, ["damage touching it: 0", "damage touching it: 1"]);
         }
+    }
+
+    #[test]
+    fn a_value_nobody_reads_counts_by_its_tag_in_its_account_and_fails_nothing() {
+        // A chain without messages and with an Error in a field nobody reads.
+        let cache = with_second_note(&enveloped(
+            b"\xFF\x0Fo\"\x0EconversationId\"\x0848:notes\"\x0CreplyChainId\"\x011\"\x07failurerm\"\x01x.{\x03",
+        ));
+        cache.fetch(Some(SECOND), None).unwrap();
+        let stats = cache.stats().to_string();
+        let unread = |number: usize| -> Vec<String> {
+            section(&stats, number)
+                .into_iter()
+                .filter(|line| line.starts_with("values left unread"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let counts = |errors: u64| {
+            [
+                format!("values left unread with the V8 tag r (Error): {errors}"),
+                "values left unread with the V8 tag ~ (resizable array buffer): 0".to_owned(),
+                "values left unread with the Blink tag i (Blob): 0".to_owned(),
+                "values left unread with the Blink tag e (File): 0".to_owned(),
+            ]
+        };
+        assert_eq!(unread(1), counts(0), "{stats}");
+        assert_eq!(unread(2), counts(1), "{stats}");
     }
 
     /// The count of present records of each object store, by database name and store name.
@@ -789,7 +834,11 @@ mod tests {
 
     #[test]
     fn a_reply_chain_decodes_from_v8_in_the_forms_teams_writes_a_field() {
-        for name in ["reply chain in other forms", "reply chain of sparse arrays"] {
+        for name in [
+            "reply chain in other forms",
+            "reply chain of sparse arrays",
+            "reply chain with holes in its files",
+        ] {
             let vector = v8::tests::vector(name);
             let chain: ReplyChain =
                 v8::from_slice(&vector.payload()).unwrap_or_else(|error| panic!("{name}: {error}"));
