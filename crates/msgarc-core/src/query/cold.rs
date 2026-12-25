@@ -60,6 +60,23 @@ fn covers_cold(args: &SearchArgs) -> bool {
     args.source.is_none() && args.container_id.is_none() && args.cursor.is_none()
 }
 
+/// Runs `work` on the index file `number`, which is refused where it is not that file.
+fn on_file<T>(
+    files: &dyn ColdFiles,
+    number: i64,
+    work: impl FnOnce(&Store) -> QueryResult<T>,
+) -> QueryResult<T> {
+    let mut work = Some(work);
+    let mut out = None;
+    files.with(number, &mut |store| {
+        if let Some(work) = work.take() {
+            let checked = store.check_cold(number).map_err(QueryError::from);
+            out = Some(checked.and_then(|()| work(store)));
+        }
+    })?;
+    out.expect("the files run the work they are given")
+}
+
 impl Archive<'_> {
     /// The cold source that answers the request: the one it names, or the one its ids are in. None
     /// where the archive answers, which also refuses a request that is malformed and one that names
@@ -132,14 +149,10 @@ impl Archive<'_> {
         let files = self
             .cold
             .expect("a cold source was found through the files");
-        let mut texts = Some(files.texts(&source.name)?);
-        let mut answer = None;
-        files.with(source.number, &mut |store| {
-            let Some(texts) = texts.take() else { return };
-            let call = || self.on(store).call(allow, tool, args.clone());
-            answer = Some(store.reading(texts, call));
-        })?;
-        answer.expect("the files run the work they are given")
+        let texts = files.texts(&source.name)?;
+        on_file(files, source.number, |store| {
+            store.reading(texts, || self.on(store).call(allow, tool, args.clone()))
+        })
     }
 
     /// What the `sender` of `args` resolves against: `names`, and the sender names of the cold
@@ -161,13 +174,12 @@ impl Archive<'_> {
         }
         let mut cold = Vec::new();
         for number in visible.sources.iter().filter_map(|source| source.cold) {
-            let _ = files.with(number, &mut |store| {
+            let read = on_file(files, number, |store| {
                 let archive = self.on(store);
-                let read = archive
-                    .visible(allow)
-                    .and_then(|visible| archive.sender_names(&visible, args, &[]));
-                cold.extend(read.ok());
+                let visible = archive.visible(allow)?;
+                archive.sender_names(&visible, args, &[])
             });
+            cold.extend(read.ok());
         }
         Arc::new(names.and(&cold))
     }
@@ -189,11 +201,11 @@ impl Archive<'_> {
         let mut matches = Vec::new();
         for source in &visible.sources {
             let Some(number) = source.cold else { continue };
-            let mut up_to = 0;
             // An argument that names nothing in this source, such as a sender, matches nothing.
-            let _ = files.with(number, &mut |store| {
-                up_to = self.on(store).candidates(allow, args).unwrap_or(0);
-            });
+            let up_to = on_file(files, number, |store| {
+                self.on(store).candidates(allow, args)
+            })
+            .unwrap_or(0);
             if up_to > 0 {
                 matches.push(ColdMatches {
                     source: source.name.clone(),
@@ -227,13 +239,10 @@ impl Archive<'_> {
         source: &SourceInfo,
         number: i64,
     ) -> SourceSummary {
-        let mut summary = None;
-        if let Some(files) = self.cold {
-            let _ = files.with(number, &mut |store| {
-                let listed = self.on(store).sources(allow).ok();
-                summary = listed.and_then(|listed| listed.sources.into_iter().next());
-            });
-        }
+        let listed = self
+            .cold
+            .and_then(|files| on_file(files, number, |store| self.on(store).sources(allow)).ok());
+        let summary = listed.and_then(|listed| listed.sources.into_iter().next());
         let summary = summary.unwrap_or_else(|| SourceSummary {
             name: source.name.clone(),
             kind: source.kind.clone(),
@@ -815,6 +824,37 @@ mod tests {
             "the texts not read may hold it"
         );
         assert!(world.read.get() <= 2_000, "{}", world.read.get());
+    }
+
+    #[test]
+    fn an_index_file_of_another_number_is_refused_with_its_name_and_left_out() {
+        let world = World::new(mails());
+        let (first, second) = (world.file(1), world.file(2));
+        std::fs::remove_file(&first).unwrap();
+        std::fs::copy(&second, &first).unwrap();
+
+        let request = json!({"query": "견적서", "source": "cold"});
+        let error = world.ask(&Allow::All, Tool::Search, request).unwrap_err();
+        let QueryError::Archive(detail) = &error else {
+            panic!("{error:?}")
+        };
+        let detail = detail.to_string();
+        assert!(
+            detail.contains(&first.display().to_string()) && detail.contains("number \"2\""),
+            "{detail}"
+        );
+        assert_eq!(
+            world.all(Tool::Search, json!({"query": "견적서"}))["cold"],
+            json!([{"source": "other", "up_to": 2}])
+        );
+        let answer = world.all(Tool::Sources, json!({}));
+        let names: Vec<(&str, i64)> = answer["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["name"].as_str().unwrap(), s["items"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(names, [("cold", 0), ("hot", 6), ("other", 6)]);
     }
 
     #[test]

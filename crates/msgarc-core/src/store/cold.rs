@@ -30,21 +30,31 @@ impl Store {
     /// file takes the number; a file of another number is refused.
     pub fn open_cold(path: &Path, number: i64) -> Result<Store> {
         let mut store = Store::open_as(path, &format!("the index file {}", path.display()))?;
-        if let Some(found) = store.meta(COLD_NO)?
-            && found != number.to_string()
-        {
-            return Err(Error::Config(format!(
-                "{} is the index file of cold source number {found:?}, not {number}; delete it, and the next ingest of the source builds it again",
-                path.display()
-            )));
-        }
-        if store.cold.is_none() {
+        if store.meta(COLD_NO)?.is_none() {
             let tx = store.begin()?;
             tx.set_meta(COLD_NO, &number.to_string())?;
             tx.commit()?;
             store.cold = Some(number);
         }
+        store.check_cold(number)?;
         Ok(store)
+    }
+
+    /// Refuses this file unless it is the index file `number` of a cold source, with an error that
+    /// names the file.
+    pub fn check_cold(&self, number: i64) -> Result<()> {
+        let found = self.meta(COLD_NO)?;
+        if found == Some(number.to_string()) {
+            return Ok(());
+        }
+        let what = match found {
+            Some(found) => format!("the index file of cold source number {found:?}, not {number}"),
+            None => format!("not the index file of cold source number {number}"),
+        };
+        Err(Error::Config(format!(
+            "{} is {what}; delete it, and the next ingest of the source builds it again",
+            self.path.display()
+        )))
     }
 
     /// Whether this is the index of a cold source, which holds no text.

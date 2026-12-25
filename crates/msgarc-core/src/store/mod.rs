@@ -2,7 +2,7 @@
 //!
 //! `items` is the canonical data. `items_fts` is derived from it and can be rebuilt.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -41,6 +41,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 
 pub struct Store {
     conn: Connection,
+    /// The file, as the caller named it.
+    path: PathBuf,
     /// The number of this file where it is the index of a cold source (ADR 0021).
     cold: Option<i64>,
     /// What reads the texts of a cold source, for the length of one query.
@@ -71,7 +73,7 @@ impl Store {
             // Must precede the first access to the file.
             conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         }
-        Store::configure(conn, what)
+        Store::configure(conn, path, what)
     }
 
     /// A connection that only reads, beside the writer. The writer has already brought the schema up
@@ -93,15 +95,19 @@ impl Store {
                 MIGRATIONS.len()
             )));
         }
-        Store::of(conn)
+        Store::of(conn, path)
     }
 
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> Result<Store> {
-        Store::configure(Connection::open_in_memory()?, "the archive")
+        Store::configure(
+            Connection::open_in_memory()?,
+            Path::new(":memory:"),
+            "the archive",
+        )
     }
 
-    fn configure(mut conn: Connection, what: &str) -> Result<Store> {
+    fn configure(mut conn: Connection, path: &Path, what: &str) -> Result<Store> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -123,12 +129,13 @@ impl Store {
             tx.pragma_update(None, "user_version", index as i64 + 1)?;
             tx.commit()?;
         }
-        Store::of(conn)
+        Store::of(conn, path)
     }
 
-    fn of(conn: Connection) -> Result<Store> {
+    fn of(conn: Connection, path: &Path) -> Result<Store> {
         let mut store = Store {
             conn,
+            path: path.to_path_buf(),
             cold: None,
             reading: Default::default(),
             sender_names: Default::default(),
