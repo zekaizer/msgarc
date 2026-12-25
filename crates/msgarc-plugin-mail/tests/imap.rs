@@ -657,6 +657,53 @@ fn the_configured_mailboxes_are_read_in_their_order() {
 }
 
 #[test]
+fn a_server_with_special_use_is_asked_which_mailbox_holds_sent_mail() {
+    let server = server();
+    server.state.lock().unwrap().special_use = true;
+    server.add("INBOX", FIRST);
+    server.add("Sent", REPLY);
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t1@example.com", "t2@example.com"]);
+    assert!(
+        run.records.iter().all(|r| r["type"] != "log"),
+        "{:?}",
+        run.records
+    );
+}
+
+#[test]
+fn a_server_without_a_mailbox_marked_sent_gets_a_warning_unless_mailboxes_are_configured() {
+    let server = FakeImap::start();
+    server.mailbox("INBOX", &["\\HasNoChildren"], 7);
+    server.mailbox("Sent Items", &["\\HasNoChildren"], 9);
+    server.add("INBOX", FIRST);
+    server.add("Sent Items", REPLY);
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t1@example.com"]);
+    let warnings: Vec<&Value> = run.records.iter().filter(|r| r["type"] == "log").collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["level"], "warn");
+    let warning = warnings[0]["msg"].as_str().unwrap();
+    assert!(
+        warning.contains("\\Sent") && warning.contains("mailboxes"),
+        "{warning}"
+    );
+
+    let mut config = server.config();
+    config["mailboxes"] = json!(["INBOX", "Sent Items"]);
+    let configured = plugin("fetch", &config, &Value::Null);
+    assert!(configured.success, "{}", configured.stderr);
+    assert_eq!(configured.ids(), ["t1@example.com", "t2@example.com"]);
+    assert!(
+        configured.records.iter().all(|r| r["type"] != "log"),
+        "{:?}",
+        configured.records
+    );
+}
+
+#[test]
 fn a_missing_or_wrong_password_fails_without_showing_it() {
     let server = server();
     let missing = plugin_with("fetch", &server.config(), &Value::Null, &[], &[]);

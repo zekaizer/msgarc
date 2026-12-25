@@ -42,6 +42,9 @@ pub struct Mailbox {
 pub struct State {
     pub mailboxes: Vec<Mailbox>,
     pub commands: Vec<String>,
+    /// The server has the capability `SPECIAL-USE` and marks `\Sent` only in a `LIST` that asks
+    /// with `RETURN (SPECIAL-USE)`, as RFC 6154 lets it.
+    pub special_use: bool,
 }
 
 pub struct FakeImap {
@@ -229,7 +232,10 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         }
         let mut reply = String::new();
         match command.as_str() {
-            "CAPABILITY" => reply.push_str("* CAPABILITY IMAP4rev1\r\n"),
+            "CAPABILITY" => reply.push_str(match state.lock().unwrap().special_use {
+                true => "* CAPABILITY IMAP4rev1 SPECIAL-USE\r\n",
+                false => "* CAPABILITY IMAP4rev1\r\n",
+            }),
             "LOGIN" => {
                 if args.get(1).map(String::as_str) != Some(USER)
                     || args.get(2).map(String::as_str) != Some(PASSWORD)
@@ -240,10 +246,19 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
                 }
             }
             "LIST" => {
-                for mailbox in &state.lock().unwrap().mailboxes {
+                let state = state.lock().unwrap();
+                let marks = !state.special_use
+                    || args.iter().any(|a| a.eq_ignore_ascii_case("(SPECIAL-USE)"));
+                for mailbox in &state.mailboxes {
+                    let attributes: Vec<&str> = mailbox
+                        .attributes
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|a| marks || *a != "\\Sent")
+                        .collect();
                     reply.push_str(&format!(
                         "* LIST ({}) \"/\" \"{}\"\r\n",
-                        mailbox.attributes.join(" "),
+                        attributes.join(" "),
                         mailbox.name
                     ));
                 }

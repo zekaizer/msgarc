@@ -154,29 +154,72 @@ fn login(config: &Config, secrets: &Secrets) -> Result<Session, String> {
         .map_err(|(e, _)| format!("login as {} failed: {e}", config.user))
 }
 
-/// The mailboxes to read: those of the configuration, or `INBOX` and every mailbox marked `\Sent`.
-/// Each is the name as the server spells it (modified UTF-7) and as people read it.
-fn mailboxes(session: &mut Session, config: &Config) -> Result<Vec<(String, String)>, String> {
+/// The mailboxes to read: those of the configuration, or `INBOX` and every mailbox marked `\Sent`,
+/// with a warning when none is. Each is the name as the server spells it (modified UTF-7) and as
+/// people read it.
+fn mailboxes(
+    session: &mut Session,
+    config: &Config,
+    out: &mut impl Write,
+) -> Result<Vec<(String, String)>, String> {
     if let Some(names) = &config.mailboxes {
         return Ok(names
             .iter()
             .map(|name| (utf7::encode(name), name.clone()))
             .collect());
     }
-    let listed = session
-        .list(None, Some("*"))
-        .map_err(|e| format!("listing the mailboxes: {e}"))?;
     let mut names = vec![("INBOX".to_string(), "INBOX".to_string())];
-    for name in listed.iter() {
-        let sent = name
-            .attributes()
-            .iter()
-            .any(|a| matches!(a, imap_proto::NameAttribute::Sent));
-        if sent && !names.iter().any(|(wire, _)| wire == name.name()) {
-            names.push((name.name().to_string(), utf7::decode(name.name())));
+    for name in sent_mailboxes(session)? {
+        if !names.iter().any(|(wire, _)| *wire == name) {
+            let readable = utf7::decode(&name);
+            names.push((name, readable));
         }
     }
+    if names.len() == 1 {
+        log(
+            out,
+            "warn",
+            "the server marks no mailbox \\Sent, so no sent mail is read; name the mailboxes to read in `mailboxes` of [source.config]",
+        )?;
+    }
     Ok(names)
+}
+
+/// The names of the mailboxes the server marks `\Sent`, as it spells them. A server with the
+/// capability `SPECIAL-USE` gives the marks when the `LIST` asks for them (RFC 6154); another may
+/// give them in a plain `LIST`.
+fn sent_mailboxes(session: &mut Session) -> Result<Vec<String>, String> {
+    let capabilities = session
+        .capabilities()
+        .map_err(|e| format!("asking for the capabilities of the server: {e}"))?;
+    let special_use = capabilities.iter().any(|c| match c {
+        imap_proto::Capability::Atom(atom) => atom.eq_ignore_ascii_case("SPECIAL-USE"),
+        _ => false,
+    });
+    let command = match special_use {
+        true => "LIST \"\" \"*\" RETURN (SPECIAL-USE)",
+        false => "LIST \"\" \"*\"",
+    };
+    let answer = session
+        .run_command_and_read_response(command)
+        .map_err(|e| format!("listing the mailboxes: {e}"))?;
+    let mut rest = answer.as_slice();
+    let mut sent = Vec::new();
+    while !rest.is_empty() {
+        let (next, response) = imap_proto::parser::parse_response(rest)
+            .map_err(|_| "the server's list of mailboxes cannot be read".to_string())?;
+        if let imap_proto::Response::MailboxData(imap_proto::MailboxDatum::List {
+            name_attributes,
+            name,
+            ..
+        }) = response
+            && name_attributes.contains(&imap_proto::NameAttribute::Sent)
+        {
+            sent.push(name.into_owned());
+        }
+        rest = next;
+    }
+    Ok(sent)
 }
 
 /// Mailbox names in the modified UTF-7 of RFC 3501, section 5.1.3.
@@ -286,7 +329,7 @@ fn fetch(
     out: &mut impl Write,
 ) -> Result<(), String> {
     cursor.v = CURSOR_VERSION;
-    for (wire, name) in mailboxes(session, config)? {
+    for (wire, name) in mailboxes(session, config, out)? {
         let mailbox = session
             .examine(&wire)
             .map_err(|e| format!("opening mailbox {name}: {e}"))?;
