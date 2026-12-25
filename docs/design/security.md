@@ -102,7 +102,7 @@ The numbers are Proposed values.
 | A recipient's name and a name of `words_in_sender_names`, in an MCP response | 200 characters each | Truncated; a line is marked `truncated` |
 | A recipient's address, in an MCP response | 320 characters | Truncated; a line is marked `truncated` |
 | Attachment names of a line, in an MCP response | 50 names, 255 characters each | The others are left out and a longer name is truncated; the line is marked `truncated` |
-| Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |
+| Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated`. A hit of `search` by relevance that alone is longer is left out and named by its `anchor_item_id` in `hits_too_large`, and the hits after it stay |
 | HTTP request body | 1MB | Rejected with 413. The body of a refused request is read and dropped, up to 16 MB and for 5 seconds, so that the client gets the answer and not a reset connection |
 | Head of an HTTP request | 30 seconds from the connection, or from the end of the previous answer on that connection | The connection is closed |
 | Concurrent HTTP connections | 64 | A further connection is closed unanswered and leaves a refusal in the audit log |

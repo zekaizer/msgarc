@@ -116,6 +116,7 @@ impl Archive<'_> {
             words_in_container_names,
             would_match,
             cold: self.cold_matches(allow, &visible, args),
+            hits_too_large: Vec::new(),
             truncated: false,
         };
         Ok(fit(
@@ -185,6 +186,7 @@ impl Archive<'_> {
             words_in_container_names: Vec::new(),
             would_match: Vec::new(),
             cold: Vec::new(),
+            hits_too_large: Vec::new(),
             truncated: false,
         };
         Ok(fit(result, None))

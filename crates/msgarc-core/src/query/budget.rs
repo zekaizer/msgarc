@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::search::{self, Direction};
 
-use super::contract::SearchResult;
+use super::contract::{HitTooLarge, SearchHit, SearchResult};
 use super::cursor::Cursor;
 
 /// A response longer than this, as JSON, loses trailing entries and is marked `truncated`.
@@ -38,27 +38,61 @@ pub(super) fn budget<T: Serialize>(envelope: &T) -> usize {
 }
 
 /// `result` without the trailing hits that do not fit beside its other fields, marked `truncated`
-/// where it lost any. A page in time order keeps one hit at least, as `range` keeps one item, and
-/// carries the cursor that reads on after the last hit it keeps.
+/// where it lost any. By relevance a hit that is larger than the answer may be, even as its only hit,
+/// is named in `hits_too_large` instead, and the hits after it are kept as far as they fit. A page in
+/// time order keeps one hit at least, as `range` keeps one item, and carries the cursor that reads on
+/// after the last hit it keeps.
 pub(super) fn fit(
     mut result: SearchResult,
     page: Option<(Direction, &search::Page)>,
 ) -> SearchResult {
     let mut hits = std::mem::take(&mut result.hits);
-    let mut keep = fitting(&hits, budget(&result));
-    if page.is_some() {
-        keep = keep.max(1).min(hits.len());
-    }
+    let Some((direction, page)) = page else {
+        let ranked = hits.len();
+        result.hits = relevant(&mut result, hits);
+        result.truncated = result.hits.len() < ranked;
+        return result;
+    };
+    let keep = fitting(&hits, budget(&result)).max(1).min(hits.len());
     result.truncated = keep < hits.len();
-    if let Some((direction, page)) = page {
-        let next = if result.truncated {
-            Some(page.keys[keep - 1])
-        } else {
-            page.more
-        };
-        result.next_cursor = next.map(|after| Cursor { direction, after }.text());
-    }
+    let next = if result.truncated {
+        Some(page.keys[keep - 1])
+    } else {
+        page.more
+    };
+    result.next_cursor = next.map(|after| Cursor { direction, after }.text());
     hits.truncate(keep);
     result.hits = hits;
     result
+}
+
+/// The leading `hits` that fit beside the other fields of `result`, but for each that does not fit
+/// beside them and the hits named so far alone, which goes to `hits_too_large`.
+fn relevant(result: &mut SearchResult, hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    // The name, the brackets and the comma of `hits_too_large`, which the envelope does not hold yet.
+    let room = budget(result).saturating_sub(r#","hits_too_large":[]"#.len());
+    // The characters of the hits kept and of the names, and of the names alone.
+    let (mut used, mut named) = (0, 0);
+    let mut kept = Vec::new();
+    for hit in hits {
+        let size = chars(&hit) + 1;
+        if named + size > room {
+            let left_out = HitTooLarge {
+                anchor_item_id: hit.anchor_item_id,
+            };
+            let name = chars(&left_out) + 1;
+            if used + name > room {
+                break;
+            }
+            used += name;
+            named += name;
+            result.hits_too_large.push(left_out);
+        } else if used + size > room {
+            break;
+        } else {
+            used += size;
+            kept.push(hit);
+        }
+    }
+    kept
 }
