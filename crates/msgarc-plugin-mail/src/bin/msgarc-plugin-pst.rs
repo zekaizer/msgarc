@@ -9,13 +9,12 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use base64::Engine;
 use encoding_rs::Encoding;
 use msgarc_plugin_mail::category::{Rule, Rules};
 use msgarc_plugin_mail::{CURSOR_EVERY, mail};
 use msgarc_protocol::{
-    Capabilities, DATA_BYTES, Describe, Missing, Op, PROTOCOL_VERSION, Part, Record, Stored,
-    TextLine, log, request, write,
+    Capabilities, Describe, Missing, Op, PROTOCOL_VERSION, Part, Record, Stored, TextLine, log,
+    request, write,
 };
 use outlook_pst::ltp::prop_context::PropertyValue;
 use outlook_pst::ltp::table_context::TableContext;
@@ -214,12 +213,8 @@ fn run() -> Result<(), String> {
         }
         Op::Attachment => {
             let reference = request.reference.unwrap_or_default();
-            let sent = Library::new(&config).attachment(&reference, |bytes| {
-                for chunk in bytes.chunks(DATA_BYTES) {
-                    let base64 = base64::engine::general_purpose::STANDARD.encode(chunk);
-                    write(&mut out, &Part::Data { base64 })?;
-                }
-                write(&mut out, &Part::Done)
+            let sent = Library::new(&config).attachment(&reference, |mut bytes| {
+                msgarc_plugin_mail::send(&mut bytes, &mut out)
             });
             match sent {
                 Ok(sent) => sent,
