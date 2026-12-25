@@ -906,7 +906,8 @@ impl Archive<'_> {
     ) -> QueryResult<(Semantic, Vec<SearchHit>)> {
         // The semantic ranking, when embedding is on and the request wants it.
         let mut semantic = Semantic::Disabled;
-        let mut by_meaning: Vec<i64> = Vec::new();
+        // Each chunk with its first item that meets the filter.
+        let mut by_meaning: Vec<(i64, i64)> = Vec::new();
         if let Some(source) = self
             .semantic
             .filter(|_| args.semantic && ranking != Ranking::Keyword)
@@ -930,7 +931,10 @@ impl Archive<'_> {
                     // A failing semantic half leaves the keyword hits.
                     match index.search(self.store, &vector, &chunk_filter, CANDIDATES) {
                         Ok(chunks) => {
-                            by_meaning = chunks.into_iter().map(|(chunk, _)| chunk).collect()
+                            by_meaning = chunks
+                                .into_iter()
+                                .map(|(chunk, _, item)| (chunk, item))
+                                .collect()
                         }
                         Err(_) => semantic = Semantic::Unavailable,
                     }
@@ -967,9 +971,10 @@ impl Archive<'_> {
         let semantic_rank: std::collections::HashMap<Unit, usize> = by_meaning
             .iter()
             .enumerate()
-            .map(|(rank, chunk)| (Unit::Chunk(*chunk), rank))
+            .map(|(rank, (chunk, _))| (Unit::Chunk(*chunk), rank))
             .collect();
-        for chunk in &by_meaning {
+        let meets: std::collections::HashMap<i64, i64> = by_meaning.iter().copied().collect();
+        for (chunk, _) in &by_meaning {
             if !keyword_rank.contains_key(&Unit::Chunk(*chunk)) {
                 units.push(Unit::Chunk(*chunk));
             }
@@ -1007,9 +1012,10 @@ impl Archive<'_> {
             let Some(first) = rows.first() else { continue };
             let anchor = match unit {
                 Unit::Item(id) => rows.iter().find(|row| row.id == id).unwrap_or(first),
-                Unit::Chunk(_) => found
+                Unit::Chunk(chunk) => found
                     .iter()
                     .find_map(|hit| rows.iter().find(|row| row.id == hit.id))
+                    .or_else(|| rows.iter().find(|row| meets.get(&chunk) == Some(&row.id)))
                     .unwrap_or(first),
             };
             let mut how = Vec::new();

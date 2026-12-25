@@ -487,10 +487,6 @@ pub struct ItemMatch<'a> {
 }
 
 impl ItemMatch<'_> {
-    pub fn is_set(&self) -> bool {
-        self.recipient.is_some() || self.folder.is_some()
-    }
-
     /// Whether the item `id`, with its folder, meets every condition.
     pub fn holds(
         &self,

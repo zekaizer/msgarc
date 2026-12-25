@@ -211,9 +211,9 @@ The index is two tables.
 
 Search proceeds in the following order.
 
-1. Select the chunks that satisfy the conditions from the chunk table. Chunks of sources blocked by the scope are removed, and the source, source kind, container and time range filters are applied. This step completes in memory.
+1. Select the chunks that satisfy the conditions from the chunk table. Chunks of sources blocked by the scope are removed, and the source, source kind, container and time range filters are applied, the time range to the span of the chunk. This step completes in memory.
 2. Score only the vectors of the selected chunks, with an int8 dot product.
-3. Take candidates 200 at a time in score order and check them in the database. Chunks that contain a hidden item are removed, the sender filter is applied, and the score is recomputed with the f32 vector.
+3. Take candidates 200 at a time in score order and check them in the database. Chunks that contain a hidden item are removed, a chunk is kept only when one of its items meets the time range, sender, recipient and folder filters at once, and the score is recomputed with the f32 vector. That item, the first in container order, is the anchor of a hit that the chunk makes by meaning alone ([Search](search.md#procedure), step 5).
 4. Repeat step 3 until 100 chunks have passed or the candidates run out.
 
 The reasons for this order are as follows.

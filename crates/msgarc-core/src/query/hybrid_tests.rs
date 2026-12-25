@@ -313,6 +313,124 @@ fn r7_a_sender_that_two_names_hold_selects_the_chunks_of_both_and_no_other() {
     );
 }
 
+/// The `source_item_id` of the anchor of each hit of `args`, every hit found by meaning alone.
+fn meaning_anchors(w: &World, args: serde_json::Value) -> Vec<String> {
+    let result = w.search(&Allow::All, args);
+    assert_eq!(result.semantic, Semantic::Ok);
+    result
+        .hits
+        .iter()
+        .map(|hit| {
+            assert_eq!(hit.matched, [Matched::Semantic]);
+            let anchor = hit
+                .lines
+                .iter()
+                .find(|line| line.item_id == hit.anchor_item_id);
+            anchor.unwrap().source_item_id.clone()
+        })
+        .collect()
+}
+
+#[test]
+fn r7_a_chunk_whose_item_of_the_sender_is_outside_the_period_is_no_semantic_hit() {
+    let items = [
+        ("a".to_string(), "병원 예약했어".to_string(), false, true),
+        plain("b", "응"),
+    ];
+    let w = world(&of(&items));
+    w.store
+        .conn()
+        .execute_batch(
+            "UPDATE items SET sender_name = '김민수', folder = 'Sent' WHERE src_item_id = 'a';
+             UPDATE items SET sender_name = '이영희' WHERE src_item_id = 'b';",
+        )
+        .unwrap();
+    // The period starts at `b`, a minute after `a`.
+    let from = "2026-11-27T00:01:00+09:00";
+    assert_eq!(
+        meaning_anchors(&w, json!({"query": "진료", "sender": "김민수"})),
+        ["a"]
+    );
+    assert_eq!(
+        meaning_anchors(&w, json!({"query": "진료", "folder": "Sent"})),
+        ["a"]
+    );
+    assert!(
+        meaning_anchors(
+            &w,
+            json!({"query": "진료", "sender": "김민수", "from": from})
+        )
+        .is_empty(),
+        "no item is by the sender and in the period"
+    );
+    assert!(
+        meaning_anchors(&w, json!({"query": "진료", "folder": "Sent", "from": from})).is_empty(),
+        "no item is in the folder and in the period"
+    );
+}
+
+#[test]
+fn r7_a_period_between_the_items_of_a_chunk_selects_none_of_it_by_meaning() {
+    let items = [
+        ("a".to_string(), "병원 예약했어".to_string(), false, true),
+        plain("b", "응"),
+    ];
+    let w = world(&of(&items));
+    assert_eq!(meaning_anchors(&w, json!({"query": "진료"})), ["a"]);
+    // The chunk spans the period, and its items are a minute apart on either side of it.
+    assert!(
+        meaning_anchors(
+            &w,
+            json!({
+                "query": "진료",
+                "from": "2026-11-27T00:00:30+09:00",
+                "to": "2026-11-27T00:01:00+09:00"
+            })
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn r7_the_anchor_of_a_hit_found_by_meaning_alone_is_its_first_item_that_meets_the_filters() {
+    let items = [
+        ("a".to_string(), "정형외과 예약함".to_string(), false, true),
+        ("b".to_string(), "몇 시야".to_string(), false, true),
+        plain("c", "4시"),
+    ];
+    let w = world(&of(&items));
+    w.store
+        .conn()
+        .execute_batch(
+            "UPDATE items SET sender_name = '김민수' WHERE src_item_id IN ('a', 'c');
+             UPDATE items SET sender_name = '이영희' WHERE src_item_id = 'b';",
+        )
+        .unwrap();
+    // `b` is a minute after `a`, and `c` a minute after `b`.
+    let from = "2026-11-27T00:01:00+09:00";
+    assert_eq!(meaning_anchors(&w, json!({"query": "진료"})), ["a"]);
+    assert_eq!(
+        meaning_anchors(&w, json!({"query": "진료", "sender": "이영희"})),
+        ["b"]
+    );
+    assert_eq!(
+        meaning_anchors(&w, json!({"query": "진료", "from": from})),
+        ["b"]
+    );
+    let both = json!({"query": "진료", "sender": "김민수", "from": from});
+    assert_eq!(meaning_anchors(&w, both.clone()), ["c"]);
+    let lines: Vec<String> = w.search(&Allow::All, both).hits[0]
+        .lines
+        .iter()
+        .map(|line| line.source_item_id.clone())
+        .collect();
+    assert_eq!(
+        lines,
+        ["a", "b", "c"],
+        "the lines are the items of the chunk"
+    );
+}
+
 #[test]
 fn r33_semantic_hits_meet_the_recipient_and_folder_filters() {
     let items = [
