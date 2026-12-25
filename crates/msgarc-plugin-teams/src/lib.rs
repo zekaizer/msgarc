@@ -649,12 +649,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_record_that_does_not_decode_fails_its_account_and_no_other() {
+    /// The committed cache with `value` in place of the record of `noteB`, the one chain of the
+    /// second account.
+    fn with_second_note(value: &[u8]) -> Cache {
         let blobs = golden().with_extension("blob");
         let whole = Cache::snapshot(&golden(), &blobs, Decoding::All, &mut || {}).unwrap();
-        // A value of IndexedDB version 0 in Blink's envelope of version 20, which has no trailer.
-        let enveloped = |v8: &[u8]| [&[0, 0xFF, 20][..], v8].concat();
+        let note = "Note in the second tenant".as_bytes();
+        let entries: Vec<(&[u8], &[u8])> = whole
+            .live(&[])
+            .map(|entry| {
+                let of_note = entry.value.windows(note.len()).any(|bytes| bytes == note);
+                (entry.key, if of_note { value } else { entry.value })
+            })
+            .collect();
+        let snapshot = holding("idb_cmp1", &entries);
+        Cache::decode(&snapshot, &blobs, 1, Decoding::All).unwrap()
+    }
+
+    /// A value of IndexedDB version 0 in Blink's envelope of version 20, which has no trailer.
+    fn enveloped(v8: &[u8]) -> Vec<u8> {
+        [&[0, 0xFF, 20][..], v8].concat()
+    }
+
+    #[test]
+    fn a_record_that_does_not_decode_fails_its_account_and_no_other() {
         for (value, kind) in [
             // A string where a reply chain is an object.
             (
@@ -665,18 +683,7 @@ mod tests {
             (enveloped(&[0xFF, 15, b'\\']), "undecodable values"),
             (vec![0, 0], "undecodable values"),
         ] {
-            // The record of `noteB`: the one chain of the second account.
-            let note = "Note in the second tenant".as_bytes();
-            let entries: Vec<(&[u8], &[u8])> = whole
-                .live(&[])
-                .map(|entry| {
-                    let of_note = entry.value.windows(note.len()).any(|bytes| bytes == note);
-                    (entry.key, if of_note { &value[..] } else { entry.value })
-                })
-                .collect();
-            let snapshot = holding("idb_cmp1", &entries);
-            let cache = Cache::decode(&snapshot, &blobs, 1, Decoding::All).unwrap();
-
+            let cache = with_second_note(&value);
             let error = cache.fetch(Some(SECOND), None).unwrap_err();
             assert!(error.contains(&format!("{kind}: 1")), "{error}");
             assert_eq!(
@@ -695,22 +702,10 @@ mod tests {
 
     #[test]
     fn a_value_nobody_reads_counts_by_its_tag_in_its_account_and_fails_nothing() {
-        let blobs = golden().with_extension("blob");
-        let whole = Cache::snapshot(&golden(), &blobs, Decoding::All, &mut || {}).unwrap();
-        // In place of the record of `noteB`, the one chain of the second account: a chain without
-        // messages and with an Error in a field nobody reads, in Blink's envelope of version 20.
-        let chain = b"\x00\xFF\x14\xFF\x0Fo\"\x0EconversationId\"\x0848:notes\"\x0CreplyChainId\"\x011\"\x07failurerm\"\x01x.{\x03";
-        let note = "Note in the second tenant".as_bytes();
-        let entries: Vec<(&[u8], &[u8])> = whole
-            .live(&[])
-            .map(|entry| {
-                let of_note = entry.value.windows(note.len()).any(|bytes| bytes == note);
-                (entry.key, if of_note { &chain[..] } else { entry.value })
-            })
-            .collect();
-        let snapshot = holding("idb_cmp1", &entries);
-        let cache = Cache::decode(&snapshot, &blobs, 1, Decoding::All).unwrap();
-
+        // A chain without messages and with an Error in a field nobody reads.
+        let cache = with_second_note(&enveloped(
+            b"\xFF\x0Fo\"\x0EconversationId\"\x0848:notes\"\x0CreplyChainId\"\x011\"\x07failurerm\"\x01x.{\x03",
+        ));
         cache.fetch(Some(SECOND), None).unwrap();
         let stats = cache.stats().to_string();
         let unread = |number: usize| -> Vec<String> {
