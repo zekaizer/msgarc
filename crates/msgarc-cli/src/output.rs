@@ -149,8 +149,8 @@ pub(crate) fn print_json(result: serde_json::Value) -> Result<(), Error> {
 }
 
 /// One line per item that matched, with its id, time, container and sender: hit by hit, the anchor
-/// first, then the other items of the hit that matched; each item once. Then a line for the number of
-/// matches where it is not the number of lines, for the cursor of the next page, for each list of
+/// first, then the other items of the hit that matched; each item once. Then a line for each hit too
+/// large for an answer, for the number of matches where it is not the number of lines, for the cursor of the next page, for each list of
 /// words the answer names and for each change that would match.
 pub(crate) fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
     let mut printed = std::collections::HashSet::new();
@@ -168,6 +168,12 @@ pub(crate) fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
                 print_line(line, hit.container.name.as_deref().unwrap_or_default())?;
             }
         }
+    }
+    for left_out in &result.hits_too_large {
+        let item = left_out.anchor_item_id;
+        out!(
+            "(the hit at item {item} is too large for one answer: read it with msgarc context {item})"
+        );
     }
     if result.truncated {
         out!("(more hits than fit in one answer)");
