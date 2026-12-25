@@ -45,12 +45,14 @@ pub fn ingest_source(
                 "source {name:?} is cold: its items are in an index file of their own; set cold = true again or use another name"
             )));
         }
+        let describe = described(plugin, job)?;
         run(
             store,
             clock,
             name,
             known,
             plugin,
+            &describe,
             options,
             (id, job),
             report,
@@ -96,8 +98,17 @@ fn invalid(reason: String) -> Error {
     Error::Plugin(PluginError::Invalid(reason))
 }
 
-/// Runs the plugin into `store`, the archive or the index file of a cold source. The run `id` is one
-/// of the archive: only there a source that the run creates is set as its source.
+/// The answer of the plugin to `describe`, checked, unless the job was cancelled.
+pub(crate) fn described(plugin: &dyn Plugin, job: &Job<'_>) -> Result<Describe> {
+    job.check()?;
+    let describe = plugin.describe()?;
+    check_describe(&describe)?;
+    Ok(describe)
+}
+
+/// Runs the plugin, whose answer [`described`] gave as `describe`, into `store`, the archive or the
+/// index file of a cold source. The run `id` is one of the archive: only there a source that the run
+/// creates is set as its source.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     store: &Store,
@@ -105,13 +116,11 @@ pub(crate) fn run(
     name: &str,
     known: Option<SourceRow>,
     plugin: &dyn Plugin,
+    describe: &Describe,
     options: IngestOptions,
     (id, job): (i64, &Job<'_>),
     report: &mut IngestReport,
 ) -> Result<()> {
-    job.check()?;
-    let describe = plugin.describe()?;
-    check_describe(&describe)?;
     let new = known.is_none();
     let mut source = match known {
         Some(source) if source.plugin == describe.name && source.kind == describe.kind => source,
@@ -308,7 +317,7 @@ const ANNOTATE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The longest `ref` of an item and of an attachment (`PROTOCOL.md`).
 const MAX_REF_CHARS: usize = 2_000;
 
-pub(crate) fn check_describe(describe: &Describe) -> Result<()> {
+fn check_describe(describe: &Describe) -> Result<()> {
     if describe.name.is_empty() || describe.kind.is_empty() {
         return Err(Error::Plugin(PluginError::Describe(
             "name and kind must not be empty".to_string(),

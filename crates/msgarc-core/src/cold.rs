@@ -7,7 +7,7 @@ use crate::attachment::{self, AttachmentError, Selector};
 use crate::clock::Clock;
 use crate::pipeline::Job;
 use crate::pipeline::ingest::{self, IngestOptions, IngestReport};
-use crate::plugin::Plugin;
+use crate::plugin::{Describe, Plugin};
 use crate::store::Store;
 use crate::{Error, Result};
 
@@ -65,7 +65,8 @@ pub fn ingest(
     job: &Job<'_>,
 ) -> Result<IngestReport> {
     ingest::recorded(archive, clock, name, job, |run, report| {
-        let index = open(archive, data_dir, clock, name, plugin, options, run)?;
+        let describe = ingest::described(plugin, job)?;
+        let index = open(archive, data_dir, clock, name, &describe, options, run)?;
         let known = index.source(name)?;
         ingest::run(
             &index,
@@ -73,6 +74,7 @@ pub fn ingest(
             name,
             known,
             plugin,
+            &describe,
             options,
             (run, job),
             report,
@@ -80,19 +82,17 @@ pub fn ingest(
     })
 }
 
-/// Opens the index file of the cold source `name` for the run `run`, which makes the source cold the
-/// first time.
+/// Opens the index file of the cold source `name` for the run `run`, whose plugin answered
+/// `describe`, which makes the source cold the first time.
 fn open(
     archive: &Store,
     data_dir: &Path,
     clock: &dyn Clock,
     name: &str,
-    plugin: &dyn Plugin,
+    describe: &Describe,
     options: IngestOptions,
     run: i64,
 ) -> Result<Store> {
-    let describe = plugin.describe()?;
-    ingest::check_describe(&describe)?;
     if !describe.capabilities.read {
         return Err(Error::Config(format!(
             "source {name:?} is cold, and its plugin does not answer read"
@@ -144,7 +144,7 @@ fn open(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use serde_json::{Value, json};
 
@@ -160,11 +160,13 @@ mod tests {
         }
     }
 
-    /// Replays records and answers `describe`; notes the cursor of each fetch.
+    /// Replays records and answers `describe`; notes the cursor of each fetch and counts the
+    /// `describe` calls.
     struct Fake {
         describe: Value,
         records: Vec<Value>,
         cursors: RefCell<Vec<Option<Value>>>,
+        describes: Cell<usize>,
     }
 
     impl Fake {
@@ -173,12 +175,14 @@ mod tests {
                 describe: json!({"protocol": 2, "name": "fake", "kind": "email", "capabilities": {"read": true}}),
                 records,
                 cursors: RefCell::default(),
+                describes: Cell::default(),
             }
         }
     }
 
     impl Plugin for Fake {
         fn describe(&self) -> Result<Describe> {
+            self.describes.set(self.describes.get() + 1);
             Ok(serde_json::from_value(self.describe.clone()).unwrap())
         }
 
@@ -544,6 +548,15 @@ mod tests {
                 .unwrap();
             assert!(error.contains("ref"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_run_asks_the_plugin_for_describe_once() {
+        let fixture = Fixture::new();
+        let plugin = Fake::new(vec![item("m1", "a:1", "본문")]);
+        fixture.run("cold-a", &plugin);
+        fixture.run("cold-a", &plugin);
+        assert_eq!(plugin.describes.get(), 2);
     }
 
     #[test]
