@@ -564,7 +564,8 @@ pub(crate) fn judge(
         )),
         429 => Err(Failure::Throttled(hints.retry_after)),
         503 if hints.retry_after.is_some() => Err(Failure::Throttled(hints.retry_after)),
-        500..=599 => Err(Failure::Transient(format!(
+        // The request did not arrive in time: RFC 9110 lets the client send it again.
+        408 | 500..=599 => Err(Failure::Transient(format!(
             "{path}: the server answered {status}"
         ))),
         _ => fatal(format!("unexpected status {status}")),
@@ -727,9 +728,12 @@ mod tests {
             judge(503, &wait(Some(0)), "", &bearer(), PATH),
             Err(Failure::Throttled(Some(Duration::ZERO)))
         );
-        for status in [500, 502, 503, 504] {
-            assert!(
-                matches!(judge(status, &wait(None), "", &bearer(), PATH), Err(Failure::Transient(m)) if m.contains(&status.to_string())),
+        for status in [408, 500, 502, 503, 504] {
+            assert_eq!(
+                judge(status, &wait(None), "", &bearer(), PATH),
+                Err(Failure::Transient(format!(
+                    "{PATH}: the server answered {status}"
+                ))),
                 "{status}"
             );
         }
