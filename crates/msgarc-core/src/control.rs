@@ -465,7 +465,11 @@ pub fn send_at(
         Err(ConnectError::Io(error)) => return Err(ClientError::Io(error)),
     };
     client
-        .send(&serde_json::to_string(request).expect("requests serialize"))
+        .send(
+            serde_json::to_string(request)
+                .expect("requests serialize")
+                .as_bytes(),
+        )
         .map_err(ClientError::Io)?;
     while let Some(line) = client.read_line().map_err(ClientError::Io)? {
         let answer: Answer =
@@ -614,7 +618,9 @@ mod tests {
         listened.recv().unwrap();
         assert!(!reachable_at(&address));
         assert!(
-            silent.join().unwrap().contains("status"),
+            String::from_utf8(silent.join().unwrap())
+                .unwrap()
+                .contains("status"),
             "a status request was sent"
         );
     }

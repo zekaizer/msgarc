@@ -250,16 +250,16 @@ fn client_user(pipe: HANDLE) -> io::Result<Vec<u8>> {
 }
 
 impl Connection {
-    pub async fn read_request(&mut self) -> io::Result<String> {
-        let mut line = String::new();
+    pub async fn read_request(&mut self) -> io::Result<Vec<u8>> {
+        let mut line = Vec::new();
         (&mut self.pipe)
             .take(MAX_REQUEST_BYTES as u64)
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .await?;
         // Impersonation is per thread and nothing awaits between it and the revert.
         self.same_user = client_user(self.pipe.get_ref().as_raw_handle())
             .is_ok_and(|user| same_sid(&user, &self.daemon_user));
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+        Ok(line)
     }
 
     pub fn peer_is_same_user(&self) -> bool {
@@ -323,8 +323,8 @@ pub fn connect(address: &Address) -> Result<Client, ConnectError> {
 }
 
 impl Client {
-    pub fn send(&mut self, line: &str) -> io::Result<()> {
-        self.writer.write_all(format!("{line}\n").as_bytes())
+    pub fn send(&mut self, line: &[u8]) -> io::Result<()> {
+        self.writer.write_all(&[line, b"\n"].concat())
     }
 
     pub fn read_line(&mut self) -> io::Result<Option<String>> {

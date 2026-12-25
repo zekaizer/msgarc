@@ -81,9 +81,14 @@ pub mod control {
     pub struct Connection(imp::Connection);
 
     impl Connection {
-        /// The request line, without its line ending.
-        pub async fn read_request(&mut self) -> io::Result<String> {
-            self.0.read_request().await
+        /// The request line as the client sent it, without its line ending. A line longer than
+        /// [`MAX_REQUEST_BYTES`] is cut there.
+        pub async fn read_request(&mut self) -> io::Result<Vec<u8>> {
+            let mut line = self.0.read_request().await?;
+            while let Some(b'\r' | b'\n') = line.last() {
+                line.pop();
+            }
+            Ok(line)
         }
 
         /// Whether the client runs as the user of the daemon. Known after `read_request`.
@@ -117,7 +122,8 @@ pub mod control {
     }
 
     impl Client {
-        pub fn send(&mut self, line: &str) -> io::Result<()> {
+        /// Sends `line` and a line ending.
+        pub fn send(&mut self, line: &[u8]) -> io::Result<()> {
             self.0.send(line)
         }
 

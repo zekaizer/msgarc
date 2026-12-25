@@ -551,13 +551,13 @@ fn a_control_path_that_is_too_long_is_reported_as_such() {
     }
 }
 
-/// Sends one raw line to the daemon of `world` and returns the first answer line.
-fn raw_request(world: &World, line: &str) -> String {
+/// Sends one raw line to the daemon of `world` and returns the first answer line, if any.
+fn raw_request(world: &World, line: &[u8]) -> Option<String> {
     use msgarc_core::platform::control;
     let mut client =
         control::connect(&control::address_from(&world.control())).expect("the daemon answers");
     client.send(line).unwrap();
-    client.read_line().unwrap().expect("an answer")
+    client.read_line().unwrap()
 }
 
 #[test]
@@ -565,15 +565,23 @@ fn a_request_the_daemon_cannot_read_gets_an_error_answer() {
     let world = World::new();
     world.ensure_daemon();
     for line in [
-        "",
-        "not json",
-        r#"{"op": "delete_everything"}"#,
-        r#"{"op": "run", "stages": ["vectors"]}"#,
-        "[1, 2]",
+        &b""[..],
+        b"not json",
+        br#"{"op": "delete_everything"}"#,
+        br#"{"op": "run", "stages": ["vectors"]}"#,
+        b"[1, 2]",
+        b"\xff\xfe",
+        b"{\"op\": \"status\", \"pad\": \"\xed\xa0\x80\"}",
     ] {
-        let answer: serde_json::Value = serde_json::from_str(&raw_request(&world, line)).unwrap();
-        assert_eq!(answer["ok"], false, "{line:?}: {answer}");
-        assert_eq!(answer["error"]["code"], "bad_request", "{line:?}: {answer}");
+        let shown = String::from_utf8_lossy(line);
+        let answer = raw_request(&world, line);
+        let answer: serde_json::Value =
+            serde_json::from_str(answer.as_deref().unwrap_or("null")).unwrap();
+        assert_eq!(answer["ok"], false, "{shown:?}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "bad_request",
+            "{shown:?}: {answer}"
+        );
     }
     world.msgarc(&["status"]).ok();
 }

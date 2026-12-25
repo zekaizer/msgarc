@@ -54,14 +54,13 @@ pub(super) async fn serve(
         connection.finish().await;
         return;
     }
-    let request: Request = match serde_json::from_str(&line) {
+    let request: Request = match std::str::from_utf8(&line)
+        .map_err(|_| "the request is not UTF-8".to_string())
+        .and_then(|line| serde_json::from_str(line).map_err(|error| error.to_string()))
+    {
         Ok(request) => request,
-        Err(error) => {
-            let _ = answer(
-                &mut connection,
-                Answer::error("bad_request", error.to_string()),
-            )
-            .await;
+        Err(message) => {
+            let _ = answer(&mut connection, Answer::error("bad_request", message)).await;
             connection.finish().await;
             return;
         }
