@@ -124,7 +124,8 @@ impl Store {
     }
 
     /// Gives the source an index file of its own and returns the number: the next one, which no
-    /// source had before, since sources are never deleted.
+    /// source had before, since sources are never deleted and a number is only ever replaced by a
+    /// higher one. A source that has a number keeps it.
     pub fn make_cold(&self, source_id: i64) -> Result<i64> {
         Ok(self.conn.query_row(
             "UPDATE sources SET cold_no = coalesce(cold_no, (SELECT coalesce(max(cold_no), 0) + 1 FROM sources))
@@ -132,6 +133,15 @@ impl Store {
             [source_id],
             |row| row.get(0),
         )?)
+    }
+
+    /// Makes the file `number`, higher than every number of a source, the index file of the source.
+    pub fn set_cold_no(&self, source_id: i64, number: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sources SET cold_no = ?2 WHERE id = ?1",
+            [source_id, number],
+        )?;
+        Ok(())
     }
 
     /// The numbers of the index files of the cold sources.

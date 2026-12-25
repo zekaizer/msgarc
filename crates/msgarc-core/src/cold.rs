@@ -116,15 +116,22 @@ fn open(
         options.reset_restrictions,
     )?;
     tx.commit()?;
-    let number = archive.make_cold(source.id)?;
+    let exists = |path: &Path| {
+        path.try_exists()
+            .map_err(|e| Error::Io(format!("checking {}", path.display()), e))
+    };
+    let mut number = archive.make_cold(source.id)?;
+    let renumbered = source.cold_no.is_some() && !exists(&file(data_dir, number))?;
+    if renumbered {
+        // A file that is gone is built again under a number of its own, which no id of the
+        // deleted file holds.
+        number = archive.cold_numbers()?.last().map_or(1, |last| last + 1);
+    }
     let path = file(data_dir, number);
     let folder = path.parent().expect("the file is in a folder");
     std::fs::create_dir_all(folder)
         .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
-    let exists = path
-        .try_exists()
-        .map_err(|e| Error::Io(format!("checking {}", path.display()), e))?;
-    if !exists {
+    if !exists(&path)? {
         // SQLite opens these by the name of the file: a new file must not share them with a
         // connection that still reads the deleted one.
         for suffix in ["-wal", "-shm"] {
@@ -141,6 +148,10 @@ fn open(
     }
     let index = Store::open_cold(&path, number)?;
     index.check_cold(number, name)?;
+    if renumbered {
+        // Once the file is there: a run that cannot make it gives away no number.
+        archive.set_cold_no(source.id, number)?;
+    }
     Ok(index)
 }
 
@@ -384,10 +395,34 @@ mod tests {
             [None, Some(json!(5)), None],
             "the cursor goes with the file"
         );
-        assert_eq!(
-            fixture.archive.source("cold-a").unwrap().unwrap().cold_no,
-            Some(1)
-        );
+    }
+
+    #[test]
+    fn an_index_file_built_again_gives_no_id_of_the_deleted_one_again() {
+        let fixture = Fixture::new();
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", "본문")]));
+        let ids = |index: &Store| -> Vec<i64> {
+            let mut select = index
+                .conn()
+                .prepare("SELECT id FROM items UNION ALL SELECT id FROM containers")
+                .unwrap();
+            let rows = select.query_map([], |row| row.get(0)).unwrap();
+            rows.map(|id| id.unwrap()).collect()
+        };
+        let old = ids(&fixture.index(1));
+        std::fs::remove_file(file(fixture.dir.path(), 1)).unwrap();
+
+        let plugin = Fake::new(vec![item("m2", "a:2", "회의"), item("m1", "a:1", "본문")]);
+        assert_eq!(fixture.run("cold-a", &plugin).error, None);
+        let number = |name: &str| fixture.archive.source(name).unwrap().unwrap().cold_no;
+        assert_eq!(number("cold-a"), Some(2), "a number of its own");
+        let new = ids(&fixture.index(2));
+        let highest = old.iter().max().unwrap();
+        assert!(new.iter().all(|id| id > highest), "{old:?} {new:?}");
+        assert!(!file(fixture.dir.path(), 1).exists());
+
+        fixture.run("cold-b", &Fake::new(vec![item("n1", "b:1", "회의")]));
+        assert_eq!(number("cold-b"), Some(3), "1 is not used again");
     }
 
     #[test]
@@ -464,7 +499,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         assert_eq!(fixture.run("cold-a", &plugin).error, None);
-        let index = fixture.index(1);
+        let index = fixture.index(2);
         assert_eq!(one::<String>(&index, "PRAGMA integrity_check"), "ok");
         assert_eq!(refs(&index), ["a:1"]);
         assert_eq!(*plugin.cursors.borrow(), [None, None]);
