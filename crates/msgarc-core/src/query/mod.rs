@@ -611,7 +611,7 @@ impl Archive<'_> {
         let words_in_no_text = if args.mode == Mode::All && keyword_hit {
             Vec::new()
         } else {
-            self.words_in_no_text(&visible, &words)?
+            self.words_in_no_text(&visible, &words, searched)?
         };
         // A name that a text holds as well is still a person, found by `sender`, while a container
         // name that a text holds, such as a mail subject, is found by `query` already.
@@ -627,7 +627,7 @@ impl Archive<'_> {
                 } => Some((*direction, bound)),
                 _ => None,
             };
-            self.would_match(&visible, &senders, args, listing)?
+            self.would_match(&visible, &senders, args, searched, listing)?
         } else {
             Vec::new()
         };
@@ -806,21 +806,22 @@ impl Archive<'_> {
     }
 
     /// The words that the title, the text and the attachment names of no visible item hold, in any
-    /// category.
+    /// category. A word that is the whole of `searched`, the words of the request, is looked up with
+    /// them, which keep the checks of the request.
     fn words_in_no_text<'w>(
         &self,
         visible: &Visible,
         words: &[&'w str],
+        searched: Option<&search::Words>,
     ) -> QueryResult<Vec<&'w str>> {
         let everything = ItemFilter::everything(visible);
         let mut absent = Vec::new();
         for word in words {
-            if !search::has_match(
-                self.store,
-                Some(&search::Words::new(word, Mode::All)),
-                &everything,
-                None,
-            )? {
+            let alone = search::Words::new(word, Mode::All);
+            let alone = searched
+                .filter(|searched| searched.same_as(&alone))
+                .unwrap_or(&alone);
+            if !search::has_match(self.store, Some(alone), &everything, None)? {
                 absent.push(*word);
             }
         }
@@ -862,26 +863,29 @@ impl Archive<'_> {
 
     /// The changes of `args`, a request without hits, that give a keyword match: every single change
     /// that does, or else the first combined change that does. A listing passes the `page` it reads,
-    /// and a change matches only where the first page of the changed listing would hold a hit.
+    /// and a change matches only where the first page of the changed listing would hold a hit. A
+    /// change that keeps the mode looks up `searched`, the words of the request; the others share the
+    /// words of the other mode.
     fn would_match(
         &self,
         visible: &Visible,
         names: &SenderNames,
         args: &SearchArgs,
+        searched: Option<&search::Words>,
         page: Option<(Direction, usize)>,
     ) -> QueryResult<Vec<Change>> {
+        let other_mode = std::cell::OnceCell::new();
         let matches = |change: &Change| -> QueryResult<bool> {
             let changed = change.applied_to(args);
             let filter = self.item_filter(visible, names, &changed)?;
-            let words = changed
-                .query_text()
-                .map(|query| search::Words::new(query, changed.mode));
-            Ok(search::has_match(
-                self.store,
-                words.as_ref(),
-                &filter,
-                page,
-            )?)
+            let words = match changed.query_text() {
+                None => None,
+                Some(_) if changed.mode == args.mode && searched.is_some() => searched,
+                Some(query) => {
+                    Some(other_mode.get_or_init(|| search::Words::new(query, changed.mode)))
+                }
+            };
+            Ok(search::has_match(self.store, words, &filter, page)?)
         };
         let (single, combined) = changes(&self.changeable(args));
         let mut matching = Vec::new();
