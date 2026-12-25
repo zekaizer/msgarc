@@ -220,7 +220,7 @@ pub fn run_stages(
                 config,
                 &embedder,
                 clock,
-                &jiff::tz::TimeZone::system(),
+                &clock.time_zone(),
                 options.embed,
                 job,
             )
