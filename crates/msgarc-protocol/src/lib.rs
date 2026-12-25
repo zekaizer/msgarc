@@ -315,6 +315,15 @@ pub fn category_parts(category: &str) -> Option<(&str, &str)> {
     (CATEGORY_CLASSES.contains(&class) && named).then_some((class, name))
 }
 
+/// Restriction and scope names use lowercase ASCII letters, digits, `-` and `_`, at most 32 of them.
+pub fn is_restriction_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 /// One line of the answer to `annotate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -948,6 +957,21 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Record::Item(Box::new(item))).unwrap(),
             some
+        );
+    }
+
+    #[test]
+    fn restriction_names() {
+        for good in ["corp", "hr_2", "a-b", "0"] {
+            assert!(is_restriction_name(good), "{good}");
+        }
+        for bad in ["", "Corp", "a b", "한글", "a.b", "*"] {
+            assert!(!is_restriction_name(bad), "{bad}");
+        }
+        assert!(is_restriction_name(&"a".repeat(32)));
+        assert!(
+            !is_restriction_name(&"a".repeat(33)),
+            "at most 32 characters"
         );
     }
 }

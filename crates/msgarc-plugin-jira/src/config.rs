@@ -154,15 +154,12 @@ impl Config {
             }
         }
         let restrictions = names(key!(raw.restrictions))?.unwrap_or_default();
-        // The rule of `PROTOCOL.md`. The host refuses an answer to `describe` that breaks it, at
-        // the first run and not when the configuration is checked.
-        let is_name = |name: &String| {
-            (1..=32).contains(&name.len())
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        };
-        if let Some(name) = restrictions.iter().find(|name| !is_name(name)) {
+        // The host refuses an answer to `describe` that breaks the rule, at the first run and not
+        // when the configuration is checked.
+        if let Some(name) = restrictions
+            .iter()
+            .find(|name| !msgarc_protocol::is_restriction_name(name))
+        {
             return Err(format!(
                 "restrictions holds {}, which is not a restriction name (at most 32 lowercase letters, digits, - and _)",
                 shown(&Value::String(name.clone()))
