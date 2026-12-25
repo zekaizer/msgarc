@@ -448,6 +448,53 @@ mod tests {
     }
 
     #[test]
+    fn an_at_time_that_a_clock_change_repeats_runs_at_its_first_occurrence() {
+        let mut fold = entry("fold", vec![Stage::Index]);
+        fold.when = When::At(vec![Time::constant(1, 30, 0, 0)]);
+        let mut daemon = Fixture::new(vec![fold], vec![], utc("2026-11-01T04:00:00Z"));
+        // On 2026-11-01 New York goes from 02:00 EDT back to 01:00 EST: 01:30 comes twice.
+        daemon
+            .clock
+            .set_zone(TimeZone::get("America/New_York").unwrap());
+        daemon.start();
+        assert_eq!(
+            daemon.done_due_at("fold"),
+            Some(utc("2026-10-31T05:30:00Z").as_millisecond())
+        );
+
+        daemon.clock.set(utc("2026-11-01T05:30:01Z"));
+        daemon.wait_done("fold", utc("2026-11-01T05:30:00Z"));
+
+        // At the second 01:30 the entry is done, and its next time is the one of the next day.
+        daemon.clock.set(utc("2026-11-01T06:30:01Z"));
+        let mut next = vec![];
+        send_at(daemon.address.clone(), &Request::Status, &mut |answer| {
+            if let Answer::Ok {
+                data: Data::Status(status),
+                ..
+            } = answer
+            {
+                next = status.next;
+            }
+        })
+        .unwrap();
+        let tomorrow = utc("2026-11-02T06:30:00Z");
+        assert_eq!(
+            next[0].at,
+            crate::control::local_time(tomorrow.as_millisecond())
+        );
+
+        daemon.clock.set(utc("2026-11-02T06:30:01Z"));
+        daemon.wait_done("fold", tomorrow);
+        daemon.stop();
+        assert_eq!(
+            daemon.count(INDEX_RUNS),
+            2,
+            "01:30 ran once on the day of the change"
+        );
+    }
+
+    #[test]
     fn a_failed_scheduled_run_is_tried_again_after_the_retry_wait_and_stays_undone() {
         let date = today();
         let mut daemon = Fixture::new(
