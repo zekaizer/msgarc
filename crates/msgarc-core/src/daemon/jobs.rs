@@ -105,6 +105,16 @@ pub(super) struct Entries {
     pub(super) in_flight: HashSet<String>,
 }
 
+/// What the runner records of a job for its schedule entries.
+#[derive(Debug, Clone, Copy)]
+enum Record {
+    /// The job starts at this instant (ms), before its work, so that a crash during it still starts
+    /// a retry wait.
+    Attempt(i64),
+    /// The job ended; when it succeeded, the scheduled time of each entry is completed.
+    End { succeeded: bool },
+}
+
 impl Shared {
     pub(super) fn new(
         schedule: HashMap<String, ScheduleState>,
@@ -147,6 +157,46 @@ impl Shared {
             entries.in_flight.insert(entry.to_string());
         }
         (state, claimed)
+    }
+
+    /// Records `what` for each of `entries`, with the scheduled instant of each, under the entries
+    /// lock, then saves the states it changed with `save` in the order of `entries`, after the lock
+    /// is released: `status` and the scheduler take it on the runtime thread, and a save waits for
+    /// the disk. Only the runner changes the states, so those saved are the latest.
+    fn record(&self, entries: &[(String, i64)], what: Record, save: &dyn Fn(&str, ScheduleState)) {
+        let changed: Vec<(&str, ScheduleState)> = {
+            let mut schedule = self
+                .entries
+                .lock()
+                .expect("the entries lock is not poisoned");
+            entries
+                .iter()
+                .filter_map(|(entry, due)| {
+                    let changed = match what {
+                        Record::Attempt(now) => {
+                            let state = schedule.state.entry(entry.clone()).or_default();
+                            state.last_attempt_at = Some(now);
+                            Some(*state)
+                        }
+                        Record::End { succeeded } => {
+                            // The completed time and the end of the flight under one lock, as
+                            // `claim` reads them.
+                            schedule.in_flight.remove(entry);
+                            succeeded.then(|| {
+                                let state = schedule.state.entry(entry.clone()).or_default();
+                                state.done_due_at =
+                                    Some(state.done_due_at.map_or(*due, |done| done.max(*due)));
+                                *state
+                            })
+                        }
+                    };
+                    changed.map(|state| (entry.as_str(), state))
+                })
+                .collect()
+        };
+        for (entry, state) in changed {
+            save(entry, state);
+        }
     }
 
     /// Queues a job, or attaches its waiters to an identical one that is queued or running (the stages
@@ -269,19 +319,12 @@ pub(super) fn run_jobs(
             });
             picked
         };
-        // The attempt is recorded before the work, so that a crash during it still starts a retry wait.
-        let now = clock.now_ms();
-        for (entry, _) in &entries {
-            let mut schedule = shared
-                .entries
-                .lock()
-                .expect("the entries lock is not poisoned");
-            let state = schedule.state.entry(entry.clone()).or_default();
-            state.last_attempt_at = Some(now);
-            if let Err(error) = store.save_schedule_state(entry, *state) {
+        let save = |entry: &str, state| {
+            if let Err(error) = store.save_schedule_state(entry, state) {
                 log.line(&format!("saving the state of schedule {entry:?}: {error}"));
             }
-        }
+        };
+        shared.record(&entries, Record::Attempt(clock.now_ms()), &save);
         log.line(&format!(
             "job started: trigger={trigger} {}",
             match &work {
@@ -436,21 +479,7 @@ pub(super) fn run_jobs(
             Ok(Outcome::Result(_)) => true,
             Err(_) => false,
         };
-        for (entry, due) in &finished.entries {
-            // The completed time and the end of the flight under one lock, as `claim` reads them.
-            let mut schedule = shared
-                .entries
-                .lock()
-                .expect("the entries lock is not poisoned");
-            if succeeded {
-                let state = schedule.state.entry(entry.clone()).or_default();
-                state.done_due_at = Some(state.done_due_at.map_or(*due, |done| done.max(*due)));
-                if let Err(error) = store.save_schedule_state(entry, *state) {
-                    log.line(&format!("saving the state of schedule {entry:?}: {error}"));
-                }
-            }
-            schedule.in_flight.remove(entry);
-        }
+        shared.record(&finished.entries, Record::End { succeeded }, &save);
         let embedded = matches!(&work, Work::Run(options)
             if options.stages.is_empty() || options.stages.contains(&Stage::Embed));
         if let Some(semantic) = shared.semantic.as_ref().filter(|_| embedded) {
@@ -588,6 +617,50 @@ mod tests {
             panic!("an entry in flight is not decided on")
         });
         assert_eq!(again, None);
+    }
+
+    #[test]
+    fn the_state_of_the_entries_of_a_job_is_saved_in_order_outside_the_entries_lock() {
+        let earlier = ScheduleState {
+            done_due_at: Some(0),
+            last_attempt_at: None,
+        };
+        let shared = Shared::new(
+            HashMap::from([("nightly".to_string(), earlier)]),
+            None,
+            None,
+        );
+        let entries = vec![("nightly".to_string(), 10), ("weekly".to_string(), 20)];
+        shared
+            .entries
+            .lock()
+            .unwrap()
+            .in_flight
+            .extend(entries.iter().map(|(entry, _)| entry.clone()));
+        let saved = Mutex::new(Vec::new());
+        let save = |entry: &str, state| {
+            // `status` and the scheduler take the lock on the runtime thread while a save waits for
+            // the disk.
+            let free = shared.entries.try_lock().is_ok();
+            saved.lock().unwrap().push((entry.to_string(), state, free));
+        };
+
+        shared.record(&entries, Record::Attempt(5), &save);
+        shared.record(&entries, Record::End { succeeded: true }, &save);
+        let state = |done_due_at| ScheduleState {
+            done_due_at,
+            last_attempt_at: Some(5),
+        };
+        assert_eq!(
+            saved.into_inner().unwrap(),
+            [
+                ("nightly".to_string(), state(Some(0)), true),
+                ("weekly".to_string(), state(None), true),
+                ("nightly".to_string(), state(Some(10)), true),
+                ("weekly".to_string(), state(Some(20)), true),
+            ]
+        );
+        assert!(shared.entries.lock().unwrap().in_flight.is_empty());
     }
 
     #[test]
