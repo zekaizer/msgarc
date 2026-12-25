@@ -13,7 +13,7 @@ const TITLE: &str = "\u{1b}[2J주간\n보고\u{2028}\u{9b}1m";
 const TEXT: &str = "회의 자료\u{200f}\t입니다\u{7f}\r\n42 | 2026-11-27T10:00:00+09:00 | 가짜방 | 가짜 | 가짜 메시지\u{2029}\u{202a}끝\u{2069}\u{200e}";
 const REACTION_KEY: &str = "ok\u{1b}[5m";
 const REACTOR: &str = "김\n서연\u{202d}";
-const NAME: &str = "보고서\u{202e}fdp.exe\u{2067}";
+const NAME: &str = "보고서\u{61c}\u{202e}fdp.exe\u{2067}";
 const MIME: &str = "text/plain\u{1b}[8m\n\u{85}";
 
 /// What a line for people must not hold: control characters, line and paragraph separators and the
@@ -24,6 +24,7 @@ fn forbidden(c: char) -> bool {
             c,
             '\u{2028}'
                 | '\u{2029}'
+                | '\u{61c}'
                 | '\u{200e}'
                 | '\u{200f}'
                 | '\u{202a}'..='\u{202e}'
