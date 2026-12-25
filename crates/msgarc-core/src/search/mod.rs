@@ -1146,7 +1146,7 @@ mod tests {
     fn more_items_than_one_batch_are_all_indexed_and_the_run_is_recorded() {
         let texts: Vec<String> = (0..2_500).map(|i| format!("항목 번호{i}")).collect();
         let store = indexed(&texts.iter().map(String::as_str).collect::<Vec<_>>());
-        assert!(store.pending_fts(1).unwrap().is_empty());
+        assert!(store.pending_fts(1, usize::MAX).unwrap().is_empty());
         assert_eq!(found(&store, "항목", 5_000).unwrap().len(), 2_500);
         assert_eq!(ids(&store, "번호2499"), [2_500]);
         let (stage, status, items): (String, String, i64) = store
@@ -1223,6 +1223,43 @@ mod tests {
             .query_row("SELECT count(*) FROM items_fts_docsize", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 2_500, "one FTS row per item");
+    }
+
+    #[test]
+    fn a_batch_of_the_index_stage_ends_where_its_texts_pass_the_bound() {
+        use crate::pipeline::index::BATCH_BYTES;
+        use std::sync::Mutex;
+
+        let third = "word ".repeat(BATCH_BYTES / 3 / 5 + 1);
+        let whole = "word ".repeat(BATCH_BYTES / 5 + 1);
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "fake", 0)
+            .unwrap()
+            .id;
+        let tx = store.begin().unwrap();
+        for (i, text) in [&third, &third, &third, &whole, &third].iter().enumerate() {
+            tx.upsert_item(source, &new_item(i + 1, None, text), 0, false)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let done = Mutex::new(Vec::new());
+        let note = |progress| {
+            if let crate::pipeline::Progress::Index { done: handled, .. } = progress {
+                done.lock().unwrap().push(handled);
+            }
+        };
+        let job = crate::pipeline::Job {
+            trigger: "cli",
+            cancel: &std::sync::atomic::AtomicBool::new(false),
+            progress: &note,
+        };
+        assert_eq!(index(&store, &FixedClock, &job).unwrap(), 5);
+        assert_eq!(
+            *done.lock().unwrap(),
+            [2, 3, 4, 5],
+            "two thirds fit, a third more does not, and a text over the bound has a batch of its own"
+        );
     }
 
     fn hangul_word() -> impl Strategy<Value = String> {

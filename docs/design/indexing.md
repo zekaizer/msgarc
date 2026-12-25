@@ -76,7 +76,7 @@ The rules above were implemented with Python `sqlite3` (SQLite 3.53.1) and check
 
 ## Index stage behavior
 
-1. Process items whose `fts_version` is NULL or differs from the current version, 1,000 at a time. Delete the FTS row, insert it again, and update `fts_version`. For a deleted item, only delete the FTS row. An ingest makes an item due when its title or text changes, when it is deleted or comes back, and when the names of its attachments change. Another change to its attachments, such as an original that is kept now, leaves it as indexed.
+1. Process items whose `fts_version` is NULL or differs from the current version, 1,000 at a time, and fewer where their titles, texts and attachment names would pass 4 MB; a batch holds one item at least. Delete the FTS row, insert it again, and update `fts_version`. For a deleted item, only delete the FTS row. An ingest makes an item due when its title or text changes, when it is deleted or comes back, and when the names of its attachments change. Another change to its attachments, such as an original that is kept now, leaves it as indexed.
 2. If `tokenizer_version` has changed, empty `items_fts` with `delete-all`, reset `fts_version` of every item to NULL, and run step 1.
 
 `tokenizer_version` is 2 since the attachment names joined the `body` column. An archive indexed by version 1 is indexed again on the first index stage after the update. No item is ingested again.

@@ -656,23 +656,36 @@ impl Store {
         )?)
     }
 
-    /// Up to `limit` items whose FTS row is missing or stale, oldest id first.
-    pub fn pending_fts(&self, limit: usize) -> Result<Vec<PendingItem>> {
+    /// Up to `limit` items whose FTS row is missing or stale, oldest id first. The page ends before
+    /// the item that takes the titles, texts and attachment names past `max_bytes`, and holds at
+    /// least one item.
+    pub fn pending_fts(&self, limit: usize, max_bytes: usize) -> Result<Vec<PendingItem>> {
         let mut statement = self.conn.prepare_cached(concat!(
             "SELECT i.id, i.title, i.text, i.deleted_at IS NOT NULL, ",
             attachment_names_sql!(),
             " FROM items i WHERE i.fts_version IS NULL ORDER BY i.id LIMIT ?1"
         ))?;
-        let rows = statement.query_map([limit as i64], |row| {
-            Ok(PendingItem {
+        let mut rows = statement.query([limit as i64])?;
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next()? {
+            let item = PendingItem {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 text: row.get(2)?,
                 deleted: row.get(3)?,
                 attachments: attachment_names(row, 4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            };
+            let size = item.title.as_ref().map_or(0, String::len)
+                + item.text.len()
+                + item.attachments.iter().map(String::len).sum::<usize>();
+            if !page.is_empty() && bytes.saturating_add(size) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            page.push(item);
+        }
+        Ok(page)
     }
 }
 
@@ -3502,14 +3515,14 @@ mod tests {
         tx.upsert_item(source, &item("m2", 2, "회의록"), 1, false)
             .unwrap();
         tx.commit().unwrap();
-        assert_eq!(store.pending_fts(10).unwrap().len(), 2);
-        assert_eq!(store.pending_fts(1).unwrap()[0].id, 1);
+        assert_eq!(store.pending_fts(10, usize::MAX).unwrap().len(), 2);
+        assert_eq!(store.pending_fts(1, usize::MAX).unwrap()[0].id, 1);
 
         let tx = store.begin().unwrap();
         tx.write_fts(1, Some(("", "주간 간회 회의")), 1).unwrap();
         tx.write_fts(2, Some(("", "회의 의록")), 1).unwrap();
         tx.commit().unwrap();
-        assert!(store.pending_fts(10).unwrap().is_empty());
+        assert!(store.pending_fts(10, usize::MAX).unwrap().is_empty());
         fn ids(store: &Store, expr: &str) -> Vec<i64> {
             let mut statement = store
                 .conn
@@ -3539,7 +3552,7 @@ mod tests {
         tx.reset_fts().unwrap();
         tx.commit().unwrap();
         assert!(ids(&store, r#""바뀐""#).is_empty());
-        assert_eq!(store.pending_fts(10).unwrap().len(), 2);
+        assert_eq!(store.pending_fts(10, usize::MAX).unwrap().len(), 2);
     }
 
     #[test]
@@ -3617,7 +3630,7 @@ mod tests {
         tx.delete_item(source, "m1", 2).unwrap();
         tx.write_fts(1, None, 1).unwrap();
         tx.commit().unwrap();
-        assert!(store.pending_fts(10).unwrap().is_empty());
+        assert!(store.pending_fts(10, usize::MAX).unwrap().is_empty());
         assert_eq!(
             one::<i64>(&store, "SELECT count(*) FROM items_fts_docsize"),
             0
