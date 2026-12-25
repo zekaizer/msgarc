@@ -53,7 +53,7 @@ command="msgarc mcp --scope cloud",restrict ssh-ed25519 AAAA... cloud-client
 ## File permissions
 
 - On Linux `msgarc daemon` runs with umask 077, so the data folder, the DB, the logs and the plugin state it creates are 0700 and 0600. Plugins inherit the umask. The config folder is the user's to create.
-- At startup the daemon checks the configuration file, the data folder and the DB. If another user can change one of them, it refuses to start and names it. If another user can read one, it writes a warning to `daemon.log`.
+- At startup the daemon checks the configuration file, the data folder, the folder of the DB, the DB and, where they exist, the files beside it: `<db>-wal` and `<db>-shm` of SQLite and the lock `<db>.lock`. If another user can change one of them, it refuses to start and names it. If another user can read one, it writes a warning to `daemon.log`.
 - "Another user can change" a path on Linux when any of these holds: it belongs to neither the user nor root; every user may write it; its group may write it and that group is not the user's private group. The private group is the user's primary group when it has the user's name and no member besides the user; members are the users its group entry lists and the users of `/etc/passwd` whose primary group it is. "Another user can read" is judged the same way with the read bits. On Win11 every path counts as private.
 - On Win11 it relies on the default ACLs of `%APPDATA%` and `%LOCALAPPDATA%`.
 - If the DB or the data folder is placed on a network share, the permissions of that share are the access control. The host cannot check the permissions of the share.

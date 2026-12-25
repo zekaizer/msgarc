@@ -307,16 +307,33 @@ fn open_archive(config: &Config, log: &Log) -> Result<crate::store::Store> {
     Ok(store)
 }
 
-/// Refuses to start when another user can change the configuration, the data folder or the archive,
-/// and returns a warning for each of them another user can read.
+/// Refuses to start when another user can change the configuration, the data folder, the folder of
+/// the archive, the archive or the files SQLite and the lock keep beside it, and returns a warning for
+/// each of them another user can read.
 fn check_permissions(config: &Config) -> Result<Vec<String>> {
     use crate::platform::{Exposure, exposure};
 
+    let beside = |suffix: &str| {
+        let mut path = config.db.clone().into_os_string();
+        path.push(suffix);
+        Some(std::path::PathBuf::from(path))
+    };
     let mut warnings = Vec::new();
     let checked = [
         ("the configuration", config.file.clone()),
         ("the data folder", Some(config.data_dir.clone())),
+        (
+            "the folder of the archive",
+            config
+                .db
+                .parent()
+                .filter(|folder| *folder != config.data_dir)
+                .map(std::path::Path::to_path_buf),
+        ),
         ("the archive", Some(config.db.clone())),
+        ("the archive log", beside("-wal")),
+        ("the archive shared memory", beside("-shm")),
+        ("the archive lock", beside(".lock")),
     ];
     for (what, path) in checked {
         let Some(path) = path else { continue };
@@ -332,7 +349,8 @@ fn check_permissions(config: &Config) -> Result<Vec<String>> {
                     path.display()
                 )));
             }
-            // The archive of a first start does not exist yet.
+            // The archive of a first start does not exist yet, and SQLite removes its log and
+            // shared memory when it closes.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(Error::Io(format!("checking {}", path.display()), error)),
         }

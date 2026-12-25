@@ -1297,6 +1297,43 @@ fn the_daemon_refuses_files_others_can_change_warns_about_readable_ones_and_keep
     assert!(refused.contains("archive.db"), "{refused}");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_daemon_refuses_a_folder_of_the_archive_and_files_beside_it_that_others_can_change() {
+    let world = World::new();
+    let shared = world.dir.path().join("shared");
+    let db = shared.join("archive.db");
+    world.configure_raw(&format!(
+        "db = {}\n{}",
+        literal(&db),
+        world.source("chat-main", "", "")
+    ));
+    world.write("a.jsonl", &[item("1", "하나")]);
+    std::fs::create_dir_all(&shared).unwrap();
+    chmod(&shared, 0o777);
+    let refused = daemon_refused(&world);
+    assert!(
+        refused.contains("another user") && refused.contains("shared"),
+        "the folder of the archive, outside the data folder: {refused}"
+    );
+
+    chmod(&shared, 0o700);
+    world.msgarc(&["run"]).ok();
+    world.stop_daemon();
+    for beside in ["archive.db-wal", "archive.db-shm", "archive.db.lock"] {
+        let path = shared.join(beside);
+        std::fs::write(&path, "").unwrap();
+        chmod(&path, 0o666);
+        let refused = daemon_refused(&world);
+        assert!(
+            refused.contains("another user") && refused.contains(beside),
+            "{beside}: {refused}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+    world.msgarc(&["run"]).ok();
+}
+
 #[test]
 fn r27_requests_refused_for_their_arguments_headers_or_size_are_logged_too() {
     let world = archive(&http_scopes("127.0.0.1:0", ""));
