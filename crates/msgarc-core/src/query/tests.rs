@@ -1489,6 +1489,45 @@ fn missing_ids_are_errors_not_empty_answers() {
     assert!(matches!(range, Err(QueryError::NotFound(m)) if m.contains("999999")));
 }
 
+#[test]
+fn the_id_of_a_container_that_went_in_a_merge_names_no_container_afterwards() {
+    let mut f = Fixture::new();
+    let source = f.source(
+        "chat-main",
+        "chat",
+        vec![
+            item("a1", FAMILY, "27T09:00", "홍길동", "회의 자료"),
+            item("b1", WORK, "27T09:05", "박부장", "회의 준비"),
+        ],
+        &[],
+    );
+    let gone = f.container("work");
+    let earlier = f.container("family").max(gone);
+    let mut both = item("a2", FAMILY, "27T09:10", "홍길동", "회의 결과");
+    both.container_aliases = vec!["work".to_string()];
+    let tx = f.store.begin().unwrap();
+    tx.upsert_item(source, &both, 0, false).unwrap();
+    tx.commit().unwrap();
+    let tx = f.store.begin().unwrap();
+    tx.upsert_item(
+        source,
+        &item("c1", THREAD, "27T09:15", "김철수", "회의 취소"),
+        0,
+        false,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    assert!(f.container("thread-1") > earlier);
+    let missing = format!("there is no container with id {gone}");
+    for (tool, args) in [
+        (Tool::Range, json!({"container_id": gone})),
+        (Tool::Search, json!({"query": "회의", "container_id": gone})),
+    ] {
+        assert_eq!(not_found(&f, &none(), tool, args), missing, "{tool:?}");
+    }
+}
+
 /// The text of the `NotFound` tool error that `tool` answers `args` with.
 fn not_found(f: &Fixture, allow: &Allow, tool: Tool, args: serde_json::Value) -> String {
     match f.archive().call(allow, tool, args) {

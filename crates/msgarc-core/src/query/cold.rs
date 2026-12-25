@@ -604,6 +604,63 @@ mod tests {
     }
 
     #[test]
+    fn the_id_of_a_container_that_went_in_a_merge_names_no_container_of_the_file_afterwards() {
+        let world = World::new(vec![
+            mail(1, "t1", "홍길동", "견적 요청", "견적서 부탁드립니다"),
+            mail(2, "t2", "이영희", "견적 회신", "견적서 첨부합니다"),
+        ]);
+        let containers = || -> Vec<(String, i64)> {
+            let file = Store::open_read(&world.file(1)).unwrap();
+            let mut select = file
+                .conn()
+                .prepare("SELECT src_container_id, id FROM containers ORDER BY id")
+                .unwrap();
+            select
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = containers();
+        let gone = before[1].1;
+        assert_eq!(before[1].0, "t2");
+
+        // A second run opens the file again; one mail names both threads, another starts one.
+        let mut both = mail(3, "t1", "홍길동", "견적 요청", "견적서 받았습니다");
+        both["container"]["aliases"] = json!(["t2"]);
+        let plugin = Replay(vec![both, mail(4, "t3", "김철수", "일정", "견적 일정")]);
+        let options = IngestOptions::default();
+        let report = cold::ingest(
+            &world.archive,
+            world.dir.path(),
+            &At,
+            "cold",
+            &plugin,
+            options,
+            &Job::cli(),
+        )
+        .unwrap();
+        assert_eq!(report.error, None);
+
+        let after = containers();
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert_eq!(after[1].0, "t3");
+        assert!(after[1].1 > gone, "{before:?} {after:?}");
+        let missing = format!("there is no container with id {gone}");
+        for (tool, args) in [
+            (Tool::Range, json!({"container_id": gone})),
+            (Tool::Search, json!({"query": "견적", "container_id": gone})),
+        ] {
+            let error = world.ask(&Allow::All, tool, args).unwrap_err();
+            assert!(
+                matches!(error, QueryError::NotFound(_)),
+                "{tool:?}: {error:?}"
+            );
+            assert_eq!(error.to_string(), missing, "{tool:?}");
+        }
+    }
+
+    #[test]
     fn r55_an_item_whose_text_cannot_be_read_is_answered_without_it() {
         let mut world = World::new(mails());
         world.texts = Rc::default();

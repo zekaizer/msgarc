@@ -25,6 +25,10 @@ const MIGRATIONS: &[&str] = &[
 /// The key in `meta` of an index file's number.
 const COLD_NO: &str = "cold_no";
 
+/// The key in `meta` of the highest row id given to a container. A new container gets a higher one,
+/// so that the id of a container that went in a merge names nothing afterwards (ADR 0020).
+const LAST_CONTAINER_ID: &str = "last_container_id";
+
 /// The refs kept for an item of a cold source: the same text in this many places.
 const MAX_REFS: i64 = 8;
 
@@ -786,12 +790,18 @@ impl Tx<'_> {
             None => {
                 // The new container has `id` as its own, wherever else the record names it.
                 unknown.retain(|key| *key != id);
-                self.tx.query_row(
+                // The cast is needed: `meta.value` is text, which SQLite orders after every integer.
+                let container: i64 = self.tx.query_row(
                     "INSERT INTO containers (id, source_id, src_container_id, name)
-                     VALUES ((SELECT coalesce(max(id), ?4) + 1 FROM containers), ?1, ?2, ?3) RETURNING id",
-                    params![source_id, id, name, self.first_id()],
+                     VALUES (max((SELECT coalesce(max(id), ?4) FROM containers),
+                                 (SELECT coalesce(max(CAST(value AS INTEGER)), ?4) FROM meta WHERE key = ?5)) + 1,
+                             ?1, ?2, ?3)
+                     RETURNING id",
+                    params![source_id, id, name, self.first_id(), LAST_CONTAINER_ID],
                     |row| row.get(0),
-                )?
+                )?;
+                self.set_meta(LAST_CONTAINER_ID, &container.to_string())?;
+                container
             }
         };
         let mut add = self.tx.prepare_cached(
