@@ -467,7 +467,8 @@ impl Queries {
         self.readers
             .with(move |store| match cold::selected(store, &selector)? {
                 None => work(store, &selector),
-                Some(number) => readers.on(&cold::file(&data_dir, number), |store| {
+                Some((number, name)) => readers.on(&cold::file(&data_dir, number), |store| {
+                    store.check_cold(number, &name)?;
                     work(store, &selector)
                 })?,
             })
@@ -761,6 +762,66 @@ mod tests {
             let file = cold::file(&config.data_dir, number);
             assert!(line.contains(&file.display().to_string()), "{line}");
             assert!(line.contains("file is not a database"), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_cli_commands_on_a_cold_source_refuse_an_index_file_of_another_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        });
+        let archive = crate::pipeline::open_store(&config).unwrap();
+        let source = archive
+            .create_source("cold-a", "email", "fake", 0)
+            .unwrap()
+            .id;
+        assert_eq!(archive.make_cold(source).unwrap(), 1);
+        drop(archive);
+        // As an archive restored from a backup older than its cold sources.
+        let path = cold::file(&config.data_dir, 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let index = Store::open_cold(&path, 1).unwrap();
+        index.create_source("cold-b", "email", "fake", 0).unwrap();
+        drop(index);
+        let queries = Queries::new(
+            config.clone(),
+            Arc::new(Log::open(&config).unwrap()),
+            Arc::new(Log::open_file(&config, "audit.log").unwrap()),
+            Arc::new(crate::clock::ManualClock::at(jiff::Timestamp::UNIX_EPOCH)),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let selector = || attachment::Selector {
+            source: vec!["cold-a".to_string()],
+            ..Default::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let usage = runtime.block_on(queries.usage(selector(), crate::prune::By::Source, 10));
+        let find = runtime.block_on(
+            queries.attachments(crate::control::AttachmentCommand::Find {
+                selector: selector(),
+                filter: Default::default(),
+                limit: 10,
+            }),
+        );
+
+        for refused in [usage.map(|_| ()), find.map(|_| ())] {
+            let error = refused.unwrap_err();
+            assert_eq!(error.code, "failed", "{}", error.message);
+            assert!(error.message.contains("\"cold-b\""), "{}", error.message);
         }
     }
 

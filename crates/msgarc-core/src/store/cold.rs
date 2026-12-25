@@ -144,6 +144,18 @@ impl Store {
         Ok(())
     }
 
+    /// The name of the source whose index file is `number`.
+    pub fn cold_source(&self, number: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name FROM sources WHERE cold_no = ?1",
+                [number],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// The numbers of the index files of the cold sources.
     pub fn cold_numbers(&self) -> Result<Vec<i64>> {
         let mut select = self

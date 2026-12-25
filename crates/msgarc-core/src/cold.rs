@@ -25,9 +25,9 @@ pub fn file(data_dir: &Path, number: i64) -> PathBuf {
     data_dir.join("cold").join(format!("{number}.db"))
 }
 
-/// The number of the index file that holds what `selector` selects; None for the archive, also where it
-/// names no source and no id.
-pub fn selected(archive: &Store, selector: &Selector) -> attachment::Result<Option<i64>> {
+/// The number of the index file that holds what `selector` selects, with the name of its source; None
+/// for the archive, also where it names no source and no id.
+pub fn selected(archive: &Store, selector: &Selector) -> attachment::Result<Option<(i64, String)>> {
     let mut files: Vec<Option<i64>> = selector
         .item
         .iter()
@@ -39,8 +39,13 @@ pub fn selected(archive: &Store, selector: &Selector) -> attachment::Result<Opti
     }
     files.dedup();
     match files.as_slice() {
-        [] => Ok(None),
-        [file] => Ok(*file),
+        [] | [None] => Ok(None),
+        [Some(number)] => match archive.cold_source(*number)? {
+            Some(name) => Ok(Some((*number, name))),
+            None => Err(AttachmentError::NotFound(format!(
+                "no source has the index file {number} of these ids"
+            ))),
+        },
         _ => Err(AttachmentError::BadArgument(
             "the items of a cold source are selected apart from those of other sources".to_string(),
         )),
@@ -404,7 +409,10 @@ mod tests {
             source: vec!["cold-a".to_string()],
             ..Default::default()
         };
-        assert_eq!(selected(&fixture.archive, &selector).unwrap(), Some(1));
+        assert_eq!(
+            selected(&fixture.archive, &selector).unwrap(),
+            Some((1, "cold-a".to_string()))
+        );
         let tz = jiff::tz::TimeZone::UTC;
         let by = crate::prune::By::Source;
         let usage = crate::prune::usage(&fixture.index(1), &tz, &selector, by, 10).unwrap();
@@ -512,6 +520,28 @@ mod tests {
             "cold-b"
         );
         assert_eq!(refs(&index), ["b:1"]);
+    }
+
+    #[test]
+    fn the_ids_of_an_index_file_select_its_source_and_those_of_no_source_select_nothing() {
+        let fixture = Fixture::new();
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", "본문")]));
+        let ids = |item: i64| Selector {
+            item: vec![item],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            selected(&fixture.archive, &ids(ID_SPAN + 1)).unwrap(),
+            Some((1, "cold-a".to_string()))
+        );
+        assert!(
+            matches!(
+                selected(&fixture.archive, &ids(5 * ID_SPAN + 1)),
+                Err(AttachmentError::NotFound(_))
+            ),
+            "no source has the index file 5"
+        );
     }
 
     #[test]
