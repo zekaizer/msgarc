@@ -7,7 +7,7 @@
 - On Win11, `msgarc start` also works inside an OpenSSH session: `ssh` returns, and the daemon outlives the session (measured in Phase 2; [Phase 0](phase0-results.md#windows-starting-over-ssh) had found the opposite with handle inheritance). A daemon started there runs in session 0, outside the user's desktop.
 - One daemon runs per control address. On Win11 the named pipe is created as first-instance-only. On Linux the daemon takes the lock file `control.sock.lock` and then opens the socket. If a daemon already exists, the new one exits with "already running".
 - One daemon works on an archive. After the control address, the daemon takes the lock file `<db>.lock`, so a second daemon with another address but the same archive exits as well.
-- The environment variable `MSGARC_CONTROL` names another control address: a socket path on Linux, a pipe name on Win11. The tests use it, and it allows a second daemon with its own configuration and archive. While it is set, `msgarc start` does not go through systemd.
+- The environment variable `MSGARC_CONTROL` names another control address: an absolute socket path on Linux, a pipe name on Win11. The tests use it, and it allows a second daemon with its own configuration and archive. While it is set, `msgarc start` does not go through systemd.
 - Startup order: read the configuration → on Linux set umask 077 → take the control address → take the archive lock → check the permissions of the configuration, the data folder, the DB with its folder and the files beside it ([File permissions](security.md#file-permissions)) → open the DB and run migrations, then those of every index file of a cold source ([Migrations](storage.md#migrations)) → mark `job_runs` rows left in `running` as `failed` (interrupted) → register new schedule entries → control server → MCP HTTP → scheduler.
 - If HTTP is enabled and no scope has a token, the daemon refuses to start (R19). A configuration that binds to loopback and sets `anonymous_loopback_scope` is the exception.
 
@@ -54,7 +54,7 @@
 
 ## Control channel (R13-R15, IC3)
 
-- The transport is a local-only channel. On Win11 it is the named pipe `\\.\pipe\msgarc-<user>` with an ACL that grants access to the current user only. On Linux it is the Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`, created with mode 0600 in a directory of mode 0700. The content carried on both channels is the same.
+- The transport is a local-only channel. On Win11 it is the named pipe `\\.\pipe\msgarc-<user>` with an ACL that grants access to the current user only. On Linux it is the Unix domain socket `$XDG_RUNTIME_DIR/msgarc/control.sock`, created with mode 0600. The daemon creates a missing folder of the socket with mode 0700 and leaves the mode of an existing one as it is; if another user can change that folder ([File permissions](security.md#file-permissions)), the daemon refuses to start. The content carried on both channels is the same.
 - An error on one connection (a client that hangs up, a malformed line) ends that connection only. The daemon keeps serving. A line it cannot read is answered with the error code `bad_request`.
 - A client has five seconds after it connects to send its request line; then the daemon closes the connection.
 - An accept error that is not about one connection, such as a process out of file descriptors, is logged, and the daemon waits one second before it accepts again, on the control channel and on HTTP alike.
