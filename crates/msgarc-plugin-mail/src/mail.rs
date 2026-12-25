@@ -585,15 +585,26 @@ fn iso_2022_kr_words(raw: &[u8], message: &Message) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The longest encoded word read in ISO-2022-KR, delimiters included: a header line of RFC 5322.
+/// mail-parser reads words of other charsets longer than the 75 characters of RFC 2047.
+const MAX_WORD_BYTES: usize = 998;
+
 /// The text and the length of the RFC 2047 encoded word that `header` starts with, when its
-/// charset is ISO-2022-KR.
+/// charset is ISO-2022-KR. The word ends within its line and within `MAX_WORD_BYTES`, so that the
+/// work is linear in the header block.
 fn iso_2022_kr_word(header: &[u8]) -> Option<(String, usize)> {
+    let header = &header[..header.len().min(MAX_WORD_BYTES)];
+    let line = header.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
+    let header = &header[..line.unwrap_or(header.len())];
     let mut fields = header.strip_prefix(b"=?")?.splitn(3, |byte| *byte == b'?');
     let (charset, encoding, rest) = (fields.next()?, fields.next()?, fields.next()?);
-    let encoded = &rest[..rest.windows(2).position(|pair| pair == b"?=")?];
     // RFC 2231 may add a language: `ISO-2022-KR*ko`.
     let label = std::str::from_utf8(charset).ok()?.split('*').next()?;
-    if !is_iso_2022_kr(label) || encoded.iter().any(u8::is_ascii_whitespace) {
+    if !is_iso_2022_kr(label) {
+        return None;
+    }
+    let encoded = &rest[..rest.windows(2).position(|pair| pair == b"?=")?];
+    if encoded.iter().any(u8::is_ascii_whitespace) {
         return None;
     }
     // mail-parser reads a word of any other charset with or without the padding of base64.
@@ -1589,6 +1600,42 @@ mod tests {
             mail("Subject: x\r\nContent-Type: text/plain", &text).text,
             text,
             "the body as it is"
+        );
+    }
+
+    #[test]
+    fn an_iso_2022_kr_word_is_read_within_one_line_and_its_longest_length() {
+        // `=?ISO-2022-KR?Q?` and `?=` are 18 bytes.
+        let word = |len: usize| format!("=?ISO-2022-KR?Q?{}?=", "a".repeat(len - 18));
+        assert_eq!(
+            iso_2022_kr_word(format!("{} =?x", word(MAX_WORD_BYTES)).as_bytes()),
+            Some(("a".repeat(MAX_WORD_BYTES - 18), MAX_WORD_BYTES)),
+            "the longest word"
+        );
+        assert_eq!(
+            iso_2022_kr_word(word(MAX_WORD_BYTES + 1).as_bytes()),
+            None,
+            "its end past the longest word is not looked for"
+        );
+        assert_eq!(
+            iso_2022_kr_word(b"=?ISO-2022-KR\r\n ?Q?a?="),
+            None,
+            "a word does not span lines"
+        );
+        use base64::Engine;
+        let encoded = |shifted: &str| {
+            let bytes = format!("\x1b$)C\x0e{shifted}\x0f");
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let folded = format!(
+            "Subject: =?ISO-2022-KR?B?{}?=\r\n =?ISO-2022-KR?B?{}?=",
+            encoded("0("),
+            encoded(";g")
+        );
+        assert_eq!(
+            mail(&folded, "본문").title.unwrap(),
+            "감사",
+            "a folded header"
         );
     }
 
