@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use super::contract::{Matched, SearchHit, Semantic};
 use super::*;
 use crate::clock::Clock;
 use crate::config::{ChunkConfig, Config};
