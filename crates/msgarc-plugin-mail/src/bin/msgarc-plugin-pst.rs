@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -360,6 +361,41 @@ impl Pst {
     }
 }
 
+/// Why a read of the PST reader panicked. outlook-pst indexes without bounds checks where a broken
+/// file says where its data lies.
+const BROKEN: &str = "the reader failed on broken data";
+
+/// A PST file whose reads turn a panic of the reader into an error. A panic leaves the reader's lock
+/// poisoned, so the file is opened again after one.
+struct Guarded {
+    file: PathBuf,
+    pst: Pst,
+}
+
+impl Guarded {
+    fn open(file: &Path) -> Result<Guarded, String> {
+        let pst = std::panic::catch_unwind(|| Pst::open(file)).unwrap_or_else(|_| {
+            Err(format!(
+                "{}: not a readable PST file: {BROKEN}",
+                file.display()
+            ))
+        })?;
+        Ok(Guarded {
+            file: file.to_path_buf(),
+            pst,
+        })
+    }
+
+    fn read<T>(&mut self, read: impl FnOnce(&Pst) -> std::io::Result<T>) -> std::io::Result<T> {
+        std::panic::catch_unwind(AssertUnwindSafe(|| read(&self.pst))).unwrap_or_else(|_| {
+            if let Ok(Ok(pst)) = std::panic::catch_unwind(|| Pst::open(&self.file)) {
+                self.pst = pst;
+            }
+            Err(std::io::Error::other(BROKEN))
+        })
+    }
+}
+
 /// Reads again what the refs of `fetch` name: `<file key>:<message>` the text of a mail, and
 /// `<file key>:<message>:<attachment>` the data of an attachment, the last two as node ids.
 struct Library<'a> {
@@ -439,8 +475,10 @@ impl Library<'_> {
     }
 }
 
-/// The mail folders of `store` in reading order: depth first, in the order the file lists them.
-fn folders(store: &Rc<dyn Store>) -> Result<Vec<MailFolder>, String> {
+/// The mail folders of `pst` in reading order: depth first, in the order the file lists them; and
+/// how many folders could not be opened, which are passed over with their subfolders.
+fn folders(pst: &mut Guarded) -> Result<(Vec<MailFolder>, usize), String> {
+    let store = pst.pst.store();
     let properties = store.properties();
     let root = properties
         .ipm_sub_tree_entry_id()
@@ -449,59 +487,80 @@ fn folders(store: &Rc<dyn Store>) -> Result<Vec<MailFolder>, String> {
         .ipm_wastebasket_entry_id()
         .ok()
         .map(|entry| entry.node_id());
-    let mut out = Vec::new();
-    let top = store
-        .open_folder(&root)
+    let top = pst
+        .read(|pst| open_folder(pst, root.node_id()))
         .map_err(|e| format!("opening the top folder: {e}"))?;
-    walk(store, &top, "", false, wastebasket, &mut out)?;
-    Ok(out)
+    let mut walk = Walk {
+        pst,
+        wastebasket,
+        seen: HashSet::from([u32::from(root.node_id())]),
+        out: Vec::new(),
+        unreadable: 0,
+    };
+    walk.folder(&top, "", false);
+    Ok((walk.out, walk.unreadable))
 }
 
-fn walk(
-    store: &Rc<dyn Store>,
-    folder: &Rc<dyn Folder>,
-    path: &str,
-    deleted: bool,
+/// The folder `node` with its tables read now, which the reader would read at their first use: within
+/// a guarded read, a panic while reading them counts against this folder.
+fn open_folder(pst: &Pst, node: NodeId) -> std::io::Result<Rc<dyn Folder>> {
+    let store = pst.store();
+    let folder = store.open_folder(&store.properties().make_entry_id(node)?)?;
+    folder.contents_table();
+    folder.hierarchy_table();
+    Ok(folder)
+}
+
+/// The walk through the folders of a file. A folder is entered once, so that a hierarchy table that
+/// lists a folder above it ends.
+struct Walk<'a> {
+    pst: &'a mut Guarded,
     wastebasket: Option<NodeId>,
-    out: &mut Vec<MailFolder>,
-) -> Result<(), String> {
-    let class = folder
-        .properties()
-        .get(tag::CONTAINER_CLASS)
-        .and_then(|value| text(value, 0));
-    let mail = class.as_deref().is_none_or(|class| {
-        let class = class.to_ascii_lowercase();
-        class.starts_with("ipf.note") || class.starts_with("ipf.imap")
-    });
-    if mail && folder.contents_table().is_some() {
-        out.push(MailFolder {
-            path: path.to_string(),
-            folder: folder.clone(),
-            deleted,
-        });
-    }
-    let Some(hierarchy) = folder.hierarchy_table() else {
-        return Ok(());
-    };
-    for row in hierarchy.rows_matrix() {
-        let node = NodeId::from(u32::from(row.id()));
-        let entry = store
+    seen: HashSet<u32>,
+    out: Vec<MailFolder>,
+    unreadable: usize,
+}
+
+impl Walk<'_> {
+    fn folder(&mut self, folder: &Rc<dyn Folder>, path: &str, deleted: bool) {
+        let class = folder
             .properties()
-            .make_entry_id(node)
-            .map_err(|e| format!("a folder entry: {e}"))?;
-        let child = store
-            .open_folder(&entry)
-            .map_err(|e| format!("opening a folder: {e}"))?;
-        let name = child.properties().display_name().unwrap_or_default();
-        let child_path = if path.is_empty() {
-            name
-        } else {
-            format!("{path}/{name}")
+            .get(tag::CONTAINER_CLASS)
+            .and_then(|value| text(value, 0));
+        let mail = class.as_deref().is_none_or(|class| {
+            let class = class.to_ascii_lowercase();
+            class.starts_with("ipf.note") || class.starts_with("ipf.imap")
+        });
+        if mail && folder.contents_table().is_some() {
+            self.out.push(MailFolder {
+                path: path.to_string(),
+                folder: folder.clone(),
+                deleted,
+            });
+        }
+        let Some(hierarchy) = folder.hierarchy_table() else {
+            return;
         };
-        let child_deleted = deleted || wastebasket == Some(node);
-        walk(store, &child, &child_path, child_deleted, wastebasket, out)?;
+        for row in hierarchy.rows_matrix() {
+            let id = u32::from(row.id());
+            if !self.seen.insert(id) {
+                continue;
+            }
+            let node = NodeId::from(id);
+            let Ok(child) = self.pst.read(|pst| open_folder(pst, node)) else {
+                self.unreadable += 1;
+                continue;
+            };
+            let name = child.properties().display_name().unwrap_or_default();
+            let child_path = if path.is_empty() {
+                name
+            } else {
+                format!("{path}/{name}")
+            };
+            let child_deleted = deleted || self.wastebasket == Some(node);
+            self.folder(&child, &child_path, child_deleted);
+        }
     }
-    Ok(())
 }
 
 fn fetch_file(
@@ -522,8 +581,8 @@ fn fetch_file(
         Some(at) => (at.folder, at.row),
         None => (0, 0),
     };
-    let (pst, folders) = match Pst::open(file).and_then(|pst| {
-        let folders = folders(&pst.store())?;
+    let (mut pst, (folders, unreadable)) = match Guarded::open(file).and_then(|mut pst| {
+        let folders = folders(&mut pst)?;
         Ok((pst, folders))
     }) {
         Ok(opened) => opened,
@@ -533,6 +592,13 @@ fn fetch_file(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if unreadable > 0 {
+        log(
+            out,
+            "warn",
+            &format!("{unreadable} folders in {name} are not readable; passed over"),
+        )?;
+    }
     let mut since = 0;
     for (f, folder) in folders.iter().enumerate() {
         if folder.deleted && !config.include_deleted {
@@ -546,37 +612,47 @@ fn fetch_file(
                 continue;
             }
             let node = u32::from(row.id());
-            match pst.message(node) {
-                Ok(message) if !is_mail(&message) => {}
-                Ok(message) => match item(
-                    &message,
-                    &folder.path,
-                    &name,
-                    attachments(&pst, &message, (&key, node), &name, out)?,
-                ) {
-                    None => log(
-                        out,
-                        "warn",
-                        &format!("a message in {name} has no time; skipped"),
-                    )?,
-                    Some((mut item, cut, rtf_only)) => {
-                        if cut {
-                            log(out, "warn", &format!("a body in {name} was cut"))?;
-                        }
-                        if rtf_only {
-                            log(
-                                out,
-                                "warn",
-                                &format!(
-                                    "a message in {name} has only an RTF body; its text is empty"
-                                ),
-                            )?;
-                        }
-                        item.category = rules.category(&item);
-                        item.reference = Some(format!("{key}:{node}"));
-                        write(out, &Record::Item(Box::new(item)))?;
+            let read = pst.read(|pst| {
+                let message = pst.message(node)?;
+                if !is_mail(&message) {
+                    return Ok(None);
+                }
+                let mut warnings = Vec::new();
+                let attachments = attachments(pst, &message, (&key, node), &name, &mut warnings);
+                let item = item(&message, &folder.path, &name, attachments);
+                Ok(Some((item, warnings)))
+            });
+            match read {
+                Ok(None) => {}
+                Ok(Some((item, warnings))) => {
+                    for warning in warnings {
+                        log(out, "warn", &warning)?;
                     }
-                },
+                    match item {
+                        None => log(
+                            out,
+                            "warn",
+                            &format!("a message in {name} has no time; skipped"),
+                        )?,
+                        Some((mut item, cut, rtf_only)) => {
+                            if cut {
+                                log(out, "warn", &format!("a body in {name} was cut"))?;
+                            }
+                            if rtf_only {
+                                log(
+                                    out,
+                                    "warn",
+                                    &format!(
+                                        "a message in {name} has only an RTF body; its text is empty"
+                                    ),
+                                )?;
+                            }
+                            item.category = rules.category(&item);
+                            item.reference = Some(format!("{key}:{node}"));
+                            write(out, &Record::Item(Box::new(item)))?;
+                        }
+                    }
+                }
                 Err(e) => log(
                     out,
                     "warn",
@@ -853,16 +929,16 @@ fn recipients(message: &Rc<dyn Message>, code_page: u32) -> (Vec<mail::Person>, 
 
 /// The attachments of `message`, the node `node` of the file with the key `key`. Each is opened, since the table
 /// holds neither its type nor its exact size. One without data of its own, such as a mail attached
-/// as a message, is described and cannot be read back.
+/// as a message, is described and cannot be read back. One that cannot be opened adds a warning.
 fn attachments(
     pst: &Pst,
     message: &Rc<dyn Message>,
     (key, node): (&str, u32),
     file: &str,
-    out: &mut impl Write,
-) -> Result<Vec<msgarc_protocol::Attachment>, String> {
+    warnings: &mut Vec<String>,
+) -> Vec<msgarc_protocol::Attachment> {
     let Some(table) = message.attachment_table() else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let code_page = code_page(message);
     let mut attachments = Vec::new();
@@ -894,15 +970,11 @@ fn attachments(
                     attachment.reference = Some(format!("{key}:{node}:{id}"));
                 }
             }
-            Err(e) => log(
-                out,
-                "warn",
-                &format!("an attachment in {file} is not readable: {e}"),
-            )?,
+            Err(e) => warnings.push(format!("an attachment in {file} is not readable: {e}")),
         }
         attachments.push(attachment);
     }
-    Ok(attachments)
+    attachments
 }
 
 /// Counts what `paths` hold, without a subject, a name or a body.
@@ -918,20 +990,21 @@ fn stats(paths: &[String]) -> Result<(), String> {
     let mut parents: Vec<String> = Vec::new();
     let files = files(paths, false)?;
     for file in &files {
-        let Ok((pst, folders)) = Pst::open(file).and_then(|pst| {
-            let folders = folders(&pst.store())?;
+        let Ok((mut pst, (folders, unreadable))) = Guarded::open(file).and_then(|mut pst| {
+            let folders = folders(&mut pst)?;
             Ok((pst, folders))
         }) else {
             *counts.entry("files not readable").or_default() += 1;
             continue;
         };
+        *counts.entry("folders not readable").or_default() += unreadable as u64;
         for folder in folders {
             *counts.entry("folders").or_default() += 1;
             let Some(contents) = folder.folder.contents_table() else {
                 continue;
             };
             for row in contents.rows_matrix() {
-                let Ok(message) = pst.message(u32::from(row.id())) else {
+                let Ok(message) = pst.read(|pst| pst.message(u32::from(row.id()))) else {
                     *counts.entry("messages not readable").or_default() += 1;
                     continue;
                 };
@@ -1027,6 +1100,7 @@ fn stats(paths: &[String]) -> Result<(), String> {
     for key in [
         "files not readable",
         "folders",
+        "folders not readable",
         "messages",
         "messages not readable",
         "other items (not mail)",

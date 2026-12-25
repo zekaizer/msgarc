@@ -209,36 +209,187 @@ Content-Type: text/html; charset=utf-8
     );
 }
 
-/// Takes the sub-node tree, which holds the recipients and the attachments, from every mail of the
-/// Unicode PST file at `path`, and returns how many mails there were. Offsets are those of
-/// [MS-PST] 2.2.2.6 (HEADER) and 2.2.2.7.7 (BTPAGE).
-fn drop_sub_nodes(path: &std::path::Path) -> usize {
-    fn number(bytes: &[u8], at: usize) -> usize {
-        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize
-    }
-    let mut file = std::fs::read(path).unwrap();
-    let mut pages = vec![number(&file, 224)];
-    let mut mails = 0;
+/// Offsets in a Unicode PST file of [MS-PST] 2.2.2.6 (HEADER): the root pages of the node B-tree
+/// and of the block B-tree, and the encoding of the data blocks.
+const NODE_TREE: usize = 224;
+const BLOCK_TREE: usize = 240;
+const CRYPT_METHOD: usize = 513;
+
+/// [MS-PST] 2.2.2.1: the node type of a mail, and the node of the message store.
+const MESSAGE_NODE: u32 = 0x04;
+const MESSAGE_STORE: u32 = 0x21;
+
+/// [MS-PST] 5.1: the table through which permute encoding, which pstsmith writes, maps each byte of
+/// a data block.
+const PERMUTE: [u8; 256] = [
+    0x41, 0x36, 0x13, 0x62, 0xa8, 0x21, 0x6e, 0xbb, 0xf4, 0x16, 0xcc, 0x04, 0x7f, 0x64, 0xe8, 0x5d,
+    0x1e, 0xf2, 0xcb, 0x2a, 0x74, 0xc5, 0x5e, 0x35, 0xd2, 0x95, 0x47, 0x9e, 0x96, 0x2d, 0x9a, 0x88,
+    0x4c, 0x7d, 0x84, 0x3f, 0xdb, 0xac, 0x31, 0xb6, 0x48, 0x5f, 0xf6, 0xc4, 0xd8, 0x39, 0x8b, 0xe7,
+    0x23, 0x3b, 0x38, 0x8e, 0xc8, 0xc1, 0xdf, 0x25, 0xb1, 0x20, 0xa5, 0x46, 0x60, 0x4e, 0x9c, 0xfb,
+    0xaa, 0xd3, 0x56, 0x51, 0x45, 0x7c, 0x55, 0x00, 0x07, 0xc9, 0x2b, 0x9d, 0x85, 0x9b, 0x09, 0xa0,
+    0x8f, 0xad, 0xb3, 0x0f, 0x63, 0xab, 0x89, 0x4b, 0xd7, 0xa7, 0x15, 0x5a, 0x71, 0x66, 0x42, 0xbf,
+    0x26, 0x4a, 0x6b, 0x98, 0xfa, 0xea, 0x77, 0x53, 0xb2, 0x70, 0x05, 0x2c, 0xfd, 0x59, 0x3a, 0x86,
+    0x7e, 0xce, 0x06, 0xeb, 0x82, 0x78, 0x57, 0xc7, 0x8d, 0x43, 0xaf, 0xb4, 0x1c, 0xd4, 0x5b, 0xcd,
+    0xe2, 0xe9, 0x27, 0x4f, 0xc3, 0x08, 0x72, 0x80, 0xcf, 0xb0, 0xef, 0xf5, 0x28, 0x6d, 0xbe, 0x30,
+    0x4d, 0x34, 0x92, 0xd5, 0x0e, 0x3c, 0x22, 0x32, 0xe5, 0xe4, 0xf9, 0x9f, 0xc2, 0xd1, 0x0a, 0x81,
+    0x12, 0xe1, 0xee, 0x91, 0x83, 0x76, 0xe3, 0x97, 0xe6, 0x61, 0x8a, 0x17, 0x79, 0xa4, 0xb7, 0xdc,
+    0x90, 0x7a, 0x5c, 0x8c, 0x02, 0xa6, 0xca, 0x69, 0xde, 0x50, 0x1a, 0x11, 0x93, 0xb9, 0x52, 0x87,
+    0x58, 0xfc, 0xed, 0x1d, 0x37, 0x49, 0x1b, 0x6a, 0xe0, 0x29, 0x33, 0x99, 0xbd, 0x6c, 0xd9, 0x94,
+    0xf3, 0x40, 0x54, 0x6f, 0xf0, 0xc6, 0x73, 0xb8, 0xd6, 0x3e, 0x65, 0x18, 0x44, 0x1f, 0xdd, 0x67,
+    0x10, 0xf1, 0x0c, 0x19, 0xec, 0xae, 0x03, 0xa1, 0x14, 0x7b, 0xa9, 0x0b, 0xff, 0xf8, 0xa3, 0xc0,
+    0xa2, 0x01, 0xf7, 0x2e, 0xbc, 0x24, 0x68, 0x75, 0x0d, 0xfe, 0xba, 0x2f, 0xb5, 0xd0, 0xda, 0x3d,
+];
+
+fn number(bytes: &[u8], at: usize) -> usize {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize
+}
+
+/// [MS-PST] 5.3: the CRC of a page or of a block.
+fn crc(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0u32, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 * (crc & 1))
+        })
+    })
+}
+
+/// Calls `edit` with each leaf entry of the B-tree whose root the header names at `root`, and gives
+/// each page its CRC again ([MS-PST] 2.2.2.7.7 BTPAGE).
+fn edit_entries(file: &mut [u8], root: usize, mut edit: impl FnMut(&mut [u8])) {
+    let mut pages = vec![number(file, root)];
     while let Some(at) = pages.pop() {
         let page = &mut file[at..at + 512];
         let (entries, size, level) = (page[488] as usize, page[490] as usize, page[491]);
         for entry in (0..entries).map(|i| i * size) {
             if level > 0 {
                 pages.push(number(page, entry + 16));
-            } else if page[entry] & 0x1f == 0x04 {
-                page[entry + 16..entry + 24].fill(0);
-                mails += 1;
+            } else {
+                edit(&mut page[entry..entry + size]);
             }
         }
-        let crc = page[..496].iter().fold(0u32, |crc, byte| {
-            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
-                (crc >> 1) ^ (0xedb8_8320 * (crc & 1))
-            })
-        });
+        let crc = crc(&page[..496]);
         page[500..504].copy_from_slice(&crc.to_le_bytes());
     }
+}
+
+/// A node of the node B-tree ([MS-PST] 2.2.2.7.7.4 NBTENTRY).
+#[derive(Clone, Copy)]
+struct Node {
+    id: u32,
+    data: usize,
+    parent: u32,
+}
+
+/// The nodes of `file` by id.
+fn nodes(file: &mut [u8]) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    edit_entries(file, NODE_TREE, |entry| {
+        nodes.push(Node {
+            id: u32::from_le_bytes(entry[..4].try_into().unwrap()),
+            data: number(entry, 8),
+            parent: u32::from_le_bytes(entry[24..28].try_into().unwrap()),
+        })
+    });
+    nodes.sort_by_key(|node| node.id);
+    nodes
+}
+
+/// The offset and the size of the data of block `id` ([MS-PST] 2.2.2.7.7.3 BBTENTRY).
+fn block(file: &mut [u8], id: usize) -> (usize, usize) {
+    let mut found = None;
+    edit_entries(file, BLOCK_TREE, |entry| {
+        if number(entry, 0) == id {
+            found = Some((
+                number(entry, 8),
+                usize::from(entry[16]) | usize::from(entry[17]) << 8,
+            ));
+        }
+    });
+    found.unwrap_or_else(|| panic!("no block {id:#x}"))
+}
+
+/// The node of the first mail in the Unicode PST file at `path`.
+fn first_mail(path: &std::path::Path) -> Node {
+    let mut file = std::fs::read(path).unwrap();
+    nodes(&mut file)
+        .into_iter()
+        .find(|node| node.id & 0x1f == MESSAGE_NODE)
+        .unwrap()
+}
+
+/// Takes the sub-node tree, which holds the recipients and the attachments, from every mail of the
+/// Unicode PST file at `path`, and returns how many mails there were.
+fn drop_sub_nodes(path: &std::path::Path) -> usize {
+    let mut file = std::fs::read(path).unwrap();
+    let mut mails = 0;
+    edit_entries(&mut file, NODE_TREE, |entry| {
+        if u32::from(entry[0]) & 0x1f == MESSAGE_NODE {
+            entry[16..24].fill(0);
+            mails += 1;
+        }
+    });
     std::fs::write(path, file).unwrap();
     mails
+}
+
+/// Makes the last allocation of the heap of node `id` end past its block, with a valid CRC, so that
+/// reading the node slices beyond the block: outlook-pst panics there ([MS-PST] 2.3.1.5 HNPAGEMAP).
+fn overrun_heap(path: &std::path::Path, id: u32) {
+    let mut file = std::fs::read(path).unwrap();
+    assert_eq!(file[CRYPT_METHOD], 1, "permute encoding");
+    let node = nodes(&mut file).into_iter().find(|n| n.id == id).unwrap();
+    let (at, size) = block(&mut file, node.data);
+    let mut decode = [0u8; 256];
+    for (plain, encoded) in PERMUTE.iter().enumerate() {
+        decode[usize::from(*encoded)] = plain as u8;
+    }
+    let mut data: Vec<u8> = file[at..at + size]
+        .iter()
+        .map(|b| decode[usize::from(*b)])
+        .collect();
+    let u16_at = |data: &[u8], at: usize| usize::from(data[at]) | usize::from(data[at + 1]) << 8;
+    let map = u16_at(&data, 0);
+    let last = map + 4 + 2 * u16_at(&data, map);
+    data[last..last + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+    let data: Vec<u8> = data.iter().map(|b| PERMUTE[usize::from(*b)]).collect();
+    file[at..at + size].copy_from_slice(&data);
+    let trailer = at + (size + 16).div_ceil(64) * 64 - 16;
+    file[trailer + 4..trailer + 8].copy_from_slice(&crc(&data).to_le_bytes());
+    std::fs::write(path, file).unwrap();
+}
+
+/// Turns a byte of the data of node `id`, so that its CRC fails and the node cannot be read.
+fn break_node(path: &std::path::Path, id: u32) {
+    let mut file = std::fs::read(path).unwrap();
+    let node = nodes(&mut file).into_iter().find(|n| n.id == id).unwrap();
+    let (at, _) = block(&mut file, node.data);
+    file[at] ^= 0xff;
+    std::fs::write(path, file).unwrap();
+}
+
+/// Gives the folder `id` the hierarchy table of its parent, so that the folder is its own subfolder.
+fn loop_folder(path: &std::path::Path, id: u32) {
+    let mut file = std::fs::read(path).unwrap();
+    let parent = nodes(&mut file)
+        .into_iter()
+        .find(|n| n.id == id)
+        .unwrap()
+        .parent;
+    // [MS-PST] 2.4.4: a folder's hierarchy table is the node of its index with type 0x0D.
+    let table = |folder: u32| (folder & !0x1f) | 0x0d;
+    let mut rows = None;
+    edit_entries(&mut file, NODE_TREE, |entry| {
+        if entry[..4] == table(parent).to_le_bytes() {
+            rows = Some(entry[8..24].to_vec());
+        }
+    });
+    let rows = rows.unwrap();
+    edit_entries(&mut file, NODE_TREE, |entry| {
+        if entry[..4] == table(id).to_le_bytes() {
+            entry[8..24].copy_from_slice(&rows);
+        }
+    });
+    std::fs::write(path, file).unwrap();
 }
 
 #[test]
@@ -389,6 +540,35 @@ fn stats_count_without_showing_content() {
     }
 }
 
+#[test]
+fn stats_count_what_a_broken_file_holds_and_go_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let panics = dir.path().join("a.pst");
+    pst_file(&panics, &[("Inbox", &[FIRST, LEGACY])]);
+    overrun_heap(&panics, first_mail(&panics).id);
+    let folder = dir.path().join("b.pst");
+    pst_file(&folder, &[("Inbox", &[FIRST]), ("Sent Items", &[REPLY])]);
+    break_node(&folder, first_mail(&folder).parent);
+    let looped = dir.path().join("c.pst");
+    pst_file(&looped, &[("Inbox", &[FIRST]), ("Sent Items", &[REPLY])]);
+    loop_folder(&looped, first_mail(&looped).parent);
+    let store = dir.path().join("d.pst");
+    pst_file(&store, &[("Inbox", &[FIRST])]);
+    overrun_heap(&store, MESSAGE_STORE);
+    pst_file(&dir.path().join("e.pst"), &[("Inbox", &[SECOND_REPLY])]);
+    let (ok, out, err) = pst_command(&[std::path::Path::new("--stats"), dir.path()]);
+    assert!(ok, "{err}");
+    for line in [
+        "files: 5",
+        "files not readable: 1",
+        "folders not readable: 1",
+        "messages: 5",
+        "messages not readable: 1",
+    ] {
+        assert!(out.lines().any(|l| l.trim() == line), "{line}: {out}");
+    }
+}
+
 /// A mail of the thread `a`, `b`, `c` with these reply headers.
 fn in_thread(id: &str, reply: &str) -> String {
     format!(
@@ -506,6 +686,106 @@ fn a_file_that_is_not_a_pst_is_logged_and_passed_over() {
             .keys()
             .any(|k| k.ends_with("b.pst")),
         "tried again on the next run"
+    );
+}
+
+/// The `log` warnings of `run`.
+fn warnings(run: &Run) -> Vec<&str> {
+    run.records
+        .iter()
+        .filter(|r| r["type"] == "log" && r["level"] == "warn")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_mail_that_makes_the_reader_panic_is_passed_over_and_the_files_are_read_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pst");
+    pst_file(&a, &[("Inbox", &[FIRST, LEGACY])]);
+    overrun_heap(&a, first_mail(&a).id);
+    pst_file(&dir.path().join("b.pst"), &[("Inbox", &[REPLY])]);
+    let run = pst("fetch", &config(&[dir.path()]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        ["k1@example.com", "t2@example.com"],
+        "the mail after the broken one, and the next file"
+    );
+    assert!(
+        warnings(&run)
+            .iter()
+            .any(|w| w.contains("a.pst") && w.contains("not readable")),
+        "{:?}",
+        run.records
+    );
+    let again = pst("fetch", &config(&[dir.path()]), &run.last_cursor());
+    assert!(again.success, "{}", again.stderr);
+    assert!(
+        again
+            .records
+            .iter()
+            .all(|r| r["type"] != "item" && r["type"] != "log"),
+        "the cursor passed the broken mail: {:?}",
+        again.records
+    );
+}
+
+#[test]
+fn a_file_that_makes_the_reader_panic_as_it_opens_is_passed_over_and_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pst");
+    pst_file(&a, &[("Inbox", &[FIRST])]);
+    overrun_heap(&a, MESSAGE_STORE);
+    pst_file(&dir.path().join("b.pst"), &[("Inbox", &[REPLY])]);
+    let run = pst("fetch", &config(&[dir.path()]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t2@example.com"]);
+    assert!(
+        warnings(&run).iter().any(|w| w.contains("a.pst")),
+        "{:?}",
+        run.records
+    );
+    let again = pst("fetch", &config(&[dir.path()]), &run.last_cursor());
+    assert!(again.success, "{}", again.stderr);
+    assert!(
+        warnings(&again).iter().any(|w| w.contains("a.pst")),
+        "tried again: {:?}",
+        again.records
+    );
+}
+
+#[test]
+fn a_folder_that_cannot_be_opened_is_passed_over_and_the_others_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pst");
+    pst_file(&a, &[("Inbox", &[FIRST]), ("Sent Items", &[REPLY])]);
+    break_node(&a, first_mail(&a).parent);
+    pst_file(&dir.path().join("b.pst"), &[("Inbox", &[LEGACY])]);
+    let run = pst("fetch", &config(&[dir.path()]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t2@example.com", "k1@example.com"]);
+    assert!(
+        warnings(&run)
+            .iter()
+            .any(|w| w.contains("a.pst") && w.contains("folder")),
+        "{:?}",
+        run.records
+    );
+}
+
+#[test]
+fn a_folder_that_is_its_own_subfolder_is_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pst");
+    pst_file(&a, &[("Inbox", &[FIRST]), ("Sent Items", &[REPLY])]);
+    loop_folder(&a, first_mail(&a).parent);
+    pst_file(&dir.path().join("b.pst"), &[("Inbox", &[LEGACY])]);
+    let run = pst("fetch", &config(&[dir.path()]), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.ids(),
+        ["t1@example.com", "t2@example.com", "k1@example.com"]
     );
 }
 
