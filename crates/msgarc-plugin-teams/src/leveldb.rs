@@ -810,7 +810,7 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::mutations;
+    use crate::{mutations, v8};
 
     const TABLE_OF_PASS_2: &str = "000005.ldb";
     const TABLE_OF_PASS_3: &str = "000007.ldb";
@@ -1315,6 +1315,114 @@ pub(crate) mod tests {
         );
     }
 
+    /// `records` as LevelDB's log writer writes them into a new file: each as one FULL record when
+    /// it fits the rest of its block, else as a FIRST that fills the block, a MIDDLE for each block
+    /// it fills after that, and a LAST. The last six bytes of a block or fewer are zeros; with seven
+    /// left, a fragment of no data takes them.
+    fn written_log(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut log = Vec::new();
+        for record in records {
+            let mut rest = &record[..];
+            let mut begin = true;
+            loop {
+                let left = BLOCK - log.len() % BLOCK;
+                if left < HEADER {
+                    log.resize(log.len() + left, 0);
+                }
+                let left = BLOCK - log.len() % BLOCK;
+                let (data, after) = rest.split_at(rest.len().min(left - HEADER));
+                let kind = match (begin, after.is_empty()) {
+                    (true, true) => 1,
+                    (true, false) => 2,
+                    (false, false) => 3,
+                    (false, true) => 4,
+                };
+                log.extend(fragment(kind, data));
+                (rest, begin) = (after, false);
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+        log
+    }
+
+    /// A write batch of `sequence` that puts each of `entries`.
+    fn puts(sequence: u64, entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut batch = [
+            &sequence.to_le_bytes()[..],
+            &u32::try_from(entries.len()).unwrap().to_le_bytes(),
+        ]
+        .concat();
+        for (key, value) in entries {
+            batch.push(1);
+            for bytes in [key, value] {
+                batch.extend(v8::tests::varint_of(bytes.len() as u64));
+                batch.extend_from_slice(bytes);
+            }
+        }
+        batch
+    }
+
+    /// A write batch of `sequence` of `length` bytes that puts one value under `key`.
+    fn batch_of(sequence: u64, key: &[u8], length: usize) -> Vec<u8> {
+        let value = (1..=3)
+            .map(|digits| length - 12 - 1 - 1 - key.len() - digits)
+            .find(|value| {
+                v8::tests::varint_of(*value as u64).len() + value + key.len() + 14 == length
+            })
+            .unwrap();
+        let batch = puts(sequence, &[(key, &vec![b'v'; value])]);
+        assert_eq!(batch.len(), length);
+        batch
+    }
+
+    #[test]
+    fn a_record_in_fragments_over_four_blocks_is_read_whole_wherever_it_begins() {
+        // Four values of 25,000 bytes: a batch of 100,040 bytes, more than three blocks hold.
+        let keys: Vec<[u8; 2]> = (0..4).map(|i| [b'k', i]).collect();
+        let values: Vec<Vec<u8>> = (0..4).map(|i| vec![b'a' + i; 25_000]).collect();
+        let entries: Vec<(&[u8], &[u8])> = keys
+            .iter()
+            .map(|key| &key[..])
+            .zip(values.iter().map(|value| &value[..]))
+            .collect();
+        let large = puts(10, &entries);
+        assert_eq!(large.len(), 100_040);
+        let after = puts(14, &[(b"after", b"1")]);
+        // The bytes that the batch before it leaves in its block: none, too few for a header, a
+        // header and no data, which a FIRST of no data takes, and a header and 1 to 3 bytes.
+        for left in [0, 1, 6, 7, 8, 9, 10] {
+            let before = batch_of(1, b"before", BLOCK - left - HEADER);
+            let log = written_log(&[before, large.clone(), after.clone()]);
+            let fragments = physical(&log);
+            let kinds: Vec<u8> = fragments.iter().map(|(_, _, kind)| *kind).collect();
+            // Where the FIRST begins and ends, and the blocks the MIDDLEs fill.
+            let (first, middles) = if left >= HEADER {
+                ((BLOCK - left, BLOCK), 3)
+            } else {
+                ((BLOCK, 2 * BLOCK), 2)
+            };
+            let expected = [&[1, 2][..], &vec![3; middles], &[4, 1]].concat();
+            assert_eq!(kinds, expected, "{left} bytes left");
+            assert_eq!((fragments[1].0, fragments[1].1), first, "{left} bytes left");
+
+            let (mut newest, mut damage) = (BTreeMap::new(), Vec::new());
+            let mut files = Files::default();
+            read_log(LOG, &log, &everything, &mut newest, &mut damage, &mut files);
+            assert!(damage.is_empty(), "{left} bytes left: {damage:?}");
+            assert_eq!(files.unfinished, 0, "{left} bytes left");
+            assert_eq!(newest.len(), 6, "{left} bytes left");
+            for (i, (key, value)) in entries.iter().enumerate() {
+                let held = &newest[*key];
+                assert_eq!(held.sequence, 10 + i as u64);
+                assert_eq!(held.value.as_deref(), Some(*value));
+            }
+            assert_eq!(newest[&b"after"[..]].sequence, 14);
+            assert_eq!(newest[&b"before"[..]].sequence, 1);
+        }
+    }
+
     #[test]
     fn a_length_no_block_can_hold_is_damage_and_not_an_unfinished_write() {
         let log = fs::read(golden().join(LOG)).unwrap();
@@ -1408,9 +1516,10 @@ pub(crate) mod tests {
         assert_eq!((files.tables, files.logs, files.unfinished), (2, 1, 0));
     }
 
-    /// `data` as one whole record of a file in log format, which fits the rest of its block.
-    fn log_record(data: &[u8]) -> Vec<u8> {
-        let typed = [&[1u8][..], data].concat();
+    /// `data` as one physical record of the type `kind` of a file in log format, which fits the
+    /// rest of its block.
+    fn fragment(kind: u8, data: &[u8]) -> Vec<u8> {
+        let typed = [&[kind][..], data].concat();
         [
             &masked_crc(&typed).to_le_bytes()[..],
             &u16::try_from(data.len()).unwrap().to_le_bytes(),
@@ -1424,7 +1533,7 @@ pub(crate) mod tests {
         let current = fs::read_to_string(dir.join("CURRENT")).unwrap();
         let manifest = dir.join(current.trim_end());
         let mut bytes = fs::read(&manifest).unwrap();
-        bytes.extend(log_record(edit));
+        bytes.extend(fragment(1, edit));
         fs::write(manifest, bytes).unwrap();
     }
 
@@ -1455,7 +1564,7 @@ pub(crate) mod tests {
             b"late",
         ]
         .concat();
-        fs::write(leveldb.join("000004.log"), log_record(&batch)).unwrap();
+        fs::write(leveldb.join("000004.log"), fragment(1, &batch)).unwrap();
         let value = |leveldb: &Path| {
             let snapshot = read(leveldb, everything, &mut || {}).unwrap();
             assert!(snapshot.damage().is_empty(), "{:?}", snapshot.damage());

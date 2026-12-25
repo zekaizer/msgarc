@@ -1059,7 +1059,7 @@ pub(crate) mod tests {
     }
 
     /// A varint, as V8 writes lengths.
-    fn varint_of(mut number: u64) -> Vec<u8> {
+    pub(crate) fn varint_of(mut number: u64) -> Vec<u8> {
         let mut bytes = Vec::new();
         loop {
             let low = (number & 0x7f) as u8;
