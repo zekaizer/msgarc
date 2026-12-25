@@ -54,7 +54,7 @@ The contract is in [PROTOCOL.md](../../crates/msgarc-protocol/PROTOCOL.md), "Rea
 - Such a search resolves a `sender` that no sender of the archive holds against the senders of those cold sources as well ([Senders](search.md#senders)), so a sender whom only a cold source has is no tool error: the archive gives no hit, and `cold` names the source.
 - `would_match` of a cold source offers no change that leaves out what names the source: the archive would answer it.
 - `sources` marks a cold source with `cold: true`. Its counts come from the index file, and are 0 where the file is missing, cannot be read or is refused.
-- `msgarc attachment find`, `get` and `check`, and `msgarc usage`, work on a cold source that a condition names, or whose ids it names.
+- `msgarc attachment find`, `get` and `check`, and `msgarc usage`, work on a cold source that a condition names, or whose ids it names. As in any source, `msgarc usage` counts the attachments of an item deleted at the source, which come back when the source sends it again.
 
 Measured on the two public PST files of the ADR, 11,139 mails in one cold source and the same in an ordinary one, through the CLI, with optimization, on Linux: 80 searches took 19 ms in the median from the archive and 24 ms from the cold source, and gave the same hits; where an answer reached its size limit, the cold one held one hit less, for its longer ids. 150 `context` lookups were equal and took 7 ms. The index file holds 30.1 MB of tables, 3.9 % of the PST files, where the archive grew by 64.2 MB; `archive.db` did not grow with the cold source.
 

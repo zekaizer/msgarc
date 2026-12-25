@@ -383,6 +383,43 @@ mod tests {
     }
 
     #[test]
+    fn usage_counts_the_attachments_of_an_item_deleted_at_the_source() {
+        let fixture = Fixture::new();
+        let hash = blake3::hash(b"synthetic photo").to_hex().to_string();
+        let mut kept = item("m1", "a:1", "견적서 첨부합니다");
+        kept["attachments"] =
+            json!([{"name": "견적서.pdf", "size": 300, "stored": "referenced", "ref": "a:1/0"}]);
+        let mut gone = item("m2", "a:2", "회의록 첨부합니다");
+        gone["attachments"] = json!([
+            {"name": "회의록.pdf", "size": 200, "stored": "referenced", "ref": "a:2/0"},
+            {"name": "사진.png", "size": 100, "stored": "owned", "ref": hash, "hash": hash},
+        ]);
+        fixture.run("cold-a", &Fake::new(vec![kept, gone]));
+        fixture.run(
+            "cold-a",
+            &Fake::new(vec![json!({"type": "delete", "id": "m2"})]),
+        );
+
+        let selector = Selector {
+            source: vec!["cold-a".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(selected(&fixture.archive, &selector).unwrap(), Some(1));
+        let tz = jiff::tz::TimeZone::UTC;
+        let by = crate::prune::By::Source;
+        let usage = crate::prune::usage(&fixture.index(1), &tz, &selector, by, 10).unwrap();
+        // As in any source: the item comes back when the source sends it again.
+        let counted = crate::prune::UsageRow {
+            key: "total".to_string(),
+            items: 2,
+            attachments: 3,
+            kept: 1,
+            bytes: 100,
+        };
+        assert_eq!(usage.total, counted);
+    }
+
+    #[test]
     fn an_index_file_that_is_gone_is_built_again_from_the_start() {
         let fixture = Fixture::new();
         let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);
