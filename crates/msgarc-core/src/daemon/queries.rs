@@ -47,17 +47,22 @@ impl Readers {
     /// Runs `work` on a read connection to `file`, which goes back to the idle ones.
     fn on<T>(&self, file: &std::path::Path, work: impl FnOnce(&Store) -> T) -> Result<T> {
         // A connection reads the file it opened also after that file is deleted, or another took its
-        // path, as an index file that is built again.
+        // path. Such connections close on every path, also one that is not asked for again, as that
+        // of an index file built again under another number.
         let current = crate::platform::file_id(file).ok();
-        let pooled = self
-            .idle
-            .lock()
-            .expect("the reader lock is not poisoned")
-            .get_mut(file)
-            .and_then(|kept| {
-                kept.retain(|(_, opened)| current.is_some() && *opened == current);
-                kept.pop()
+        let pooled = {
+            let mut idle = self.idle.lock().expect("the reader lock is not poisoned");
+            idle.retain(|path, kept| {
+                let now = if path == file {
+                    current
+                } else {
+                    crate::platform::file_id(path).ok()
+                };
+                kept.retain(|(_, opened)| now.is_some() && *opened == now);
+                !kept.is_empty()
             });
+            idle.get_mut(file).and_then(Vec::pop)
+        };
         let (store, opened) = match pooled {
             Some(pooled) => pooled,
             // The identity is taken before the open: a file that takes the path in between costs
@@ -823,6 +828,38 @@ mod tests {
             assert_eq!(error.code, "failed", "{}", error.message);
             assert!(error.message.contains("\"cold-b\""), "{}", error.message);
         }
+    }
+
+    #[test]
+    fn the_pooled_connections_of_a_deleted_file_close_at_the_next_use_of_any_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |path: &std::path::Path| {
+            let writer = Store::open_cold(path, 1).unwrap();
+            let tx = writer.begin().unwrap();
+            tx.set_meta("built", "yes").unwrap();
+            tx.commit().unwrap();
+        };
+        let (deleted, other) = (dir.path().join("1.db"), dir.path().join("2.db"));
+        build(&deleted);
+        build(&other);
+        let readers = Readers::new(dir.path().join("archive.db"));
+        readers.on(&deleted, |_| ()).unwrap();
+        let removed = std::fs::remove_file(&deleted);
+        if !crate::platform::testing::OPEN_DATABASES_CAN_BE_REMOVED {
+            assert!(removed.is_err(), "the pooled connection keeps the file");
+            return;
+        }
+        removed.unwrap();
+
+        // As an index file built again under another number: its old path is not asked for again.
+        readers.on(&other, |_| ()).unwrap();
+        let idle = readers.idle.lock().unwrap();
+        assert!(
+            !idle.contains_key(&deleted),
+            "{:?}",
+            idle.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(idle[&other].len(), 1);
     }
 
     #[test]
