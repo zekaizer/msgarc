@@ -11,6 +11,7 @@ use msgarc_core::plugin::{Plugin, ProcessPlugin, Record};
 
 use crate::args::{EmbedCommand, PluginCommand, TokenCommand};
 use crate::load_config;
+use crate::output::printable;
 
 pub(crate) fn token(command: TokenCommand) -> Result<ExitCode, Error> {
     let TokenCommand::New { scope } = command;
@@ -135,10 +136,20 @@ pub(crate) fn plugin(command: PluginCommand) -> Result<ExitCode, Error> {
                 .iter()
                 .find(|source| source.name == name)
                 .ok_or_else(|| Error::Config(format!("there is no source named {name:?}")))?;
-            let describe = ProcessPlugin::for_source(&config, source)?.describe()?;
-            out!("plugin {} (protocol {})", describe.name, describe.protocol);
-            out!("kind {}", describe.kind);
-            out!("restrictions {}", describe.restrictions.join(" "));
+            let describe = match ProcessPlugin::for_source(&config, source)?.describe() {
+                Ok(describe) => describe,
+                Err(error) => return plugin_failed(&error),
+            };
+            out!(
+                "plugin {} (protocol {})",
+                printable(&describe.name),
+                describe.protocol
+            );
+            out!("kind {}", printable(&describe.kind));
+            out!(
+                "restrictions {}",
+                printable(&describe.restrictions.join(" "))
+            );
             out!(
                 "incremental {} deletes {}",
                 describe.capabilities.incremental,
@@ -166,7 +177,7 @@ pub(crate) fn plugin(command: PluginCommand) -> Result<ExitCode, Error> {
                     Ok(()) if stop.load(Ordering::Relaxed) => "the first cursor",
                     Ok(()) => "done",
                     Err(Error::Cancelled) => "the first cursor",
-                    Err(error) => return Err(error),
+                    Err(error) => return plugin_failed(&error),
                 };
                 out!(
                     "fetch: {items} items, {deletes} deletes, to {end} in {:.1} s",
@@ -176,4 +187,11 @@ pub(crate) fn plugin(command: PluginCommand) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// An error of the plugin of `plugin check`, which may quote what the plugin wrote: printed as the
+/// errors of the daemon are.
+fn plugin_failed(error: &Error) -> Result<ExitCode, Error> {
+    eprintln!("error: {}", printable(&error.to_string()));
+    Ok(ExitCode::FAILURE)
 }

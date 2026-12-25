@@ -127,6 +127,60 @@ fn an_error_of_the_daemon_shows_a_space_for_each_control_character_of_a_plugin()
     );
 }
 
+/// What a plugin or an endpoint writes into an error: escape sequences, a line break and a
+/// bidirectional control.
+const FORGED: &str = "\u{1b}]0;title\u{7}\u{1b}[31mbad\r\nerror: forged\u{202e}";
+const FORGED_SHOWN: &str = "]0;title [31mbad error: forged";
+
+/// The one line of `lines` that starts with `start`, which holds `FORGED` as it is shown.
+#[track_caller]
+fn shows_forged(lines: &[&str], start: &str) {
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with(start) && line.contains(FORGED_SHOWN)),
+        "no line {start:?}...{FORGED_SHOWN:?} in {lines:?}"
+    );
+}
+
+#[test]
+fn the_error_of_a_run_shows_a_space_for_each_control_character_of_a_plugin() {
+    let world = World::new();
+    // The host's message names the type it does not know as written.
+    world.write("a.jsonl", &[json!({ "type": FORGED }).to_string()]);
+    let run = world.msgarc(&["run"]).failed();
+    shows_forged(
+        &clean_lines(&run.stdout),
+        "ingest chat-main: failed, 0 items kept: ",
+    );
+    let status = world.msgarc(&["status"]).ok().stdout;
+    shows_forged(&clean_lines(&status), "last: ingest chat-main failed ");
+    let checked = world
+        .msgarc(&["plugin", "check", "chat-main", "--fetch"])
+        .failed();
+    shows_forged(&clean_lines(&checked.stderr), "error: ");
+}
+
+#[test]
+fn the_error_of_the_embed_stage_shows_a_space_for_each_control_character_of_the_endpoint() {
+    let fake = FakeEmbedder::start();
+    fake.refuse_with(FORGED);
+    let world = World::new();
+    world.configure_raw(&format!(
+        "{}\n{}",
+        world.source("chat-main", "", ""),
+        fake.section("")
+    ));
+    world.write("a.jsonl", &[item("1", "하나")]);
+    let run = world.msgarc(&["run"]).failed();
+    shows_forged(
+        &clean_lines(&run.stdout),
+        "embed: failed, 0 chunks embedded: ",
+    );
+    let status = world.msgarc(&["status"]).ok().stdout;
+    shows_forged(&clean_lines(&status), "last: embed failed ");
+}
+
 #[test]
 fn json_gives_the_strings_of_the_archive_as_they_are_stored() {
     let world = archive();

@@ -19,9 +19,10 @@ pub(crate) fn print_report(report: &Report) -> Result<(), Error> {
         match &line.error {
             None => out!("ingest {}: {} items{warnings}", line.source, line.items),
             Some(error) => out!(
-                "ingest {}: failed, {} items kept{warnings}: {error}",
+                "ingest {}: failed, {} items kept{warnings}: {}",
                 line.source,
-                line.items
+                line.items,
+                printable(error)
             ),
         }
     }
@@ -30,7 +31,11 @@ pub(crate) fn print_report(report: &Report) -> Result<(), Error> {
     }
     if let Some(embed) = &report.embed {
         match &embed.error {
-            Some(error) => out!("embed: failed, {} chunks embedded: {error}", embed.embedded),
+            Some(error) => out!(
+                "embed: failed, {} chunks embedded: {}",
+                embed.embedded,
+                printable(error)
+            ),
             None => out!(
                 "embed: {} chunks{}{}{}",
                 embed.embedded,
