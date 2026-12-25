@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::vector::VectorIndex;
-use crate::embed::{Embedder, cosine};
+use crate::embed::{Deadline, Embedder, cosine};
 use crate::pipeline::embed::{SAME_MODEL, meta_key};
 use crate::query::SemanticSource;
 use crate::store::Store;
@@ -165,8 +165,14 @@ impl SemanticService {
     }
 
     /// Why semantic search cannot run with the stored vectors of `model_id`, if it cannot: the embed
-    /// stage marked the model as changed, or the check after startup found it changed (R30).
-    pub fn problem(&self, store: &Store, model_id: &str) -> Result<Option<String>, String> {
+    /// stage marked the model as changed, or the check after startup found it changed (R30). A check
+    /// it makes spends `deadline`.
+    pub fn problem(
+        &self,
+        store: &Store,
+        model_id: &str,
+        deadline: &Deadline,
+    ) -> Result<Option<String>, String> {
         if let Some(reason) = store
             .meta(&meta_key("changed", model_id))
             .map_err(|e| e.to_string())?
@@ -191,7 +197,7 @@ impl SemanticService {
         // Unanswered, the check is tried again on the next search.
         let now = self
             .embedder
-            .embed_docs_once(&texts)
+            .embed_docs_once(&texts, deadline)
             .map_err(|e| e.to_string())?;
         let lowest = stored
             .iter()
@@ -210,7 +216,12 @@ impl SemanticService {
         Ok(result)
     }
 
-    fn query_vector(&self, model_id: &str, query: &str) -> Result<Vec<f32>, String> {
+    fn query_vector(
+        &self,
+        model_id: &str,
+        query: &str,
+        deadline: &Deadline,
+    ) -> Result<Vec<f32>, String> {
         let key = (model_id.to_string(), query.to_string());
         if let Some(vector) = self
             .queries
@@ -223,7 +234,7 @@ impl SemanticService {
         }
         let vector = self
             .embedder
-            .embed_query(query)
+            .embed_query(query, deadline)
             .map_err(|e| e.to_string())?;
         let mut cache = self.queries.lock().expect("the cache lock is not poisoned");
         let (map, order) = &mut *cache;
@@ -277,10 +288,12 @@ impl SemanticService {
             .meta("embed.model_id")
             .map_err(|e| e.to_string())?
             .ok_or("the embed stage has not run yet")?;
-        if let Some(reason) = self.problem(store, &model_id)? {
+        // The model check and the query share one query timeout.
+        let deadline = self.embedder.deadline();
+        if let Some(reason) = self.problem(store, &model_id, &deadline)? {
             return Err(reason);
         }
-        let vector = self.query_vector(&model_id, query)?;
+        let vector = self.query_vector(&model_id, query, &deadline)?;
         let index = self.index(store, &model_id, generation)?;
         // Vectors of different dimensions are never compared: the search would find nothing.
         if index.dim() > 0 && vector.len() != index.dim() {
@@ -414,10 +427,17 @@ mod tests {
     #[test]
     fn the_model_check_holds_no_lock_while_it_waits_for_the_endpoint() {
         let (watching, service, store) = watched(false);
-        assert!(service.problem(&store, "m").unwrap().is_some());
+        assert!(
+            service
+                .problem(&store, "m", &service.embedder.deadline())
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(*watching.readable.lock().unwrap(), [true]);
         assert!(service.known_problem().is_some());
-        service.problem(&store, "m").unwrap();
+        service
+            .problem(&store, "m", &service.embedder.deadline())
+            .unwrap();
         assert_eq!(
             watching.readable.lock().unwrap().len(),
             1,
@@ -428,9 +448,16 @@ mod tests {
     #[test]
     fn a_check_that_an_embed_job_overtook_is_not_kept() {
         let (watching, service, store) = watched(true);
-        assert!(service.problem(&store, "m").unwrap().is_some());
+        assert!(
+            service
+                .problem(&store, "m", &service.embedder.deadline())
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(service.known_problem(), None);
-        service.problem(&store, "m").unwrap();
+        service
+            .problem(&store, "m", &service.embedder.deadline())
+            .unwrap();
         assert_eq!(
             watching.readable.lock().unwrap().len(),
             2,
@@ -462,6 +489,84 @@ mod tests {
             Some("no answer"),
             "after a search that ranked by meaning"
         );
+    }
+
+    /// An endpoint whose first request, the model check, takes `check` on `clock`. Records the
+    /// timeout of each request.
+    struct Slow {
+        clock: Arc<crate::clock::ManualClock>,
+        check: Duration,
+        timeouts: Mutex<Vec<Duration>>,
+    }
+    impl crate::embed::Endpoint for Arc<Slow> {
+        fn post(
+            &self,
+            inputs: &[String],
+            timeout: Duration,
+        ) -> Result<Vec<Vec<f32>>, crate::embed::EmbedError> {
+            let mut timeouts = self.timeouts.lock().unwrap();
+            timeouts.push(timeout);
+            if timeouts.len() == 1 {
+                let now = jiff::Timestamp::from_millisecond(crate::clock::Clock::now_ms(
+                    self.clock.as_ref(),
+                ))
+                .unwrap();
+                self.clock.set(now + self.check);
+            }
+            Ok(inputs
+                .iter()
+                .map(|text| crate::embed::tests::hashed(text))
+                .collect())
+        }
+    }
+
+    /// The timeouts of the requests of a first search, whose model check takes `check` of a 3 s
+    /// query timeout, and what the search came to.
+    fn first_search(check: Duration) -> (Vec<Duration>, Result<(), String>) {
+        let clock = Arc::new(crate::clock::ManualClock::at(
+            jiff::Timestamp::from_second(1).unwrap(),
+        ));
+        let slow = Arc::new(Slow {
+            clock: clock.clone(),
+            check,
+            timeouts: Mutex::new(Vec::new()),
+        });
+        let mut settings = config("http://127.0.0.1:1/v1");
+        settings.query_timeout = Duration::from_secs(3);
+        let service = SemanticService::new(
+            Embedder::new(Box::new(slow.clone()), &settings).with_clock(clock),
+        );
+        let store = Store::open_in_memory().unwrap();
+        let canaries: Vec<Vec<f32>> = crate::pipeline::embed::CANARIES
+            .iter()
+            .map(|text| crate::embed::tests::hashed(text))
+            .collect();
+        let tx = store.begin().unwrap();
+        tx.set_meta("embed.model_id", "m").unwrap();
+        tx.set_meta(
+            &meta_key("canaries", "m"),
+            &serde_json::to_string(&canaries).unwrap(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let outcome = service.searching().prepare(&store, "회의").map(|_| ());
+        let timeouts = slow.timeouts.lock().unwrap().clone();
+        (timeouts, outcome)
+    }
+
+    #[test]
+    fn the_model_check_and_the_query_of_a_search_share_one_query_timeout() {
+        let (timeouts, outcome) = first_search(Duration::from_millis(2_500));
+        outcome.unwrap();
+        assert_eq!(
+            timeouts,
+            [Duration::from_secs(3), Duration::from_millis(500)],
+            "the query gets what the check left"
+        );
+        let (timeouts, outcome) = first_search(Duration::from_secs(3));
+        assert_eq!(timeouts.len(), 1, "no time is left to send the query");
+        let why = outcome.unwrap_err();
+        assert!(why.contains("query timeout"), "{why}");
     }
 
     /// An endpoint during whose first request an embed job ends.
@@ -578,16 +683,29 @@ mod tests {
             Box::new(Counting(calls.clone())),
             &config("http://127.0.0.1:1/v1"),
         ));
-        let first = service.query_vector("m", "회의").unwrap();
-        assert_eq!(service.query_vector("m", "회의").unwrap(), first);
+        let first = service
+            .query_vector("m", "회의", &service.embedder.deadline())
+            .unwrap();
+        assert_eq!(
+            service
+                .query_vector("m", "회의", &service.embedder.deadline())
+                .unwrap(),
+            first
+        );
         assert_eq!(*calls.lock().unwrap(), 1, "the second is from the cache");
-        service.query_vector("other", "회의").unwrap();
+        service
+            .query_vector("other", "회의", &service.embedder.deadline())
+            .unwrap();
         assert_eq!(*calls.lock().unwrap(), 2, "another model is another space");
         for i in 0..CACHED_QUERIES {
-            service.query_vector("m", &format!("q{i}")).unwrap();
+            service
+                .query_vector("m", &format!("q{i}"), &service.embedder.deadline())
+                .unwrap();
         }
         assert_eq!(service.queries.lock().unwrap().0.len(), CACHED_QUERIES);
-        service.query_vector("m", "회의").unwrap();
+        service
+            .query_vector("m", "회의", &service.embedder.deadline())
+            .unwrap();
         assert_eq!(
             *calls.lock().unwrap(),
             3 + CACHED_QUERIES,

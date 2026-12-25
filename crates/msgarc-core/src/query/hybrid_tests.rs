@@ -75,7 +75,7 @@ impl SemanticSource for Source {
         let index = VectorIndex::load(store, &model).map_err(|e| e.to_string())?;
         Ok((
             self.embedder
-                .embed_query(query)
+                .embed_query(query, &self.embedder.deadline())
                 .map_err(|e| e.to_string())?,
             Arc::new(index),
         ))
