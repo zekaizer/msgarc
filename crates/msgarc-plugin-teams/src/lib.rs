@@ -802,8 +802,184 @@ mod mutations {
     use std::panic;
     use std::path::Path;
 
-    use super::Cache;
-    use crate::leveldb::tests::copy;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::leveldb::tests::{copy, golden};
+
+    /// The message of the panic of `run`, when it panics.
+    pub(crate) fn panic_of(run: impl FnOnce()) -> Option<String> {
+        let cause = panic::catch_unwind(panic::AssertUnwindSafe(run)).err()?;
+        Some(
+            cause
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The offsets of `len` bytes that a test breaks: all of them, or of more than `2 * n`, the
+    /// first `n` and the last `n`, where a structure has its headers and its end.
+    pub(crate) fn ends(len: usize, n: usize) -> Vec<usize> {
+        if len <= 2 * n {
+            (0..len).collect()
+        } else {
+            (0..n).chain(len - n..len).collect()
+        }
+    }
+
+    /// Each way of breaking `bytes` at each of `offsets`, with what was done: the byte inverted, a
+    /// byte put before it, the byte removed. The byte put in changes with the offset, so that 256
+    /// offsets in a row put in every value.
+    pub(crate) fn mutants(
+        bytes: &[u8],
+        offsets: impl IntoIterator<Item = usize>,
+    ) -> impl Iterator<Item = (String, Vec<u8>)> {
+        offsets.into_iter().flat_map(move |at| {
+            let mut inverted = bytes.to_vec();
+            inverted[at] ^= 0xff;
+            let put = (at as u8).wrapping_mul(151).wrapping_add(7);
+            let mut inserted = bytes.to_vec();
+            inserted.insert(at, put);
+            let mut removed = bytes.to_vec();
+            removed.remove(at);
+            [
+                (format!("inverted at {at}"), inverted),
+                (format!("{put:#04x} put at {at}"), inserted),
+                (format!("removed at {at}"), removed),
+            ]
+        })
+    }
+
+    /// The V8 payload of every record of a store of a family in the committed cache, with whether
+    /// it is a reply chain and how a record of its store is offered.
+    fn payloads() -> Vec<(bool, Offer, Vec<u8>)> {
+        let blobs = golden().with_extension("blob");
+        let snapshot = Cache::snapshot(&golden(), &blobs, Decoding::All, &mut || {}).unwrap();
+        let idb = idb::Idb::open(&snapshot, &blobs).unwrap();
+        let mut payloads = Vec::new();
+        for family in families(&idb, Decoding::All) {
+            let chain = family.db.manager == CHAINS.0;
+            for store in &family.stores {
+                for stored in idb.records(store.id) {
+                    payloads.push((chain, family.offer, stored.payload.unwrap().into_owned()));
+                }
+            }
+        }
+        payloads
+    }
+
+    /// How many values `value` holds, itself included.
+    fn values(value: &Value) -> u64 {
+        1 + match value {
+            Value::Array(items) => items.iter().map(values).sum(),
+            Value::Object(fields) => fields.values().map(values).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn no_payload_broken_behind_its_envelope_makes_the_decoding_or_the_mapping_panic() {
+        let payloads = payloads();
+        assert_eq!(payloads.len(), 33);
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for (record, (_, offer, payload)) in payloads.iter().enumerate() {
+            // Every byte of a payload up to 2 KB, and the structure around a long text.
+            let offsets = if payload.len() <= 2048 {
+                ends(payload.len(), 1024)
+            } else {
+                ends(payload.len(), 64)
+            };
+            for (what, broken) in mutants(payload, offsets) {
+                tried += 1;
+                let panicked = panic_of(|| {
+                    // The values a payload gives are bounded by its length, back references
+                    // included.
+                    if let Ok(value) = v8::from_slice::<Value>(&broken) {
+                        let most = broken.len() as u64 + v8::EXTRA_VALUES;
+                        assert!(values(&value) <= most, "{} values", values(&value));
+                    }
+                    let mut account = Account::default();
+                    if offer(&mut account, 1, &broken).is_ok() {
+                        for record in account.fetch(&teams::Guard::default()).records {
+                            let line = serde_json::to_string(&record).unwrap();
+                            assert!(line.len() < msgarc_protocol::MAX_LINE_BYTES);
+                        }
+                        let _ = account.stats().to_string();
+                    }
+                });
+                if let Some(message) = panicked {
+                    panics.push(format!("record {record}, {what}: {message}"));
+                }
+            }
+        }
+        assert!(tried > 45_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
+
+    #[test]
+    fn no_body_broken_at_a_character_makes_its_text_panic_or_grow_past_twice_its_length() {
+        // The bodies of the committed cache up to 4 KB, and markup that it does not hold.
+        let mut bodies: Vec<String> = payloads()
+            .into_iter()
+            .filter(|(chain, _, _)| *chain)
+            .flat_map(|(_, _, payload)| {
+                let chain: Value = v8::from_slice(&payload).unwrap();
+                let messages = chain["messageMap"].as_object().unwrap().clone();
+                messages
+                    .into_values()
+                    .filter_map(|message| Some(message["content"].as_str()?.to_owned()))
+            })
+            .filter(|body| body.len() <= 4096)
+            .collect();
+        bodies.push(
+            "<pre>a\n  b</pre><codeblock><code>x  y</code></codeblock><table><tr><td>1</td>\
+             <td>2</td></tr></table><!-- c --><script>s</script><style>t</style><ul><li>i</li>\
+             </ul><h2>h</h2><emoji alt=\"e\"></emoji><img src=\"s\">&#x1F642;&#128578;&nbsp;&q;"
+                .to_owned(),
+        );
+        assert_eq!(bodies.len(), 20);
+        const MARKUP: [char; 12] = ['<', '>', '/', '&', ';', '#', '"', '\'', '=', '!', '-', 'x'];
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for body in &bodies {
+            let chars: Vec<(usize, char)> = body.char_indices().collect();
+            for (at, c) in chars {
+                let (before, after) = body.split_at(at);
+                let mut broken = vec![format!("{before}{}", &after[c.len_utf8()..])];
+                broken.extend(
+                    MARKUP
+                        .iter()
+                        .map(|markup| format!("{before}{markup}{after}")),
+                );
+                for broken in broken {
+                    tried += 1;
+                    let panicked = panic_of(|| {
+                        let (text, quoted) = html::text(&broken);
+                        assert!(text.len() <= 2 * broken.len(), "{} bytes", text.len());
+                        assert!(quoted.is_none_or(|quoted| quoted.len() <= broken.len()));
+                    });
+                    if let Some(message) = panicked {
+                        panics.push(format!("{broken:?}: {message}"));
+                    }
+                }
+            }
+        }
+        assert!(tried > 10_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
 
     /// Offsets of `file` worth breaking: every byte of a short file; of a table, its footer and
     /// the end of the index before it; of a log and a blob, the start, where the headers are. A run
@@ -820,21 +996,15 @@ mod mutations {
 
     /// Reads, fetches both accounts and counts a cache; a panic anywhere is the failure.
     fn read_all(leveldb: &Path) -> Result<(), String> {
-        panic::catch_unwind(|| {
+        let panicked = panic_of(|| {
             if let Ok(cache) = Cache::read(leveldb) {
                 let _ = cache.stats().to_string();
                 for account in [None, Some(super::tests::FIRST), Some(super::tests::SECOND)] {
                     let _ = cache.fetch(account, None);
                 }
             }
-        })
-        .map_err(|cause| {
-            cause
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default()
-        })
+        });
+        panicked.map_or(Ok(()), Err)
     }
 
     #[test]

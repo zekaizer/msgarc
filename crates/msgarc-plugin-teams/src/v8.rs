@@ -50,7 +50,7 @@ const MAX_DEPTH: u32 = 64;
 /// payload holds fewer values than bytes; following them repeats their objects, and references to
 /// references repeat in powers of two. A hole of a sparse array read as a seq counts as a value: its
 /// length, up to 2^32 - 1, costs no bytes.
-const EXTRA_VALUES: u64 = 1_000_000;
+pub(crate) const EXTRA_VALUES: u64 = 1_000_000;
 
 /// The longest bigint read, in bytes of magnitude. Turning one into decimal digits takes time in the
 /// square of its length; Teams writes none.

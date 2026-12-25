@@ -449,7 +449,7 @@ mod tests {
     use super::*;
     use crate::leveldb::tests::{copy, flip, golden, holding};
     use crate::leveldb::{self, Section};
-    use crate::v8;
+    use crate::{mutations, v8};
 
     // The names `tests/golden/dataset.js` gives its databases.
     const ACCOUNT_A: &str =
@@ -1086,6 +1086,55 @@ mod tests {
     }
 
     #[test]
+    fn no_value_broken_in_its_envelope_makes_the_unwrapping_panic_or_give_more() {
+        let snapshot = read_all(&golden());
+        let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        let teams = idb
+            .databases()
+            .iter()
+            .filter(|db| db.name.starts_with("Teams:"));
+        for store in teams.flat_map(|database| &database.stores) {
+            let prefix = store.id.prefix(RECORDS).encode();
+            for entry in snapshot.live(&prefix) {
+                let key = &entry.key[prefix.len()..];
+                let whole = idb.payload(store.id, key, entry.value).unwrap().len();
+                // The length a Snappy stream declares is left as it is: the decoder allocates it
+                // before it reads the stream.
+                let (_, version) = varint(entry.value).unwrap();
+                let declared = match entry.value[version..] {
+                    [0xFF, 0x11, 0x02, ref stream @ ..] => {
+                        version + 2..version + 3 + varint(stream).unwrap().1
+                    }
+                    _ => 0..0,
+                };
+                let offsets = mutations::ends(entry.value.len(), 32)
+                    .into_iter()
+                    .filter(|at| !declared.contains(at));
+                for (what, broken) in mutations::mutants(entry.value, offsets) {
+                    tried += 1;
+                    let panicked = mutations::panic_of(|| {
+                        if let Ok(payload) = idb.payload(store.id, key, &broken) {
+                            assert!(payload.len() <= whole.max(broken.len()));
+                        }
+                    });
+                    if let Some(message) = panicked {
+                        panics.push(format!("{} {what}: {message}", store.name));
+                    }
+                }
+            }
+        }
+        assert!(tried > 5_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
+
+    #[test]
     fn a_blob_entry_list_gives_the_number_of_the_entry_asked_for() {
         // A blob (kind 0): number 2, no MIME type, 70,767 bytes. A file (kind 1): number 300, the
         // MIME type "a", 5 bytes, the name "f", a modification time. A file system handle (kind 2)
@@ -1104,6 +1153,46 @@ mod tests {
         assert!(blob_number(&list, 4).is_err());
         assert!(blob_number(&list[..list.len() - 1], 3).is_err());
         assert!(blob_number(&[7], 0).is_err());
+    }
+
+    #[test]
+    fn no_blob_entry_list_broken_at_a_byte_makes_its_reading_panic_or_run_past_it() {
+        let snapshot = read_all(&golden());
+        let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
+        let mut lists: Vec<Vec<u8>> = idb
+            .databases()
+            .iter()
+            .flat_map(|database| &database.stores)
+            .flat_map(|store| {
+                let lists = snapshot.live(&store.id.prefix(BLOB_ENTRIES).encode());
+                lists.map(|entry| entry.value.to_vec()).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(lists.len(), 1, "the list of `huge`");
+        // A list of each kind of entry, as the test above writes it.
+        lists.push(
+            [
+                &[0, 2, 0, 0xEF, 0xA8, 0x04][..],
+                &[1, 0xAC, 0x02, 1, 0, b'a', 5, 1, 0, b'f', 0x80, 0x01],
+                &[2, 3, 9, 9, 9],
+                &[0, 4, 0, 1],
+            ]
+            .concat(),
+        );
+        let mut panics = Vec::new();
+        for list in &lists {
+            for (what, broken) in mutations::mutants(list, 0..list.len()) {
+                // An index past every entry ends at the end of the list.
+                for index in [0, 1, 3, u64::MAX] {
+                    if let Some(message) = mutations::panic_of(|| {
+                        let _ = blob_number(&broken, index);
+                    }) {
+                        panics.push(format!("{what}, entry {index}: {message}"));
+                    }
+                }
+            }
+        }
+        assert!(panics.is_empty(), "{}", panics.join("\n"));
     }
 
     #[test]

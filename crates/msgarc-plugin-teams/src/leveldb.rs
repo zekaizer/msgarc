@@ -810,6 +810,7 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::mutations;
 
     const TABLE_OF_PASS_2: &str = "000005.ldb";
     const TABLE_OF_PASS_3: &str = "000007.ldb";
@@ -1014,6 +1015,67 @@ pub(crate) mod tests {
         );
     }
 
+    /// The index block of a table and its data blocks, uncompressed.
+    fn blocks(table: &[u8]) -> Vec<Vec<u8>> {
+        let mut handles = Fields(&table[table.len() - 48..]);
+        Handle::parse(&mut handles).unwrap();
+        let index = block(table, &Handle::parse(&mut handles).unwrap()).unwrap();
+        let mut blocks = vec![index.to_vec()];
+        for entry in BlockEntries::new(&index).unwrap() {
+            let (_, handle) = entry.unwrap();
+            let handle = Handle::parse(&mut Fields(handle)).unwrap();
+            blocks.push(block(table, &handle).unwrap().into_owned());
+        }
+        blocks
+    }
+
+    #[test]
+    fn no_block_broken_behind_its_checksum_makes_its_entries_panic_or_run_past_it() {
+        let mut broken_blocks = 0;
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for name in [TABLE_OF_PASS_2, TABLE_OF_PASS_3] {
+            let table = fs::read(golden().join(name)).unwrap();
+            // The index and the blocks that hold more than the records of the filler store, whose
+            // blocks are all alike.
+            let blocks = blocks(&table).into_iter().enumerate().filter(|(i, block)| {
+                *i == 0
+                    || BlockEntries::new(block)
+                        .unwrap()
+                        .any(|entry| !entry.unwrap().0.starts_with(&[0, 8, 1, 1]))
+            });
+            for (i, block) in blocks {
+                broken_blocks += 1;
+                for (what, broken) in mutations::mutants(&block, mutations::ends(block.len(), 64)) {
+                    tried += 1;
+                    let panicked = mutations::panic_of(|| {
+                        let Ok(entries) = BlockEntries::new(&broken) else {
+                            return;
+                        };
+                        let mut count = 0;
+                        for entry in entries {
+                            let Ok((key, value)) = entry else { break };
+                            count += 1;
+                            assert!(key.len() + value.len() <= broken.len());
+                        }
+                        // Three lengths at least, one byte each, for every entry.
+                        assert!(count <= broken.len() / 3, "{count} entries");
+                    });
+                    if let Some(message) = panicked {
+                        panics.push(format!("{name} block {i}, {what}: {message}"));
+                    }
+                }
+            }
+        }
+        assert!(broken_blocks > 10, "{broken_blocks} blocks");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
+
     #[test]
     fn a_log_cut_inside_a_record_ends_with_an_unfinished_write() {
         let log = fs::read(golden().join(LOG)).unwrap();
@@ -1156,6 +1218,101 @@ pub(crate) mod tests {
                 last_write
             );
         }
+    }
+
+    #[test]
+    fn no_batch_broken_behind_its_checksum_makes_the_read_panic_or_hold_more_than_its_bytes() {
+        let log = fs::read(golden().join(LOG)).unwrap();
+        let records = LogReader {
+            bytes: &log,
+            pos: 0,
+            skipping: false,
+        };
+        let records: Vec<Vec<u8>> = records
+            .map(|record| match record {
+                Logical::Record(record) => record.into_owned(),
+                _ => panic!("the committed log is whole"),
+            })
+            .collect();
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for (i, record) in records.iter().enumerate() {
+            for (what, broken) in mutations::mutants(record, mutations::ends(record.len(), 64)) {
+                tried += 1;
+                let panicked = mutations::panic_of(|| {
+                    let mut newest = BTreeMap::new();
+                    let _ = batch(&broken, &everything, &mut newest);
+                    // The sequence and the count, then a tag and a key length at least per entry.
+                    assert!(newest.len() <= broken.len().saturating_sub(12) / 2);
+                });
+                if let Some(message) = panicked {
+                    panics.push(format!("record {i}, {what}: {message}"));
+                }
+            }
+        }
+        assert!(tried > 50_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
+
+    #[test]
+    fn no_header_rewritten_with_its_checksum_makes_the_read_of_a_log_panic() {
+        let log = fs::read(golden().join(LOG)).unwrap();
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for (start, end, kind) in physical(&log) {
+            // The block of the record and the one after it, where its fragments go on.
+            let from = start - start % BLOCK;
+            let window = &log[from..log.len().min(from + 2 * BLOCK)];
+            let at = start - from;
+            let length = end - start - HEADER;
+            for new_kind in [0, 1, 2, 3, 4, 5, 0xff] {
+                for new_length in [length, 0, length.saturating_sub(1), length + 1, 0xffff] {
+                    if (new_kind, new_length) == (kind, length) {
+                        continue;
+                    }
+                    let mut broken = window.to_vec();
+                    broken[at + 4..at + 6].copy_from_slice(&(new_length as u16).to_le_bytes());
+                    broken[at + 6] = new_kind;
+                    if let Some(typed) = broken.get(at + 6..at + HEADER + new_length) {
+                        let crc = masked_crc(typed).to_le_bytes();
+                        broken[at..at + 4].copy_from_slice(&crc);
+                    }
+                    tried += 1;
+                    let panicked = mutations::panic_of(|| {
+                        let (mut newest, mut damage) = (BTreeMap::new(), Vec::new());
+                        let mut files = Files::default();
+                        read_log(
+                            "w",
+                            &broken,
+                            &everything,
+                            &mut newest,
+                            &mut damage,
+                            &mut files,
+                        );
+                        assert!(newest.len() <= broken.len() / 2);
+                        assert!(damage.len() <= broken.len() / HEADER);
+                        assert!(files.unfinished <= 1);
+                    });
+                    if let Some(message) = panicked {
+                        panics.push(format!(
+                            "{start}: type {new_kind}, length {new_length}: {message}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(tried > 6_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
     }
 
     #[test]
