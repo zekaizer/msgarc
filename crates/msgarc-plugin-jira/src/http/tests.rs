@@ -1087,6 +1087,9 @@ fn a_certificate_that_is_refused_says_what_to_do() {
     let refused = |fault: &str| refused_on(fault, DIRECT);
     // Through an `https://` proxy the certificate may be the proxy's own.
     const PROXYS: &str = "; the certificate may be the proxy's: the CA that signed the proxy's certificate goes in the same ca_file";
+    // What rustls 0.23 writes of a certificate past its notAfter, by
+    // `CertificateError::ExpiredContext`.
+    const EXPIRED: &str = "certificate expired: verification time 1796094020 (UNIX), but certificate is not valid after 1795996800 (97220 seconds ago)";
     for tls in [true, false] {
         let route = Route {
             tls,
@@ -1099,7 +1102,7 @@ fn a_certificate_that_is_refused_says_what_to_do() {
                 "{fault}"
             );
         }
-        assert_eq!(refused_on("Expired", route), refused("Expired"));
+        assert_eq!(refused_on(EXPIRED, route), refused(EXPIRED));
     }
     for fault in ["UnknownIssuer", "Other(OtherError(CaUsedAsEndEntity))"] {
         assert_eq!(refused_on(fault, THROUGH), refused(fault), "{fault}");
@@ -1117,8 +1120,8 @@ fn a_certificate_that_is_refused_says_what_to_do() {
         )
     );
     assert_eq!(
-        refused("Expired"),
-        format!("{PATH}: io: invalid peer certificate: Expired")
+        refused(EXPIRED),
+        format!("{PATH}: io: invalid peer certificate: {EXPIRED}")
     );
 }
 
