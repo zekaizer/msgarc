@@ -525,6 +525,29 @@ fn plugin_list_and_check() {
 }
 
 #[test]
+fn plugin_check_shows_every_field_of_the_describe_answer() {
+    let world = World::new();
+    world.configure("", "restrictions = ['corp', 'hr']\nread = true");
+    let checked = world.msgarc(&["plugin", "check", "chat-main"]).ok().stdout;
+    assert_eq!(
+        checked,
+        "plugin jsonl (protocol 2)\nkind chat\nrestrictions corp hr\nincremental true\ndeletes true\nattachments true\ndiscard false\nannotate false\nread true\nannotator -\n"
+    );
+    world.configure(
+        "",
+        &format!(
+            "kind = 'email'\nblobs = {}\ncategories = [{{ category = 'auto/bot', sender = 'bot' }}]",
+            literal(world.dir.path())
+        ),
+    );
+    let checked = world.msgarc(&["plugin", "check", "chat-main"]).ok().stdout;
+    assert_eq!(
+        checked,
+        "plugin jsonl (protocol 2)\nkind email\nrestrictions \nincremental true\ndeletes true\nattachments true\ndiscard true\nannotate true\nread false\nannotator [{\"category\":\"auto/bot\",\"sender\":\"bot\"}]\n"
+    );
+}
+
+#[test]
 fn plugin_check_with_fetch_reads_to_the_first_cursor_and_stores_nothing() {
     let world = World::new();
     std::fs::write(

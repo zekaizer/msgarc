@@ -150,10 +150,23 @@ pub(crate) fn plugin(command: PluginCommand) -> Result<ExitCode, Error> {
                 "restrictions {}",
                 printable(&describe.restrictions.join(" "))
             );
+            let capabilities = describe.capabilities;
+            for (name, declared) in [
+                ("incremental", capabilities.incremental),
+                ("deletes", capabilities.deletes),
+                ("attachments", capabilities.attachments),
+                ("discard", capabilities.discard),
+                ("annotate", capabilities.annotate),
+                ("read", capabilities.read),
+            ] {
+                out!("{name} {declared}");
+            }
             out!(
-                "incremental {} deletes {}",
-                describe.capabilities.incremental,
-                describe.capabilities.deletes
+                "annotator {}",
+                describe
+                    .annotator
+                    .as_deref()
+                    .map_or("-".to_string(), printable)
             );
             if fetch {
                 // The first cursor proves a batch that the host would commit; reading on could take
