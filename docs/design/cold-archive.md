@@ -66,4 +66,5 @@ Measured on the two public PST files of the ADR, 11,139 mails in one cold source
 - A line of the audit log for a call that started a plugin carries `read=<texts>`.
 - The plugin takes a `ref` whose file is not among its `paths` as `unavailable` and opens no other file.
 - `prune` refuses cold items: the index is built again from the source, which would bring them back.
+- A search that covers the cold sources decides `words_in_no_text`, `words_in_sender_names`, `words_in_container_names` and `would_match` from `archive.db` alone ([Procedure](search.md#procedure), step 6). A word that only a cold source's texts hold is listed as in no text, a sender name or a container name of a cold source is not listed, and no change is offered that finds items in a cold source alone; only `cold` points to such a source.
 - The index file is no protection of the content: its keyword index holds every pair of syllables of the texts, and titles and names as they are.
