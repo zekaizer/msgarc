@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use msgarc_protocol::Missing;
 use outlook_pst::messaging::attachment::AttachmentData;
 
-use crate::{Config, Guarded, files, identity, item};
+use crate::reader::Guarded;
+use crate::{Config, files, identity, item};
 
 /// Reads again what the refs of `fetch` name: `<file key>:<message>` the text of a mail, and
 /// `<file key>:<message>:<attachment>` the data of an attachment, the last two as node ids.
