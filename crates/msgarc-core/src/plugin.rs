@@ -223,13 +223,18 @@ impl<'a> ProcessPlugin<'a> {
         }
     }
 
-    /// Why only `fetch` needs every secret: ADR 0018.
+    /// Why only `fetch` needs every secret: ADR 0018. A message names a secret by its position in
+    /// `secrets`, counted from 1: a value written in place of a name must reach no message.
     fn secrets(&self, op: Op) -> Result<Secrets> {
-        let read = |name: &String| {
+        let read = |(at, name): (usize, &String)| {
             let refused = |kind: ErrorKind, problem: &str| {
                 Error::Plugin(PluginError::Start(std::io::Error::new(
                     kind,
-                    format!("the secret {name} of source {:?} {problem}", self.source),
+                    format!(
+                        "name {} in secrets of source {:?} {problem}",
+                        at + 1,
+                        self.source
+                    ),
                 )))
             };
             match std::env::var(name) {
@@ -246,11 +251,12 @@ impl<'a> ProcessPlugin<'a> {
         };
         match op {
             Op::Describe => Ok(Secrets::default()),
-            Op::Fetch => self.secrets.iter().map(read).collect(),
+            Op::Fetch => self.secrets.iter().enumerate().map(read).collect(),
             Op::Attachment | Op::Discard | Op::Annotate | Op::Read => Ok(self
                 .secrets
                 .iter()
-                .filter_map(|name| read(name).ok())
+                .enumerate()
+                .filter_map(|secret| read(secret).ok())
                 .collect()),
         }
     }

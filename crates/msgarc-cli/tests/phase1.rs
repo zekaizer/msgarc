@@ -803,11 +803,61 @@ fn plugin_isolation_an_unset_secret_fails_the_run_before_the_plugin_starts() {
         world.last_ingest(),
         (
             "failed".to_string(),
-            "the plugin could not be started: the secret MSGARC_TEST_UNSET_SECRET of source \"scripted\" is not set in the environment of msgarc".to_string()
+            "the plugin could not be started: name 1 in secrets of source \"scripted\" is not set in the environment of msgarc".to_string()
         )
     );
     assert!(started(&world, "scripted", "describe"));
     assert!(!started(&world, "scripted", "fetch"));
+}
+
+#[test]
+fn plugin_isolation_a_value_written_in_secrets_reaches_no_message_and_no_log() {
+    // As a user might paste a token in place of the name of its variable; built here so that no
+    // literal of the repository looks like a credential. Without `=` it passes for a name.
+    let value = ["dG9r", "ZW5f", "dmFs", "dWVf", "MTIz"].concat();
+    let world = World::new();
+    let Some(source) = secret_source(
+        &world,
+        "scripted",
+        &format!("secrets = ['MSGARC_TEST_SECRET', '{value}']"),
+    ) else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.daemon_env("MSGARC_TEST_SECRET", "v");
+    world.configure_raw(&source);
+    let run = world.msgarc(&["run", "ingest"]).failed();
+    let unset = "name 2 in secrets of source \"scripted\" is not set in the environment of msgarc";
+    assert_eq!(
+        world.last_ingest(),
+        (
+            "failed".to_string(),
+            format!("the plugin could not be started: {unset}")
+        )
+    );
+    let status = world.msgarc(&["status"]).ok();
+    let checked = Run::from(
+        world
+            .command(&["plugin", "check", "scripted", "--fetch"])
+            .env("MSGARC_TEST_SECRET", "v")
+            .output()
+            .unwrap(),
+    )
+    .failed();
+    assert!(checked.stderr.contains(unset), "{}", checked.stderr);
+    let mut said = vec![
+        run.stdout,
+        run.stderr,
+        status.stdout,
+        checked.stdout,
+        checked.stderr,
+    ];
+    for log in std::fs::read_dir(world.data().join("logs")).unwrap() {
+        said.push(std::fs::read_to_string(log.unwrap().path()).unwrap());
+    }
+    for text in said {
+        assert!(!text.contains(&value), "{text}");
+    }
 }
 
 #[test]
@@ -839,7 +889,7 @@ fn plugin_isolation_plugin_check_needs_a_secret_only_to_fetch() {
     let refused = check(&["plugin", "check", "scripted", "--fetch"], None).failed();
     assert!(
         refused.stderr.contains(
-            "the secret MSGARC_TEST_UNSET_SECRET of source \"scripted\" is not set in the environment of msgarc"
+            "name 1 in secrets of source \"scripted\" is not set in the environment of msgarc"
         ),
         "{}",
         refused.stderr
@@ -877,7 +927,7 @@ fn plugin_isolation_a_secret_that_is_not_utf8_fails_a_fetch_before_the_plugin_st
     .failed();
     assert!(
         refused.stderr.contains(
-            "the secret MSGARC_TEST_BYTES_SECRET of source \"scripted\" is set in the environment of msgarc, but its value is not UTF-8"
+            "name 1 in secrets of source \"scripted\" is set in the environment of msgarc, but its value is not UTF-8"
         ),
         "{}",
         refused.stderr

@@ -376,7 +376,7 @@ struct RawSource {
     state_dir: Option<String>,
     #[serde(default)]
     env: Vec<String>,
-    #[serde(default, deserialize_with = "secret_names")]
+    #[serde(default)]
     secrets: Vec<String>,
     #[serde(default)]
     config: toml::Table,
@@ -397,36 +397,6 @@ fn self_names<'de, D: serde::Deserializer<'de>>(
         .any(|name| crate::text::normalize(name).trim().is_empty())
     {
         return Err(serde::de::Error::custom("a name in self_names is blank"));
-    }
-    Ok(names)
-}
-
-/// Refused while the file is read, so that the error names the line: a name `std::env::var` cannot
-/// look up, one that every plugin receives in its environment anyway, and one listed twice.
-fn secret_names<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Vec<String>, D::Error> {
-    let names = Vec::<String>::deserialize(deserializer)?;
-    for (at, name) in names.iter().enumerate() {
-        if name.is_empty() || name.contains(['=', '\0']) {
-            return Err(serde::de::Error::custom(format!(
-                "{name:?} in secrets is not a variable name (not empty, no = and no NUL character)"
-            )));
-        }
-        if platform::PLUGIN_ENV
-            .iter()
-            .chain([&platform::PYTHONUTF8])
-            .any(|every| same_variable(every, name))
-        {
-            return Err(serde::de::Error::custom(format!(
-                "{name:?} in secrets is a variable that every plugin receives; it cannot be a secret"
-            )));
-        }
-        if let Some(first) = names[..at].iter().find(|first| same_variable(first, name)) {
-            return Err(serde::de::Error::custom(format!(
-                "{first:?} and {name:?} in secrets name the same variable; list it once"
-            )));
-        }
     }
     Ok(names)
 }
@@ -522,16 +492,41 @@ impl Config {
                     "{restriction:?} is not a restriction name (at most 32 lowercase letters, digits, - and _)"
                 )));
             }
-            if let Some((env, secret)) = source.env.iter().find_map(|env| {
-                source
-                    .secrets
+            // A name `std::env::var` cannot look up, one that every plugin receives in its
+            // environment anyway, one listed twice and one also in `env`. A message names an entry
+            // by its position, counted from 1: a value written in place of a name must reach no
+            // message and no log.
+            for (at, secret) in source.secrets.iter().enumerate() {
+                let nth = at + 1;
+                if secret.is_empty() || secret.contains(['=', '\0']) {
+                    return Err(fail(format!(
+                        "name {nth} in secrets is not a variable name (not empty, no = and no NUL character)"
+                    )));
+                }
+                if let Some(every) = platform::PLUGIN_ENV
                     .iter()
-                    .find(|secret| same_variable(env, secret))
-                    .map(|secret| (env, secret))
-            }) {
-                return Err(fail(format!(
-                    "{env:?} in env and {secret:?} in secrets name the same variable; list a secret in secrets only"
-                )));
+                    .chain([&platform::PYTHONUTF8])
+                    .find(|every| same_variable(every, secret))
+                {
+                    return Err(fail(format!(
+                        "name {nth} in secrets is {every}, a variable that every plugin receives; it cannot be a secret"
+                    )));
+                }
+                if let Some(first) = source.secrets[..at]
+                    .iter()
+                    .position(|first| same_variable(first, secret))
+                {
+                    return Err(fail(format!(
+                        "names {} and {nth} in secrets name the same variable; list it once",
+                        first + 1
+                    )));
+                }
+                if let Some(env) = source.env.iter().position(|env| same_variable(env, secret)) {
+                    return Err(fail(format!(
+                        "name {} in env and name {nth} in secrets name the same variable; list a secret in secrets only",
+                        env + 1
+                    )));
+                }
             }
             let idle_timeout = Duration::try_from_secs_f64(source.idle_timeout_minutes * 60.0)
                 .ok()
@@ -1046,42 +1041,50 @@ nested = {{ on = true, names = ['a'] }}
     #[test]
     fn a_secret_is_a_name_that_no_plugin_receives_in_its_environment() {
         let text = |lists: &str| format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\n{lists}\n");
+        let refused = |lists: &str| {
+            let message = config_error(&text(lists));
+            message
+                .strip_prefix("source \"s\": ")
+                .unwrap_or_else(|| panic!("{lists}: {message}"))
+                .to_string()
+        };
         for name in ["''", "'A=B'", "\"A\\u0000B\""] {
-            let message = config_error(&text(&format!("secrets = [{name}]")));
-            assert!(
-                message.contains(
-                    "in secrets is not a variable name (not empty, no = and no NUL character)"
-                ) && message.contains("line 6"),
-                "{name}: {message}"
+            assert_eq!(
+                refused(&format!("secrets = ['B', {name}]")),
+                "name 2 in secrets is not a variable name (not empty, no = and no NUL character)",
+                "{name}"
             );
         }
-        for name in ["'PATH'", "'path'", "'PYTHONUTF8'", "'PythonUtf8'"] {
-            let message = config_error(&text(&format!("secrets = [{name}]")));
-            assert!(
-                message.contains(
-                    "in secrets is a variable that every plugin receives; it cannot be a secret"
-                ) && message.contains("line 6"),
-                "{name}: {message}"
+        for (name, every) in [
+            ("'PATH'", "PATH"),
+            ("'path'", "PATH"),
+            ("'PYTHONUTF8'", "PYTHONUTF8"),
+            ("'PythonUtf8'", "PYTHONUTF8"),
+        ] {
+            assert_eq!(
+                refused(&format!("secrets = [{name}]")),
+                format!(
+                    "name 1 in secrets is {every}, a variable that every plugin receives; it cannot be a secret"
+                ),
+                "{name}"
             );
         }
         for secret in ["MSGARC_IMAP_PASSWORD", "msgarc_imap_password"] {
-            let message = config_error(&text(&format!(
-                "env = ['MSGARC_IMAP_PASSWORD']\nsecrets = ['{secret}']"
-            )));
             assert_eq!(
-                message,
-                format!(
-                    "source \"s\": \"MSGARC_IMAP_PASSWORD\" in env and \"{secret}\" in secrets name the same variable; list a secret in secrets only"
-                )
+                refused(&format!(
+                    "env = ['MSGARC_IMAP_PASSWORD']\nsecrets = ['{secret}']"
+                )),
+                "name 1 in env and name 1 in secrets name the same variable; list a secret in secrets only",
+                "{secret}"
             );
         }
-        for (names, first, second) in [("'A', 'a'", "A", "a"), ("'B', 'C', 'B'", "B", "B")] {
-            let message = config_error(&text(&format!("secrets = [{names}]")));
-            assert!(
-                message.contains(&format!(
-                    "{first:?} and {second:?} in secrets name the same variable; list it once"
-                )) && message.contains("line 6"),
-                "{names}: {message}"
+        for (names, first, second) in [("'A', 'a'", 1, 2), ("'B', 'C', 'B'", 1, 3)] {
+            assert_eq!(
+                refused(&format!("secrets = [{names}]")),
+                format!(
+                    "names {first} and {second} in secrets name the same variable; list it once"
+                ),
+                "{names}"
             );
         }
         let source = &parse(&text("env = ['HTTPS_PROXY']\nsecrets = ['JIRA_TOKEN']"))
@@ -1089,6 +1092,40 @@ nested = {{ on = true, names = ['a'] }}
             .sources[0];
         assert_eq!(source.env, ["HTTPS_PROXY"]);
         assert_eq!(source.secrets, ["JIRA_TOKEN"]);
+    }
+
+    #[test]
+    fn a_value_written_in_secrets_is_in_no_message() {
+        // As a user might paste a token in place of the name of its variable; built here so that
+        // no literal of the repository looks like a credential.
+        let value = ["dG9r", "ZW5f", "dmFs", "dWVf", "MTIz"].concat();
+        let upper = value.to_uppercase();
+        let text = |lists: &str| format!("{BASE}[[source]]\nname = 's'\nplugin = '/p'\n{lists}\n");
+        for (lists, expected) in [
+            (
+                format!("secrets = ['{value}==']"),
+                "name 1 in secrets is not a variable name (not empty, no = and no NUL character)",
+            ),
+            (
+                format!("secrets = ['pythonutf8', '{value}==']"),
+                "name 1 in secrets is PYTHONUTF8, a variable that every plugin receives; it cannot be a secret",
+            ),
+            (
+                format!("secrets = ['A', '{value}', '{upper}']"),
+                "names 2 and 3 in secrets name the same variable; list it once",
+            ),
+            (
+                format!("env = ['HTTPS_PROXY', '{value}']\nsecrets = ['{upper}']"),
+                "name 2 in env and name 1 in secrets name the same variable; list a secret in secrets only",
+            ),
+        ] {
+            let message = config_error(&text(&lists));
+            assert!(
+                !message.contains(&value) && !message.contains(&upper),
+                "{lists}: {message}"
+            );
+            assert_eq!(message, format!("source \"s\": {expected}"), "{lists}");
+        }
     }
 
     #[test]
