@@ -98,7 +98,7 @@ impl Cache {
     }
 
     /// As `read`, decoding the records of the accounts `decoding` names, with `pinning` run in every
-    /// read of the folder where `leveldb::read` runs it.
+    /// read of the folder where `leveldb::pin` runs it.
     fn read_pinning(
         leveldb: &Path,
         decoding: Decoding<'_>,
@@ -107,7 +107,7 @@ impl Cache {
         let blobs = leveldb.with_extension("blob");
         let mut reads = 1;
         loop {
-            let snapshot = leveldb::read(leveldb, idb::kept, pinning)?;
+            let snapshot = Cache::snapshot(leveldb, &blobs, decoding, pinning)?;
             let cache = Cache::decode(&snapshot, &blobs, reads, decoding)?;
             let whole = cache
                 .damage
@@ -118,6 +118,26 @@ impl Cache {
             }
             reads += 1;
         }
+    }
+
+    /// One read of the folder for `decode` with `decoding`: of one pinned version, a read of the
+    /// metadata alone, which names the stores of the families, and then a read that also keeps the
+    /// records and blob entry lists of the stores whose records `decoding` decodes. The values of
+    /// no other store are held.
+    fn snapshot(
+        leveldb: &Path,
+        blobs: &Path,
+        decoding: Decoding<'_>,
+        pinning: &mut dyn FnMut(),
+    ) -> Result<leveldb::Snapshot, String> {
+        let pinned = leveldb::pin(leveldb, pinning)?;
+        let metadata = pinned.read(&|key| idb::kept(key, &BTreeSet::new()))?;
+        let stores: BTreeSet<StoreId> = families(&idb::Idb::open(&metadata, blobs)?, decoding)
+            .into_iter()
+            .filter(|family| family.decoded)
+            .flat_map(|family| family.stores.into_iter().map(|store| store.id))
+            .collect();
+        pinned.read(&|key| idb::kept(key, &stores))
     }
 
     /// The answer to `fetch` for one account, without `done`: a `log` record for each kind of
@@ -261,30 +281,26 @@ impl Cache {
                 reason: format!("{}: {}", damage.place, damage.reason),
             })
             .collect();
-        let keys: BTreeSet<String> = families(&idb)
-            .map(|(_, db, _, _)| db.account.to_ascii_lowercase())
-            .collect();
         let mut accounts = BTreeMap::<String, Sourced>::new();
-        for (database, db, family, offer) in families(&idb) {
-            let key = db.account.to_ascii_lowercase();
-            let decoded = decoding.decodes(&key, keys.len());
-            let sourced = accounts.entry(key).or_default();
-            sourced.account.database(&db);
+        for family in families(&idb, decoding) {
+            let sourced = accounts
+                .entry(family.db.account.to_ascii_lowercase())
+                .or_default();
+            sourced.account.database(&family.db);
             sourced
                 .stores
-                .extend([StoreId::GLOBAL, StoreId::metadata(database.id)]);
-            for store in &database.stores {
-                if !in_family(&store.name, family) {
-                    continue;
-                }
-                sourced.stores.push(store.id);
-                if !decoded {
-                    continue;
-                }
+                .extend([StoreId::GLOBAL, StoreId::metadata(family.database.id)]);
+            sourced
+                .stores
+                .extend(family.stores.iter().map(|store| store.id));
+            if !family.decoded {
+                continue;
+            }
+            for store in &family.stores {
                 for stored in idb.records(store.id) {
                     let (kind, reason) = match stored.payload {
                         Ok(payload) => {
-                            match offer(&mut sourced.account, stored.sequence, &payload) {
+                            match (family.offer)(&mut sourced.account, stored.sequence, &payload) {
                                 Ok(()) => continue,
                                 Err(error @ v8::Error::Format(_)) => {
                                     (Kind::Value, error.to_string())
@@ -374,18 +390,48 @@ impl Decoding<'_> {
     }
 }
 
-/// The databases of `idb` that a family is read from, each with its parsed name, the store name
-/// of its family and how a record of it is offered.
-fn families<'i>(
-    idb: &'i idb::Idb<'_>,
-) -> impl Iterator<Item = (&'i idb::Database, TeamsDb<'i>, &'static str, Offer)> {
-    idb.databases().iter().filter_map(|database| {
-        let db = TeamsDb::parse(&database.name)?;
-        let ((_, family), offer) = FAMILIES
-            .iter()
-            .find(|((manager, _), _)| *manager == db.manager)?;
-        Some((database, db, *family, *offer))
-    })
+/// A database that a family is read from.
+struct Family<'i> {
+    database: &'i idb::Database,
+    db: TeamsDb<'i>,
+    /// The family's store and its numbered copies.
+    stores: Vec<&'i idb::Store>,
+    offer: Offer,
+    /// Whether the read decodes the records of `stores`.
+    decoded: bool,
+}
+
+/// The databases of `idb` that a family is read from, in the order of `Idb::databases`.
+fn families<'i>(idb: &'i idb::Idb<'_>, decoding: Decoding<'_>) -> Vec<Family<'i>> {
+    let found: Vec<(&idb::Database, TeamsDb, &str, Offer)> = idb
+        .databases()
+        .iter()
+        .filter_map(|database| {
+            let db = TeamsDb::parse(&database.name)?;
+            let ((_, family), offer) = FAMILIES
+                .iter()
+                .find(|((manager, _), _)| *manager == db.manager)?;
+            Some((database, db, *family, *offer))
+        })
+        .collect();
+    let keys: BTreeSet<String> = found
+        .iter()
+        .map(|(_, db, _, _)| db.account.to_ascii_lowercase())
+        .collect();
+    found
+        .into_iter()
+        .map(|(database, db, family, offer)| Family {
+            database,
+            stores: database
+                .stores
+                .iter()
+                .filter(|store| in_family(&store.name, family))
+                .collect(),
+            decoded: decoding.decodes(&db.account.to_ascii_lowercase(), keys.len()),
+            db,
+            offer,
+        })
+        .collect()
 }
 
 /// A section the read could not see, and the stores whose records it may hide.
@@ -588,7 +634,8 @@ mod tests {
 
     #[test]
     fn a_record_that_does_not_decode_fails_its_account_and_no_other() {
-        let whole = leveldb::read(&golden(), idb::kept, &mut || {}).unwrap();
+        let blobs = golden().with_extension("blob");
+        let whole = Cache::snapshot(&golden(), &blobs, Decoding::All, &mut || {}).unwrap();
         // A value of IndexedDB version 0 in Blink's envelope of version 20, which has no trailer.
         let enveloped = |v8: &[u8]| [&[0, 0xFF, 20][..], v8].concat();
         for (value, kind) in [
@@ -611,13 +658,7 @@ mod tests {
                 })
                 .collect();
             let snapshot = holding("idb_cmp1", &entries);
-            let cache = Cache::decode(
-                &snapshot,
-                &golden().with_extension("blob"),
-                1,
-                Decoding::All,
-            )
-            .unwrap();
+            let cache = Cache::decode(&snapshot, &blobs, 1, Decoding::All).unwrap();
 
             let error = cache.fetch(Some(SECOND), None).unwrap_err();
             assert!(error.contains(&format!("{kind}: 1")), "{error}");
@@ -632,6 +673,49 @@ mod tests {
                 .filter(|line| line.starts_with("damage touching it"))
                 .collect();
             assert_eq!(touched, ["damage touching it: 0", "damage touching it: 1"]);
+        }
+    }
+
+    /// The count of present records of each object store, by database name and store name.
+    fn records(snapshot: &leveldb::Snapshot) -> BTreeMap<(String, String), usize> {
+        let idb = idb::Idb::open(snapshot, &golden().with_extension("blob")).unwrap();
+        idb.databases()
+            .iter()
+            .flat_map(|database| {
+                let idb = &idb;
+                database.stores.iter().map(move |store| {
+                    let count = idb.records(store.id).count();
+                    ((database.name.clone(), store.name.clone()), count)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_read_holds_the_records_of_the_stores_it_decodes_and_no_other() {
+        let everything = leveldb::tests::read(&golden(), |_| true, &mut || {}).unwrap();
+        let all = records(&everything);
+        let filler = ("filler:synthetic".to_owned(), "filler".to_owned());
+        assert_eq!(all[&filler], 3000);
+        let blobs = golden().with_extension("blob");
+        for (decoding, decoded) in [
+            (Decoding::All, &[FIRST, SECOND][..]),
+            (Decoding::For(Some(SECOND)), &[SECOND]),
+        ] {
+            let snapshot = Cache::snapshot(&golden(), &blobs, decoding, &mut || {}).unwrap();
+            let held = records(&snapshot);
+            assert_eq!(
+                held.keys().collect::<Vec<_>>(),
+                all.keys().collect::<Vec<_>>()
+            );
+            for ((database, store), count) in &all {
+                let used = decoded.iter().any(|account| database.contains(account));
+                assert_eq!(
+                    held[&(database.clone(), store.clone())],
+                    if used { *count } else { 0 },
+                    "{database} {store}, decoding {decoded:?}"
+                );
+            }
         }
     }
 

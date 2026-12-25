@@ -6,40 +6,35 @@
 //! The folder is only read, and `LOCK` is never opened. Every file of the version is opened before
 //! any is read. A file the writer deletes after that stays readable through its handle, since std
 //! opens files with delete sharing on Windows, so the read sees one version while Teams compacts. A
-//! file the version names that is gone before it was opened means the writer moved on: it is damage
-//! of the section `Missing`, and the caller reads again. Files the version does not name are never read:
-//! a table a compaction is still writing has no footer yet, and one it made obsolete can hold
-//! entries whose deletion the compaction dropped.
+//! pinned version can be read more than once, each read keeping its own keys, and every read sees
+//! the same files. A file the version names that is gone before it was opened means the writer
+//! moved on: it is damage of the section `Missing`, and the caller reads again. Files the version
+//! does not name are never read: a table a compaction is still writing has no footer yet, and one
+//! it made obsolete can hold entries whose deletion the compaction dropped.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{snappy, varint};
 
-/// Reads the folder `dir`, keeping the entries of the keys for which `keep` holds; the values of
-/// other keys are not copied. `pinning` runs once the MANIFEST is read and before any table or log
-/// is opened: the span in which the writer can move on. A test removes a file of the version there.
+/// Opens the version of the folder `dir`: the tables its MANIFEST names and the logs from its log
+/// number on. `pinning` runs once the MANIFEST is read and before any table or log is opened: the
+/// span in which the writer can move on. A test removes a file of the version there.
 ///
 /// Fails when `CURRENT` or the MANIFEST it names does not read or parse, other than an unfinished
 /// last edit, and on an I/O error other than a missing file. A file of the version that is missing
-/// is damage (`Section::Missing`).
-pub(crate) fn read(
-    dir: &Path,
-    keep: fn(&[u8]) -> bool,
-    pinning: &mut dyn FnMut(),
-) -> Result<Snapshot, String> {
-    let failed =
-        |name: &str, error: std::io::Error| format!("{}: {error}", dir.join(name).display());
+/// is damage (`Section::Missing`) of every read.
+pub(crate) fn pin(dir: &Path, pinning: &mut dyn FnMut()) -> Result<Pinned, String> {
     let mut manifest = None;
     // The MANIFEST can go between the two reads when the writer replaces it: CURRENT then names
     // the next one.
     for _ in 0..2 {
-        let current =
-            fs::read_to_string(dir.join("CURRENT")).map_err(|error| failed("CURRENT", error))?;
+        let current = fs::read_to_string(dir.join("CURRENT"))
+            .map_err(|error| failed(dir, "CURRENT", error))?;
         let name = current
             .strip_suffix('\n')
             .filter(|name| name.starts_with("MANIFEST-") && !name.contains(['/', '\\']))
@@ -50,7 +45,7 @@ pub(crate) fn read(
                 break;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(failed(name, error)),
+            Err(error) => return Err(failed(dir, name, error)),
         }
     }
     let manifest = manifest
@@ -59,8 +54,8 @@ pub(crate) fn read(
     pinning();
 
     let mut logs = BTreeSet::new();
-    for entry in fs::read_dir(dir).map_err(|error| failed("", error))? {
-        let name = entry.map_err(|error| failed("", error))?.file_name();
+    for entry in fs::read_dir(dir).map_err(|error| failed(dir, "", error))? {
+        let name = entry.map_err(|error| failed(dir, "", error))?.file_name();
         let number = name
             .to_str()
             .and_then(|name| name.strip_suffix(".log")?.parse::<u64>().ok());
@@ -73,48 +68,69 @@ pub(crate) fn read(
     if version.log_number != 0 {
         logs.insert(version.log_number);
     }
+    open_version(dir, version, logs)
+}
 
-    let mut snapshot = Snapshot {
-        comparator: version.comparator.clone(),
-        newest: BTreeMap::new(),
-        damage: Vec::new(),
-        files: Files::default(),
-    };
-    let pinned = pin(dir, version, logs)?;
-    snapshot.damage = pinned.missing;
-    let whole = |name: &str, mut file: File| {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| failed(name, error))?;
-        Ok::<Vec<u8>, String>(bytes)
-    };
-    for (name, table, file) in pinned.tables {
-        let bytes = whole(&name, file)?;
-        snapshot.files.tables += 1;
-        snapshot.files.bytes += bytes.len() as u64;
-        read_table(
-            &name,
-            &table,
-            &bytes,
-            keep,
-            &mut snapshot.newest,
-            &mut snapshot.damage,
-        );
+/// The error of an I/O operation on the file `name` of `dir`.
+fn failed(dir: &Path, name: &str, error: std::io::Error) -> String {
+    format!("{}: {error}", dir.join(name).display())
+}
+
+/// The files of a version that were there, open, and those that were gone.
+pub(crate) struct Pinned {
+    dir: PathBuf,
+    comparator: String,
+    /// File name, MANIFEST description, handle.
+    tables: Vec<(String, Table, File)>,
+    logs: Vec<(String, File)>,
+    missing: Vec<Damage>,
+}
+
+impl Pinned {
+    /// Reads every pinned file from its start, keeping the entries of the keys for which `keep`
+    /// holds; the values of other keys are not copied. Fails on an I/O error.
+    pub(crate) fn read(&self, keep: &dyn Fn(&[u8]) -> bool) -> Result<Snapshot, String> {
+        let mut snapshot = Snapshot {
+            comparator: self.comparator.clone(),
+            newest: BTreeMap::new(),
+            damage: self.missing.clone(),
+            files: Files::default(),
+        };
+        let whole = |name: &str, mut file: &File| {
+            let mut bytes = Vec::new();
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_to_end(&mut bytes))
+                .map_err(|error| failed(&self.dir, name, error))?;
+            Ok::<Vec<u8>, String>(bytes)
+        };
+        for (name, table, file) in &self.tables {
+            let bytes = whole(name, file)?;
+            snapshot.files.tables += 1;
+            snapshot.files.bytes += bytes.len() as u64;
+            read_table(
+                name,
+                table,
+                &bytes,
+                keep,
+                &mut snapshot.newest,
+                &mut snapshot.damage,
+            );
+        }
+        for (name, file) in &self.logs {
+            let bytes = whole(name, file)?;
+            snapshot.files.logs += 1;
+            snapshot.files.bytes += bytes.len() as u64;
+            read_log(
+                name,
+                &bytes,
+                keep,
+                &mut snapshot.newest,
+                &mut snapshot.damage,
+                &mut snapshot.files,
+            );
+        }
+        Ok(snapshot)
     }
-    for (name, file) in pinned.logs {
-        let bytes = whole(&name, file)?;
-        snapshot.files.logs += 1;
-        snapshot.files.bytes += bytes.len() as u64;
-        read_log(
-            &name,
-            &bytes,
-            keep,
-            &mut snapshot.newest,
-            &mut snapshot.damage,
-            &mut snapshot.files,
-        );
-    }
-    Ok(snapshot)
 }
 
 /// The newest entry of every kept key of one version, and what the read could not see.
@@ -183,7 +199,7 @@ pub(crate) struct Entry<'a> {
 pub(crate) type Keys = (Box<[u8]>, Box<[u8]>);
 
 /// A section of a file that the read could not see.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Damage {
     pub(crate) section: Section,
     /// The file, and the offset when the section is a part of it, such as `000012.ldb at 40960`.
@@ -195,7 +211,7 @@ pub(crate) struct Damage {
     pub(crate) reason: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Section {
     /// A footer or index that does not read, or a size that is not the MANIFEST's.
     Table,
@@ -302,18 +318,12 @@ fn version(manifest: &[u8]) -> Result<Version, String> {
     Ok(version)
 }
 
-/// The files of a version that were there, open, and those that were gone.
-struct Pinned {
-    /// File name, MANIFEST description, handle.
-    tables: Vec<(String, Table, File)>,
-    logs: Vec<(String, File)>,
-    missing: Vec<Damage>,
-}
-
 /// Opens every table of `version`, as `NNNNNN.ldb` or else the older `NNNNNN.sst`, and the logs
 /// `logs`, all before any is read. A file not found goes to `missing`; any other error fails.
-fn pin(dir: &Path, version: Version, logs: BTreeSet<u64>) -> Result<Pinned, String> {
+fn open_version(dir: &Path, version: Version, logs: BTreeSet<u64>) -> Result<Pinned, String> {
     let mut pinned = Pinned {
+        dir: dir.to_owned(),
+        comparator: version.comparator,
         tables: Vec::new(),
         logs: Vec::new(),
         missing: Vec::new(),
@@ -392,7 +402,7 @@ fn read_table(
     name: &str,
     table: &Table,
     bytes: &[u8],
-    keep: fn(&[u8]) -> bool,
+    keep: &dyn Fn(&[u8]) -> bool,
     newest: &mut BTreeMap<Box<[u8]>, Newest>,
     damage: &mut Vec<Damage>,
 ) {
@@ -574,7 +584,7 @@ impl<'a> Iterator for BlockEntries<'a> {
 fn read_log(
     name: &str,
     bytes: &[u8],
-    keep: fn(&[u8]) -> bool,
+    keep: &dyn Fn(&[u8]) -> bool,
     newest: &mut BTreeMap<Box<[u8]>, Newest>,
     damage: &mut Vec<Damage>,
     files: &mut Files,
@@ -617,7 +627,7 @@ const MAX_SEQUENCE: u64 = (1 << 56) - 1;
 /// damage.
 fn batch(
     record: &[u8],
-    keep: fn(&[u8]) -> bool,
+    keep: &dyn Fn(&[u8]) -> bool,
     newest: &mut BTreeMap<Box<[u8]>, Newest>,
 ) -> Result<(), String> {
     let mut entries = Fields(record);
@@ -859,6 +869,15 @@ pub(crate) mod tests {
 
     fn everything(_: &[u8]) -> bool {
         true
+    }
+
+    /// Pins the version of `dir` and reads it once.
+    pub(crate) fn read(
+        dir: &Path,
+        keep: impl Fn(&[u8]) -> bool,
+        pinning: &mut dyn FnMut(),
+    ) -> Result<Snapshot, String> {
+        pin(dir, pinning)?.read(&keep)
     }
 
     /// The physical records of a log as (start, end, type), from their headers alone.
@@ -1316,13 +1335,13 @@ pub(crate) mod tests {
         let highest = MAX_SEQUENCE;
         let mut newest = BTreeMap::new();
         assert_eq!(
-            batch(&batch_of(highest - 1, 2), everything, &mut newest),
+            batch(&batch_of(highest - 1, 2), &everything, &mut newest),
             Ok(())
         );
         assert_eq!(newest[&key[..]].sequence, highest);
         for (sequence, count) in [(highest, 2), (highest + 1, 1), (u64::MAX, 2)] {
             assert!(
-                batch(&batch_of(sequence, count), everything, &mut newest).is_err(),
+                batch(&batch_of(sequence, count), &everything, &mut newest).is_err(),
                 "{sequence} and {count}"
             );
         }

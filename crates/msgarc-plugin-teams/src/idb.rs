@@ -4,6 +4,7 @@
 //! Blink's envelope (`idb_value_wrapping.cc`) down to its V8 payload.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -63,19 +64,22 @@ impl Prefix {
     }
 }
 
-/// Whether `leveldb::read` keeps a key: metadata (index 0), object store records (1) and blob entry
-/// lists (3). Exists entries (2) and index entries (30 and up) repeat what records hold.
-pub(crate) fn kept(key: &[u8]) -> bool {
-    matches!(
-        Prefix::parse(key),
+/// Whether a read of the cache keeps a key: metadata (index 0) of every database, and the records
+/// (1) and blob entry lists (3) of `stores`. Exists entries (2) and index entries (30 and up)
+/// repeat what records hold.
+pub(crate) fn kept(key: &[u8], stores: &BTreeSet<StoreId>) -> bool {
+    match Prefix::parse(key) {
+        Some((Prefix { index: 0, .. }, _)) => true,
         Some((
             Prefix {
-                index: 0 | RECORDS | BLOB_ENTRIES,
-                ..
+                db,
+                store,
+                index: RECORDS | BLOB_ENTRIES,
             },
-            _
-        ))
-    )
+            _,
+        )) => stores.contains(&StoreId { db, store }),
+        _ => false,
+    }
 }
 
 /// An object store; with `store` 0 the metadata of database `db`; with both 0 the global metadata.
@@ -472,6 +476,11 @@ mod tests {
         leveldb.with_extension("blob")
     }
 
+    /// The folder `leveldb` read with every key kept.
+    fn read_all(leveldb: &Path) -> Snapshot {
+        leveldb::tests::read(leveldb, |_| true, &mut || {}).unwrap()
+    }
+
     fn store(idb: &Idb, database: &str, store: &str) -> StoreId {
         let database = idb
             .databases()
@@ -560,7 +569,7 @@ mod tests {
 
     #[test]
     fn the_databases_and_their_stores_are_those_the_generator_opened() {
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
         let found: BTreeMap<&str, Vec<&str>> = idb
             .databases()
@@ -609,7 +618,7 @@ mod tests {
 
     #[test]
     fn a_store_holds_the_records_that_were_put_and_neither_replaced_nor_deleted() {
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
         // Per store the dataset's puts, less those of a key put before, less its deletions.
         let expected = [
@@ -666,7 +675,7 @@ mod tests {
 
     #[test]
     fn a_record_of_each_pass_decodes_and_a_replaced_one_shows_its_last_value() {
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
         // The log begins with the sequence of its first batch, after the 7 bytes of a record header.
         let log = fs::read(golden().join("000006.log")).unwrap();
@@ -722,7 +731,7 @@ mod tests {
 
     #[test]
     fn two_byte_text_and_a_time_that_is_a_number_decode() {
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
         // `korean` and `numericTime` of the dataset.
         let korean = message(&idb, "1790000100001");
@@ -740,7 +749,7 @@ mod tests {
     fn a_value_in_each_envelope_decodes_to_the_text_that_was_put() {
         // The first characters of the dataset's `noise(70000, 0x2545f491)`, from Node.
         assert_eq!(noise(27, 0x2545_f491), "1qgw7ju12qgip7rzofjgwox21vc");
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
 
         // `medium`: 9,507 characters, as they are in the record.
@@ -781,7 +790,7 @@ mod tests {
         // The one blob file of the cache: the value of `huge`.
         let blob = blobs(&leveldb).join("5").join("00").join("2");
         fs::remove_file(&blob).unwrap();
-        let snapshot = leveldb::read(&leveldb, kept, &mut || {}).unwrap();
+        let snapshot = read_all(&leveldb);
         let idb = Idb::open(&snapshot, &blobs(&leveldb)).unwrap();
         let unreadable: Vec<Unreadable> = idb
             .records(store(&idb, &chains_of_a(), "replychains"))
@@ -800,7 +809,7 @@ mod tests {
         let blob = blobs(&leveldb).join("5").join("00").join("2");
         let whole = fs::read(&blob).unwrap();
         fs::write(&blob, &whole[..whole.len() - 1]).unwrap();
-        let snapshot = leveldb::read(&leveldb, kept, &mut || {}).unwrap();
+        let snapshot = read_all(&leveldb);
         let idb = Idb::open(&snapshot, &blobs(&leveldb)).unwrap();
         let unreadable: Vec<Unreadable> = idb
             .records(store(&idb, &chains_of_a(), "replychains"))
@@ -818,7 +827,7 @@ mod tests {
         let table = leveldb.join("000005.ldb");
         // The middle of the table of pass 2 lies in the filler records.
         flip(&table, fs::read(&table).unwrap().len() / 2);
-        let snapshot = leveldb::read(&leveldb, kept, &mut || {}).unwrap();
+        let snapshot = read_all(&leveldb);
         let idb = Idb::open(&snapshot, &blobs(&leveldb)).unwrap();
         let filler = store(&idb, FILLER, "filler");
         let chains = store(&idb, &chains_of_a(), "replychains");
@@ -832,7 +841,7 @@ mod tests {
 
         // The whole table, from the global metadata to the exists entries of the filler store.
         fs::write(&table, b"cut short").unwrap();
-        let snapshot = leveldb::read(&leveldb, kept, &mut || {}).unwrap();
+        let snapshot = read_all(&leveldb);
         let [damage] = snapshot.damage() else {
             panic!("{:?}", snapshot.damage());
         };
@@ -872,7 +881,8 @@ mod tests {
     }
 
     #[test]
-    fn records_and_metadata_and_blob_entry_lists_are_kept() {
+    fn metadata_and_the_records_and_blob_entry_lists_of_the_stores_read_are_kept() {
+        let read = BTreeSet::from([StoreId { db: 5, store: 1 }]);
         // The index id is the last of the prefix: 0 metadata, 1 records, 2 exists entries, 3 blob
         // entry lists, 30 and up indexes.
         for (index, is_kept) in [
@@ -883,10 +893,24 @@ mod tests {
             (30, false),
             (31, false),
         ] {
-            assert_eq!(kept(&[0, 5, 1, index, 1, 2, 3]), is_kept, "index {index}");
+            assert_eq!(
+                kept(&[0, 5, 1, index, 1, 2, 3], &read),
+                is_kept,
+                "index {index}"
+            );
+            // Store 2 of the database, which is not read.
+            assert_eq!(
+                kept(&[0, 5, 2, index, 1, 2, 3], &read),
+                index == 0,
+                "index {index}"
+            );
         }
-        assert!(!kept(&[]));
-        assert!(!kept(&[0, 5]));
+        // The metadata of the database and the global metadata.
+        assert!(kept(&[0, 5, 0, 0, 50], &BTreeSet::new()));
+        assert!(kept(&[0, 0, 0, 0, 201], &BTreeSet::new()));
+        assert!(!kept(&[0, 5, 1, 1, 1, 2, 3], &BTreeSet::new()));
+        assert!(!kept(&[], &read));
+        assert!(!kept(&[0, 5], &read));
     }
 
     /// A string with its length as the metadata keys hold it.
