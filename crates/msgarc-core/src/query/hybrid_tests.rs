@@ -513,6 +513,71 @@ fn a_hit_of_both_rankings_comes_first() {
 }
 
 #[test]
+fn the_matches_of_one_chunk_take_one_keyword_rank() {
+    // Eight matches in one session, which is one chunk, and four chunks of the topic that hold no word
+    // of the query, so that the semantic ranking is these five chunks.
+    let mut items: Vec<_> = (0..8)
+        .map(|i| (format!("a{i}"), "회의".to_string(), false, i < 7))
+        .collect();
+    items.extend([
+        plain("s1", "미팅 일정 잡자"),
+        plain("s2", "안건 정리했어"),
+        plain("s3", "미팅 장소 공유"),
+        plain("s4", "안건 하나 추가"),
+    ]);
+    let w = world(&of(&items));
+    // A longer match, below the eight by BM25, in a room of its own and after the embed stage ran, so
+    // that it is a unit of the keyword ranking alone and its window shows no other item.
+    let source = w.store.source("chat-main").unwrap().unwrap().id;
+    let tx = w.store.begin().unwrap();
+    let late = NewItem {
+        container_aliases: Vec::new(),
+        reference: None,
+        src_item_id: "b".into(),
+        container_id: "work".into(),
+        container_name: Some("팀방".into()),
+        sender_id: None,
+        sender_name: "홍길동".into(),
+        ts_ms: DAY + 20 * HOUR,
+        seq: None,
+        title: None,
+        text: "회의 끝나고 다 같이 저녁 먹으러 가자".into(),
+        reply_to: None,
+        attachments: vec![],
+        extra: None,
+        recipients: vec![],
+        folder: None,
+        restriction_mask: 0,
+        category: None,
+        edited_ms: None,
+        reactions: None,
+    };
+    tx.upsert_item(source, &late, 0, false).unwrap();
+    tx.commit().unwrap();
+    index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Ok);
+    let anchors: Vec<String> = result
+        .hits
+        .iter()
+        .map(|hit| w.text(hit.anchor_item_id))
+        .collect();
+    let second = anchors
+        .iter()
+        .position(|text| text == &late.text)
+        .unwrap_or_else(|| panic!("{anchors:?}"));
+    assert_eq!(result.hits[second].matched, [Matched::Keyword]);
+    // Keyword rank 1 scores as semantic rank 1 does and wins the tie, so only the chunk of semantic
+    // rank 0 can come first among those found by meaning alone.
+    let by_meaning_first = result.hits[..second]
+        .iter()
+        .filter(|hit| hit.matched == [Matched::Semantic])
+        .count();
+    assert!(by_meaning_first <= 1, "{anchors:?}");
+}
+
+#[test]
 fn a_chunk_is_one_hit_with_its_items_as_lines() {
     let items = [
         (

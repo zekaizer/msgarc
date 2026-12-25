@@ -948,10 +948,11 @@ impl Archive<'_> {
         let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
         let terms = match_terms(query.text);
 
-        // Fusion units, each with its best keyword rank and its semantic rank.
+        // Fusion units, each with its semantic rank and its keyword rank: its place among the units in
+        // the order of their best items, so that the items of one chunk take one rank.
         let mut units: Vec<Unit> = Vec::new();
         let mut keyword_rank: std::collections::HashMap<Unit, usize> = Default::default();
-        for (rank, hit) in found.iter().enumerate() {
+        for hit in &found {
             let unit = if fusing {
                 self.chunk_of(hit.id, visible.deny)?
                     .map_or(Unit::Item(hit.id), Unit::Chunk)
@@ -959,7 +960,7 @@ impl Archive<'_> {
                 Unit::Item(hit.id)
             };
             if let std::collections::hash_map::Entry::Vacant(slot) = keyword_rank.entry(unit) {
-                slot.insert(rank);
+                slot.insert(units.len());
                 units.push(unit);
             }
         }
