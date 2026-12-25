@@ -409,6 +409,8 @@ pub mod testing {
     }
     pub(crate) use root;
 
+    pub const OPEN_DATABASES_CAN_BE_REMOVED: bool = true;
+
     pub fn control_address(dir: &Path, _n: usize) -> String {
         let path = dir.join("c.sock");
         path.to_str()

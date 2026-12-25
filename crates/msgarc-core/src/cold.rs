@@ -533,7 +533,12 @@ mod tests {
             std::fs::metadata(&wal).unwrap().len() > 0,
             "the WAL holds frames"
         );
-        std::fs::remove_file(&path).unwrap();
+        let removed = std::fs::remove_file(&path);
+        if !crate::platform::testing::OPEN_DATABASES_CAN_BE_REMOVED {
+            assert!(removed.is_err(), "the reader keeps the file");
+            return;
+        }
+        removed.unwrap();
 
         assert_eq!(fixture.run("cold-a", &plugin).error, None);
         let index = fixture.index(2);

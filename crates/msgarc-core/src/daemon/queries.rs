@@ -715,7 +715,14 @@ mod tests {
         let readers = Readers::new(dir.path().join("archive.db"));
         assert_eq!(readers.on(&path, built).unwrap().as_deref(), Some("first"));
 
-        for suffix in ["", "-wal", "-shm"] {
+        let removed = std::fs::remove_file(&path);
+        if !crate::platform::testing::OPEN_DATABASES_CAN_BE_REMOVED {
+            assert!(removed.is_err(), "the pooled connection keeps the file");
+            assert_eq!(readers.on(&path, built).unwrap().as_deref(), Some("first"));
+            return;
+        }
+        removed.unwrap();
+        for suffix in ["-wal", "-shm"] {
             let mut name = path.clone().into_os_string();
             name.push(suffix);
             let _ = std::fs::remove_file(name);

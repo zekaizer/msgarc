@@ -380,6 +380,8 @@ pub mod testing {
     }
     pub(crate) use root;
 
+    pub const OPEN_DATABASES_CAN_BE_REMOVED: bool = false;
+
     pub fn control_address(_dir: &Path, n: usize) -> String {
         format!("msgarc-core-test-{}-{n}", std::process::id())
     }
