@@ -201,7 +201,16 @@ impl SemanticSource for SemanticService {
             return Err(reason);
         }
         let vector = self.query_vector(&model_id, query)?;
-        Ok((vector, self.index(store, &model_id)?))
+        let index = self.index(store, &model_id)?;
+        // Vectors of different dimensions are never compared: the search would find nothing.
+        if index.dim() > 0 && vector.len() != index.dim() {
+            return Err(format!(
+                "the query vector has {} dimensions but the vectors of {model_id} have {}",
+                vector.len(),
+                index.dim()
+            ));
+        }
+        Ok((vector, index))
     }
 }
 
@@ -232,6 +241,31 @@ mod tests {
         service.index(&store, "m").unwrap();
         service.drop_index();
         assert!(!service.holds_index());
+    }
+
+    #[test]
+    fn a_query_vector_of_another_dimension_than_the_index_is_no_semantic_answer() {
+        let (store, _) = crate::search::vector::tests::archive(3, 32, false);
+        let tx = store.begin().unwrap();
+        tx.set_meta("embed.model_id", "m").unwrap();
+        tx.commit().unwrap();
+        let mut cut = config("http://127.0.0.1:1/v1");
+        cut.dim = 8;
+        let service = SemanticService::new(Embedder::new(
+            Box::new(Truncating {
+                limit: usize::MAX,
+                reject: false,
+                calls: Mutex::new(0),
+            }),
+            &cut,
+        ));
+        let error = service.prepare(&store, "회의").err();
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|why| why.contains("8 dimensions") && why.contains("32")),
+            "{error:?}"
+        );
     }
 
     /// An endpoint that records, at each request, whether `status` could read the check result.

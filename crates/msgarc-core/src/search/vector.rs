@@ -132,6 +132,11 @@ impl VectorIndex {
         self.entries.is_empty()
     }
 
+    /// The dimension of its vectors; 0 when it holds none.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
     fn int8_score(&self, query: &[f32], vector: u32) -> f32 {
         let start = vector as usize * self.dim;
         let values = &self.values[start..start + self.dim];
@@ -320,7 +325,7 @@ pub(crate) mod tests {
 
     /// `n` chunks of one item each in one container, with a random vector per chunk; every tenth
     /// item unrestricted and the others restricted with bit 0 when `hide` is set.
-    fn archive(n: usize, dim: usize, hide: bool) -> (Store, Vec<Vec<f32>>) {
+    pub(crate) fn archive(n: usize, dim: usize, hide: bool) -> (Store, Vec<Vec<f32>>) {
         let store = Store::open_in_memory().unwrap();
         let source = store.create_source("s", "chat", "fake", 0).unwrap().id;
         let tx = store.begin().unwrap();

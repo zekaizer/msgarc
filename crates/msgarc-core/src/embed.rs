@@ -220,12 +220,31 @@ impl Embedder {
     /// Names the vector space: model, dimension and the prefixes. Vectors of different ids are never
     /// compared.
     pub fn model_id(&self) -> Result<String, EmbedError> {
+        Ok(format!(
+            "{}/{}/{}",
+            self.model,
+            self.dim()?,
+            self.prefixes()
+        ))
+    }
+
+    /// The dimension that `model_id` names, when it is an id of this model with these prefixes.
+    pub fn dim_in(&self, model_id: &str) -> Option<usize> {
+        let (rest, prefixes) = model_id.rsplit_once('/')?;
+        let (model, dim) = rest.rsplit_once('/')?;
+        if model != self.model || prefixes != self.prefixes() {
+            return None;
+        }
+        dim.parse().ok()
+    }
+
+    /// The part of `model_id` that names the two prefixes.
+    fn prefixes(&self) -> String {
         let mut hasher = blake3::Hasher::new();
         hasher.update(self.query_prefix.as_bytes());
         hasher.update(&[0]);
         hasher.update(self.doc_prefix.as_bytes());
-        let hash = hasher.finalize().to_hex();
-        Ok(format!("{}/{}/{}", self.model, self.dim()?, &hash[..4]))
+        hasher.finalize().to_hex()[..4].to_string()
     }
 
     /// Checks the answer, cuts it to `dim` and normalizes it.
@@ -772,6 +791,15 @@ pub(crate) mod tests {
             id,
             "a prefix makes another space"
         );
+        assert_eq!(plain.dim_in(&id), Some(8));
+        assert_eq!(plain.dim_in(&id.replace("/8/", "/16/")), Some(16));
+        assert_eq!(other.dim_in(&id), None, "other prefixes");
+        let mut named = config("http://127.0.0.1:1/v1");
+        named.model = "org/test-model".to_string();
+        let (named, _) = scripted(vec![Ok(vec![vec![1.0; 8]])], &named);
+        let named_id = named.model_id().unwrap();
+        assert_eq!(named.dim_in(&named_id), Some(8), "a name with a slash");
+        assert_eq!(plain.dim_in(&named_id), None);
     }
 
     #[test]
