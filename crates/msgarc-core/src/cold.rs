@@ -120,6 +120,24 @@ fn open(
     let folder = path.parent().expect("the file is in a folder");
     std::fs::create_dir_all(folder)
         .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
+    let exists = path
+        .try_exists()
+        .map_err(|e| Error::Io(format!("checking {}", path.display()), e))?;
+    if !exists {
+        // SQLite opens these by the name of the file: a new file must not share them with a
+        // connection that still reads the deleted one.
+        for suffix in ["-wal", "-shm"] {
+            let mut leftover = path.clone().into_os_string();
+            leftover.push(suffix);
+            let leftover = PathBuf::from(leftover);
+            match std::fs::remove_file(&leftover) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::Io(format!("removing {}", leftover.display()), e));
+                }
+                _ => {}
+            }
+        }
+    }
     Store::open_cold(&path, number)
 }
 
@@ -330,6 +348,42 @@ mod tests {
         assert_eq!(
             fixture.archive.source("cold-a").unwrap().unwrap().cold_no,
             Some(1)
+        );
+    }
+
+    #[test]
+    fn an_index_file_built_again_shares_no_wal_or_shm_with_a_reader_of_the_deleted_one() {
+        let fixture = Fixture::new();
+        let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);
+        fixture.run("cold-a", &plugin);
+        // As a pooled read connection of the daemon, or a query in progress: the writer of the next run
+        // cannot checkpoint its WAL when it closes.
+        let reader = fixture.index(1);
+        fixture.run(
+            "cold-a",
+            &Fake::new(vec![item("m2", "a:2", "회의"), cursor(6)]),
+        );
+        let path = file(fixture.dir.path(), 1);
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "the WAL holds frames"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(fixture.run("cold-a", &plugin).error, None);
+        let index = fixture.index(1);
+        assert_eq!(one::<String>(&index, "PRAGMA integrity_check"), "ok");
+        assert_eq!(refs(&index), ["a:1"]);
+        assert_eq!(*plugin.cursors.borrow(), [None, None]);
+        assert_eq!(
+            (
+                one::<String>(&reader, "PRAGMA integrity_check"),
+                refs(&reader)
+            ),
+            ("ok".to_string(), vec!["a:1".to_string(), "a:2".to_string()]),
+            "the reader reads the deleted file as it was"
         );
     }
 

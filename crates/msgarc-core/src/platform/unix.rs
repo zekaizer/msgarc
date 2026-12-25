@@ -369,6 +369,12 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
     is_link.then(|| std::fs::canonicalize(path).ok()).flatten()
 }
 
+pub fn file_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 pub async fn stop_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     match (

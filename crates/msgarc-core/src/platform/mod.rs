@@ -225,6 +225,16 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
     imp::link_target(path)
 }
 
+/// Tells a file apart from another that later took its path: the device and inode on Unix, the volume
+/// serial number and file index on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId(u64, u64);
+
+/// The identity of the file at `path` now.
+pub fn file_id(path: &Path) -> std::io::Result<FileId> {
+    imp::file_id(path).map(|(volume, file)| FileId(volume, file))
+}
+
 /// Makes the files and folders this process creates from now on private to the user (umask 077 on
 /// Unix). Plugins inherit it.
 pub fn restrict_new_files() {

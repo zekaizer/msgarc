@@ -10,6 +10,7 @@ use crate::clock::Clock;
 use crate::cold::{self, Texts};
 use crate::config::Config;
 use crate::control::{ErrorBody, Via};
+use crate::platform::FileId;
 use crate::plugin::{PluginTexts, ProcessPlugin};
 use crate::query::{Allow, Archive, ColdFiles, QueryError, Tool};
 use crate::search::semantic::SemanticService;
@@ -23,11 +24,14 @@ use super::log::Log;
 struct Readers {
     db: std::path::PathBuf,
     /// By file: the archive and the index files of the cold sources.
-    idle: Mutex<std::collections::HashMap<std::path::PathBuf, Vec<Store>>>,
+    idle: Mutex<std::collections::HashMap<std::path::PathBuf, Vec<Pooled>>>,
     permits: Arc<tokio::sync::Semaphore>,
 }
 
 const READERS: usize = 4;
+
+/// An idle connection with the identity of the file it opened.
+type Pooled = (Store, Option<FileId>);
 
 impl Readers {
     fn new(db: std::path::PathBuf) -> Readers {
@@ -40,15 +44,23 @@ impl Readers {
 
     /// Runs `work` on a read connection to `file`, which goes back to the idle ones.
     fn on<T>(&self, file: &std::path::Path, work: impl FnOnce(&Store) -> T) -> Result<T> {
+        // A connection reads the file it opened also after that file is deleted, or another took its
+        // path, as an index file that is built again.
+        let current = crate::platform::file_id(file).ok();
         let pooled = self
             .idle
             .lock()
             .expect("the reader lock is not poisoned")
             .get_mut(file)
-            .and_then(Vec::pop);
-        let store = match pooled {
-            Some(store) => store,
-            None => Store::open_read(file)?,
+            .and_then(|kept| {
+                kept.retain(|(_, opened)| current.is_some() && *opened == current);
+                kept.pop()
+            });
+        let (store, opened) = match pooled {
+            Some(pooled) => pooled,
+            // The identity is taken before the open: a file that takes the path in between costs
+            // another open later, not a stale answer.
+            None => (Store::open_read(file)?, current),
         };
         let out = work(&store);
         self.idle
@@ -56,7 +68,7 @@ impl Readers {
             .expect("the reader lock is not poisoned")
             .entry(file.to_path_buf())
             .or_default()
-            .push(store);
+            .push((store, opened));
         Ok(out)
     }
 
@@ -594,6 +606,31 @@ impl crate::mcp::Backend for Queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pooled_connection_is_not_served_once_its_file_is_deleted_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.db");
+        let build = |value: &str| {
+            let writer = Store::open_cold(&path, 1).unwrap();
+            let tx = writer.begin().unwrap();
+            tx.set_meta("built", value).unwrap();
+            tx.commit().unwrap();
+        };
+        let built = |store: &Store| store.meta("built").unwrap();
+        build("first");
+        let readers = Readers::new(dir.path().join("archive.db"));
+        assert_eq!(readers.on(&path, built).unwrap().as_deref(), Some("first"));
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.clone().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+        assert!(readers.on(&path, built).is_err(), "the file is gone");
+        build("second");
+        assert_eq!(readers.on(&path, built).unwrap().as_deref(), Some("second"));
+    }
 
     #[test]
     fn refusals_are_logged_up_to_a_limit_per_minute_and_the_rest_are_counted() {
