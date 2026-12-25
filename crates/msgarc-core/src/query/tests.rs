@@ -6,8 +6,9 @@ use crate::pipeline::index::index;
 use crate::store::NewItem;
 use budget::MAX_RESPONSE_CHARS;
 use contract::{
-    MAX_ADDRESS_CHARS, MAX_ATTACHMENT_NAME_CHARS, MAX_ATTACHMENTS, MAX_NAME_CHARS, MAX_QUERY_CHARS,
-    MAX_QUERY_WORDS, MAX_RECIPIENTS, MAX_TEXT_CHARS,
+    ContainerSummary, MAX_ADDRESS_CHARS, MAX_ATTACHMENT_NAME_CHARS, MAX_ATTACHMENTS,
+    MAX_NAME_CHARS, MAX_QUERY_CHARS, MAX_QUERY_WORDS, MAX_RECIPIENTS, MAX_TEXT_CHARS,
+    SourceSummary,
 };
 use excerpt::LEAD_CHARS;
 use std::collections::BTreeSet;
