@@ -30,7 +30,8 @@ use queries::Queries;
 /// Runs the daemon at the address of `MSGARC_CONTROL` or the default one, until a `stop` request or,
 /// on Unix, SIGTERM or SIGINT. Returns when the job in progress has stopped at its last commit and
 /// the open connections have ended, or three seconds after the stop; a job still running then keeps
-/// the archive locked until it stops.
+/// the archive locked until it stops. A job runner that ends without a stop request, by a panic
+/// outside a job, stops the daemon the same way, and the daemon returns an error.
 pub fn run(config: Config, clock: Arc<dyn Clock + Send + Sync>) -> Result<()> {
     crate::platform::restrict_new_files();
     run_at(config, clock, control::address(), true)
@@ -149,7 +150,8 @@ fn serve_until_stopped(
         semantic.clone(),
     ));
     let config = Arc::new(config);
-    let (stopped, runner_stopped) = tokio::sync::oneshot::channel::<()>();
+    // Dropped without a value when the runner ends, by its return or by a panic.
+    let (stopped, mut runner_stopped) = tokio::sync::oneshot::channel::<()>();
     let runner = {
         let (shared, config, clock, log) =
             (shared.clone(), config.clone(), clock.clone(), log.clone());
@@ -177,7 +179,7 @@ fn serve_until_stopped(
     let stop = Arc::new(Notify::new());
     let http_stop = Arc::new(Notify::new());
     let mut connections = tokio::task::JoinSet::new();
-    let (deadline, ended) = runtime.block_on(async {
+    let (deadline, ended, runner_failed) = runtime.block_on(async {
         let http_server = http_listener.map(|(listener, _)| {
             let http = config
                 .mcp
@@ -223,11 +225,19 @@ fn serve_until_stopped(
                 }
             }
         };
-        tokio::select! {
-            () = server => {}
-            () = stop.notified() => log.line("stop requested"),
-            () = signalled(signals) => log.line("stop signal received"),
-        }
+        let runner_failed = tokio::select! {
+            () = server => false,
+            () = stop.notified() => {
+                log.line("stop requested");
+                false
+            }
+            () = signalled(signals) => {
+                log.line("stop signal received");
+                false
+            }
+            // The runner returns only after `shared.stop` below, so it panicked.
+            _ = &mut runner_stopped => true,
+        };
         scheduler.abort();
 
         shared.stop();
@@ -237,19 +247,32 @@ fn serve_until_stopped(
         let ended = wind_down(
             tokio::time::sleep_until(deadline),
             async {
-                let _ = runner_stopped.await;
+                if !runner_failed {
+                    let _ = runner_stopped.await;
+                }
             },
             &mut connections,
             http_server,
         )
         .await;
-        (deadline.into_std(), ended)
+        (deadline.into_std(), ended, runner_failed)
     });
     listener.close();
     drop(connections);
     // Queries and reads of originals run off the runtime thread; dropping the runtime would wait
     // for them without end.
     runtime.shutdown_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+    if runner_failed {
+        // A service manager starts the daemon again after it exits with an error.
+        let reason = match runner.join().err().as_deref().and_then(panic_message) {
+            Some(message) => format!("it panicked: {message}"),
+            None => "it panicked".to_string(),
+        };
+        return Err(Error::Io(
+            "the job runner ended without a stop request".to_string(),
+            std::io::Error::other(reason),
+        ));
+    }
     if ended {
         let _ = runner.join();
     } else {
@@ -260,6 +283,14 @@ fn serve_until_stopped(
     }
     log.line("daemon stopped");
     Ok(())
+}
+
+/// The message of a panic, when it is text.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
 /// How long a stopping daemon waits for the runner, the open connections and the queries.
@@ -435,6 +466,84 @@ mod tests {
             );
             assert_eq!(now_or_never(ended), Some(true));
         });
+    }
+
+    /// A clock that breaks when the job runner reads it. The runner reads it first to record the
+    /// attempt of a job, outside the job.
+    struct BrokenForTheRunner;
+
+    impl Clock for BrokenForTheRunner {
+        fn now_ms(&self) -> i64 {
+            if std::thread::current().name() == Some("job runner") {
+                panic!("the clock broke");
+            }
+            1_000
+        }
+    }
+
+    #[test]
+    fn a_runner_that_panics_outside_a_job_ends_the_daemon_with_an_error() {
+        use crate::control::{Request, StageName, reachable_at, send_at};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        };
+        let address = crate::platform::testing::control_address(dir.path());
+        let daemon = {
+            let (config, address) = (config.clone(), address.clone());
+            std::thread::spawn(move || run_at(config, Arc::new(BrokenForTheRunner), address, false))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !reachable_at(&address) {
+            assert!(
+                !daemon.is_finished(),
+                "the daemon exited before it answered"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon did not answer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let run = Request::Run {
+            stages: vec![StageName::Index],
+            source: None,
+            full: false,
+            reset_restrictions: false,
+            reannotate: false,
+            reembed: false,
+            wait: false,
+        };
+        send_at(address, &run, &mut |_| {}).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !daemon.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon goes on without its job runner"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let failed = daemon.join().unwrap().unwrap_err().to_string();
+        assert_eq!(
+            failed,
+            "the job runner ended without a stop request: it panicked: the clock broke"
+        );
+        let logged =
+            std::fs::read_to_string(config.data_dir.join("logs").join("daemon.log")).unwrap();
+        assert!(
+            logged.contains(&format!("daemon failed: {failed}")),
+            "{logged}"
+        );
     }
 
     #[test]

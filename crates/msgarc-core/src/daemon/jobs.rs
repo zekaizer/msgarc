@@ -455,11 +455,7 @@ pub(super) fn run_jobs(
             }
         }))
         .unwrap_or_else(|panic| {
-            let message = panic
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-            let reason = match message {
+            let reason = match super::panic_message(panic.as_ref()) {
                 Some(message) => format!("the job panicked: {message}"),
                 None => "the job panicked".to_string(),
             };
