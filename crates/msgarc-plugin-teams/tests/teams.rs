@@ -853,7 +853,7 @@ fn a_fetch_tells_its_log_how_far_it_got_without_any_content() {
 #[test]
 fn a_request_the_plugin_cannot_answer_fails_with_its_reason() {
     let config = json!({"path": golden(), "account": FIRST});
-    let other_protocol = json!({"protocol": 1, "op": "describe", "source": "teams", "cursor": null, "state_dir": ".", "config": config}).to_string();
+    let other_protocol = json!({"protocol": 1, "op": "fetch", "source": "teams", "cursor": null, "state_dir": ".", "config": config}).to_string();
     let attachment = json!({"protocol": 2, "op": "attachment", "source": "teams", "cursor": null, "state_dir": ".", "config": config, "ref": "x"}).to_string();
     let no_path = request("describe", json!({"account": FIRST}));
     for (line, reason) in [

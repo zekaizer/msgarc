@@ -28,7 +28,7 @@ There are two calls that every plugin answers: `describe` asks who the plugin is
 
 | Field | Meaning |
 |---|---|
-| `protocol` | Always `2` for this version |
+| `protocol` | `2` for this version. A plugin answers `describe` whatever number it holds; see [Versions](#versions) |
 | `op` | `describe`, `fetch`, for a plugin with the capability `attachments` also `attachment`, for one with `discard` also `discard`, for one with `annotate` also `annotate`, and for one with `read` also `read` |
 | `source` | The name of the source in the configuration |
 | `cursor` | The `value` of the last cursor the host committed for this source, unchanged. `null` on the first run and on a full re-ingest |
@@ -48,7 +48,7 @@ One line.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `protocol` | yes | `2`. The host refuses any other number |
+| `protocol` | yes | The number the plugin speaks, `2` for this version, whatever number the request holds. The host refuses any other number |
 | `name` | yes | The name of the plugin. It must not be empty |
 | `kind` | yes | The kind of source, such as `chat` or `email`. It must not be empty |
 | `restrictions` | no | Restrictions that every item of the source carries. Default `[]` |
@@ -304,4 +304,6 @@ A plugin can run on another machine when the configured `plugin` is `ssh` and `a
 
 Version 2 names the restrictions of a source and of an item `restrictions`; version 1 called them `labels`. The host refuses a plugin that answers `1`, and any line that carries a field `labels`: ignored, it would show the items it hides.
 
-A change that an existing plugin cannot satisfy gets a new protocol number. New optional fields do not: the host ignores fields it does not know, and a plugin should do the same with the request.
+A change that an existing plugin cannot satisfy gets a new protocol number. So does a new value of a closed set, which a reader of the earlier number refuses: the `role` of a recipient, `stored` of an attachment, the `code` of an `error`, and the `type` of a line. New optional fields do not: the host ignores fields it does not know, and a plugin should do the same with the request.
+
+Answer `describe` whatever number the request holds, with the number the plugin speaks, so that a later host can learn the plugin's number before it sends other ops; it then sends that number. Refuse every other op of a number the plugin does not speak. A later number keeps the request of `describe` readable for a plugin of this one: it may add fields to it, and keeps those of [The request](#the-request) as they are.

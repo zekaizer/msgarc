@@ -152,7 +152,8 @@ impl fmt::Display for SecretError {
     }
 }
 
-/// The request line on stdin; another protocol number fails.
+/// The request line on stdin. Another protocol number fails every op but `describe`, which a host
+/// sends to learn the number the plugin speaks (ADR 0023).
 pub fn request() -> Result<Request<Value>, String> {
     let mut line = String::new();
     std::io::stdin()
@@ -165,7 +166,7 @@ pub fn request() -> Result<Request<Value>, String> {
 fn parse_request(line: &str) -> Result<Request<Value>, String> {
     let request: Request<Value> =
         serde_json::from_str(line).map_err(|e| format!("the request is not valid: {e}"))?;
-    if request.protocol != PROTOCOL_VERSION {
+    if request.protocol != PROTOCOL_VERSION && request.op != Op::Describe {
         return Err(format!("protocol {} is not supported", request.protocol));
     }
     Ok(request)
@@ -666,6 +667,31 @@ mod tests {
         let back: Request<Value> =
             serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
         assert_eq!(back, request);
+    }
+
+    #[test]
+    fn describe_is_read_whatever_protocol_number_the_request_holds() {
+        let line = |protocol: u32, op: &str| {
+            format!(
+                r#"{{"protocol": {protocol}, "op": "{op}", "source": "s", "cursor": null, "state_dir": "d", "config": {{}}}}"#
+            )
+        };
+        let read = |protocol: u32, op: &str| {
+            parse_request(&line(protocol, op)).map(|request| (request.protocol, request.op))
+        };
+        for protocol in [1, 2, 3] {
+            assert_eq!(read(protocol, "describe"), Ok((protocol, Op::Describe)));
+        }
+        assert_eq!(read(2, "fetch"), Ok((2, Op::Fetch)));
+        for op in ["fetch", "attachment", "discard", "annotate", "read"] {
+            for protocol in [1, 3] {
+                assert_eq!(
+                    read(protocol, op),
+                    Err(format!("protocol {protocol} is not supported")),
+                    "{op}"
+                );
+            }
+        }
     }
 
     #[test]
