@@ -164,7 +164,7 @@ An attachment is described in its item; its bytes are never part of a `fetch` an
 |---|---|---|---|
 | `name` | yes | string | The file name |
 | `mime` | no | string | The media type, such as `application/pdf` |
-| `size` | no | integer | The number of bytes of the original |
+| `size` | no | integer, at most 9,223,372,036,854,775,807 (2^63 − 1) | The number of bytes of the original |
 | `stored` | no | `owned` or `referenced` | Who holds the original. Absent: no original is kept, and the fields below are ignored |
 | `ref` | with `stored` | string, at most 2,000 characters | What the plugin needs to read the original again. The host stores it and hands it back unchanged |
 | `hash` | with `owned` | 64 lowercase hex digits | BLAKE3 of the original |

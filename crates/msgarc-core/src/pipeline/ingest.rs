@@ -423,6 +423,18 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
             item.id
         )));
     }
+    // SQLite integers are signed.
+    if item
+        .attachments
+        .iter()
+        .any(|attachment| attachment.size.is_some_and(|size| size > i64::MAX as u64))
+    {
+        return Err(invalid(format!(
+            "item {:?}: the size of an attachment is at most {}",
+            item.id,
+            i64::MAX
+        )));
+    }
     let mut attachments = item.attachments;
     for attachment in &mut attachments {
         let Some(stored) = attachment.stored else {
@@ -1162,6 +1174,28 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn an_attachment_size_beyond_what_the_archive_holds_fails_the_ingest() {
+        let with = |size: u64| {
+            let mut mail = item("m1", "본문");
+            mail["attachments"] = json!([{"name": "a", "size": size}]);
+            mail
+        };
+        let store = Store::open_in_memory().unwrap();
+        let report = ingest(&store, &Fake::new(vec![with(i64::MAX as u64 + 1)]));
+        let error = report.error.unwrap_or_default();
+        assert!(
+            error.contains("\"m1\"") && error.contains("size"),
+            "{error}"
+        );
+        assert_eq!(count(&store, "SELECT count(*) FROM items"), 0);
+
+        let store = Store::open_in_memory().unwrap();
+        let report = ingest(&store, &Fake::new(vec![with(i64::MAX as u64)]));
+        assert_eq!(report.error, None);
+        assert_eq!(count(&store, "SELECT size FROM item_attachments"), i64::MAX);
     }
 
     #[test]
