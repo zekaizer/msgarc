@@ -2025,6 +2025,70 @@ fn a_search_answer_with_every_comment_asks_for_none() {
 }
 
 #[test]
+fn the_comments_of_an_issue_that_comes_again_in_a_run_are_paged_once() {
+    // Pages of 2 over four issues a second apart: the last issue of a page starts the next one,
+    // so issues 2 and 3 come twice.
+    let make = || {
+        let mut model = Model::of(&spread(4));
+        for entry in &mut model.entries[1..3] {
+            let base = entry.id * 100;
+            entry.comments = (base + 1..=base + 5)
+                .map(|id| comment(id, T - 10_000 + id as i64))
+                .collect();
+        }
+        model.embed = 1;
+        model.comment_page = 2;
+        model
+    };
+    let mut model = make();
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    let starts = |id: u64| -> Vec<u32> {
+        let calls = model.comment_calls.iter().filter(|(issue, _)| *issue == id);
+        calls.map(|(_, start_at)| *start_at).collect()
+    };
+    assert_eq!((starts(2), starts(3)), (vec![0, 2, 4], vec![0, 2, 4]));
+    let commented = |run: &Fetched, id: u64| {
+        run.ids()
+            .iter()
+            .filter(|item| item.starts_with(&format!("c:{id}")))
+            .count()
+    };
+    // The second time an issue comes, its items hold the comments of its search answer.
+    assert_eq!((commented(&run, 2), commented(&run, 3)), (6, 6));
+
+    // An issue that comes again with another count of comments is paged again.
+    let mut model = make();
+    model.before = Some(Box::new(|call, entries, _| {
+        if call.from == Some(T + 2000) {
+            entries[1].comments.push(comment(206, T - 9_000));
+        }
+    }));
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    assert_eq!(
+        model
+            .comment_calls
+            .iter()
+            .filter(|(id, _)| *id == 2)
+            .count(),
+        6
+    );
+}
+
+#[test]
 fn a_server_that_ignores_start_at_is_asked_a_bounded_number_of_times_and_warned_of() {
     // A proxy that caches the answer without its query does the same.
     let mut model = Model::of(&[(1, T), (2, T + 1000)]);

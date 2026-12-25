@@ -1,7 +1,7 @@
 //! The incremental read: the paging plan, the cursor, retries and waits, and the loop that writes
 //! the records. `docs/design/plugins.md`, "Incremental reading", is the contract.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::time::Duration;
 
@@ -619,6 +619,10 @@ pub(crate) fn run<S: Source, W: Write>(
     // Halved for the rest of the run by each answer that asks for fewer issues: the plan follows
     // a page shorter than the one of `config`, as that of a server that caps it.
     let mut page_size = config.page_size;
+    // The time and the count of comments, as the search answer gave them, of each issue whose
+    // comments this run paged and read whole. An issue that comes again with the same ones keeps
+    // the comments of its search answer: an earlier page wrote the others, before its cursor.
+    let mut paged: BTreeMap<IssueId, (Ms, u32)> = BTreeMap::new();
     while let Some(query) = plan.query(&config.jql, page_size, horizon.until)? {
         let answer = call(out, sleeper, "GET /rest/api/2/search", || {
             match source.search(&query) {
@@ -654,7 +658,12 @@ pub(crate) fn run<S: Source, W: Write>(
             None => {}
         }
         for mut issue in emit {
-            complete(source, sleeper, out, &mut issue)?;
+            let answered = (issue.updated.ms, issue.comments.total);
+            if paged.get(&issue.id) != Some(&answered)
+                && complete(source, sleeper, out, &mut issue)?
+            {
+                paged.insert(issue.id, answered);
+            }
             if issue.history_missing > 0 {
                 out.log(
                     "warn",
@@ -696,16 +705,16 @@ pub(crate) fn run<S: Source, W: Write>(
 /// Reads every comment of an issue whose search answer holds fewer than its count, from offset 0
 /// and merged by id: which of them that answer holds, and in which order, is not relied on. A
 /// count that changes between pages moved the offsets, so the paging starts again from 0, up to
-/// `MAX_RESTARTS` times.
+/// `MAX_RESTARTS` times. Whether it paged the comments and read them whole.
 fn complete<S: Source, W: Write>(
     source: &mut S,
     sleeper: &mut impl Sleeper,
     out: &mut Out<W>,
     issue: &mut Issue,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let id = issue.id;
     if issue.comments.list.len() as u32 >= issue.comments.total {
-        return Ok(());
+        return Ok(false);
     }
     let what = format!("GET /rest/api/2/issue/{}/comment", id.0);
     let mut start_at = 0;
@@ -716,13 +725,14 @@ fn complete<S: Source, W: Write>(
             break false;
         }
         let Some(page) = call(out, sleeper, &what, || source.comments(id, start_at))? else {
-            return out.log(
+            out.log(
                 "warn",
                 &format!(
                     "issue {} is gone or hidden since the search; the comments read so far are kept",
                     id.0
                 ),
-            );
+            )?;
+            return Ok(false);
         };
         let got = page.comments.len() as u32;
         let moved = page.total != issue.comments.total;
@@ -740,7 +750,8 @@ fn complete<S: Source, W: Write>(
     // The comments read may be as many as the last count and still lack some: a comment deleted
     // after it was read is among them.
     let read = issue.comments.list.len() as u32;
-    if cut || read < issue.comments.total {
+    let whole = !cut && read >= issue.comments.total;
+    if !whole {
         out.log(
             "warn",
             &format!(
@@ -749,7 +760,7 @@ fn complete<S: Source, W: Write>(
             ),
         )?;
     }
-    Ok(())
+    Ok(whole)
 }
 
 /// The one retry path: a request is tried again after a transient failure and after a throttle.
