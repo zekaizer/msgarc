@@ -153,7 +153,7 @@ A failed request is handled as follows.
 - 429 is retried after waiting for the `Retry-After` of the response.
 - On a response saying the batch is too large, the batch size is halved for the rest of that run.
 - Other 4xx responses are not retried. When a batch is refused, its chunks are sent one by one; a chunk the endpoint refuses alone is skipped, counted in the run's report, and tried again on the next run.
-- The error of a refused or failed request gives the status and the length of the answer in bytes, never its body: a server may echo the chunk text or the query there, and the error goes to `job_runs`, `daemon.log` and `status`.
+- The error of a refused or failed request gives the status and the length of the answer in bytes, never its body: a server may echo the chunk text or the query there, and the error goes to `job_runs`, `daemon.log` and `status`. An answer of success that is not JSON of the expected shape is described by its length and the line and column where it went wrong, without the values it holds.
 
 ### Backfill and request rate (NFR5)
 

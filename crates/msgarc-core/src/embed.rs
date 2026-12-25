@@ -698,8 +698,19 @@ impl Endpoint for HttpEndpoint {
             400..=499 => return Err(EmbedError::Rejected { status, length }),
             _ => return Err(EmbedError::Server { status, length }),
         }
-        let answer: Answer =
-            serde_json::from_str(&text).map_err(|error| EmbedError::Invalid(error.to_string()))?;
+        // The text of a serde_json error quotes the value it read, which may echo the input.
+        let answer: Answer = serde_json::from_str(&text).map_err(|error| {
+            let what = match error.classify() {
+                serde_json::error::Category::Data => "JSON of another shape",
+                _ => "not JSON",
+            };
+            EmbedError::Invalid(format!(
+                "an answer of {} bytes that is {what} at line {} column {}",
+                text.len(),
+                error.line(),
+                error.column()
+            ))
+        })?;
         let mut items: Vec<(usize, Vec<f32>)> = answer
             .data
             .into_iter()
@@ -1521,6 +1532,28 @@ pub(crate) mod tests {
                 "{error}"
             );
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_answer_of_another_shape_is_described_without_its_values() {
+        // A string where the vector belongs, which echoes the input.
+        let body = r#"{"data":[{"embedding":"주간 회의록"}]}"#.to_string();
+        let (url, server) = fake_server(vec![(200, String::new(), body.clone())]);
+        let endpoint = HttpEndpoint::new(&config(&url)).unwrap();
+
+        let error = endpoint
+            .post(&["주간 회의록".to_string()], Duration::from_secs(10))
+            .unwrap_err();
+
+        assert!(matches!(error, EmbedError::Invalid(_)), "{error}");
+        let error = error.to_string();
+        assert!(!error.contains("회의록"), "{error}");
+        assert!(
+            error.contains(&format!("an answer of {} bytes", body.len()))
+                && error.contains("line 1"),
+            "{error}"
+        );
         server.join().unwrap();
     }
 }
