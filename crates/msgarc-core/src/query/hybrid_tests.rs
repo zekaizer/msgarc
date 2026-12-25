@@ -1024,3 +1024,131 @@ fn a_fused_hit_that_an_earlier_hit_shows_is_folded_into_it() {
         "the chunk of 여행 숙소 is folded into the window that shows it"
     );
 }
+
+/// The `source_item_id` of each line of `hit`.
+fn line_ids(hit: &SearchHit) -> Vec<&str> {
+    hit.lines
+        .iter()
+        .map(|line| line.source_item_id.as_str())
+        .collect()
+}
+
+#[test]
+fn the_anchor_of_a_chunk_is_its_best_keyword_match_and_not_its_first_item() {
+    // One chunk of two matches; the shorter text, the second, ranks first by BM25.
+    let items = [
+        (
+            "a".to_string(),
+            "회의 끝나고 다 같이 저녁 먹으러 가자".to_string(),
+            false,
+            true,
+        ),
+        plain("b", "회의"),
+        plain("c", "점심 뭐 먹지"),
+    ];
+    let w = world(&of(&items));
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Ok);
+    let first = &result.hits[0];
+    assert_eq!(line_ids(first), ["a", "b"], "the lines are the chunk");
+    assert_eq!(w.text(first.anchor_item_id), "회의");
+}
+
+#[test]
+fn without_the_semantic_half_a_keyword_match_is_a_hit_of_its_window_and_not_of_its_chunk() {
+    let items = [
+        (
+            "a".to_string(),
+            "회의 끝나고 다 같이 저녁 먹으러 가자".to_string(),
+            false,
+            true,
+        ),
+        plain("b", "회의"),
+        plain("c", "점심 뭐 먹지"),
+    ];
+    let mut w = world(&of(&items));
+    w.source.down = true;
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Unavailable);
+    assert_eq!(
+        result.hits.len(),
+        1,
+        "the match a is a line of the hit of b"
+    );
+    let hit = &result.hits[0];
+    assert_eq!(w.text(hit.anchor_item_id), "회의");
+    assert_eq!(hit.matched, [Matched::Keyword]);
+    assert_eq!(
+        line_ids(hit),
+        ["a", "b", "c"],
+        "the window of b reaches past the chunk of a and b"
+    );
+}
+
+#[test]
+fn a_keyword_match_whose_chunk_holds_a_hidden_item_is_a_hit_of_its_window() {
+    let items = [
+        ("a".to_string(), "내일 몇 시야".to_string(), false, true),
+        plain("b", "회의 안건 정리했어"),
+        plain("c", "점심 뭐 먹지"),
+    ];
+    let w = world(&of(&items));
+    // Restricted after the chunk of a and b was made, so that the chunk holds a hidden item.
+    let tx = w.store.begin().unwrap();
+    let corp = tx.restriction_mask(&["corp".to_string()]).unwrap();
+    tx.commit().unwrap();
+    w.store
+        .conn()
+        .execute(
+            "UPDATE items SET restriction_mask = ?1 WHERE src_item_id = 'a'",
+            [corp],
+        )
+        .unwrap();
+
+    let everything = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(line_ids(&everything.hits[0]), ["a", "b"]);
+
+    let restricted = w.search(&Allow::Restrictions(vec![]), json!({"query": "회의"}));
+    assert_eq!(restricted.semantic, Semantic::Ok);
+    let hit = &restricted.hits[0];
+    assert_eq!(w.text(hit.anchor_item_id), "회의 안건 정리했어");
+    assert!(hit.matched.contains(&Matched::Keyword), "{hit:?}");
+    assert_eq!(
+        line_ids(hit),
+        ["b", "c"],
+        "the item and the visible items after it, not the chunk"
+    );
+}
+
+#[test]
+fn copies_of_one_text_that_the_keyword_ranking_finds_are_one_hit_of_both_rankings() {
+    // The same text in one room on one day: two chunks of one text_hash.
+    let w = world(&of(&[
+        plain("d1", "회의 일정 잡자"),
+        plain("x", "점심 뭐 먹지"),
+        plain("d2", "회의 일정 잡자"),
+        plain("y", "여행 숙소"),
+    ]));
+    let copies: i64 = w
+        .store
+        .conn()
+        .query_row(
+            "SELECT max(n) FROM (SELECT count(*) AS n FROM chunks GROUP BY text_hash)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(copies, 2);
+
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Ok);
+    let same: Vec<&SearchHit> = result
+        .hits
+        .iter()
+        .filter(|hit| w.text(hit.anchor_item_id) == "회의 일정 잡자")
+        .collect();
+    assert_eq!(same.len(), 1, "{:?}", result.hits);
+    assert_eq!(same[0].matched, [Matched::Keyword, Matched::Semantic]);
+    assert_eq!(same[0].lines.len(), 1, "the lines are one copy");
+    assert_eq!(result.matches, Some(Matches::Total(2)));
+}
