@@ -68,8 +68,8 @@ pub(crate) struct ReplyChain {
 pub(super) struct Message {
     /// Absent: the key of `messageMap` is the id.
     pub(super) id: Option<Text>,
-    #[serde(default)]
-    pub(super) version: Version,
+    /// None when absent, `null` or `undefined`.
+    pub(super) version: Option<Version>,
     pub(super) original_arrival_time: Option<Instant>,
     pub(super) creator: Option<String>,
     pub(super) im_display_name: Option<String>,
@@ -291,9 +291,8 @@ impl Instant {
 }
 
 /// A message's `version`: the stamp Teams raises when the message is edited or deleted, a number
-/// or a string of digits. 0 when it is absent, blank or anything else, so that such a message is
-/// ordered by the sequence of its record alone.
-#[derive(Default)]
+/// or a string of digits. 0 when it is blank or anything else, as for a message without one, so
+/// that such a message is ordered by the sequence of its record alone.
 pub(super) struct Version(pub(super) u64);
 
 impl<'de> Deserialize<'de> for Version {
