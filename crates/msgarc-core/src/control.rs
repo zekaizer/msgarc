@@ -591,24 +591,27 @@ mod tests {
 
     /// A daemon takes its address before it opens the archive, and exits if the archive cannot be
     /// opened. In that window it accepts connections but never answers; it must not count as running.
-    #[cfg(unix)]
     #[test]
     fn a_listener_that_never_answers_is_not_reachable() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("control.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let address = crate::platform::testing::control_address(dir.path());
+        let (listening, listened) = std::sync::mpsc::channel();
+        let at = address.clone();
         // Takes the connection and the request, then closes without an answer. The order comes from
         // the exchange itself, not from a pause.
         let silent = std::thread::spawn(move || {
-            use std::io::BufRead;
-            let (stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            std::io::BufReader::new(stream)
-                .read_line(&mut request)
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
                 .unwrap();
-            request
+            runtime.block_on(async {
+                let mut listener = control::listen(&at).await.unwrap();
+                listening.send(()).unwrap();
+                let mut connection = listener.accept().await.unwrap();
+                connection.read_request().await.unwrap()
+            })
         });
-        let address = crate::platform::control::address_from(path.to_str().unwrap());
+        listened.recv().unwrap();
         assert!(!reachable_at(&address));
         assert!(
             silent.join().unwrap().contains("status"),

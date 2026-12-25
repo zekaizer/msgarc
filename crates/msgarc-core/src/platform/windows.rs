@@ -370,6 +370,34 @@ pub async fn stop_signal() {
 pub fn restrict_new_files() {}
 
 #[cfg(test)]
+pub mod testing {
+    use std::path::{Path, PathBuf};
+
+    macro_rules! root {
+        () => {
+            "C:"
+        };
+    }
+    pub(crate) use root;
+
+    pub fn control_address(_dir: &Path, n: usize) -> String {
+        format!("msgarc-core-test-{}-{n}", std::process::id())
+    }
+
+    /// Spelled as the default `PATHEXT` of `executable_in` spells the extension, so that the path
+    /// the lookup returns equals this one.
+    pub fn executable(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.EXE"));
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+
+    pub fn not_executable(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

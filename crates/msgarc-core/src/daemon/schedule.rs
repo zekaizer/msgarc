@@ -138,7 +138,6 @@ pub(super) async fn schedule_loop(
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use jiff::Timestamp;
@@ -153,8 +152,6 @@ mod tests {
     use crate::daemon::run_at;
     use crate::pipeline::Stage;
     use crate::platform::control;
-
-    static DAEMONS: AtomicUsize = AtomicUsize::new(0);
 
     /// The daemon tests run one at a time. A daemon that stops and starts again in this process takes
     /// its lock files again, and a process that another test forks in that moment holds copies of the
@@ -225,12 +222,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let dir = tempfile::tempdir().unwrap();
-            let n = DAEMONS.fetch_add(1, Ordering::SeqCst);
-            let address = if cfg!(windows) {
-                control::address_from(&format!("msgarc-core-test-{}-{n}", std::process::id()))
-            } else {
-                control::address_from(dir.path().join("c.sock").to_str().unwrap())
-            };
+            let address = crate::platform::testing::control_address(dir.path());
             let config = Config {
                 file: None,
                 data_dir: dir.path().join("data"),

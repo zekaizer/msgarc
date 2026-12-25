@@ -930,6 +930,7 @@ fn to_json(value: toml::Value) -> serde_json::Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::platform::testing::root;
 
     /// A configured source with `restrictions` and nothing else of note.
     pub(crate) fn source(name: &str, restrictions: &[&str]) -> SourceConfig {
@@ -967,20 +968,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A drive on Windows, nothing on Unix: storage paths must be absolute.
-    #[cfg(windows)]
-    macro_rules! root {
-        () => {
-            "C:"
-        };
-    }
-    #[cfg(not(windows))]
-    macro_rules! root {
-        () => {
-            ""
-        };
-    }
-
+    /// Storage paths must be absolute.
     const BASE: &str = concat!("[storage]\ndata_dir = '", root!(), "/data/msgarc'\n");
 
     fn abs(path: &str) -> PathBuf {
@@ -1138,17 +1126,17 @@ nested = {{ on = true, names = ['a'] }}
         assert_eq!(source.plugin, abs("/data/msgarc/plugins/export"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_bare_plugin_name_is_looked_up_in_path_once() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::testing::{executable, not_executable};
 
         let bin = tempfile::tempdir().unwrap();
-        let exe = bin.path().join("my-export");
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(bin.path().join("not-executable"), "").unwrap();
-        let path = format!("/nonexistent:{}", bin.path().display());
+        let exe = executable(bin.path(), "my-export");
+        not_executable(bin.path(), "not-executable");
+        let path = std::env::join_paths([Path::new("/nonexistent"), bin.path()])
+            .unwrap()
+            .into_string()
+            .unwrap();
         let env = |name: &str| (name == "PATH").then(|| path.clone());
 
         let text = format!("{BASE}[[source]]\nname = 's'\nplugin = 'my-export'\n");

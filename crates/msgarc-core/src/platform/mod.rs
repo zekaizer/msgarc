@@ -323,6 +323,38 @@ fn expand(
     Ok(out)
 }
 
+/// What the tests of other modules need that differs between the platforms, so that those tests
+/// branch on none.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::imp::testing as imp;
+
+    /// The start of an absolute path, as a literal for `concat!`: a drive on Windows, nothing on Unix.
+    pub(crate) use imp::root;
+
+    /// A control address that no other test of this process uses: a socket in `dir` on Unix, a pipe
+    /// named after the process on Windows.
+    pub(crate) fn control_address(dir: &Path) -> super::control::Address {
+        static TAKEN: AtomicUsize = AtomicUsize::new(0);
+        let n = TAKEN.fetch_add(1, Ordering::Relaxed);
+        super::control::address_from(&imp::control_address(dir, n))
+    }
+
+    /// Writes a file in `dir` that a lookup of `name` in a `PATH` holding `dir` finds, and returns
+    /// its path.
+    pub(crate) fn executable(dir: &Path, name: &str) -> PathBuf {
+        imp::executable(dir, name)
+    }
+
+    /// Writes a file `name` in `dir` that a lookup of `name` in a `PATH` holding `dir` passes over.
+    pub(crate) fn not_executable(dir: &Path, name: &str) {
+        imp::not_executable(dir, name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -399,6 +399,38 @@ pub fn restrict_new_files() {
 }
 
 #[cfg(test)]
+pub mod testing {
+    use std::path::{Path, PathBuf};
+
+    macro_rules! root {
+        () => {
+            ""
+        };
+    }
+    pub(crate) use root;
+
+    pub fn control_address(dir: &Path, _n: usize) -> String {
+        let path = dir.join("c.sock");
+        path.to_str()
+            .expect("temporary paths are Unicode")
+            .to_string()
+    }
+
+    pub fn executable(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    pub fn not_executable(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
