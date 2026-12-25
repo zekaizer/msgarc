@@ -548,6 +548,8 @@ struct FakeEmbedState {
     requests: AtomicUsize,
     /// Another model behind the same name: every vector is turned around.
     swapped: std::sync::atomic::AtomicBool,
+    /// Every request is refused with 401, as with a wrong API key.
+    refusing: std::sync::atomic::AtomicBool,
 }
 
 const TOPICS: [&[&str]; 4] = [
@@ -619,6 +621,16 @@ impl FakeEmbedder {
                         .unwrap_or_default();
                     state.requests.fetch_add(1, Ordering::SeqCst);
                     state.inputs.lock().unwrap().extend(inputs.iter().cloned());
+                    let mut stream = reader.into_inner();
+                    if state.refusing.load(Ordering::SeqCst) {
+                        let answer = r#"{"error": "invalid api key"}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        );
+                        return;
+                    }
                     let swapped = state.swapped.load(Ordering::SeqCst);
                     let data: Vec<serde_json::Value> = inputs
                         .iter()
@@ -626,7 +638,6 @@ impl FakeEmbedder {
                         .map(|(i, text)| serde_json::json!({"index": i, "embedding": topical(text, swapped)}))
                         .collect();
                     let answer = serde_json::json!({"object": "list", "data": data}).to_string();
-                    let mut stream = reader.into_inner();
                     let _ = write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
@@ -641,6 +652,11 @@ impl FakeEmbedder {
     /// Puts another model behind the same name.
     pub fn swap(&self) {
         self.state.swapped.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuses every request from now on, or answers again.
+    pub fn refuse(&self, refusing: bool) {
+        self.state.refusing.store(refusing, Ordering::SeqCst);
     }
 
     /// Every text it was asked to embed.

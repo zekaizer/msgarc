@@ -29,6 +29,13 @@ struct Checked {
     result: Option<Option<String>>,
 }
 
+/// Why the last semantic search answered with keyword results only, and whether `daemon.log` has it.
+#[derive(Default)]
+struct Fallback {
+    reason: Option<String>,
+    logged: bool,
+}
+
 struct Loaded {
     index: Arc<VectorIndex>,
     used: Instant,
@@ -48,6 +55,7 @@ pub struct SemanticService {
     queries: Mutex<QueryCache>,
     /// Held only to read or write the result, never during a request.
     checked: Mutex<Checked>,
+    fallback: Mutex<Fallback>,
 }
 
 impl SemanticService {
@@ -57,6 +65,7 @@ impl SemanticService {
             index: Mutex::new(Held::default()),
             queries: Mutex::new((HashMap::new(), VecDeque::new())),
             checked: Mutex::new(Checked::default()),
+            fallback: Mutex::new(Fallback::default()),
         }
     }
 
@@ -110,6 +119,41 @@ impl SemanticService {
             .result
             .clone()
             .flatten()
+    }
+
+    /// Why the last semantic search answered with keyword results only, if it did: for `status`.
+    pub fn last_fallback(&self) -> Option<String> {
+        self.fallback
+            .lock()
+            .expect("the fallback lock is not poisoned")
+            .reason
+            .clone()
+    }
+
+    /// The reason of the last fallback when `daemon.log` does not have it yet, which it then has. A
+    /// reason that repeats from search to search is given once, until another reason or a search that
+    /// ranked by meaning comes between.
+    pub fn unlogged_fallback(&self) -> Option<String> {
+        let mut fallback = self
+            .fallback
+            .lock()
+            .expect("the fallback lock is not poisoned");
+        if fallback.logged {
+            return None;
+        }
+        fallback.logged = true;
+        fallback.reason.clone()
+    }
+
+    fn record(&self, failure: Option<&str>) {
+        let mut fallback = self
+            .fallback
+            .lock()
+            .expect("the fallback lock is not poisoned");
+        if fallback.reason.as_deref() != failure {
+            fallback.reason = failure.map(str::to_string);
+            fallback.logged = false;
+        }
     }
 
     pub fn holds_index(&self) -> bool {
@@ -261,6 +305,10 @@ impl SemanticSource for Searching<'_> {
     fn prepare(&self, store: &Store, query: &str) -> Result<(Vec<f32>, Arc<VectorIndex>), String> {
         self.service.prepare(store, query, self.generation)
     }
+
+    fn report(&self, failure: Option<&str>) {
+        self.service.record(failure);
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +435,32 @@ mod tests {
             watching.readable.lock().unwrap().len(),
             2,
             "the next search checks again"
+        );
+    }
+
+    #[test]
+    fn a_fallback_is_shown_until_a_search_ranks_by_meaning_and_logged_once_in_a_row() {
+        let (_, service, _) = watched(false);
+        let searching = service.searching();
+        searching.report(Some("refused (401)"));
+        assert_eq!(service.last_fallback().as_deref(), Some("refused (401)"));
+        assert_eq!(
+            service.unlogged_fallback().as_deref(),
+            Some("refused (401)")
+        );
+        searching.report(Some("refused (401)"));
+        assert_eq!(service.last_fallback().as_deref(), Some("refused (401)"));
+        assert_eq!(service.unlogged_fallback(), None, "the same reason again");
+        searching.report(Some("no answer"));
+        assert_eq!(service.unlogged_fallback().as_deref(), Some("no answer"));
+        searching.report(None);
+        assert_eq!(service.last_fallback(), None);
+        assert_eq!(service.unlogged_fallback(), None);
+        searching.report(Some("no answer"));
+        assert_eq!(
+            service.unlogged_fallback().as_deref(),
+            Some("no answer"),
+            "after a search that ranked by meaning"
         );
     }
 

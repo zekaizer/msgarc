@@ -73,6 +73,10 @@ pub trait SemanticSource {
         store: &Store,
         query: &str,
     ) -> std::result::Result<(Vec<f32>, std::sync::Arc<search::vector::VectorIndex>), String>;
+
+    /// How the semantic half of a search ended: None when it ranked chunks, else why the search
+    /// answers with keyword results only.
+    fn report(&self, failure: Option<&str>);
 }
 
 impl Archive<'_> {
@@ -937,12 +941,19 @@ impl Archive<'_> {
                             by_meaning = chunks
                                 .into_iter()
                                 .map(|(chunk, _, item)| (chunk, item))
-                                .collect()
+                                .collect();
+                            source.report(None);
                         }
-                        Err(_) => semantic = Semantic::Unavailable,
+                        Err(error) => {
+                            semantic = Semantic::Unavailable;
+                            source.report(Some(&error.to_string()));
+                        }
                     }
                 }
-                Err(_) => semantic = Semantic::Unavailable,
+                Err(why) => {
+                    semantic = Semantic::Unavailable;
+                    source.report(Some(&why));
+                }
             }
         }
         let fusing = semantic == Semantic::Ok;

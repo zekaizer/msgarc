@@ -296,6 +296,7 @@ impl Queries {
                 archive.call(&allow, tool, args)
             })
             .await;
+        self.log_fallback();
         let error = |code: &str, message: String| ErrorBody {
             code: code.to_string(),
             message,
@@ -330,6 +331,19 @@ impl Queries {
 }
 
 impl Queries {
+    /// Logs why semantic search answered with keyword results only, once for a reason that repeats.
+    fn log_fallback(&self) {
+        if let Some(why) = self
+            .semantic
+            .as_deref()
+            .and_then(SemanticService::unlogged_fallback)
+        {
+            self.log.line(&format!(
+                "semantic search answered with keyword results: {why}"
+            ));
+        }
+    }
+
     /// The three rankings on every question of `list`, in its scope, and the index's agreement with an
     /// exact scan on the questions' query vectors.
     pub(super) async fn evaluate(
@@ -392,6 +406,7 @@ impl Queries {
                 },
             )
             .await;
+        self.log_fallback();
         let failed = |message: String| ErrorBody {
             code: "failed".to_string(),
             message,

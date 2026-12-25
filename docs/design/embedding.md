@@ -161,7 +161,7 @@ When embedding is first turned on, all accumulated chunks have to be sent. On a 
 - Requests go one at a time; `concurrency` accepts only 1, since parallel requests are not built.
 - If `requests_per_minute` is set, the host keeps the requests per minute at or below it, those of the embed stage and of searches together. The embed stage waits for its turn; a search waits only as long as `query_timeout_ms` allows ([Availability](#availability)).
 - If `max_runtime_minutes` is set, the stage stops after that time. The next run continues. This is used to restrict server use to night hours.
-- `status` shows the model, the number of remaining chunks, the chunks per minute of the last run that embedded any, and why semantic search is unavailable.
+- `status` shows the model, the number of remaining chunks, the chunks per minute of the last run that embedded any, and why semantic search is unavailable: a changed model, else the reason the last semantic search answered with keyword results only, such as a refusal of the endpoint, a timeout, no turn under `requests_per_minute` or a failed read of the vectors. That reason stays until a search ranks by meaning again ([Availability](#availability)).
 
 ### Availability
 
@@ -171,6 +171,7 @@ When embedding is first turned on, all accumulated chunks have to be sent. On a 
 - The limit includes the wait for a turn under `requests_per_minute`, for the query and for the model check a search waits for. When the next turn comes later than the limit, nothing is sent: the search answers at once with keyword results (`unavailable`), and the turn stays free for the requests after it.
 - When the turns are at least `query_timeout_ms` apart (60,000 / `requests_per_minute` ms, rounded up; 20 requests a minute or fewer at the default 3,000 ms), the search that makes the model comparison answers with keyword results, although the model is the same: the comparison takes a turn, and the query's turn is the next one. The searches after it need only the query's turn, and get it once they come more than the interval less `query_timeout_ms` after the comparison's turn: 57 s at one request a minute. What counts is time, not the number of searches, since a refused search takes no turn. After a job that ran the embed stage, the comparison's own turn is at the earliest the one after the stage's last request. A query whose vector is kept needs no turn.
 - At such a rate, an embed stage with chunks left to send takes its next turn as soon as a request returns. A search between two of its requests then gets no turn, and one during a request only when that request has run longer than the interval less `query_timeout_ms`.
+- The daemon writes the reason a search answered with keyword results only to `daemon.log`, once for a reason that repeats from search to search: a search with another reason, or one that ranked by meaning, comes before the same reason is written again. `status` shows the last such reason.
 - The daemon keeps the vectors of the 256 most recent queries in memory. An LLM agent searches for the same query several times. The cache is cleared when `model_id` changes.
 - With local serving on a laptop, the serving program must be running at the scheduled time. If it is not, the embed stage is recorded as failed and the scheduler retries.
 

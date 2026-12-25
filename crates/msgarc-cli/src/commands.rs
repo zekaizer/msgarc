@@ -41,7 +41,10 @@ pub(crate) fn status(json: bool) -> Result<ExitCode, Error> {
                         embed.remaining
                     );
                     if let Some(problem) = &embed.problem {
-                        out!("warning: semantic search is unavailable: {problem}");
+                        out!(
+                            "warning: semantic search is unavailable: {}",
+                            printable(problem)
+                        );
                     }
                 }
                 if let Some(http) = &status.http {

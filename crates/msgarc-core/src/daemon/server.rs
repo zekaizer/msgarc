@@ -317,10 +317,11 @@ async fn status(
     // A connection of its own, so that status answers while a job holds the write connection.
     let reading = {
         let config = config.clone();
-        let known = shared
-            .semantic
-            .as_ref()
-            .and_then(|semantic| semantic.known_problem());
+        let known = shared.semantic.as_ref().and_then(|semantic| {
+            semantic
+                .known_problem()
+                .or_else(|| semantic.last_fallback())
+        });
         move || -> Result<_> {
             let store = Store::open(&config.db)?;
             let last = store.last_runs()?;

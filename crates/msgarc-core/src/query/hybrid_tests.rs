@@ -55,6 +55,8 @@ impl Endpoint for Topics {
 struct Source {
     embedder: Embedder,
     down: bool,
+    /// What each search reported of its semantic half.
+    reports: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 impl SemanticSource for Source {
@@ -77,6 +79,13 @@ impl SemanticSource for Source {
                 .map_err(|e| e.to_string())?,
             Arc::new(index),
         ))
+    }
+
+    fn report(&self, failure: Option<&str>) {
+        self.reports
+            .lock()
+            .unwrap()
+            .push(failure.map(str::to_string));
     }
 }
 
@@ -173,6 +182,7 @@ fn world(items: &[(&str, &str, bool, bool)]) -> World {
         source: Source {
             embedder: Embedder::new(Box::new(Topics), &settings),
             down: false,
+            reports: Default::default(),
         },
     }
 }
@@ -826,6 +836,21 @@ fn an_endpoint_that_does_not_answer_leaves_the_keyword_hits() {
     assert_eq!(result.semantic, Semantic::Unavailable);
     assert_eq!(result.hits.len(), 1);
     assert_eq!(result.hits[0].matched, [Matched::Keyword]);
+}
+
+#[test]
+fn the_semantic_half_reports_why_a_search_answers_with_keyword_results() {
+    let items = [plain("a", "주간회의 자료"), plain("b", "정형외과 예약")];
+    let mut w = world(&of(&items));
+    w.search(&Allow::All, json!({"query": "회의"}));
+    w.source.down = true;
+    w.search(&Allow::All, json!({"query": "회의"}));
+    w.search(&Allow::All, json!({"query": "회의", "semantic": false}));
+    assert_eq!(
+        *w.source.reports.lock().unwrap(),
+        [None, Some("the endpoint did not answer".to_string())],
+        "a search without its semantic half reports nothing"
+    );
 }
 
 #[test]
