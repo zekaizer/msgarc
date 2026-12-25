@@ -90,6 +90,43 @@ fn a_line_for_people_shows_a_space_for_each_control_character_of_the_archive() {
     );
 }
 
+/// A plugin whose one original is gone, for a reason that holds escape sequences and a line break.
+const GONE: &str = r#"
+if request["op"] == "describe":
+    print(json.dumps({"protocol": 2, "name": "script", "kind": "chat", "capabilities": {"attachments": True}}))
+elif request["op"] == "fetch":
+    print(json.dumps({"type": "item", "id": "1", "container": {"id": "c"}, "sender": {"name": "n"}, "ts": "2026-11-27T19:35:00+09:00", "text": "t",
+                      "attachments": [{"name": "a.bin", "stored": "referenced", "ref": "a"}]}))
+    print(json.dumps({"type": "done"}))
+else:
+    print(json.dumps({"type": "error", "code": "gone", "msg": "\u001b]0;title\u0007\u001b[31mdeleted\r\nerror: forged\u202e"}))
+"#;
+
+#[test]
+fn an_error_of_the_daemon_shows_a_space_for_each_control_character_of_a_plugin() {
+    let world = World::new();
+    let Some(source) = python_source(&world, "gone", GONE, "") else {
+        return;
+    };
+    world.configure_raw(&source);
+    world.msgarc(&["run"]).ok();
+    let id = world.count("SELECT id FROM items WHERE src_item_id = '1'");
+    let refused = world
+        .msgarc(&[
+            "attachment",
+            "get",
+            &id.to_string(),
+            "0",
+            "--out",
+            world.dir.path().to_str().unwrap(),
+        ])
+        .failed();
+    assert_eq!(
+        refused.stderr,
+        "error: the original is gone: ]0;title [31mdeleted error: forged\n"
+    );
+}
+
 #[test]
 fn json_gives_the_strings_of_the_archive_as_they_are_stored() {
     let world = archive();

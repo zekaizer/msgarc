@@ -6,6 +6,8 @@ use std::process::ExitCode;
 use msgarc_core::control::{self, Answer, ClientError, Data, Request};
 use msgarc_core::{Error, platform, query};
 
+use crate::output::printable;
+
 const NOT_RUNNING: u8 = 3;
 
 /// Sends a request to the daemon. A daemon that is not running gives exit code 3 (IC3).
@@ -60,7 +62,7 @@ pub(crate) fn ask_result(
                 ..
             } => print(result)?,
             Answer::Error { error, .. } => {
-                eprintln!("error: {}", error.message);
+                eprintln!("error: {}", printable(&error.message));
                 code = if error.code == "bad_argument" {
                     ExitCode::from(2)
                 } else {
@@ -99,7 +101,7 @@ pub(crate) fn ask<A: serde::Serialize, R: serde::de::DeserializeOwned>(
                 print(result)?;
             }
             Answer::Error { error, .. } => {
-                eprintln!("error: {}", error.message);
+                eprintln!("error: {}", printable(&error.message));
                 code = if error.code == "bad_argument" {
                     ExitCode::from(2)
                 } else {

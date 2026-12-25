@@ -114,7 +114,7 @@ pub(crate) fn status(json: bool) -> Result<ExitCode, Error> {
                 }
             }
             Answer::Error { error, .. } => {
-                eprintln!("error: {}", error.message);
+                eprintln!("error: {}", printable(&error.message));
                 failed = true;
             }
             _ => {}
@@ -182,7 +182,7 @@ pub(crate) fn run(options: RunOptions) -> Result<ExitCode, Error> {
             } => out!("queued"),
             Answer::Ok { .. } => {}
             Answer::Error { error, .. } => {
-                eprintln!("error: {}", error.message);
+                eprintln!("error: {}", printable(&error.message));
                 failed = true;
             }
         }
@@ -304,7 +304,7 @@ pub(crate) fn eval(queries: &[std::path::PathBuf]) -> Result<ExitCode, Error> {
                 ..
             } => print_eval(&result)?,
             Answer::Error { error, .. } => {
-                eprintln!("error: {}", error.message);
+                eprintln!("error: {}", printable(&error.message));
                 code = ExitCode::FAILURE;
             }
             _ => {}

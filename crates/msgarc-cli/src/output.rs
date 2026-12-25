@@ -300,8 +300,8 @@ pub(crate) fn print_line(line: &query::Line, container: &str) -> Result<(), Erro
 
 /// `text` on one line that a terminal shows as written: each control character, line or paragraph
 /// separator and bidirectional control becomes a space, and each run of whitespace one space. Every
-/// string of the archive or of a plugin goes through it before it is printed for people; `--json`
-/// prints the strings as stored.
+/// string of the archive or of a plugin, and every error message of the daemon, goes through it
+/// before it is printed for people; `--json` prints the strings as stored.
 pub(crate) fn printable(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || msgarc_core::text::is_display_control(c))
         .filter(|word| !word.is_empty())
