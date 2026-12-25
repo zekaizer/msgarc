@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use msgarc_plugin_mail::category::{Rule, Rules};
 use msgarc_plugin_mail::{
-    CURSOR_EVERY, Keys, Originals, Plugin, Server, Stream, connect, mail, password,
+    CURSOR_EVERY, Keys, MAX_MAIL_BYTES, Originals, Plugin, Server, Stream, connect, mail, password,
 };
 use msgarc_protocol::{Record, Secrets, log, write};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,9 @@ const CURSOR_VERSION: u32 = 1;
 /// a whole answer in memory, and nothing is written while it arrives: 8 MiB arrive within the host's
 /// default no-output timeout of 10 minutes over 128 kbit/s.
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
+
+// A mail over the bound of one mail is a batch of its own.
+const _: () = assert!(MAX_MAIL_BYTES as u64 > BATCH_BYTES);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,20 +328,36 @@ fn fetch(
             .collect();
         uids.sort_unstable();
         for chunk in uids.chunks(CURSOR_EVERY) {
-            let batches = match session.uid_fetch(set(chunk), "(UID RFC822.SIZE)") {
+            let (batches, sizes) = match session.uid_fetch(set(chunk), "(UID RFC822.SIZE)") {
                 Ok(fetches) => {
                     let sizes: HashMap<u32, u64> = fetches
                         .iter()
                         .filter_map(|f| Some((f.uid?, u64::from(f.size?))))
                         .collect();
-                    batches(chunk, &sizes)
+                    (batches(chunk, &sizes), sizes)
                 }
                 // Without sizes, a batch of one mail is as small as a batch gets.
-                Err(e) if refused(&e) => chunk.chunks(1).collect(),
+                Err(e) if refused(&e) => (chunk.chunks(1).collect(), HashMap::new()),
                 Err(e) => return Err(format!("fetching sizes from mailbox {name}: {e}")),
             };
             for batch in batches {
-                if !read(session, batch, &name, originals, rules, out)? {
+                // The cursor passes a mail over the bound, so that it stops no later run.
+                let over = match batch {
+                    [uid] => sizes
+                        .get(uid)
+                        .filter(|size| **size > MAX_MAIL_BYTES as u64)
+                        .map(|size| (uid, size)),
+                    _ => None,
+                };
+                if let Some((uid, size)) = over {
+                    log(
+                        out,
+                        "warn",
+                        &format!(
+                            "{name} UID {uid} is {size} bytes, larger than {MAX_MAIL_BYTES} bytes; passed over"
+                        ),
+                    )?;
+                } else if !read(session, batch, &name, originals, rules, out)? {
                     // Each mail is asked for alone, and one refused alone is passed over, so that
                     // the cursor gets past it.
                     for uid in batch {

@@ -24,6 +24,9 @@ use serde_json::Value;
 /// A cursor follows at most this many mails.
 pub const CURSOR_EVERY: usize = 100;
 
+/// The bytes of one mail that a plugin holds; a larger mail is passed over.
+pub const MAX_MAIL_BYTES: usize = 256 * 1024 * 1024;
+
 pub trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 

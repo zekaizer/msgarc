@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use msgarc_plugin_mail::category::{Rule, Rules};
 use msgarc_plugin_mail::{
-    CURSOR_EVERY, Keys, Originals, Plugin, Server, Stream, connect, mail, password,
+    CURSOR_EVERY, Keys, MAX_MAIL_BYTES, Originals, Plugin, Server, Stream, connect, mail, password,
 };
 use msgarc_protocol::{Record, Secrets, log, write};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ const RECENT: usize = 50;
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 
 /// The bytes of a multi-line answer, such as one mail, that are held.
-const MAX_ANSWER_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ANSWER_BYTES: usize = MAX_MAIL_BYTES;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

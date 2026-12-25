@@ -31,6 +31,8 @@ pub struct Mailbox {
     pub refuse_sizes: bool,
     /// UIDs whose `RFC822.SIZE` the answer leaves out, as for a mail expunged meanwhile.
     pub sizeless: Vec<u32>,
+    /// UIDs whose `RFC822.SIZE` the answer gives as this number in place of the length of the mail.
+    pub claimed: Vec<(u32, u64)>,
     /// UIDs whose body the answer leaves out, as for a mail expunged meanwhile.
     pub bodiless: Vec<u32>,
     /// UIDs whose `FLAGS` every fetch of bodies is answered with as well, asked for or not, as a
@@ -77,6 +79,7 @@ impl FakeImap {
             refused: Vec::new(),
             refuse_sizes: false,
             sizeless: Vec::new(),
+            claimed: Vec::new(),
             bodiless: Vec::new(),
             flagged: Vec::new(),
         });
@@ -343,9 +346,13 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
                                     raw.len()
                                 ));
                             } else if !mailbox.sizeless.contains(&uid) {
+                                let size = mailbox
+                                    .claimed
+                                    .iter()
+                                    .find(|(claimed, _)| *claimed == uid)
+                                    .map_or(raw.len() as u64, |(_, size)| *size);
                                 reply.push_str(&format!(
-                                    "* {seq} FETCH (UID {uid} RFC822.SIZE {})\r\n",
-                                    raw.len()
+                                    "* {seq} FETCH (UID {uid} RFC822.SIZE {size})\r\n"
                                 ));
                             }
                         }
