@@ -214,14 +214,15 @@ fn run() -> Result<(), String> {
         }
         Op::Attachment => {
             let reference = request.reference.unwrap_or_default();
-            match Library::new(&config).attachment(&reference) {
-                Ok(bytes) => {
-                    for chunk in bytes.chunks(DATA_BYTES) {
-                        let base64 = base64::engine::general_purpose::STANDARD.encode(chunk);
-                        write(&mut out, &Part::Data { base64 })?;
-                    }
-                    write(&mut out, &Part::Done)
+            let sent = Library::new(&config).attachment(&reference, |bytes| {
+                for chunk in bytes.chunks(DATA_BYTES) {
+                    let base64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+                    write(&mut out, &Part::Data { base64 })?;
                 }
+                write(&mut out, &Part::Done)
+            });
+            match sent {
+                Ok(sent) => sent,
                 Err((code, msg)) => write(&mut out, &Part::Error { code, msg }),
             }
         }
@@ -457,7 +458,12 @@ impl Library<'_> {
         Ok(item.text)
     }
 
-    fn attachment(&mut self, reference: &str) -> Result<Vec<u8>, Unread> {
+    /// What `send` gives for the data of the attachment `reference`.
+    fn attachment<T>(
+        &mut self,
+        reference: &str,
+        send: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, Unread> {
         let gone = |reason: &str| (Missing::Gone, reason.to_string());
         let mut parts = reference.split(':');
         let pst = self.pst(parts.next().unwrap_or_default())?;
@@ -469,7 +475,7 @@ impl Library<'_> {
             .attachment(message, attachment)
             .map_err(|e| gone(&format!("the attachment is not readable: {e}")))?;
         match attachment.data() {
-            Some(AttachmentData::Binary(data)) => Ok(data.buffer().to_vec()),
+            Some(AttachmentData::Binary(data)) => Ok(send(data.buffer())),
             _ => Err(gone("the attachment has no data of its own")),
         }
     }
@@ -1133,6 +1139,102 @@ fn stats(paths: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use outlook_pst::ltp::prop_context::BinaryValue;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Counts the bytes that the thread of a test holds.
+    struct Counting;
+
+    thread_local! {
+        static HELD: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = HELD.try_with(|held| held.set(held.get() + layout.size()));
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let _ = HELD.try_with(|held| held.set(held.get().saturating_sub(layout.size())));
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    fn held() -> usize {
+        HELD.with(Cell::get)
+    }
+
+    #[test]
+    fn an_attachment_is_sent_from_the_data_the_reader_holds() {
+        use base64::Engine;
+        const SIZE: usize = 2 * 1024 * 1024;
+        let bytes: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let lines: Vec<&str> = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect();
+        let mail = format!(
+            "Message-ID: <big@example.com>\r\nFrom: a@example.com\r\nDate: Fri, 27 Nov 2026 11:30:00 +0900\r\n\
+             Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nbody\r\n--b1\r\n\
+             Content-Type: application/octet-stream; name=\"big.bin\"\r\n\
+             Content-Disposition: attachment; filename=\"big.bin\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b1--\r\n",
+            lines.join("\r\n")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mails = dir.path().join("Inbox");
+        std::fs::create_dir(&mails).unwrap();
+        std::fs::write(mails.join("0000.eml"), mail).unwrap();
+        let file = dir.path().join("a.pst");
+        let mut converter = pstsmith::convert::mail::Converter::create(
+            pstsmith::convert::Output::File(file.clone()),
+            &pstsmith::convert::ManifestOptions::default(),
+        )
+        .unwrap();
+        converter.add_path(&mails).unwrap();
+        converter.finish().unwrap();
+
+        let config: Config = serde_json::from_value(json!({"paths": [file]})).unwrap();
+        let rules = Rules::new(Vec::new(), true).unwrap();
+        let mut cursor = Cursor::read(None).unwrap();
+        let mut out = Vec::new();
+        fetch_file(&file, &config, &rules, &mut cursor, &mut out).unwrap();
+        let item: Value = out
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .find(|record| record["type"] == "item")
+            .unwrap();
+        let reference = item["attachments"][0]["ref"].as_str().unwrap().to_string();
+        let nodes: Vec<u32> = reference
+            .split(':')
+            .skip(1)
+            .map(|node| node.parse().unwrap())
+            .collect();
+
+        // The reader holds the data of an attachment it read; the plugin sends from there.
+        let before = held();
+        let (when_sent, sent) = Library::new(&config)
+            .attachment(&reference, |data| {
+                (held() - before, data == bytes.as_slice())
+            })
+            .unwrap();
+        assert!(sent);
+        let before = held();
+        let pst = Pst::open(&file).unwrap();
+        let attachment = pst.attachment(nodes[0], nodes[1]).unwrap();
+        assert!(matches!(attachment.data(), Some(AttachmentData::Binary(_))));
+        let by_the_reader = held() - before;
+        assert!(
+            when_sent < by_the_reader + SIZE / 2,
+            "{when_sent} bytes held as the data was sent, {by_the_reader} by the reader"
+        );
+    }
 
     /// pstsmith writes every message with code page 65001, so a PST file of the tests cannot hold
     /// this one.
