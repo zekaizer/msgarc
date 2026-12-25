@@ -38,13 +38,14 @@ pub use senders::unmatched_self_names;
 
 use budget::{budget, chars, fit, fitting};
 use contract::{
-    ContainerRef, ContainerSummary, ContainersResult, LineReaction, LineRecipient, MAX_REACTIONS,
+    ContainerRef, ContainerSummary, ContainersResult, LineReaction, LineRecipient,
+    MAX_ADDRESS_CHARS, MAX_ATTACHMENT_NAME_CHARS, MAX_ATTACHMENTS, MAX_NAME_CHARS, MAX_REACTIONS,
     MAX_RECIPIENTS, MAX_TEXT_CHARS, Matched, QueryResult, RangeResult, SearchHit, Semantic,
     SourceSummary, SourcesArgs, SourcesResult,
 };
 use cursor::parse_cursor;
 use eval::{EvalScore, Ranking};
-use excerpt::{cut, match_start, match_terms};
+use excerpt::{cut, cut_at, match_start, match_terms};
 use plan::{Plan, Query, bounded, categories, query_words};
 use scope::{SourceInfo, VISIBLE, Visible, visible};
 use senders::SenderNames;
@@ -322,12 +323,22 @@ impl Archive<'_> {
         let whole = start == 0 && !more;
         let (sender, cut_sender) = cut(row.sender.as_deref().unwrap_or(""));
         let title = row.title.as_deref().map(cut);
+        let (source_item_id, cut_id) = cut(&row.src_item_id);
+        let folder = row.folder.as_deref().map(cut);
         let mut statement = self.store.conn().prepare_cached(
             "SELECT role, name, address FROM item_recipients WHERE item_id = ?1 ORDER BY pos LIMIT ?2",
         )?;
+        let mut cut_recipient = false;
         let mut recipients = statement
             .query_map(params![row.id, MAX_RECIPIENTS as i64 + 1], |r| {
                 let role: String = r.get(0)?;
+                let mut cut_to = |text: Option<String>, max: usize| {
+                    text.map(|text| {
+                        let (text, was_cut) = cut_at(&text, max);
+                        cut_recipient |= was_cut;
+                        text
+                    })
+                };
                 Ok(LineRecipient {
                     // The schema admits to and cc only.
                     role: if role == "cc" {
@@ -335,13 +346,27 @@ impl Archive<'_> {
                     } else {
                         msgarc_protocol::Role::To
                     },
-                    name: r.get(1)?,
-                    address: if self.addresses { r.get(2)? } else { None },
+                    name: cut_to(r.get(1)?, MAX_NAME_CHARS),
+                    address: cut_to(
+                        if self.addresses { r.get(2)? } else { None },
+                        MAX_ADDRESS_CHARS,
+                    ),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let cut_recipients = recipients.len() > MAX_RECIPIENTS;
+        let cut_recipients = cut_recipient || recipients.len() > MAX_RECIPIENTS;
         recipients.truncate(MAX_RECIPIENTS);
+        let mut cut_attachments = row.attachments.len() > MAX_ATTACHMENTS;
+        let attachments = row
+            .attachments
+            .iter()
+            .take(MAX_ATTACHMENTS)
+            .map(|name| {
+                let (name, was_cut) = cut_at(name, MAX_ATTACHMENT_NAME_CHARS);
+                cut_attachments |= was_cut;
+                name
+            })
+            .collect();
         let mut cut_reactor = false;
         let mut all = 0;
         let mut statement = self.store.conn().prepare_cached(
@@ -379,23 +404,26 @@ impl Archive<'_> {
         let reactions_more = all.saturating_sub(reactions.len());
         Ok(Line {
             item_id: row.id,
-            source_item_id: row.src_item_id.clone(),
+            source_item_id,
             ts: self.ts(row.ts_ms),
             sender,
             truncated: !whole
                 || cut_sender
+                || cut_id
                 || cut_recipients
+                || cut_attachments
                 || cut_reactor
-                || title.as_ref().is_some_and(|(_, cut)| *cut),
+                || title.as_ref().is_some_and(|(_, cut)| *cut)
+                || folder.as_ref().is_some_and(|(_, cut)| *cut),
             title: title.map(|(title, _)| title),
             text,
             text_offset: start,
             next_offset: more.then_some(start + MAX_TEXT_CHARS),
             text_chars: (!whole).then(|| row.text.chars().count()),
             recipients,
-            folder: row.folder.clone(),
+            folder: folder.map(|(folder, _)| folder),
             category: row.category.clone(),
-            attachments: row.attachments.clone(),
+            attachments,
             edited_at: row.edited_ms.map(|ms| self.ts(ms)),
             reactions,
             reactions_more,

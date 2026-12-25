@@ -96,7 +96,10 @@ The numbers are Proposed values.
 | Category | One of the host's classes, and a name of 32 characters | Ingest fails |
 | Attachment `size` | 2^63 − 1 bytes, the largest SQLite integer | Ingest fails |
 | Search query | 1,000 characters, 32 words | Tool error |
-| Item body, title and sender, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated`. A body shows the part that matched, or the part from the `offset` of `context`, and says where to read on (R44) |
+| Item body, title, sender, folder and source item id, and a container name, in an MCP response | 4,000 characters each | Truncated; a line is marked `truncated`. A body shows the part that matched, or the part from the `offset` of `context`, and says where to read on (R44) |
+| A recipient's name and a name of `words_in_sender_names`, in an MCP response | 200 characters each | Truncated; a line is marked `truncated` |
+| A recipient's address, in an MCP response | 320 characters | Truncated; a line is marked `truncated` |
+| Attachment names of a line, in an MCP response | 50 names, 255 characters each | The others are left out and a longer name is truncated; the line is marked `truncated` |
 | Whole MCP response | 100,000 characters | Trailing items are dropped and it is marked `truncated` |
 | HTTP request body | 1MB | Rejected with 413. The body of a refused request is read and dropped, up to 16 MB and for 5 seconds, so that the client gets the answer and not a reset connection |
 | Head of an HTTP request | 30 seconds from the connection, or from the end of the previous answer on that connection | The connection is closed |

@@ -8,7 +8,8 @@ use rusqlite::params;
 use crate::config::SourceConfig;
 use crate::store::Store;
 
-use super::contract::SenderWord;
+use super::contract::{MAX_NAME_CHARS, SenderWord};
+use super::excerpt::cut_at;
 use super::scope::{SourceInfo, VISIBLE, Visible, json_ids};
 
 /// The names a `SenderWord` shows at most.
@@ -118,7 +119,7 @@ impl SenderNames {
                         .into_iter()
                         .chain(inside)
                         .take(NAMES_PER_WORD)
-                        .map(|(stored, _)| stored.clone())
+                        .map(|(stored, _)| cut_at(stored, MAX_NAME_CHARS).0)
                         .collect(),
                     more,
                 })
