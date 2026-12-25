@@ -488,6 +488,32 @@ fn r15_stop_does_not_wait_for_a_descendant_that_left_the_process_group_of_the_pl
 }
 
 #[test]
+fn r15_stop_ends_the_processes_that_the_plugin_started() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("descendant.pid");
+    let release = world.dir.path().join("release");
+    let body = python_wrapper(&pid_file, &release);
+    let Some(source) = python_source(&world, "wrapper", &body, "idle_timeout_minutes = 60") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    world.run_queued(&[]).ok();
+    let descendant = plugin_pid(&pid_file);
+
+    stop_within_a_minute(&world, &release);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while process_alive(descendant) {
+        if Instant::now() >= deadline {
+            std::fs::write(&release, "").unwrap();
+            panic!("the process that the plugin started was left running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(world.last_ingest().0, "cancelled");
+}
+
+#[test]
 fn a_client_that_sends_nothing_is_disconnected_and_others_are_served() {
     use msgarc_core::platform::control;
 

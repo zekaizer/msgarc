@@ -480,6 +480,29 @@ pub fn python_item(id: &str) -> String {
     )
 }
 
+/// The body of a plugin script that is a wrapper around the reader it starts, as `python wrapper.py`
+/// is: it writes two items and a cursor, then waits until `release` exists. The reader stays in the
+/// process group and the Job Object of the plugin and waits for `release` too. Its pid is renamed
+/// into place at `pid_file` before the first line, so the file is whole and there once the host
+/// has a line.
+pub fn python_wrapper(pid_file: &Path, release: &Path) -> String {
+    format!(
+        r#"{DESCRIBE}import subprocess
+release = {release:?}
+child = subprocess.Popen([sys.executable, "-c", "import os, time\nwhile not os.path.exists(%r):\n    time.sleep(0.01)\n" % release], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+open({pid:?} + ".tmp", "w").write(str(child.pid))
+os.replace({pid:?} + ".tmp", {pid:?})
+{}{}print(json.dumps({{"type": "cursor", "value": 2}}), flush=True)
+while not os.path.exists(release):
+    time.sleep(0.01)
+"#,
+        python_item("1"),
+        python_item("2"),
+        pid = pid_file.to_str().unwrap(),
+        release = release.to_str().unwrap(),
+    )
+}
+
 /// Whether a process with this id exists.
 pub fn process_alive(pid: u32) -> bool {
     if cfg!(windows) {
