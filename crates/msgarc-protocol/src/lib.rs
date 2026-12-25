@@ -412,6 +412,10 @@ pub fn is_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The bytes of one `data` line: 64 KiB of base64. The host holds a few lines at a time, so the
+/// line is what bounds its memory. A multiple of three, so that only the last line is padded.
+pub const DATA_BYTES: usize = 48 * 1024;
+
 /// One line of the answer to `attachment`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]

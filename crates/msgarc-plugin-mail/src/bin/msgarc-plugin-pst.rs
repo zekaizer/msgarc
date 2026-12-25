@@ -14,8 +14,8 @@ use encoding_rs::Encoding;
 use msgarc_plugin_mail::category::{Rule, Rules};
 use msgarc_plugin_mail::{CURSOR_EVERY, mail};
 use msgarc_protocol::{
-    Capabilities, Describe, Missing, Op, PROTOCOL_VERSION, Part, Record, Stored, TextLine, log,
-    request, write,
+    Capabilities, DATA_BYTES, Describe, Missing, Op, PROTOCOL_VERSION, Part, Record, Stored,
+    TextLine, log, request, write,
 };
 use outlook_pst::ltp::prop_context::PropertyValue;
 use outlook_pst::ltp::table_context::TableContext;
@@ -237,9 +237,6 @@ fn run() -> Result<(), String> {
         }
     }
 }
-
-/// The bytes of one `data` line. A multiple of three, so that only the last line is padded.
-const DATA_BYTES: usize = 48 * 1024;
 
 /// The PST files of `paths`: each file as it is, and the `*.pst` files of each folder in name order,
 /// where `recursive` those of its subfolders after its own.

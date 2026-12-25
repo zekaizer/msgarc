@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use msgarc_protocol::{Annotation, Discarded, Missing, Part, Record, SecretError, Secrets, write};
+use msgarc_protocol::{
+    Annotation, DATA_BYTES, Discarded, Missing, Part, Record, SecretError, Secrets, write,
+};
 use serde_json::Value;
 
 /// A cursor follows at most this many mails.
@@ -29,10 +31,6 @@ pub struct Server<'a> {
     pub ca_file: Option<&'a str>,
     pub timeout: Duration,
 }
-
-/// The bytes of one `data` line: 64 KiB of base64. The host holds a few lines at a time, so the
-/// line is what bounds its memory. A multiple of three, so that only the last line is padded.
-const DATA_BYTES: usize = 48 * 1024;
 
 /// The originals of attachments that the plugin owns (ADR 0008): one file per content under
 /// `<state_dir>/attachments`, named by the BLAKE3 hash of its bytes.
