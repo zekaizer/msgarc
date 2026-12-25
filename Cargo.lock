@@ -1208,6 +1208,8 @@ dependencies = [
  "blake3",
  "jiff",
  "msgarc-protocol",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

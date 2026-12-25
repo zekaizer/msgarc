@@ -271,7 +271,8 @@ impl Http {
             .take(if jiras { u64::MAX } else { MAX_PAGE })
             .read_to_end(&mut bytes);
         if let Err(e) = read {
-            match ureq::Error::from(e) {
+            let e = ureq::Error::from(e);
+            match e {
                 // A search of several issues can ask for fewer. A search of one cannot, and no
                 // cursor passes that issue.
                 ureq::Error::BodyExceedsLimit(limit) => {
@@ -291,6 +292,15 @@ impl Http {
                 // The status and the headers arrived: they decide, with the part of the body
                 // that was read. Only Jira's answer is nothing without its body.
                 _ if !jiras => {}
+                // rustls gives each of its faults as InvalidData. The handshake was over when the
+                // status arrived, so a fault now is one of the connection, as a reset is, and not
+                // a certificate or a peer that speaks no TLS.
+                ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(Failure::Transient(format!(
+                        "{what}: {}",
+                        shown(&e.to_string())
+                    )));
+                }
                 e => return Err(failed(e, &what, self.route, issues)),
             }
         }
@@ -616,6 +626,8 @@ fn hints(headers: &ureq::http::HeaderMap, now: jiff::Timestamp) -> Hints {
 
 #[cfg(test)]
 mod tests {
+    mod tls;
+
     use std::io::{BufRead, BufReader, Write};
 
     use serde_json::json;
@@ -1540,6 +1552,61 @@ mod tests {
                 "{PATH}: io: received corrupt message of type InvalidContentType; the proxy or the server behind it did not answer with TLS: is the proxy's address or base_url an http address?"
             ))
         );
+    }
+
+    /// A client of `base_url` `https://127.0.0.1:<port>` that trusts `ca_file`, which holds
+    /// `trusted` when there is one, and the public roots when there is none.
+    fn tls_client(
+        address: std::net::SocketAddr,
+        trusted: Option<&tls::Certificate>,
+    ) -> (Http, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut extra = json!({"base_url": format!("https://{address}")});
+        if let Some(trusted) = trusted {
+            let ca_file = dir.path().join("server.crt");
+            std::fs::write(&ca_file, trusted.pem()).unwrap();
+            extra["ca_file"] = json!(ca_file);
+        }
+        let config = config(extra);
+        let http = Http::connect(
+            &config,
+            |name| Err(SecretError::NotSet(name.to_string())),
+            None,
+        )
+        .unwrap();
+        (http, config)
+    }
+
+    #[test]
+    fn a_tls_fault_in_the_body_of_an_answer_is_tried_again() {
+        let certificate = tls::Certificate::new(false);
+        // Far more than the client reads before the status, so that the fault comes in the body.
+        let pad = "x".repeat(256 << 10);
+        let body = format!("{{\"total\":0,\"issues\":[],\"pad\":\"{pad}\"}}");
+        let head = format!("Content-Length: {}\r\n", body.len());
+        let search = |sent: &str, after: Vec<u8>| {
+            let answer = json_answer(&head, sent.as_bytes());
+            let (address, server) = tls::serve(&certificate, answer, after);
+            let (mut http, config) = tls_client(address, Some(&certificate));
+            let result = http.search(&search_of(&config, 100));
+            server.join().unwrap();
+            result
+        };
+        assert_eq!(search(&body, vec![]).map(|page| page.total), Ok(0));
+        let cut = &body[..body.len() - 2];
+        for (why, after) in [
+            (
+                "a record that does not decrypt",
+                [&[0x17, 0x03, 0x03, 0x00, 0x20][..], &[0; 32]].concat(),
+            ),
+            ("plain text", b"HTTP/1.1 502 Bad Gateway\r\n\r\n".to_vec()),
+        ] {
+            let result = search(cut, after);
+            assert!(
+                matches!(&result, Err(Failure::Transient(m)) if m.starts_with(PATH) && !m.contains("base_url")),
+                "{why}: {result:?}"
+            );
+        }
     }
 
     #[test]
