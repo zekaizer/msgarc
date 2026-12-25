@@ -1,6 +1,6 @@
 //! Starting the process of a plugin and waiting for it.
 
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
@@ -44,10 +44,8 @@ impl ProcessPlugin<'_> {
 pub(super) struct Process<'a> {
     child: std::process::Child,
     group: platform::ProcessGroup,
-    /// The output of the plugin, read by a thread of its own. The thread is not joined: a descendant
-    /// that left the process tree of the plugin can hold the pipe open for as long as it runs. It ends
-    /// with the output, or at the first line after this is dropped.
-    pub(super) lines: mpsc::Receiver<std::result::Result<Option<String>, String>>,
+    /// The output of the plugin.
+    pub(super) lines: Lines,
     cancel: Option<Cancel<'a>>,
     /// Set once the child was waited for: its group id may name other processes after that.
     ended: bool,
@@ -86,24 +84,14 @@ impl<'a> Process<'a> {
         let (mut child, group) = platform::spawn_grouped(&mut command)
             .map_err(|e| Error::Plugin(PluginError::Start(e)))?;
         let stdin = child.stdin.take().expect("stdin is piped");
-        let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
-        let (sender, lines) = mpsc::sync_channel(ahead);
+        let stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
         let process = Process {
             child,
             group,
-            lines,
+            lines: Lines::read(stdout, ahead),
             cancel: plugin.cancel.clone(),
             ended: false,
         };
-        std::thread::spawn(move || {
-            loop {
-                let line = read_line(&mut stdout, MAX_LINE_BYTES);
-                let last = !matches!(line, Ok(Some(_)));
-                if sender.send(line).is_err() || last {
-                    break;
-                }
-            }
-        });
         Ok((process, stdin))
     }
 
@@ -143,6 +131,41 @@ impl Drop for Process<'_> {
         if std::thread::panicking() && !self.ended {
             self.terminate();
         }
+    }
+}
+
+/// One line of a plugin's output as [`read_line`] gives it.
+pub(super) type Line = std::result::Result<Option<String>, String>;
+
+/// The output of a plugin, read by a thread of its own. The thread is not joined: a descendant that
+/// left the process tree of the plugin can hold the pipe open for as long as it runs. It ends with the
+/// output, or at the first line after this is dropped.
+pub(super) struct Lines {
+    receiver: mpsc::Receiver<Line>,
+}
+
+impl Lines {
+    /// Starts the thread that reads `output`. At most `ahead` lines wait to be taken.
+    pub(super) fn read(mut output: impl BufRead + Send + 'static, ahead: usize) -> Lines {
+        let (sender, receiver) = mpsc::sync_channel(ahead);
+        std::thread::spawn(move || {
+            loop {
+                let line = read_line(&mut output, MAX_LINE_BYTES);
+                let last = !matches!(line, Ok(Some(_)));
+                if sender.send(line).is_err() || last {
+                    break;
+                }
+            }
+        });
+        Lines { receiver }
+    }
+
+    /// The next line, as [`mpsc::Receiver::recv_timeout`] gives it.
+    pub(super) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<Line, mpsc::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
     }
 }
 
