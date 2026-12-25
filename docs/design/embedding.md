@@ -122,7 +122,7 @@ Shared serving can swap the model under the same name. When vectors from differe
 - Once marked as changed, the embed stage ends in failure, semantic search falls back to `unavailable`, and `status` shows the reason.
 - `msgarc run embed --reembed` deletes the vectors of that `model_id` and builds them again; after a change of dimension it builds those of the new `model_id`. They are not rebuilt automatically, so that a full re-embedding load is never put on a shared server without the user knowing.
 - The vectors of a `model_id` marked as changed, and its mark, are deleted in the transaction that stores the first new vectors of another `model_id`, such as the first batch after a change of dimension. Until then they stay, so a re-embedding that stops before its first batch leaves them. Its stored fixed sentences stay as well, so the comparison still holds if the endpoint serves that `model_id` again.
-- The daemon makes the same comparison before the first semantic search after startup and after each job that ran the embed stage, in one request, and keeps the result until the next such job. A comparison that is not answered, or not sent for want of a turn, is made again by the next search.
+- The daemon makes the same comparison before the first semantic search after startup and after each job that ran the embed stage, in one request, and keeps the result until the next such job. A comparison that is not answered, or not sent for want of a turn, is made again by the next search. With `dim = 0` the endpoint can answer it with another dimension than the stored vectors have: that is a changed model, whatever the cosine of the dimensions both have.
 
 ### Content sent to the endpoint (R29)
 

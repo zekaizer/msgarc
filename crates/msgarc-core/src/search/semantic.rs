@@ -205,16 +205,29 @@ impl SemanticService {
             .embedder
             .embed_docs_once(&texts, deadline)
             .map_err(|e| e.to_string())?;
-        let lowest = stored
+        // A vector of another dimension is another model's, whatever the dimensions both have give.
+        let result = match stored
             .iter()
             .zip(&now)
-            .map(|(a, b)| cosine(a, b))
-            .fold(f32::MAX, f32::min);
-        let result = (lowest < SAME_MODEL).then(|| {
-            format!(
-                "the model behind {model_id} changed: fixed sentences match their stored vectors with cosine {lowest:.3}; run `msgarc run embed --reembed`"
-            )
-        });
+            .map(|(a, b)| (a.len(), b.len()))
+            .find(|(was, is)| was != is)
+        {
+            Some((was, is)) => Some(format!(
+                "the model behind {model_id} changed: the endpoint answers with {is} dimensions instead of {was}; run `msgarc run embed --reembed`"
+            )),
+            None => {
+                let lowest = stored
+                    .iter()
+                    .zip(&now)
+                    .map(|(a, b)| cosine(a, b))
+                    .fold(f32::MAX, f32::min);
+                (lowest < SAME_MODEL).then(|| {
+                    format!(
+                        "the model behind {model_id} changed: fixed sentences match their stored vectors with cosine {lowest:.3}; run `msgarc run embed --reembed`"
+                    )
+                })
+            }
+        };
         let mut checked = self.checked.lock().expect("the check lock is not poisoned");
         if checked.generation == generation {
             checked.result = Some(result.clone());
@@ -501,6 +514,56 @@ mod tests {
             watching.readable.lock().unwrap().len(),
             2,
             "the next search checks again"
+        );
+    }
+
+    #[test]
+    fn stored_fixed_sentences_of_another_dimension_are_a_changed_model() {
+        let service = SemanticService::new(Embedder::new(
+            Box::new(Truncating {
+                limit: usize::MAX,
+                reject: false,
+                calls: Mutex::new(0),
+            }),
+            &config("http://127.0.0.1:1/v1"),
+        ));
+        let now = service
+            .embedder
+            .embed_docs_once(
+                &crate::pipeline::embed::CANARIES,
+                &service.embedder.deadline(),
+            )
+            .unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let check = |stored: &[Vec<f32>]| {
+            let tx = store.begin().unwrap();
+            tx.set_meta(
+                &meta_key("canaries", "m"),
+                &serde_json::to_string(stored).unwrap(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            service.forget_check();
+            service
+                .problem(&store, "m", &service.embedder.deadline())
+                .unwrap()
+        };
+        assert_eq!(check(&now), None);
+        // 16 more dimensions of 0: the dimensions both have match exactly.
+        let longer: Vec<Vec<f32>> = now
+            .iter()
+            .map(|vector| {
+                let mut longer = vector.clone();
+                longer.resize(vector.len() + 16, 0.0);
+                longer
+            })
+            .collect();
+        let problem = check(&longer);
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|why| why.contains("32 dimensions instead of 48")),
+            "{problem:?}"
         );
     }
 
