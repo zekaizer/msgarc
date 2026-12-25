@@ -406,7 +406,7 @@ A key that is not in the table fails the run.
 | `category` | `noise/system` for a system message (below), none otherwise |
 | `extra` | `message_type`, Teams' `messageType` |
 | `edited_ts` | `properties.edittime`, read as `ts` is, when it reads and is later than 1970. Written in UTC |
-| `reactions` | `properties.emotions`, an array or the JSON text of one, each element a `key` with its `users`: one reaction per user, `key` cut at 128 characters, `sender.id` the user's `mri` cut at 1,000, `sender.name` the `displayName` of that MRI's profile when the cache holds one, and `ts` the user's `time`, read as `ts` is, when it reads. An element without a key and a user without an MRI are left out. Without `emotions`, `[]`. When `emotions` is not of that shape, the field is left out, so the stored reactions stay, with a `log` warning that counts such messages |
+| `reactions` | `properties.emotions`, an array or the JSON text of one, each element a `key` with its `users`: one reaction per user, `key` cut at 128 characters, `sender.id` the user's `mri` cut at 1,000, `sender.name` the `displayName` of that MRI's profile when the cache holds one, and `ts` the user's `time`, read as `ts` is, when it reads. An element without a key and a user without an MRI are left out. Cut, in their order, where their JSON would pass 700,000 bytes. Without `emotions`, `[]`. When `emotions` is not of that shape, the field is left out, so the stored reactions stay, with a `log` warning that counts such messages |
 
 `recipients`, `folder` and `seq` are not written.
 
@@ -416,7 +416,7 @@ A key that is not in the table fails the run.
 - An emoji, an `img` whose `itemtype` is `http://schema.skype.com/Emoji` or an `emoji` element, is its `alt` text, and any other image is `[image]`, so that a screenshot sent alone stays a message of its own. A mention and a link are their text. Comments, `script` and `style` are nothing. Character references are decoded after the tags are found, so `&lt;b&gt;` stays text.
 - A quoted reply, a `blockquote` whose `itemtype` is `http://schema.skype.com/Reply`, is left out with everything it holds. The quoted message is an item of its own when the cache holds it, and `reply_to` names it. A quote that does not end takes the rest of the body. Any other `blockquote` stays.
 - A system message is one whose type starts with `Event/`, `ThreadActivity/` or `RichText/Media_`, such as a member added to a conversation. It is what Teams writes about a conversation rather than what a person writes in it, and it gets the category `noise/system`. The plugin answers `annotate` by the same rule from the stored item alone. Its `annotator` is `teams-1`.
-- A message that has neither text nor an attachment is left out, whatever its type, such as a call event whose content is elements alone. The run writes one `log` warning with a count for each of the following that occurred: messages left out without text or attachment, messages left out without a readable time, and texts cut.
+- A message that has neither text nor an attachment is left out, whatever its type, such as a call event whose content is elements alone. The run writes one `log` warning with a count for each of the following that occurred: messages left out without text or attachment, messages left out without a readable time, texts cut, and items whose reactions were cut.
 
 ### Copies, edits and deletions
 

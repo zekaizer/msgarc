@@ -22,9 +22,12 @@ pub const ANNOTATOR: &str = "teams-1";
 /// A `text` is cut at this many characters, so that no item line reaches the protocol's 8 MB.
 const TEXT_CHARS: usize = 1_000_000;
 
+/// The reactions of an item are cut, in their order, where their JSON would pass this many bytes.
+const REACTIONS_BYTES: usize = 700_000;
+
 /// Limits of the other fields of an item, so that its line stays under the protocol's 8,388,608
 /// bytes with every character escaped in JSON as six bytes: the text 6,000,000, the attachments
-/// about 1,550,000, the names and ids together under 50,000.
+/// about 1,550,000, the reactions 700,000, the names and ids together under 61,000.
 const MAX_NAME_CHARS: usize = 1_000;
 const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
@@ -174,10 +177,16 @@ impl Account {
                 fetched.guard.insert(id, Newer(*version, deleted));
             }
             match mapped {
-                Mapped::Item { item, cut, .. } => {
+                Mapped::Item {
+                    item,
+                    cut,
+                    cut_reactions,
+                    ..
+                } => {
                     fetched.unread_reactions += u64::from(item.reactions.is_none());
                     fetched.records.push(Record::Item(item));
                     fetched.cut += u64::from(cut);
+                    fetched.cut_reactions += u64::from(cut_reactions);
                 }
                 Mapped::Deleted => fetched.records.push(Record::Delete { id: key.id() }),
                 Mapped::NoTime => fetched.without_time += 1,
@@ -264,11 +273,13 @@ impl Account {
                 .filter(|name| !blank(name))
         };
         let profile = creator.and_then(profile_of);
+        let mut cut_reactions = false;
         let reactions = match &properties.emotions {
             Lenient::Absent => Some(Vec::new()),
             Lenient::Read(Emotions(emotions)) => {
                 let mut reactions = Vec::new();
-                for emotion in emotions {
+                let mut bytes = 0usize;
+                'emotions: for emotion in emotions {
                     let Some(key) = present(&emotion.key) else {
                         continue;
                     };
@@ -277,7 +288,7 @@ impl Account {
                         let Some(mri) = present(&user.mri) else {
                             continue;
                         };
-                        reactions.push(Reaction {
+                        let reaction = Reaction {
                             key: key.clone(),
                             sender: Reactor {
                                 id: Some(first(mri, MAX_ID_CHARS)),
@@ -288,7 +299,16 @@ impl Account {
                                 .as_ref()
                                 .and_then(Instant::timestamp)
                                 .map(|time| time.to_string()),
-                        });
+                        };
+                        // The reaction and the comma before the next.
+                        let length = serde_json::to_string(&reaction)
+                            .map_or(usize::MAX, |json| json.len() + 1);
+                        bytes = bytes.saturating_add(length);
+                        if bytes > REACTIONS_BYTES {
+                            cut_reactions = true;
+                            break 'emotions;
+                        }
+                        reactions.push(reaction);
                     }
                 }
                 Some(reactions)
@@ -349,6 +369,7 @@ impl Account {
             item: Box::new(item),
             sent,
             cut: cut.is_some(),
+            cut_reactions,
             named_by_profile: written.is_none() && profile.is_some(),
         }
     }
@@ -393,6 +414,8 @@ pub(crate) struct Fetched {
     pub(crate) older: u64,
     /// Items written without reactions, since `properties.emotions` does not read.
     pub(crate) unread_reactions: u64,
+    /// Items whose reactions were cut at `REACTIONS_BYTES`.
+    pub(crate) cut_reactions: u64,
     /// The guard for the next run.
     pub(crate) guard: Guard,
 }
@@ -405,6 +428,7 @@ enum Mapped {
         /// The time `ts` holds.
         sent: Timestamp,
         cut: bool,
+        cut_reactions: bool,
         named_by_profile: bool,
     },
     /// Teams marked it deleted: `properties.deletetime` or `hardDeleteTime` is neither blank nor `0`.
@@ -1023,6 +1047,33 @@ mod tests {
     }
 
     #[test]
+    fn r52_reactions_are_cut_in_their_order_where_their_json_would_pass_its_bytes() {
+        let mri = |i: usize| format!("8:orgid:{i:08}");
+        let each = serde_json::to_string(&reaction("like", &mri(0), None, None))
+            .unwrap()
+            .len()
+            + 1;
+        let fit = REACTIONS_BYTES / each;
+        let fetch = |people: usize| {
+            let users: Vec<Value> = (0..people).map(|i| json!({"mri": mri(i)})).collect();
+            let account = posted(message(
+                "1790000100003",
+                json!({"properties": {"composetime": SENT, "emotions": [{"key": "like", "users": users}]}}),
+            ));
+            let fetched = account.fetch(&Guard::default());
+            let [Record::Item(item)] = <[Record<Value>; 1]>::try_from(fetched.records).unwrap()
+            else {
+                panic!("not an item")
+            };
+            (item.reactions.unwrap(), fetched.cut_reactions)
+        };
+        let (all, cut) = fetch(fit);
+        assert_eq!((all.len(), cut), (fit, 0));
+        let (kept, cut) = fetch(fit + 1);
+        assert_eq!((kept, cut), (all, 1));
+    }
+
+    #[test]
     fn r52_an_edit_time_of_0_or_that_does_not_read_is_none() {
         for edittime in [
             json!("0"),
@@ -1532,26 +1583,59 @@ mod tests {
 
     #[test]
     fn every_item_fits_its_line_whatever_its_fields_hold() {
-        let mut account = posted(message(
-            "1001",
-            json!({
-                "messageType": "Text",
-                // Each escapes to six bytes in JSON.
-                "content": "\u{1}".repeat(TEXT_CHARS),
-                "imDisplayName": "\u{1}".repeat(2 * MAX_NAME_CHARS),
-                "creator": "\u{1}".repeat(2 * MAX_ID_CHARS),
-                "properties": {
-                    "subject": "\u{1}".repeat(2 * MAX_NAME_CHARS),
-                    "files": vec![json!({"fileName": "\u{1}".repeat(1_000)}); 3 * MAX_ATTACHMENTS],
-                },
-            }),
-        ));
+        // Each character escapes to six bytes in JSON.
+        let long = |chars: usize| "\u{1}".repeat(chars);
+        // A reply, so that `reply_to` names the root of its chain, with ids at their longest.
+        let (container, root, id) = (
+            long(MAX_ID_CHARS),
+            "\u{2}".repeat(MAX_ID_CHARS),
+            long(MAX_ID_CHARS),
+        );
+        // People who reacted, each one apart in the first characters of the MRI that is kept.
+        let mris: Vec<String> = (0..100)
+            .map(|i| format!("{i:03}{}", long(2 * MAX_ID_CHARS)))
+            .collect();
+        let users: Vec<Value> = mris
+            .iter()
+            .map(|mri| json!({"mri": mri, "time": SENT}))
+            .collect();
+        let mut account = account(vec![(
+            1,
+            chain(
+                &container,
+                &root,
+                &[message(
+                    &id,
+                    json!({
+                        "messageType": long(2 * MAX_NAME_CHARS),
+                        "content": long(TEXT_CHARS),
+                        "imDisplayName": long(2 * MAX_NAME_CHARS),
+                        "creator": long(2 * MAX_ID_CHARS),
+                        "properties": {
+                            "composetime": SENT,
+                            "edittime": SENT,
+                            "subject": long(2 * MAX_NAME_CHARS),
+                            "files": vec![json!({"fileName": long(1_000)}); 3 * MAX_ATTACHMENTS],
+                            "emotions": [{"key": long(2 * msgarc_protocol::MAX_REACTION_KEY_CHARS), "users": users}],
+                        },
+                    }),
+                )],
+            ),
+        )]);
         account.offer_conversation(
             1,
-            conversation(json!({"id": MEETING, "threadProperties": {"topic": "\u{1}".repeat(2 * MAX_NAME_CHARS)}})),
+            conversation(
+                json!({"id": container, "threadProperties": {"topic": long(2 * MAX_NAME_CHARS)}}),
+            ),
         );
-        let item = only_item(&account);
-        let line = serde_json::to_string(&Record::Item(Box::new(item.clone()))).unwrap();
+        for mri in &mris {
+            account.offer_profile(1, profile(mri, &long(2 * MAX_NAME_CHARS)));
+        }
+        let fetched = account.fetch(&Guard::default());
+        let [Record::Item(item)] = <[Record<Value>; 1]>::try_from(fetched.records).unwrap() else {
+            panic!("not an item")
+        };
+        let line = serde_json::to_string(&Record::Item(item.clone())).unwrap();
         assert!(
             line.len() < msgarc_protocol::MAX_LINE_BYTES,
             "{} bytes",
@@ -1559,11 +1643,25 @@ mod tests {
         );
         assert_eq!(item.text.chars().count(), TEXT_CHARS);
         let chars = |text: &str| text.chars().count();
+        assert_eq!(chars(&item.id), 2 * MAX_ID_CHARS + 1);
+        assert_eq!(chars(&item.container.id), MAX_ID_CHARS);
+        assert_eq!(
+            chars(item.reply_to.as_deref().unwrap()),
+            2 * MAX_ID_CHARS + 1
+        );
         assert_eq!(chars(&item.sender.name), MAX_NAME_CHARS);
         assert_eq!(chars(item.sender.id.as_deref().unwrap()), MAX_ID_CHARS);
         assert_eq!(chars(item.title.as_deref().unwrap()), MAX_NAME_CHARS);
         assert_eq!(
             chars(item.container.name.as_deref().unwrap()),
+            MAX_NAME_CHARS
+        );
+        assert_eq!(
+            chars(
+                item.extra.as_ref().unwrap()["message_type"]
+                    .as_str()
+                    .unwrap()
+            ),
             MAX_NAME_CHARS
         );
         assert_eq!(item.attachments.len(), MAX_ATTACHMENTS);
@@ -1572,6 +1670,28 @@ mod tests {
                 .iter()
                 .all(|file| chars(&file.name) == MAX_ATTACHMENT_NAME_CHARS)
         );
+        // The reactions that fit, the first in their order, each with its fields at their longest.
+        let reactions = item.reactions.as_deref().unwrap();
+        assert!(
+            (1..mris.len()).contains(&reactions.len()),
+            "{}",
+            reactions.len()
+        );
+        for (reaction, mri) in reactions.iter().zip(&mris) {
+            assert_eq!(
+                chars(&reaction.key),
+                msgarc_protocol::MAX_REACTION_KEY_CHARS
+            );
+            assert_eq!(
+                reaction.sender.id.as_deref(),
+                Some(&*first(mri, MAX_ID_CHARS))
+            );
+            assert_eq!(
+                chars(reaction.sender.name.as_deref().unwrap()),
+                MAX_NAME_CHARS
+            );
+        }
+        assert_eq!(fetched.cut_reactions, 1);
     }
 
     #[test]

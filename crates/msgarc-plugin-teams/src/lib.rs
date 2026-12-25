@@ -166,6 +166,10 @@ impl Cache {
             ),
             ("texts cut at the longest an item may hold", fetched.cut),
             (
+                "items whose reactions were cut at the most an item may hold",
+                fetched.cut_reactions,
+            ),
+            (
                 "messages left out for a conversation id or message id that is empty or longer than 1,000 characters",
                 fetched.unnamed,
             ),
