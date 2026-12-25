@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | `path` | required | Folder whose `*.jsonl` files are read in name order |
 //! | `kind` | `"chat"` | The source kind that `describe` answers |
-//! | `restrictions` | `[]` | The restrictions that `describe` answers |
+//! | `restrictions` | `[]` | The restrictions that `describe` answers, a list of names. Any other value fails every request |
 //! | `cursor_every` | 1000 | A cursor follows at least this many lines |
 //! | `synthetic_ids` | false | Lines are items without `id`; one is built from container, time, sender and text |
 //! | `read` | false | The plugin answers `read`: it adds the `id` of each item as its `ref`, and the text it answers is that of the last line with the `id` |
@@ -62,6 +62,13 @@ fn run() -> Result<(), String> {
     if !config["labels"].is_null() {
         return Err("the key labels is called restrictions".into());
     }
+    // Refused for every op: read as no restrictions, a value of another type would store the items
+    // without them.
+    let restrictions: Vec<String> = match config.get("restrictions") {
+        None => Vec::new(),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| "restrictions must be a list of names")?,
+    };
     let rules = rules(config)?;
     let mut out = Output {
         out: std::io::stdout().lock(),
@@ -76,8 +83,7 @@ fn run() -> Result<(), String> {
                     .map_or(PROTOCOL_VERSION, |p| p as u32),
                 name: "jsonl".to_string(),
                 kind: config["kind"].as_str().unwrap_or("chat").to_string(),
-                restrictions: serde_json::from_value(config["restrictions"].clone())
-                    .unwrap_or_default(),
+                restrictions,
                 capabilities: Capabilities {
                     incremental: true,
                     deletes: true,

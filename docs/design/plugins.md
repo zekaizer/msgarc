@@ -143,7 +143,7 @@ Adding email involves three tasks: removing the quoted body of earlier mails (th
 |---|---|---|
 | `path` | required | The folder with the `*.jsonl` files |
 | `kind` | `"chat"` | The source kind that `describe` answers |
-| `restrictions` | `[]` | The restrictions that `describe` answers |
+| `restrictions` | `[]` | The restrictions that `describe` answers, a list of names. Any other value fails every request, `describe` included, so that no item is stored without the restrictions meant for it. The reason is in the source's log, `plugin-<source name>.log` |
 | `cursor_every` | 1000 | A cursor follows at least this many lines |
 | `categories` | `[]` | Rules that give an item its [category](#categories): `{ category = "auto/bot", sender = "..." }` or `text = "..."`, a part of the sender name or of the text, as written. The first rule that matches decides; an item that none matches keeps the `category` of its line. With rules, the plugin answers `annotate`. A category that a rule gave stays when the rule is taken away, because the stored record carries it like one of its own line; `--full` states every item from its line again |
 | `synthetic_ids` | false | The lines are items without `id`. The plugin builds the `id` from a hash of container, time, sender and text, plus an ordinal among identical lines of one batch. The plugin places a cursor only between batches |

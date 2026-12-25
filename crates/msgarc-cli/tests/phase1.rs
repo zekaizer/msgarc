@@ -1460,6 +1460,29 @@ fn jsonl_restrictions_reach_the_archive() {
 }
 
 #[test]
+fn jsonl_restrictions_that_are_not_a_list_of_names_fail_the_run_before_anything_is_stored() {
+    for wrong in ["restrictions = 'corp'", "restrictions = ['corp', 1]"] {
+        let world = World::new();
+        world.configure("", wrong);
+        world.write("a.jsonl", &[item("1", "하나")]);
+        assert_run_fails(&world, "exited with code 1", 0);
+        let said = std::fs::read_to_string(world.data().join("logs/plugin-chat-main.log")).unwrap();
+        assert!(
+            said.contains("restrictions must be a list of names"),
+            "{wrong}: {said}"
+        );
+
+        world.configure("", "restrictions = ['corp']");
+        world.msgarc(&["run"]).ok();
+        assert_eq!(world.items(), 1, "the list form is read");
+        assert_eq!(
+            world.count("SELECT restriction_mask FROM sources"),
+            world.count("SELECT 1 << id FROM restrictions WHERE name = 'corp'")
+        );
+    }
+}
+
+#[test]
 fn the_name_restrictions_had_in_protocol_1_is_refused_wherever_it_would_be_ignored() {
     // An item that still says `labels`: ignoring the field would show what it hides.
     let world = World::new();
