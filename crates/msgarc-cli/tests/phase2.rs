@@ -347,6 +347,78 @@ fn r15_stop_ends_the_job_at_its_last_commit_and_a_rerun_completes_it() {
     );
 }
 
+/// Waits for the pid that a plugin script renamed into place at `pid_file`.
+fn plugin_pid(pid_file: &std::path::Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pid_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the plugin did not write its pid"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Sends `msgarc stop` and fails unless it returns within a minute. On failure the daemon is killed and
+/// `release` is created, which ends the processes of the plugin script.
+fn stop_within_a_minute(world: &World, release: &std::path::Path) {
+    let mut stop = world.spawn(&["stop"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if let Some(status) = stop.try_wait().unwrap() {
+            assert!(status.success(), "stop failed with {status}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = stop.kill();
+    let _ = stop.wait();
+    world.kill_daemon();
+    std::fs::write(release, "").unwrap();
+    panic!("stop waited for the plugin");
+}
+
+#[test]
+fn r15_stop_ends_a_plugin_that_closed_its_output_and_does_not_exit() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("plugin.pid");
+    let release = world.dir.path().join("release");
+    let body = format!(
+        "{DESCRIBE}{}{}print(json.dumps({{\"type\": \"cursor\", \"value\": 2}}))\n{}print(json.dumps({{\"type\": \"done\"}}), flush=True)\nos.close(1)\nopen({pid:?} + \".tmp\", \"w\").write(str(os.getpid()))\nos.replace({pid:?} + \".tmp\", {pid:?})\nwhile not os.path.exists({release:?}):\n    time.sleep(0.01)\n",
+        python_item("1"),
+        python_item("2"),
+        python_item("3"),
+        pid = pid_file.to_str().unwrap(),
+        release = release.to_str().unwrap(),
+    );
+    // The idle timeout is an hour, far beyond the minute that stop is given.
+    let Some(source) = python_source(&world, "lingers", &body, "idle_timeout_minutes = 60") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    world.run_queued(&[]).ok();
+    let plugin = plugin_pid(&pid_file);
+
+    stop_within_a_minute(&world, &release);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process_alive(plugin) {
+        assert!(Instant::now() < deadline, "the plugin was left running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(world.last_ingest().0, "cancelled");
+    assert_eq!(
+        world.items(),
+        2,
+        "the items after the last cursor wait for a successful exit and are discarded"
+    );
+}
+
 #[test]
 fn a_client_that_sends_nothing_is_disconnected_and_others_are_served() {
     use msgarc_core::platform::control;

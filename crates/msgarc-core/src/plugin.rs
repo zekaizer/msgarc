@@ -352,10 +352,7 @@ impl<'a> ProcessPlugin<'a> {
         let mut number = 0;
         let mut last_output = Instant::now();
         let read = loop {
-            if self
-                .cancel
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-            {
+            if cancelled(self.cancel) {
                 break Err(Error::Cancelled);
             }
             let idle_left = self.idle_timeout.saturating_sub(last_output.elapsed());
@@ -382,8 +379,18 @@ impl<'a> ProcessPlugin<'a> {
             }
         };
         let status = match read {
-            Ok(()) => wait_until(&mut child, Instant::now().checked_add(self.idle_timeout))
-                .ok_or(Error::Plugin(PluginError::Idle(self.idle_timeout))),
+            Ok(()) => wait_until(
+                &mut child,
+                Instant::now().checked_add(self.idle_timeout),
+                self.cancel,
+            )
+            .ok_or_else(|| {
+                if cancelled(self.cancel) {
+                    Error::Cancelled
+                } else {
+                    Error::Plugin(PluginError::Idle(self.idle_timeout))
+                }
+            }),
             Err(error) => Err(error),
         };
         if status.is_err() {
@@ -498,7 +505,7 @@ impl Drop for Running {
         self.input = None;
         // A plugin that answered everything ends with its input.
         let deadline = Instant::now() + Duration::from_secs(1);
-        if wait_until(&mut self.child, Some(deadline)).is_none() {
+        if wait_until(&mut self.child, Some(deadline), None).is_none() {
             self.group.terminate(&mut self.child);
         }
     }
@@ -545,13 +552,24 @@ fn refuse_labels(number: u64, line: &str) -> Result<()> {
 /// How often a call that waits for the plugin looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
-/// Waits for the child to exit. None when it is still running at the deadline; no deadline waits
-/// for as long as it takes.
-fn wait_until(child: &mut std::process::Child, deadline: Option<Instant>) -> Option<ExitStatus> {
+fn cancelled(flag: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    flag.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Waits for the child to exit. None when it is still running at the deadline or once `cancel` is
+/// set; no deadline waits for as long as it takes.
+fn wait_until(
+    child: &mut std::process::Child,
+    deadline: Option<Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<ExitStatus> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if deadline.is_none_or(|deadline| Instant::now() < deadline) => {
+            Ok(None)
+                if deadline.is_none_or(|deadline| Instant::now() < deadline)
+                    && !cancelled(cancel) =>
+            {
                 std::thread::sleep(Duration::from_millis(5))
             }
             _ => return None,
