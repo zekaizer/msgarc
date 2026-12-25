@@ -607,10 +607,14 @@ fn read_log(
     }
 }
 
+/// The highest sequence of LevelDB: an internal key holds it in 56 bits.
+const MAX_SEQUENCE: u64 = (1 << 56) - 1;
+
 /// Offers the entries of one write batch: sequence (8 LE), count (4 LE), then per entry a tag
 /// (1 put, 0 delete), the key and, for a put, the value, each a varint32 length and the bytes. Entry
-/// `i` has sequence `sequence + i`. A batch that does not parse, or holds another number of entries
-/// than its count, fails: its record is log damage.
+/// `i` has sequence `sequence + i`. A batch that does not parse, holds another number of entries
+/// than its count, or gives an entry a sequence past `MAX_SEQUENCE`, fails: its record is log
+/// damage.
 fn batch(
     record: &[u8],
     keep: fn(&[u8]) -> bool,
@@ -619,6 +623,10 @@ fn batch(
     let mut entries = Fields(record);
     let sequence = u64::from_le_bytes(entries.take(8)?.try_into().unwrap());
     let count = u32::from_le_bytes(entries.take(4)?.try_into().unwrap());
+    let last = sequence.checked_add(u64::from(count).saturating_sub(1));
+    if last.is_none_or(|last| last > MAX_SEQUENCE) {
+        return Err("a batch with sequences past the highest of LevelDB".to_owned());
+    }
     for i in 0..u64::from(count) {
         let tag = entries.take(1)?[0];
         let key = entries.bytes()?;
@@ -1263,7 +1271,7 @@ pub(crate) mod tests {
         // A batch of one put of filler 0, with a sequence after every write of the dataset.
         let key = filler(0.0);
         let batch = [
-            &u64::MAX.to_le_bytes()[..],
+            &MAX_SEQUENCE.to_le_bytes()[..],
             &1u32.to_le_bytes(),
             &[1, u8::try_from(key.len()).unwrap()],
             &key,
@@ -1285,6 +1293,39 @@ pub(crate) mod tests {
         // Tag 9: the previous log number, a log that a flush had not finished with.
         append_edit(&leveldb, &[9, 4]);
         assert_eq!(value(&leveldb), b"late");
+    }
+
+    #[test]
+    fn a_batch_whose_sequences_pass_the_highest_of_leveldb_does_not_read() {
+        let key = filler(0.0);
+        let put = [
+            &[1, u8::try_from(key.len()).unwrap()][..],
+            &key,
+            &[4],
+            b"late",
+        ]
+        .concat();
+        let batch_of = |sequence: u64, count: u32| {
+            [
+                &sequence.to_le_bytes()[..],
+                &count.to_le_bytes(),
+                &put.repeat(count as usize),
+            ]
+            .concat()
+        };
+        let highest = MAX_SEQUENCE;
+        let mut newest = BTreeMap::new();
+        assert_eq!(
+            batch(&batch_of(highest - 1, 2), everything, &mut newest),
+            Ok(())
+        );
+        assert_eq!(newest[&key[..]].sequence, highest);
+        for (sequence, count) in [(highest, 2), (highest + 1, 1), (u64::MAX, 2)] {
+            assert!(
+                batch(&batch_of(sequence, count), everything, &mut newest).is_err(),
+                "{sequence} and {count}"
+            );
+        }
     }
 
     #[test]
