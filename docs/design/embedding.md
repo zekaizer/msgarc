@@ -22,7 +22,7 @@ Kim Cheolsu: Got it
 
 - A line is `sender: text`, or `sender: [title] text` for an item with a title. The header's date is the local date of the first item.
 - A chunk is at most `max_chars` plus 200 characters long. The header cuts the source name to 40 characters and the container name to 100. Before each piece of a split item, the sender is cut to 40 characters and the title to `max_chars / 4`.
-- `text_hash` is the blake3 of the text format version and the chunk text. The text format version changes only when the text built from the same items changes; `chunker_version` also changes when only the grouping rules change, and a chunk whose text stays the same then keeps its vector. The chunk text is not stored. To embed a chunk, the stage runs the same rules on the chunk's items and takes the piece whose hash is the stored one; this also finds the right piece of a split item.
+- `text_hash` is the blake3 of the text format version and the chunk text. The text format version changes only when the text built from the same items changes; `chunker_version` also changes when only the grouping rules change, and a chunk whose text stays the same then keeps its vector. The chunk text is not stored. To embed a chunk, the stage runs the same rules on the chunk's items and takes the piece whose hash is the stored one; this also finds the right piece of a split item. Within one batch the rules run once for each set of items, so the pieces of a split item in a batch cost one run, and splitting an item takes time linear in its length.
 - Re-chunking: if a container's `dirty_from_ms` is T, the chunks from the start of the session that contains the item just before T through the end of the container are deleted and rebuilt, and then the mark is cleared. One container is one transaction. The session start is the first point, scanning backward from T, where the gap exceeds the limit.
 - Re-chunking changes the ids of chunk rows. A chunk with the same content has the same `text_hash` and reuses its vector. Nothing therefore depends on chunk ids.
 - A fingerprint of the chunking settings (`session_gap_minutes`, `max_chars`, `chunker_version`, the time zone) is kept in `meta`. When the fingerprint changes, the embed stage re-chunks every container. A chunk with the same content has the same `text_hash`, so its vector is not requested again.
@@ -86,7 +86,7 @@ pub trait Embedder: Send + Sync {
 
 - In the code the contract is split in two. `embed::Endpoint` is one request, with no retries; `HttpEndpoint` on ureq is its one implementation, and tests inject fakes. `embed::Embedder` wraps an endpoint with the prefixes, the request rate, the retries, the normalization, the `dim` cut and `model_id`. The daemon's embedders share one `embed::Pace`, the turns of `requests_per_minute`.
 - Documents and queries are separate because the query-side format differs per model. Qwen3 adds an instruction to queries only, and the e5 family uses the `query:` and `passage:` prefixes. The OpenAI-compatible API does not distinguish queries from documents, so the host prepends `query_prefix` and `doc_prefix` before sending.
-- `model_id` is built from the model name, the dimension, and a hash of the two prefixes. Example: `qwen3-embedding-0.6b/1024/3f9a`. If any of them changes, it is treated as a different space.
+- `model_id` is built from the model name, the dimension, and a hash of the two prefixes. Example: `qwen3-embedding-0.6b/1024/3f9a`. If any of them changes, it is treated as a different space, except a dimension that the endpoint changes while `dim = 0`: that is a model change ([R30](#model-change-detection-r30)).
 - The dimension is read from the first response. If `dim` is set, the host keeps only the first N dimensions and normalizes again. This reduction is used only with models trained for dimension reduction (MRL).
 - The host L2-normalizes the vectors it receives. It does not rely on the server normalizing them.
 - The response is validated. The number of vectors must equal the number of inputs, the dimension must be constant, and the values must be finite. On a mismatch the batch fails.
@@ -118,8 +118,9 @@ Shared serving can swap the model under the same name. When vectors from differe
 
 - At start, the embed stage embeds a few fixed sentences and compares them with the vectors stored in `meta`. If none are stored, it stores them.
 - If the cosine is below 0.99, that `model_id` is marked as changed. Against the local llama.cpp server with Qwen3-Embedding-0.6B the same text alone and inside a batch had cosine 0.9996, so 0.99 leaves room for batching noise and still catches a different model.
+- With `dim = 0` the endpoint decides the dimension. When the stored `model_id` names the same model and prefixes with another dimension than the endpoint now answers with, the stage marks the stored `model_id` as changed before it stores anything for the new one. `meta` keeps the `dim` setting that the stored `model_id` was made with, so that setting `dim` in the configuration still makes a different space, which the stage embeds without `--reembed`. An archive from before that setting was kept counts as made with `dim = 0`.
 - Once marked as changed, the embed stage ends in failure, semantic search falls back to `unavailable`, and `status` shows the reason.
-- `msgarc run embed --reembed` deletes the vectors of that `model_id` and builds them again. They are not rebuilt automatically, so that a full re-embedding load is never put on a shared server without the user knowing.
+- `msgarc run embed --reembed` deletes the vectors of that `model_id` and builds them again; after a change of dimension it builds those of the new `model_id`. They are not rebuilt automatically, so that a full re-embedding load is never put on a shared server without the user knowing.
 - The daemon makes the same comparison before the first semantic search after startup and after each job that ran the embed stage, in one request, and keeps the result until the next such job. A comparison that is not answered, or not sent for want of a turn, is made again by the next search.
 
 ### Content sent to the endpoint (R29)
@@ -160,15 +161,17 @@ When embedding is first turned on, all accumulated chunks have to be sent. On a 
 - Requests go one at a time; `concurrency` accepts only 1, since parallel requests are not built.
 - If `requests_per_minute` is set, the host keeps the requests per minute at or below it, those of the embed stage and of searches together. The embed stage waits for its turn; a search waits only as long as `query_timeout_ms` allows ([Availability](#availability)).
 - If `max_runtime_minutes` is set, the stage stops after that time. The next run continues. This is used to restrict server use to night hours.
-- `status` shows the model, the number of remaining chunks, the chunks per minute of the last run that embedded any, and why semantic search is unavailable.
+- `status` shows the model, the number of remaining chunks, the chunks per minute of the last run that embedded any, and why semantic search is unavailable: a changed model, else the reason the last semantic search answered with keyword results only, such as a refusal of the endpoint, a timeout, no turn under `requests_per_minute` or a failed read of the vectors. That reason stays until a search ranks by meaning again ([Availability](#availability)).
 
 ### Availability
 
 - If the endpoint does not respond, search falls back to keyword only (`unavailable`).
+- A query vector whose dimension differs from that of the index is not compared with it: search falls back to keyword only (`unavailable`).
 - The time limit for query embedding is `query_timeout_ms`. Past it, only keyword results are returned.
-- The limit includes the wait for a turn under `requests_per_minute`, for the query and for the model check a search waits for. When the next turn comes later than the limit, nothing is sent: the search answers at once with keyword results (`unavailable`), and the turn stays free for the requests after it.
+- The limit is one per search, counted from the start of its semantic half: the model check a search waits for and its query share it, each with its wait for a turn under `requests_per_minute`, and the query gets what the check left. When the next turn comes later than what is left, or nothing is left, nothing is sent: the search answers at once with keyword results (`unavailable`), and the turn stays free for the requests after it. Loading the vector index after the query vector is not part of the limit ([Vector index](#vector-index)).
 - When the turns are at least `query_timeout_ms` apart (60,000 / `requests_per_minute` ms, rounded up; 20 requests a minute or fewer at the default 3,000 ms), the search that makes the model comparison answers with keyword results, although the model is the same: the comparison takes a turn, and the query's turn is the next one. The searches after it need only the query's turn, and get it once they come more than the interval less `query_timeout_ms` after the comparison's turn: 57 s at one request a minute. What counts is time, not the number of searches, since a refused search takes no turn. After a job that ran the embed stage, the comparison's own turn is at the earliest the one after the stage's last request. A query whose vector is kept needs no turn.
 - At such a rate, an embed stage with chunks left to send takes its next turn as soon as a request returns. A search between two of its requests then gets no turn, and one during a request only when that request has run longer than the interval less `query_timeout_ms`.
+- The daemon writes the reason a search answered with keyword results only to `daemon.log`, once for a reason that repeats from search to search: a search with another reason, or one that ranked by meaning, comes before the same reason is written again. `status` shows the last such reason.
 - The daemon keeps the vectors of the 256 most recent queries in memory. An LLM agent searches for the same query several times. The cache is cleared when `model_id` changes.
 - With local serving on a laptop, the serving program must be running at the scheduled time. If it is not, the embed stage is recorded as failed and the scheduler retries.
 
@@ -209,9 +212,9 @@ The index is two tables.
 
 Search proceeds in the following order.
 
-1. Select the chunks that satisfy the conditions from the chunk table. Chunks of sources blocked by the scope are removed, and the source, source kind, container and time range filters are applied. This step completes in memory.
+1. Select the chunks that satisfy the conditions from the chunk table. Chunks of sources blocked by the scope are removed, and the source, source kind, container and time range filters are applied, the time range to the span of the chunk. This step completes in memory.
 2. Score only the vectors of the selected chunks, with an int8 dot product.
-3. Take candidates 200 at a time in score order and check them in the database. Chunks that contain a hidden item are removed, the sender filter is applied, and the score is recomputed with the f32 vector.
+3. Take candidates 200 at a time in score order and check them in the database. Chunks that contain a hidden item are removed, a chunk is kept only when one of its items meets the time range, sender, recipient and folder filters at once, and the score is recomputed with the f32 vector. That item, the first in container order, is the anchor of a hit that the chunk makes by meaning alone ([Search](search.md#procedure), step 5).
 4. Repeat step 3 until 100 chunks have passed or the candidates run out.
 
 The reasons for this order are as follows.
@@ -220,7 +223,7 @@ The reasons for this order are as follows.
 - The top 10 selected with int8 alone had recall@10 of 0.988. Rescoring the top 20 or more with f32 gave 1.000. Binary quantization, which keeps only the sign, reached 0.964 even when rescoring 400, so it is not used.
 - The benefit of int8 is memory. Speed was similar. A single-threaded full scan took 37.9 ms for f32 and 32.1 ms for int8 at 100,000 vectors, and 110.1 ms and 96.5 ms at 300,000.
 - Loading the index takes about 0.1 seconds per 50,000 vectors. This is the measured time to read them from SQLite.
-- When the embed stage finishes, the index is dropped and loaded again on the next search. There is no incremental update.
+- When the embed stage finishes, the index is dropped and loaded again on the next search. There is no incremental update. A search that began before the drop reads the archive as it was before the stage ended: the index it loads serves that search alone and is not kept.
 - The means that reduces memory and time the most is dimension reduction (`dim`). Both are proportional to the dimension.
 
 Measurement conditions and limits are as follows.

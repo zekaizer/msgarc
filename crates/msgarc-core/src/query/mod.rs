@@ -8,7 +8,10 @@ mod contract;
 mod cursor;
 mod eval;
 mod excerpt;
+mod fusion;
+mod lines;
 mod plan;
+mod read;
 mod scope;
 mod senders;
 mod would_match;
@@ -36,16 +39,11 @@ pub(crate) use scope::allowed;
 pub(crate) use senders::KeptNames;
 pub use senders::unmatched_self_names;
 
-use budget::{budget, chars, fit, fitting};
-use contract::{
-    ContainerRef, ContainerSummary, ContainersResult, LineReaction, LineRecipient, MAX_REACTIONS,
-    MAX_RECIPIENTS, MAX_TEXT_CHARS, Matched, QueryResult, RangeResult, SearchHit, Semantic,
-    SourceSummary, SourcesArgs, SourcesResult,
-};
-use cursor::parse_cursor;
+use budget::fit;
+use contract::{ContainerRef, Matched, QueryResult, SearchHit, Semantic, SourcesArgs};
 use eval::{EvalScore, Ranking};
 use excerpt::{cut, match_start, match_terms};
-use plan::{Plan, Query, bounded, categories, query_words};
+use plan::{Plan, Query, categories, query_words};
 use scope::{SourceInfo, VISIBLE, Visible, visible};
 use senders::SenderNames;
 use would_match::changes;
@@ -73,6 +71,10 @@ pub trait SemanticSource {
         store: &Store,
         query: &str,
     ) -> std::result::Result<(Vec<f32>, std::sync::Arc<search::vector::VectorIndex>), String>;
+
+    /// How the semantic half of a search ended: None when it ranked chunks, else why the search
+    /// answers with keyword results only.
+    fn report(&self, failure: Option<&str>);
 }
 
 impl Archive<'_> {
@@ -137,18 +139,6 @@ impl Archive<'_> {
         }
         Ok(Some(scores))
     }
-}
-
-/// Each ranking contributes `1 / (RRF_K + rank)` to a unit's fused score.
-const RRF_K: f64 = 60.0;
-/// Items and chunks each ranking contributes to the fusion.
-const CANDIDATES: usize = 100;
-
-/// What one search hit is made of: a chunk, or a single item that is in no usable chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Unit {
-    Chunk(i64),
-    Item(i64),
 }
 
 /// The columns `ItemRow::read` takes, from `items i`.
@@ -307,99 +297,6 @@ impl Archive<'_> {
         ))
     }
 
-    /// The line of `row`, whose text starts at its character `start`, which is inside it or 0.
-    fn line(&self, row: &ItemRow, hit: bool, start: usize) -> QueryResult<Line> {
-        let begin = row
-            .text
-            .char_indices()
-            .nth(start)
-            .map_or(row.text.len(), |(at, _)| at);
-        let (text, more) = cut(&row.text[begin..]);
-        let whole = start == 0 && !more;
-        let (sender, cut_sender) = cut(row.sender.as_deref().unwrap_or(""));
-        let title = row.title.as_deref().map(cut);
-        let mut statement = self.store.conn().prepare_cached(
-            "SELECT role, name, address FROM item_recipients WHERE item_id = ?1 ORDER BY pos LIMIT ?2",
-        )?;
-        let mut recipients = statement
-            .query_map(params![row.id, MAX_RECIPIENTS as i64 + 1], |r| {
-                let role: String = r.get(0)?;
-                Ok(LineRecipient {
-                    // The schema admits to and cc only.
-                    role: if role == "cc" {
-                        msgarc_protocol::Role::Cc
-                    } else {
-                        msgarc_protocol::Role::To
-                    },
-                    name: r.get(1)?,
-                    address: if self.addresses { r.get(2)? } else { None },
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let cut_recipients = recipients.len() > MAX_RECIPIENTS;
-        recipients.truncate(MAX_RECIPIENTS);
-        let mut cut_reactor = false;
-        let mut all = 0;
-        let mut statement = self.store.conn().prepare_cached(
-            "SELECT key, count(*),
-                    json_group_array(sender_name ORDER BY coalesce(ts_ms, observed_ms), pos)
-                        FILTER (WHERE sender_name IS NOT NULL),
-                    min(ts_ms), min(observed_ms) FILTER (WHERE ts_ms IS NULL), count(*) OVER ()
-             FROM item_reactions WHERE item_id = ?1 GROUP BY key
-             ORDER BY min(coalesce(ts_ms, observed_ms)), min(pos) LIMIT ?2",
-        )?;
-        let reactions = statement
-            .query_map(params![row.id, MAX_REACTIONS as i64], |r| {
-                let names: String = r.get(2)?;
-                let names: Vec<String> =
-                    serde_json::from_str(&names).expect("json_group_array gives an array of texts");
-                let by = names
-                    .iter()
-                    .take(MAX_REACTIONS)
-                    .map(|name| {
-                        let (name, cut_name) = cut(name);
-                        cut_reactor |= cut_name;
-                        name
-                    })
-                    .collect();
-                all = r.get::<_, i64>(5)? as usize;
-                Ok(LineReaction {
-                    key: r.get(0)?,
-                    count: r.get::<_, i64>(1)? as usize,
-                    by,
-                    at: r.get::<_, Option<i64>>(3)?.map(|ms| self.ts(ms)),
-                    not_after: r.get::<_, Option<i64>>(4)?.map(|ms| self.ts(ms)),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let reactions_more = all.saturating_sub(reactions.len());
-        Ok(Line {
-            item_id: row.id,
-            source_item_id: row.src_item_id.clone(),
-            ts: self.ts(row.ts_ms),
-            sender,
-            truncated: !whole
-                || cut_sender
-                || cut_recipients
-                || cut_reactor
-                || title.as_ref().is_some_and(|(_, cut)| *cut),
-            title: title.map(|(title, _)| title),
-            text,
-            text_offset: start,
-            next_offset: more.then_some(start + MAX_TEXT_CHARS),
-            text_chars: (!whole).then(|| row.text.chars().count()),
-            recipients,
-            folder: row.folder.clone(),
-            category: row.category.clone(),
-            attachments: row.attachments.clone(),
-            edited_at: row.edited_ms.map(|ms| self.ts(ms)),
-            reactions,
-            reactions_more,
-            text_unavailable: row.unread,
-            hit,
-        })
-    }
-
     /// `row` with its text, which the row of a cold source does not hold.
     fn with_text(&self, mut row: ItemRow) -> QueryResult<ItemRow> {
         let text = self.store.text(row.id, std::mem::take(&mut row.text))?;
@@ -427,43 +324,6 @@ impl Archive<'_> {
             .optional()?
             .ok_or_else(|| QueryError::NotFound(format!("there is no item with id {id}")))?;
         self.with_text(row)
-    }
-
-    /// The chunk an item belongs to, the first part of a split item, when no item of it is hidden or
-    /// deleted.
-    fn chunk_of(&self, item: i64, deny: i64) -> QueryResult<Option<i64>> {
-        Ok(self
-            .store
-            .conn()
-            .prepare_cached(
-                "SELECT k.id FROM chunk_items ci JOIN chunks k ON k.id = ci.chunk_id
-                 WHERE ci.item_id = ?1 AND NOT EXISTS (
-                     SELECT 1 FROM chunk_items o JOIN items i ON i.id = o.item_id
-                     WHERE o.chunk_id = k.id AND (i.deleted_at IS NOT NULL OR (i.restriction_mask & ?2) != 0))
-                 ORDER BY k.part_no, k.id LIMIT 1",
-            )?
-            .query_row(params![item, deny], |row| row.get(0))
-            .optional()?)
-    }
-
-    fn text_hash(&self, chunk: i64) -> QueryResult<Vec<u8>> {
-        Ok(self
-            .store
-            .conn()
-            .prepare_cached("SELECT text_hash FROM chunks WHERE id = ?1")?
-            .query_row([chunk], |row| row.get(0))?)
-    }
-
-    /// The visible items of a chunk, in container order.
-    fn chunk_rows(&self, visible: &Visible, chunk: i64) -> QueryResult<Vec<ItemRow>> {
-        let sql = format!(
-            "SELECT {ITEM} FROM chunk_items ci JOIN items i ON i.id = ci.item_id
-             WHERE ci.chunk_id = ?3 AND {VISIBLE} ORDER BY i.ts_ms, i.seq, i.id"
-        );
-        let mut statement = self.store.conn().prepare_cached(&sql)?;
-        let rows =
-            statement.query_map(params![visible.all(), visible.deny, chunk], ItemRow::read)?;
-        self.rows(rows)
     }
 
     /// The name of a container, which the caller knows to exist.
@@ -555,7 +415,10 @@ impl Archive<'_> {
         let query = plan.query();
         let words = query.map_or_else(Vec::new, |query| query_words(query.text));
         let names = self.sender_names(&visible, args, &words)?;
-        let filter = self.item_filter(&visible, &names, args)?;
+        // `sender` may name someone of a cold source that the search covers; the words of the query
+        // are looked up in the names of the archive alone.
+        let senders = self.with_cold_senders(allow, &visible, &names, args);
+        let filter = self.item_filter(&visible, &senders, args)?;
         let searched = query.map(|query| &query.words);
         let (semantic, hits, page) = match &plan {
             Plan::Relevance { query, limit } => {
@@ -604,7 +467,7 @@ impl Archive<'_> {
         let words_in_no_text = if args.mode == Mode::All && keyword_hit {
             Vec::new()
         } else {
-            self.words_in_no_text(&visible, &words)?
+            self.words_in_no_text(&visible, &words, searched)?
         };
         // A name that a text holds as well is still a person, found by `sender`, while a container
         // name that a text holds, such as a mail subject, is found by `query` already.
@@ -620,7 +483,7 @@ impl Archive<'_> {
                 } => Some((*direction, bound)),
                 _ => None,
             };
-            self.would_match(&visible, &names, args, listing)?
+            self.would_match(&visible, &senders, args, searched, listing)?
         } else {
             Vec::new()
         };
@@ -799,21 +662,22 @@ impl Archive<'_> {
     }
 
     /// The words that the title, the text and the attachment names of no visible item hold, in any
-    /// category.
+    /// category. A word that is the whole of `searched`, the words of the request, is looked up with
+    /// them, which keep the checks of the request.
     fn words_in_no_text<'w>(
         &self,
         visible: &Visible,
         words: &[&'w str],
+        searched: Option<&search::Words>,
     ) -> QueryResult<Vec<&'w str>> {
         let everything = ItemFilter::everything(visible);
         let mut absent = Vec::new();
         for word in words {
-            if !search::has_match(
-                self.store,
-                Some(&search::Words::new(word, Mode::All)),
-                &everything,
-                None,
-            )? {
+            let alone = search::Words::new(word, Mode::All);
+            let alone = searched
+                .filter(|searched| searched.same_as(&alone))
+                .unwrap_or(&alone);
+            if !search::has_match(self.store, Some(alone), &everything, None)? {
                 absent.push(*word);
             }
         }
@@ -855,26 +719,29 @@ impl Archive<'_> {
 
     /// The changes of `args`, a request without hits, that give a keyword match: every single change
     /// that does, or else the first combined change that does. A listing passes the `page` it reads,
-    /// and a change matches only where the first page of the changed listing would hold a hit.
+    /// and a change matches only where the first page of the changed listing would hold a hit. A
+    /// change that keeps the mode looks up `searched`, the words of the request; the others share the
+    /// words of the other mode.
     fn would_match(
         &self,
         visible: &Visible,
         names: &SenderNames,
         args: &SearchArgs,
+        searched: Option<&search::Words>,
         page: Option<(Direction, usize)>,
     ) -> QueryResult<Vec<Change>> {
+        let other_mode = std::cell::OnceCell::new();
         let matches = |change: &Change| -> QueryResult<bool> {
             let changed = change.applied_to(args);
             let filter = self.item_filter(visible, names, &changed)?;
-            let words = changed
-                .query_text()
-                .map(|query| search::Words::new(query, changed.mode));
-            Ok(search::has_match(
-                self.store,
-                words.as_ref(),
-                &filter,
-                page,
-            )?)
+            let words = match changed.query_text() {
+                None => None,
+                Some(_) if changed.mode == args.mode && searched.is_some() => searched,
+                Some(query) => {
+                    Some(other_mode.get_or_init(|| search::Words::new(query, changed.mode)))
+                }
+            };
+            Ok(search::has_match(self.store, words, &filter, page)?)
         };
         let (single, combined) = changes(&self.changeable(args));
         let mut matching = Vec::new();
@@ -891,296 +758,6 @@ impl Archive<'_> {
             }
         }
         Ok(matching)
-    }
-
-    /// The `limit` best hits of `query` in `args`, whose filter is `filter`, under `ranking`, before the
-    /// size limit.
-    fn ranked(
-        &self,
-        visible: &Visible,
-        filter: &ItemFilter,
-        query: &Query,
-        args: &SearchArgs,
-        limit: usize,
-        ranking: Ranking,
-    ) -> QueryResult<(Semantic, Vec<SearchHit>)> {
-        // The semantic ranking, when embedding is on and the request wants it.
-        let mut semantic = Semantic::Disabled;
-        let mut by_meaning: Vec<i64> = Vec::new();
-        if let Some(source) = self
-            .semantic
-            .filter(|_| args.semantic && ranking != Ranking::Keyword)
-        {
-            match source.prepare(self.store, query.text) {
-                Ok((vector, index)) => {
-                    semantic = Semantic::Ok;
-                    let sources: Vec<i64> =
-                        serde_json::from_str(&filter.sources).expect("ids serialize");
-                    let containers = args.container_id.as_ref().map(OneOrMany::to_vec);
-                    let chunk_filter = search::vector::ChunkFilter {
-                        sources: &sources,
-                        containers: containers.as_deref(),
-                        from: filter.from,
-                        to: filter.to,
-                        deny: visible.deny,
-                        categories: &filter.categories,
-                        senders: filter.senders.as_deref(),
-                        item: filter.item(),
-                    };
-                    // A failing semantic half leaves the keyword hits.
-                    match index.search(self.store, &vector, &chunk_filter, CANDIDATES) {
-                        Ok(chunks) => {
-                            by_meaning = chunks.into_iter().map(|(chunk, _)| chunk).collect()
-                        }
-                        Err(_) => semantic = Semantic::Unavailable,
-                    }
-                }
-                Err(_) => semantic = Semantic::Unavailable,
-            }
-        }
-        let fusing = semantic == Semantic::Ok;
-        // More than `limit` even without fusion: a unit that folds into an earlier hit takes no place.
-        let found = if ranking == Ranking::Semantic {
-            Vec::new()
-        } else {
-            search::keyword_search(self.store, &query.words, filter, CANDIDATES)?
-        };
-        let matched: HashSet<i64> = found.iter().map(|hit| hit.id).collect();
-        let terms = match_terms(query.text);
-
-        // Fusion units, each with its best keyword rank and its semantic rank.
-        let mut units: Vec<Unit> = Vec::new();
-        let mut keyword_rank: std::collections::HashMap<Unit, usize> = Default::default();
-        for (rank, hit) in found.iter().enumerate() {
-            let unit = if fusing {
-                self.chunk_of(hit.id, visible.deny)?
-                    .map_or(Unit::Item(hit.id), Unit::Chunk)
-            } else {
-                Unit::Item(hit.id)
-            };
-            if let std::collections::hash_map::Entry::Vacant(slot) = keyword_rank.entry(unit) {
-                slot.insert(rank);
-                units.push(unit);
-            }
-        }
-        let semantic_rank: std::collections::HashMap<Unit, usize> = by_meaning
-            .iter()
-            .enumerate()
-            .map(|(rank, chunk)| (Unit::Chunk(*chunk), rank))
-            .collect();
-        for chunk in &by_meaning {
-            if !keyword_rank.contains_key(&Unit::Chunk(*chunk)) {
-                units.push(Unit::Chunk(*chunk));
-            }
-        }
-        let score = |unit: &Unit| {
-            let part =
-                |rank: Option<&usize>| rank.map_or(0.0, |rank| 1.0 / (RRF_K + *rank as f64 + 1.0));
-            part(keyword_rank.get(unit)) + part(semantic_rank.get(unit))
-        };
-        // Stable: a tie keeps the keyword order, then the semantic order.
-        units.sort_by(|a, b| score(b).total_cmp(&score(a)));
-        let mut seen_texts = HashSet::new();
-        // The hit that shows each item as a line.
-        let mut shown: std::collections::HashMap<i64, usize> = Default::default();
-        // Where the line of each item that matched starts: once per item, which windows can share.
-        let mut starts: std::collections::HashMap<i64, usize> = Default::default();
-        let mut hits: Vec<SearchHit> = Vec::new();
-        for unit in units {
-            if hits.len() == limit {
-                break;
-            }
-            let rows = match unit {
-                Unit::Item(id) => {
-                    let row = self.item(visible, id)?;
-                    self.window(visible, &row, 2, 2)?
-                }
-                Unit::Chunk(chunk) => {
-                    // Units with the same text are one.
-                    if !seen_texts.insert(self.text_hash(chunk)?) {
-                        continue;
-                    }
-                    self.chunk_rows(visible, chunk)?
-                }
-            };
-            let Some(first) = rows.first() else { continue };
-            let anchor = match unit {
-                Unit::Item(id) => rows.iter().find(|row| row.id == id).unwrap_or(first),
-                Unit::Chunk(_) => found
-                    .iter()
-                    .find_map(|hit| rows.iter().find(|row| row.id == hit.id))
-                    .unwrap_or(first),
-            };
-            let mut how = Vec::new();
-            if keyword_rank.contains_key(&unit) {
-                how.push(Matched::Keyword);
-            }
-            if semantic_rank.contains_key(&unit) {
-                how.push(Matched::Semantic);
-            }
-            // A unit whose anchor an earlier hit shows adds its rankings to that hit, so that no hit
-            // grows past its window and a run of matches does not take every place of the limit.
-            if let Some(&earlier) = shown.get(&anchor.id) {
-                let matched = &mut hits[earlier].matched;
-                matched.extend(how);
-                matched.sort();
-                matched.dedup();
-                continue;
-            }
-            for row in &rows {
-                shown.entry(row.id).or_insert(hits.len());
-            }
-            let (source, kind) = self.source_of(visible, anchor);
-            hits.push(SearchHit {
-                anchor_item_id: anchor.id,
-                matched: how,
-                source,
-                kind,
-                container: self.container_ref(anchor.container_id)?,
-                ts_start: self.ts(first.ts_ms),
-                ts_end: self.ts(rows.last().map_or(first.ts_ms, |last| last.ts_ms)),
-                lines: rows
-                    .iter()
-                    .map(|row| {
-                        let hit = matched.contains(&row.id);
-                        let start = if hit {
-                            *starts
-                                .entry(row.id)
-                                .or_insert_with(|| match_start(&row.text, &terms))
-                        } else {
-                            0
-                        };
-                        self.line(row, hit, start)
-                    })
-                    .collect::<QueryResult<_>>()?,
-            });
-        }
-        Ok((semantic, hits))
-    }
-
-    pub fn context(&self, allow: &Allow, args: &ContextArgs) -> QueryResult<ContextResult> {
-        let visible = self.visible(allow)?;
-        let anchor = self.item(&visible, args.item_id)?;
-        let offset = args.offset.unwrap_or(0) as usize;
-        if offset > 0 && anchor.unread {
-            return Err(QueryError::NotFound(format!(
-                "the text of item {} cannot be read now",
-                anchor.id
-            )));
-        }
-        if offset > 0 {
-            let length = anchor.text.chars().count();
-            if offset >= length {
-                return Err(QueryError::BadArgument(format!(
-                    "offset {offset} is not inside the text of item {}, which has {length} characters: \
-                     pass a smaller offset, such as the next_offset of its line, or 0 to read from the start",
-                    anchor.id
-                )));
-            }
-        }
-        let rows = if args.thread {
-            self.thread(&visible, &anchor)?
-        } else {
-            let before = bounded(args.before, 10, 0, 100);
-            let after = bounded(args.after, 10, 0, 100);
-            self.window(&visible, &anchor, before, after)?
-        };
-        let (source, kind) = self.source_of(&visible, &anchor);
-        let mut result = ContextResult {
-            item_id: anchor.id,
-            source,
-            kind,
-            container: self.container_ref(anchor.container_id)?,
-            items: Vec::new(),
-            truncated: false,
-        };
-        let mut lines: Vec<Line> = rows
-            .iter()
-            .map(|row| self.line(row, false, if row.id == anchor.id { offset } else { 0 }))
-            .collect::<QueryResult<_>>()?;
-        // Over the limit, the items farthest from the reference item go first.
-        let budget = budget(&result);
-        let sizes: Vec<usize> = lines.iter().map(|line| chars(line) + 1).collect();
-        let at = rows.iter().position(|row| row.id == anchor.id).unwrap_or(0);
-        let (mut low, mut high) = (0, lines.len());
-        let mut used: usize = sizes.iter().sum();
-        while used > budget && high - low > 1 {
-            if at - low > high - 1 - at {
-                used -= sizes[low];
-                low += 1;
-            } else {
-                used -= sizes[high - 1];
-                high -= 1;
-            }
-        }
-        result.truncated = high - low < lines.len();
-        lines.truncate(high);
-        lines.drain(..low);
-        result.items = lines;
-        Ok(result)
-    }
-
-    /// The reply ancestors and descendants of `anchor` and `anchor` itself, in container order. A
-    /// link to an item that is missing, deleted or hidden ends the walk in that direction.
-    fn thread(&self, visible: &Visible, anchor: &ItemRow) -> QueryResult<Vec<ItemRow>> {
-        const MAX: usize = 200;
-        let conn = self.store.conn();
-        let parent_sql = format!(
-            "SELECT {ITEM} FROM items i WHERE i.source_id = ?3 AND i.src_item_id = ?4 AND {VISIBLE}"
-        );
-        let children_sql = format!(
-            "SELECT {ITEM} FROM items i WHERE i.source_id = ?3 AND i.reply_to = ?4 AND {VISIBLE}
-             ORDER BY i.ts_ms, i.seq, i.id LIMIT {MAX}"
-        );
-        let (sources, deny) = (visible.all(), visible.deny);
-        let mut seen = HashSet::from([anchor.id]);
-        let mut rows = vec![anchor.clone()];
-
-        let mut current = anchor.clone();
-        while rows.len() < MAX {
-            let Some(parent) = &current.reply_to else {
-                break;
-            };
-            let parent = conn
-                .prepare_cached(&parent_sql)?
-                .query_row(
-                    params![sources, deny, current.source_id, parent],
-                    ItemRow::read,
-                )
-                .optional()?
-                .map(|parent| self.with_text(parent))
-                .transpose()?;
-            match parent {
-                Some(parent) if seen.insert(parent.id) => {
-                    rows.push(parent.clone());
-                    current = parent;
-                }
-                _ => break,
-            }
-        }
-
-        let mut queue = std::collections::VecDeque::from([anchor.clone()]);
-        while let Some(node) = queue.pop_front() {
-            let mut statement = conn.prepare_cached(&children_sql)?;
-            let children = statement
-                .query_map(
-                    params![sources, deny, node.source_id, node.src_item_id],
-                    ItemRow::read,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for child in children {
-                if rows.len() >= MAX {
-                    break;
-                }
-                if seen.insert(child.id) {
-                    let child = self.with_text(child)?;
-                    rows.push(child.clone());
-                    queue.push_back(child);
-                }
-            }
-        }
-        rows.sort_by_key(ItemRow::key);
-        Ok(rows)
     }
 
     /// A container that holds at least one visible item, with its source.
@@ -1211,217 +788,6 @@ impl Archive<'_> {
             },
             source,
         ))
-    }
-
-    pub fn range(&self, allow: &Allow, args: &RangeArgs) -> QueryResult<RangeResult> {
-        let visible = self.visible(allow)?;
-        let (container, source) = self.visible_container(&visible, args.container_id)?;
-        let (from, to) = self.bounds(args.from.as_ref(), args.to.as_ref())?;
-        let after = args
-            .cursor
-            .as_deref()
-            .map(|cursor| parse_cursor::<3>(cursor, "r"))
-            .transpose()?;
-        let limit = bounded(args.limit, 50, 1, 200);
-        let sql = format!(
-            "SELECT {ITEM} FROM items i
-             WHERE i.container_id = ?3 AND {VISIBLE}
-               AND (?4 IS NULL OR i.ts_ms >= ?4) AND (?5 IS NULL OR i.ts_ms < ?5)
-               AND (?6 IS NULL OR (i.ts_ms, coalesce(i.seq, {NO_SEQ}), i.id) > (?6, ?7, ?8))
-             ORDER BY i.ts_ms, i.seq, i.id
-             LIMIT ?9"
-        );
-        let mut statement = self.store.conn().prepare_cached(&sql)?;
-        let mut rows = statement
-            .query_map(
-                params![
-                    visible.all(),
-                    visible.deny,
-                    container.id,
-                    from,
-                    to,
-                    after.map(|a| a[0]),
-                    after.map(|a| a[1]),
-                    after.map(|a| a[2]),
-                    limit as i64 + 1
-                ],
-                ItemRow::read,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        let rows = self.rows(rows.into_iter().map(Ok))?;
-        let mut result = RangeResult {
-            source: source.name.clone(),
-            kind: source.kind.clone(),
-            container,
-            items: Vec::new(),
-            next_cursor: None,
-            truncated: false,
-        };
-        let mut lines: Vec<Line> = rows
-            .iter()
-            .map(|row| self.line(row, false, 0))
-            .collect::<QueryResult<_>>()?;
-        let keep = fitting(&lines, budget(&result)).max(1).min(lines.len());
-        result.truncated = keep < lines.len();
-        lines.truncate(keep);
-        if more || result.truncated {
-            let (ts, seq, id) = rows[keep - 1].key();
-            result.next_cursor = Some(format!("r:{ts}:{seq}:{id}"));
-        }
-        result.items = lines;
-        Ok(result)
-    }
-
-    pub fn sources(&self, allow: &Allow) -> QueryResult<SourcesResult> {
-        let visible = self.visible(allow)?;
-        let sql = format!(
-            "SELECT i.source_id, count(*), count(DISTINCT i.container_id), min(i.ts_ms), max(i.ts_ms)
-             FROM items i WHERE {VISIBLE} GROUP BY i.source_id"
-        );
-        let mut statement = self.store.conn().prepare_cached(&sql)?;
-        let counts = statement
-            .query_map(params![visible.all(), visible.deny], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ),
-                ))
-            })?
-            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
-        let configured = |source: &SourceInfo| {
-            self.sources
-                .iter()
-                .find(|configured| configured.name == source.name)
-                .map_or(&[][..], |configured| configured.self_names.as_slice())
-        };
-        let named: Vec<i64> = visible
-            .sources
-            .iter()
-            .filter(|source| !configured(source).is_empty())
-            .map(|source| source.id)
-            .collect();
-        // A name only hidden or deleted items carry would fail as `sender` in this scope (R26).
-        let names = if named.is_empty() {
-            Default::default()
-        } else {
-            SenderNames::read_by_source(self.store, &named, visible.deny)?
-        };
-        let sources = visible
-            .sources
-            .iter()
-            .map(|source| {
-                let counts = counts.get(&source.id);
-                let self_names = configured(source)
-                    .iter()
-                    .filter(|name| {
-                        names.get(&source.id).is_some_and(|names| {
-                            names
-                                .holding(&crate::text::normalize(name))
-                                .next()
-                                .is_some()
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                if let Some(number) = source.cold {
-                    return self.cold_summary(allow, source, number);
-                }
-                SourceSummary {
-                    name: source.name.clone(),
-                    kind: source.kind.clone(),
-                    items: counts.map_or(0, |c| c.0),
-                    containers: counts.map_or(0, |c| c.1),
-                    ts_start: counts.map(|c| self.ts(c.2)),
-                    ts_end: counts.map(|c| self.ts(c.3)),
-                    self_names,
-                    cold: false,
-                }
-            })
-            .collect();
-        Ok(SourcesResult { sources })
-    }
-
-    pub fn containers(
-        &self,
-        allow: &Allow,
-        args: &ContainersArgs,
-    ) -> QueryResult<ContainersResult> {
-        let visible = self.visible(allow)?;
-        let after = args
-            .cursor
-            .as_deref()
-            .map(|cursor| parse_cursor::<2>(cursor, "c"))
-            .transpose()?;
-        let limit = bounded(args.limit, 50, 1, 200);
-        let wanted = args.query.as_deref().map(crate::text::normalize);
-        // Order, counts and spans come from the visible items alone: `containers.last_ts_ms` also
-        // counts hidden and deleted items, and an order or a cursor made from it would show them.
-        let sql = format!(
-            "SELECT c.id, c.name, c.source_id, count(*), min(i.ts_ms), max(i.ts_ms) AS last
-             FROM items i JOIN containers c ON c.id = i.container_id
-             WHERE {VISIBLE} AND i.source_id IN (SELECT value FROM json_each(?3))
-             GROUP BY c.id
-             HAVING ?4 IS NULL OR (max(i.ts_ms), c.id) < (?4, ?5)
-             ORDER BY last DESC, c.id DESC"
-        );
-        let selected = visible.select(args.source.as_ref(), args.kind.as_ref())?;
-        let mut statement = self.store.conn().prepare_cached(&sql)?;
-        let mut rows = statement.query(params![
-            visible.all(),
-            visible.deny,
-            selected,
-            after.map(|a| a[0]),
-            after.map(|a| a[1])
-        ])?;
-        // The latest visible time of each container, for the cursor.
-        let mut lasts = Vec::new();
-        let mut containers = Vec::new();
-        while containers.len() <= limit {
-            let Some(row) = rows.next()? else { break };
-            let name: Option<String> = row.get(1)?;
-            if let Some(wanted) = &wanted
-                && !crate::text::normalize(name.as_deref().unwrap_or("")).contains(wanted.as_str())
-            {
-                continue;
-            }
-            let source = visible
-                .get(row.get(2)?)
-                .expect("selected among the visible sources");
-            let (first, last): (i64, i64) = (row.get(4)?, row.get(5)?);
-            lasts.push(last);
-            containers.push(ContainerSummary {
-                id: row.get(0)?,
-                name: name.as_deref().map(|name| cut(name).0),
-                source: source.name.clone(),
-                kind: source.kind.clone(),
-                items: row.get(3)?,
-                ts_start: self.ts(first),
-                ts_end: self.ts(last),
-            });
-        }
-        let more = containers.len() > limit;
-        containers.truncate(limit);
-        let mut result = ContainersResult {
-            containers: Vec::new(),
-            next_cursor: None,
-            truncated: false,
-        };
-        let keep = fitting(&containers, budget(&result))
-            .max(1)
-            .min(containers.len());
-        result.truncated = keep < containers.len();
-        containers.truncate(keep);
-        if more || result.truncated {
-            result.next_cursor = Some(format!("c:{}:{}", lasts[keep - 1], containers[keep - 1].id));
-        }
-        result.containers = containers;
-        Ok(result)
     }
 }
 

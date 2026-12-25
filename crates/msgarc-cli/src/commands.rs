@@ -12,7 +12,7 @@ use crate::args::{
     SearchOrder, StageName, UsageBy,
 };
 use crate::client::{ask, ask_result, call};
-use crate::output::{one_line, print_eval, print_hits, print_json, print_line, print_report};
+use crate::output::{print_eval, print_hits, print_json, print_line, print_report, printable};
 
 pub(crate) fn status(json: bool) -> Result<ExitCode, Error> {
     let mut failed = false;
@@ -41,7 +41,10 @@ pub(crate) fn status(json: bool) -> Result<ExitCode, Error> {
                         embed.remaining
                     );
                     if let Some(problem) = &embed.problem {
-                        out!("warning: semantic search is unavailable: {problem}");
+                        out!(
+                            "warning: semantic search is unavailable: {}",
+                            printable(problem)
+                        );
                     }
                 }
                 if let Some(http) = &status.http {
@@ -114,7 +117,7 @@ pub(crate) fn status(json: bool) -> Result<ExitCode, Error> {
                 }
             }
             Answer::Error { error, .. } => {
-                eprintln!("error: {}", error.message);
+                eprintln!("error: {}", printable(&error.message));
                 failed = true;
             }
             _ => {}
@@ -182,7 +185,7 @@ pub(crate) fn run(options: RunOptions) -> Result<ExitCode, Error> {
             } => out!("queued"),
             Answer::Ok { .. } => {}
             Answer::Error { error, .. } => {
-                eprintln!("error: {}", error.message);
+                eprintln!("error: {}", printable(&error.message));
                 failed = true;
             }
         }
@@ -304,7 +307,7 @@ pub(crate) fn eval(queries: &[std::path::PathBuf]) -> Result<ExitCode, Error> {
                 ..
             } => print_eval(&result)?,
             Answer::Error { error, .. } => {
-                eprintln!("error: {}", error.message);
+                eprintln!("error: {}", printable(&error.message));
                 code = ExitCode::FAILURE;
             }
             _ => {}
@@ -341,7 +344,7 @@ pub(crate) fn usage(
         for row in usage.rows.iter().chain(std::iter::once(&usage.total)) {
             out!(
                 "{} | {} | {} | {} | {}",
-                one_line(&row.key),
+                printable(&row.key),
                 row.items,
                 row.attachments,
                 row.kept,
@@ -407,7 +410,7 @@ pub(crate) fn prune(command: PruneCommand) -> Result<ExitCode, Error> {
             );
         }
         for problem in &report.problems {
-            out!("problem: {}", one_line(problem));
+            out!("problem: {}", printable(problem));
         }
         Ok(())
     })?;
@@ -436,10 +439,10 @@ pub(crate) fn attachment(command: AttachmentCommand) -> Result<ExitCode, Error> 
                     row.item_id,
                     row.pos,
                     row.ts,
-                    row.source,
-                    one_line(row.sender.as_deref().unwrap_or_default()),
-                    one_line(&row.name),
-                    row.mime.as_deref().unwrap_or("-"),
+                    printable(&row.source),
+                    printable(row.sender.as_deref().unwrap_or_default()),
+                    printable(&row.name),
+                    row.mime.as_deref().map_or("-".to_string(), printable),
                     row.size.map_or("-".to_string(), |size| size.to_string()),
                     match (row.stored.as_deref(), row.inline) {
                         (Some(stored), true) => format!("{stored}, inline"),
@@ -519,9 +522,9 @@ pub(crate) fn attachment(command: AttachmentCommand) -> Result<ExitCode, Error> 
                             "{} | {} | {} | {} | {}",
                             problem.item_id,
                             problem.pos,
-                            one_line(&problem.name),
+                            printable(&problem.name),
                             problem.problem,
-                            one_line(&problem.detail)
+                            printable(&problem.detail)
                         );
                     }
                     out!("{} checked, {} ok", report.checked, report.ok);

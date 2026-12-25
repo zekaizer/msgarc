@@ -9,6 +9,12 @@ pub trait Clock {
     fn changed(&self) -> Option<&tokio::sync::Notify> {
         None
     }
+
+    /// The local time zone, in which the scheduler and `status` read `at` times. The system's can
+    /// change while the daemon runs.
+    fn time_zone(&self) -> jiff::tz::TimeZone {
+        jiff::tz::TimeZone::system()
+    }
 }
 
 pub struct SystemClock;
@@ -22,11 +28,13 @@ impl Clock for SystemClock {
     }
 }
 
-/// A clock that stands still until a test sets it.
+/// A clock that stands still until a test sets it, in the system's time zone until a test sets
+/// another.
 #[cfg(test)]
 pub(crate) struct ManualClock {
     now: std::sync::atomic::AtomicI64,
     changed: tokio::sync::Notify,
+    zone: std::sync::Mutex<jiff::tz::TimeZone>,
 }
 
 #[cfg(test)]
@@ -35,7 +43,14 @@ impl ManualClock {
         ManualClock {
             now: std::sync::atomic::AtomicI64::new(now.as_millisecond()),
             changed: tokio::sync::Notify::new(),
+            zone: std::sync::Mutex::new(jiff::tz::TimeZone::system()),
         }
+    }
+
+    /// Moves the clock to `zone`, as a laptop that travels, and wakes the scheduler as `set` does.
+    pub(crate) fn set_zone(&self, zone: jiff::tz::TimeZone) {
+        *self.zone.lock().unwrap() = zone;
+        self.changed.notify_one();
     }
 
     pub(crate) fn set(&self, now: jiff::Timestamp) {
@@ -54,5 +69,9 @@ impl Clock for ManualClock {
 
     fn changed(&self) -> Option<&tokio::sync::Notify> {
         Some(&self.changed)
+    }
+
+    fn time_zone(&self) -> jiff::tz::TimeZone {
+        self.zone.lock().unwrap().clone()
     }
 }

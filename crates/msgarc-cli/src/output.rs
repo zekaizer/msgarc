@@ -1,5 +1,5 @@
 //! How answers of the daemon read for people: the lines of a job report, of search hits and items,
-//! of an evaluation, and the one-line form of a text.
+//! of an evaluation, and the printable form of a text.
 
 use std::io::Write;
 
@@ -182,7 +182,8 @@ pub(crate) fn print_hits(result: &query::SearchResult) -> Result<(), Error> {
             .iter()
             .map(|named| {
                 let more = if named.more { " and more" } else { "" };
-                format!("{} in {}{more}", named.word, named.names.join(", "))
+                let names: Vec<String> = named.names.iter().map(|name| printable(name)).collect();
+                format!("{} in {}{more}", named.word, names.join(", "))
             })
             .collect();
         out!("(in sender names: {})", named.join("; "));
@@ -254,7 +255,7 @@ pub(crate) fn print_line(line: &query::Line, container: &str) -> Result<(), Erro
     let title = line
         .title
         .as_ref()
-        .map(|title| format!("[{title}] "))
+        .map(|title| format!("[{}] ", printable(title)))
         .unwrap_or_default();
     let category = line
         .category
@@ -280,25 +281,32 @@ pub(crate) fn print_line(line: &query::Line, container: &str) -> Result<(), Erro
     let reactions = if keys.is_empty() {
         String::new()
     } else {
-        format!(" {{{}}}", one_line(&keys.join("; ")))
+        format!(" {{{}}}", printable(&keys.join("; ")))
     };
     let text = if line.text_unavailable {
         "(text not readable now)".to_string()
     } else {
-        one_line(&line.text)
+        printable(&line.text)
     };
     out!(
-        "{} | {} | {container} | {} | {category}{title}{text}{edited}{reactions}",
+        "{} | {} | {} | {} | {category}{title}{text}{edited}{reactions}",
         line.item_id,
         line.ts,
-        line.sender
+        printable(container),
+        printable(&line.sender)
     );
     Ok(())
 }
 
-/// A hit is one output line, whatever line breaks its text holds.
-pub(crate) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// `text` on one line that a terminal shows as written: each control character, line or paragraph
+/// separator and bidirectional control becomes a space, and each run of whitespace one space. Every
+/// string of the archive or of a plugin, and every error message of the daemon, goes through it
+/// before it is printed for people; `--json` prints the strings as stored.
+pub(crate) fn printable(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || msgarc_core::text::is_display_control(c))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

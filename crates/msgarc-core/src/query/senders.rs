@@ -8,7 +8,8 @@ use rusqlite::params;
 use crate::config::SourceConfig;
 use crate::store::Store;
 
-use super::contract::SenderWord;
+use super::contract::{MAX_NAME_CHARS, SenderWord};
+use super::excerpt::cut_at;
 use super::scope::{SourceInfo, VISIBLE, Visible, json_ids};
 
 /// The names a `SenderWord` shows at most.
@@ -44,12 +45,23 @@ impl SenderNames {
                 names.push((name, normalized));
             }
         }
+        Ok(SenderNames::sorted(names))
+    }
+
+    /// These names and those of `more`, each once, in the order of `read`.
+    pub(super) fn and(&self, more: &[Arc<SenderNames>]) -> SenderNames {
+        let names = self.0.iter().chain(more.iter().flat_map(|names| &names.0));
+        SenderNames::sorted(names.cloned().collect())
+    }
+
+    fn sorted(mut names: Vec<(String, String)>) -> SenderNames {
         // The order of `SELECT DISTINCT` follows the plan, and `words_in_sender_names` shows names
         // in this order.
         names.sort_by(|(stored, normalized), (other, other_normalized)| {
             (normalized, stored).cmp(&(other_normalized, other))
         });
-        Ok(SenderNames(names))
+        names.dedup();
+        SenderNames(names)
     }
 
     /// The names of the items of `sources` that the restrictions `deny` leave visible, by source id,
@@ -107,7 +119,7 @@ impl SenderNames {
                         .into_iter()
                         .chain(inside)
                         .take(NAMES_PER_WORD)
-                        .map(|(stored, _)| stored.clone())
+                        .map(|(stored, _)| cut_at(stored, MAX_NAME_CHARS).0)
                         .collect(),
                     more,
                 })

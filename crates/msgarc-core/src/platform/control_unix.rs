@@ -1,7 +1,8 @@
-//! The control channel on Unix: a socket file in a folder that only the user can enter.
+//! The control channel on Unix: a socket file that only the user can open, in a folder that no other
+//! user can change.
 
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -57,12 +58,30 @@ pub async fn listen(address: &Address) -> Result<Listener, ListenError> {
             path.display()
         )));
     }
+    // `msgarc start` runs the daemon in `/`, so a relative path would name another socket than the CLI's.
+    if !path.is_absolute() {
+        return Err(ListenError::Other(format!(
+            "the control socket path {} is not absolute",
+            path.display()
+        )));
+    }
     let folder = path
         .parent()
         .ok_or_else(|| ListenError::Other(format!("{} has no folder", path.display())))?;
-    std::fs::create_dir_all(folder).map_err(|e| fail("creating the folder of", e))?;
-    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| fail("restricting the folder of", e))?;
+    // A folder made here is the user's alone; one that exists keeps its mode.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .map_err(|e| fail("creating the folder of", e))?;
+    if let super::Exposure::Writable(how) =
+        super::exposure(folder).map_err(|e| fail("checking the folder of", e))?
+    {
+        return Err(ListenError::Other(format!(
+            "another user can change {}, the folder of the control socket: {how}",
+            folder.display()
+        )));
+    }
 
     let mut lock_path = path.clone().into_os_string();
     lock_path.push(".lock");
@@ -118,13 +137,13 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub async fn read_request(&mut self) -> io::Result<String> {
-        let mut line = String::new();
+    pub async fn read_request(&mut self) -> io::Result<Vec<u8>> {
+        let mut line = Vec::new();
         (&mut self.reader)
             .take(MAX_REQUEST_BYTES as u64)
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .await?;
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+        Ok(line)
     }
 
     pub fn peer_is_same_user(&self) -> bool {
@@ -194,8 +213,8 @@ pub fn connect(address: &Address) -> Result<Client, ConnectError> {
 }
 
 impl Client {
-    pub fn send(&mut self, line: &str) -> io::Result<()> {
-        self.writer.write_all(format!("{line}\n").as_bytes())
+    pub fn send(&mut self, line: &[u8]) -> io::Result<()> {
+        self.writer.write_all(&[line, b"\n"].concat())
     }
 
     pub fn read_line(&mut self) -> io::Result<Option<String>> {
@@ -204,5 +223,80 @@ impl Client {
             return Ok(None);
         }
         Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// Listens at `path` and closes again. The error is the reason the address was refused.
+    fn listen_at(path: &Path) -> Result<(), String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            match listen(&Address(path.to_path_buf())).await {
+                Ok(listener) => {
+                    listener.close();
+                    Ok(())
+                }
+                Err(ListenError::AlreadyRunning) => Err("already running".to_string()),
+                Err(ListenError::Other(message)) => Err(message),
+            }
+        })
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn only_a_folder_made_for_the_socket_is_made_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("run");
+        listen_at(&made.join("control.sock")).unwrap();
+        assert_eq!(mode_of(&made), 0o700);
+
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        chmod(&home, 0o755);
+        listen_at(&home.join("second.sock")).unwrap();
+        assert_eq!(mode_of(&home), 0o755, "a folder of the user keeps its mode");
+    }
+
+    #[test]
+    fn a_folder_of_the_socket_that_another_user_can_change_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        chmod(&shared, 0o777);
+        let refused = listen_at(&shared.join("control.sock"));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|reason| reason.contains("another user") && reason.contains("shared")),
+            "{refused:?}"
+        );
+        assert_eq!(mode_of(&shared), 0o777);
+        assert!(!shared.join("control.sock.lock").exists());
+    }
+
+    #[test]
+    fn a_relative_socket_path_is_refused() {
+        let refused = listen_at(Path::new("control.sock"));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|reason| reason.contains("absolute")),
+            "{refused:?}"
+        );
     }
 }

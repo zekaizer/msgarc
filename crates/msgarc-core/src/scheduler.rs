@@ -95,13 +95,12 @@ pub fn decide(
     }
 }
 
-/// The end of the wait after a failed attempt at `due`. None when no attempt at `due` was made.
+/// The end of the wait after a failed attempt at `due`. None when no attempt at `due` was made. A wait
+/// that ends past the last instant jiff holds ends there, so the next scheduled time comes first.
 fn retry_at(state: ScheduleState, due: Timestamp, retry_after: Duration) -> Option<Timestamp> {
     let attempt = Timestamp::from_millisecond(state.last_attempt_at?).ok()?;
-    let wait = jiff::SignedDuration::try_from(retry_after).ok()?;
-    (attempt >= due)
-        .then(|| attempt.checked_add(wait).ok())
-        .flatten()
+    let wait = jiff::SignedDuration::try_from(retry_after).unwrap_or(jiff::SignedDuration::MAX);
+    (attempt >= due).then(|| attempt.checked_add(wait).unwrap_or(Timestamp::MAX))
 }
 
 /// When `decide` can next change its answer for an entry: the next scheduled time, or the end of the
@@ -452,6 +451,29 @@ mod tests {
                 due: at("2026-11-29T17:30:00Z")
             }
         );
+    }
+
+    #[test]
+    fn a_retry_wait_past_the_last_instant_waits_for_the_next_time() {
+        let tz = seoul();
+        let due = at("2026-11-28T17:30:00Z");
+        let failed = ScheduleState {
+            done_due_at: Some(ms("2026-11-27T17:30:00Z")),
+            last_attempt_at: Some(ms("2026-11-28T17:30:05Z")),
+        };
+        let soon = at("2026-11-28T17:31:00Z");
+        // 1e10 minutes go past 9999, and the longest Duration past what a signed one holds.
+        for wait in [Duration::from_secs(600_000_000_000), Duration::MAX] {
+            assert_eq!(
+                decide(Some(failed), Some(due), soon, wait),
+                Decision::Wait,
+                "{wait:?}"
+            );
+            assert_eq!(
+                next_wake(Some(failed), &NIGHTLY, &tz, soon, wait),
+                Some(at("2026-11-29T17:30:00Z"))
+            );
+        }
     }
 
     #[test]

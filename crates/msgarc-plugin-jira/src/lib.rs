@@ -6,6 +6,7 @@ mod fetch;
 mod http;
 mod item;
 mod jira;
+mod out;
 mod wiki;
 
 use std::io::{BufRead, Write};
@@ -35,7 +36,7 @@ pub fn serve(
                 ureq::Proxy::try_from_env(),
             )?;
             // A server may send the token back: no `log` record and no error message holds it.
-            let mut out = fetch::Out::new(output).hiding(jira.token());
+            let mut out = out::Out::new(output).hiding(jira.token());
             fetch::run(
                 &mut jira,
                 &mut fetch::ThreadSleeper,

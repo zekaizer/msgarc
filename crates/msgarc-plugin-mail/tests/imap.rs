@@ -547,6 +547,37 @@ fn a_mail_left_out_of_the_answer_of_sizes_is_still_read() {
 }
 
 #[test]
+fn a_mail_left_out_of_the_answer_of_bodies_is_logged_and_answers_not_asked_for_are_not() {
+    let server = server();
+    server.add("INBOX", FIRST);
+    server.add("INBOX", REPLY);
+    server.add("INBOX", SECOND_REPLY);
+    {
+        let mut state = server.state.lock().unwrap();
+        // The flags of a mail read before and of one asked for come unasked.
+        state.mailboxes[0].flagged = vec![1, 2];
+        state.mailboxes[0].bodiless = vec![3];
+    }
+    let cursor = json!({"v": 1, "mailboxes": {"INBOX": {"uidvalidity": 7, "uid": 1}}});
+    let run = plugin("fetch", &server.config(), &cursor);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t2@example.com"]);
+    let warnings: Vec<&str> = run
+        .records
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["msg"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("INBOX UID 3"), "{warnings:?}");
+    assert_eq!(
+        run.last_cursor()["mailboxes"]["INBOX"],
+        json!({"uidvalidity": 7, "uid": 3}),
+        "the cursor passes it"
+    );
+}
+
+#[test]
 fn a_batch_the_server_refuses_whole_is_passed_over_and_not_asked_for_again() {
     let server = server();
     for raw in [FIRST, REPLY, SECOND_REPLY] {
@@ -623,6 +654,53 @@ fn the_configured_mailboxes_are_read_in_their_order() {
     let run = plugin("fetch", &config, &Value::Null);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.ids(), ["k1@example.com", "t1@example.com"]);
+}
+
+#[test]
+fn a_server_with_special_use_is_asked_which_mailbox_holds_sent_mail() {
+    let server = server();
+    server.state.lock().unwrap().special_use = true;
+    server.add("INBOX", FIRST);
+    server.add("Sent", REPLY);
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t1@example.com", "t2@example.com"]);
+    assert!(
+        run.records.iter().all(|r| r["type"] != "log"),
+        "{:?}",
+        run.records
+    );
+}
+
+#[test]
+fn a_server_without_a_mailbox_marked_sent_gets_a_warning_unless_mailboxes_are_configured() {
+    let server = FakeImap::start();
+    server.mailbox("INBOX", &["\\HasNoChildren"], 7);
+    server.mailbox("Sent Items", &["\\HasNoChildren"], 9);
+    server.add("INBOX", FIRST);
+    server.add("Sent Items", REPLY);
+    let run = plugin("fetch", &server.config(), &Value::Null);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.ids(), ["t1@example.com"]);
+    let warnings: Vec<&Value> = run.records.iter().filter(|r| r["type"] == "log").collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["level"], "warn");
+    let warning = warnings[0]["msg"].as_str().unwrap();
+    assert!(
+        warning.contains("\\Sent") && warning.contains("mailboxes"),
+        "{warning}"
+    );
+
+    let mut config = server.config();
+    config["mailboxes"] = json!(["INBOX", "Sent Items"]);
+    let configured = plugin("fetch", &config, &Value::Null);
+    assert!(configured.success, "{}", configured.stderr);
+    assert_eq!(configured.ids(), ["t1@example.com", "t2@example.com"]);
+    assert!(
+        configured.records.iter().all(|r| r["type"] != "log"),
+        "{:?}",
+        configured.records
+    );
 }
 
 #[test]

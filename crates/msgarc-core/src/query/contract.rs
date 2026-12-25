@@ -12,6 +12,15 @@ pub const MAX_QUERY_WORDS: usize = 32;
 pub const MAX_TEXT_CHARS: usize = 4000;
 /// Recipients a line shows at most; a line with more is marked truncated.
 pub const MAX_RECIPIENTS: usize = 50;
+/// A recipient's name, and a name of `words_in_sender_names`, longer than this is cut; a line with
+/// a cut name is marked truncated.
+pub const MAX_NAME_CHARS: usize = 200;
+/// A recipient's address longer than this is cut, the length RFC 3696 gives an address at most.
+pub const MAX_ADDRESS_CHARS: usize = 320;
+/// Attachment names a line shows at most, each cut at `MAX_ATTACHMENT_NAME_CHARS`; a line with more
+/// or with a cut name is marked truncated.
+pub const MAX_ATTACHMENTS: usize = 50;
+pub const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
 
 /// The most keys of reactions a line lists, and the most names it lists of one key;
 /// `reactions_more` counts the keys left out, and `count` the people of a key.
@@ -346,7 +355,7 @@ pub struct Line {
     /// The item is in a cold source and its text cannot be read from there now; `text` is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub text_unavailable: bool,
-    /// `text` is not all of the item's text, or the title, the sender or the recipients were cut.
+    /// `text` is not all of the item's text, or another field or list of the line was cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -458,8 +467,9 @@ pub struct ColdMatches {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SenderWord {
     pub word: String,
-    /// The names, as stored, that the word selects as `sender`, at most `NAMES_PER_WORD`: first those
-    /// that the word is, then the others, each group in the order of `SenderNames`.
+    /// The names, as stored and cut at `MAX_NAME_CHARS`, that the word selects as `sender`, at most
+    /// `NAMES_PER_WORD`: first those that the word is, then the others, each group in the order of
+    /// `SenderNames`.
     pub names: Vec<String>,
     /// The word selects more names than `names` shows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -127,6 +127,8 @@ pub(crate) fn plugin(command: PluginCommand) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
         PluginCommand::Check { name, fetch } => {
+            // The data folder, the logs and the state the plugin writes are private, as under the daemon.
+            msgarc_core::platform::restrict_new_files();
             let config = load_config()?;
             let source = config
                 .sources

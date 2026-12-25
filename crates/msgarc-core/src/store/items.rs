@@ -1,0 +1,501 @@
+//! The items: how one is stored, amended, deleted at the source and given a category, and the
+//! stored items read back as the records their plugin wrote.
+
+use rusqlite::{OptionalExtension, params};
+
+use super::Tx;
+use crate::Result;
+
+/// A page of [`Tx::stored_items`]: the items of the source `?1` after the row id `?2`.
+const STORED_ITEMS: &str = "SELECT i.id, i.src_item_id, c.src_container_id, c.name, i.sender_id, coalesce(i.sender_name, ''),
+        i.ts_ms, i.seq, i.title, i.text, i.reply_to, i.extra, i.folder, i.restriction_mask,
+        i.category || '/' || i.category_name
+     FROM items i JOIN containers c ON c.id = i.container_id
+     WHERE i.source_id = ?1 AND i.id > ?2 AND i.deleted_at IS NULL ORDER BY i.id";
+
+/// A stored item as the record its plugin wrote.
+pub type StoredItem = msgarc_protocol::Item<serde_json::Value>;
+
+/// The columns `category` and `category_name` of a category written `class/name`.
+fn category_columns(category: Option<&str>) -> (Option<&str>, Option<&str>) {
+    category.and_then(|text| text.split_once('/')).unzip()
+}
+
+/// An item as it arrives from a plugin, already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewItem {
+    pub src_item_id: String,
+    /// Where the plugin reads the text again. Kept by the index of a cold source alone.
+    pub reference: Option<String>,
+    pub container_id: String,
+    /// Other ids of the container: containers that share one become one (ADR 0020).
+    pub container_aliases: Vec<String>,
+    pub container_name: Option<String>,
+    pub sender_id: Option<String>,
+    pub sender_name: String,
+    pub ts_ms: i64,
+    pub seq: Option<i64>,
+    pub title: Option<String>,
+    pub text: String,
+    pub reply_to: Option<String>,
+    pub attachments: Vec<msgarc_protocol::Attachment>,
+    /// JSON, plugin-specific.
+    pub extra: Option<String>,
+    pub recipients: Vec<msgarc_protocol::Recipient>,
+    pub folder: Option<String>,
+    pub restriction_mask: i64,
+    /// `class/name`, already checked with `msgarc_protocol::category_parts`.
+    pub category: Option<String>,
+    /// When the source last edited the item. None keeps the stored one.
+    pub edited_ms: Option<i64>,
+    /// Every reaction the item has at the source. None: not known, and the stored ones stay.
+    pub reactions: Option<Vec<NewReaction>>,
+}
+
+/// One person's reaction with one key; at least one of `sender_id` and `sender_name` is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewReaction {
+    pub key: String,
+    pub sender_id: Option<String>,
+    pub sender_name: Option<String>,
+    pub ts_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upsert {
+    Inserted,
+    /// The content changed, or a deleted item came back. The item is due for re-indexing.
+    Updated,
+    /// Only the category changed. The container is due for chunking.
+    Recategorized,
+    /// Only the restrictions changed.
+    Restricted,
+    /// Only the attachments changed. The item is due for re-indexing when their names did.
+    Reattached,
+    /// Only the reactions or the edit time changed. Nothing is due.
+    Amended,
+    /// The user removed this item (ADR 0009); what the source sent was not stored.
+    Removed,
+    Unchanged,
+}
+
+/// blake3 over the title and the text. The separator keeps `("ab", "c")` and `("a", "bc")` apart.
+pub fn content_hash(
+    title: Option<&str>,
+    text: &str,
+    recipients: &[msgarc_protocol::Recipient],
+    folder: Option<&str>,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(title.unwrap_or("").as_bytes());
+    hasher.update(&[0]);
+    hasher.update(text.as_bytes());
+    // Only when present, so that an item without them keeps the hash it was stored with.
+    if !recipients.is_empty() || folder.is_some() {
+        for recipient in recipients {
+            for part in [
+                Some(recipient.role.as_str()),
+                recipient.name.as_deref(),
+                recipient.address.as_deref(),
+            ] {
+                hasher.update(&[1]);
+                hasher.update(part.unwrap_or("").as_bytes());
+            }
+        }
+        hasher.update(&[2]);
+        hasher.update(folder.unwrap_or("").as_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+impl Tx<'_> {
+    /// Gives a stored item the category `class/name`, or none. Returns whether that changed it; a
+    /// changed item marks its container for chunking. An item that is not there changes nothing.
+    pub fn set_category(
+        &self,
+        source_id: i64,
+        src_item_id: &str,
+        category: Option<&str>,
+    ) -> Result<bool> {
+        let (class, name) = category_columns(category);
+        let changed = self
+            .tx
+            .query_row(
+                "UPDATE items SET category = ?3, category_name = ?4
+                 WHERE source_id = ?1 AND src_item_id = ?2 AND deleted_at IS NULL
+                   AND (category IS NOT ?3 OR category_name IS NOT ?4)
+                 RETURNING container_id, ts_ms",
+                params![source_id, src_item_id, class, name],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        match changed {
+            Some((container, ts_ms)) => {
+                self.touch_container(container, ts_ms)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// The stored items of a source as the records its plugin wrote, in the order of their row ids,
+    /// from the one after `after` on. The page ends before the item that takes the serialized
+    /// records past `max_bytes`, and holds at least one item. Deleted and removed items are left out.
+    pub fn stored_items(
+        &self,
+        source_id: i64,
+        after: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<(i64, StoredItem)>> {
+        let mut select = self.tx.prepare_cached(STORED_ITEMS)?;
+        let mut recipients = self.tx.prepare_cached(
+            "SELECT role, name, address FROM item_recipients WHERE item_id = ?1 ORDER BY pos",
+        )?;
+        let mut restrictions = self
+            .tx
+            .prepare_cached("SELECT name FROM restrictions WHERE (?1 >> id) & 1 ORDER BY id")?;
+        let mut rows = select.query(params![source_id, after])?;
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let ts = jiff::Timestamp::from_millisecond(row.get(6)?)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            let extra: Option<String> = row.get(11)?;
+            let item = StoredItem {
+                id: row.get(1)?,
+                reference: None,
+                container: msgarc_protocol::Container {
+                    id: row.get(2)?,
+                    aliases: Vec::new(),
+                    name: row.get(3)?,
+                },
+                sender: msgarc_protocol::Sender {
+                    id: row.get(4)?,
+                    name: row.get(5)?,
+                },
+                ts: ts.to_string(),
+                seq: row.get(7)?,
+                title: row.get(8)?,
+                text: row.get(9)?,
+                reply_to: row.get(10)?,
+                attachments: self
+                    .attachments(id)?
+                    .into_iter()
+                    .map(|(attachment, _)| attachment)
+                    .collect(),
+                recipients: recipients
+                    .query_map([id], |row| {
+                        Ok(msgarc_protocol::Recipient {
+                            role: match row.get::<_, String>(0)?.as_str() {
+                                "cc" => msgarc_protocol::Role::Cc,
+                                _ => msgarc_protocol::Role::To,
+                            },
+                            name: row.get(1)?,
+                            address: row.get(2)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?,
+                folder: row.get(12)?,
+                // The host wrote this text from a JSON value.
+                extra: extra.and_then(|text| serde_json::from_str(&text).ok()),
+                restrictions: restrictions
+                    .query_map([row.get::<_, i64>(13)?], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+                category: row.get(14)?,
+                edited_ts: None,
+                reactions: None,
+            };
+            let size = serde_json::to_string(&item)
+                .expect("an item has only string keys")
+                .len();
+            if !page.is_empty() && bytes.saturating_add(size) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            page.push((id, item));
+        }
+        Ok(page)
+    }
+
+    /// Stores an item under `(source_id, src_item_id)`.
+    ///
+    /// An item whose content hash is unchanged keeps every stored field; restrictions are only added unless
+    /// `reset_restrictions` is set. A changed or revived item is overwritten and becomes due for re-indexing.
+    pub fn upsert_item(
+        &self,
+        source_id: i64,
+        item: &NewItem,
+        now_ms: i64,
+        reset_restrictions: bool,
+    ) -> Result<Upsert> {
+        let container = self.container(
+            source_id,
+            &item.container_id,
+            &item.container_aliases,
+            item.container_name.as_deref(),
+        )?;
+        let hash = content_hash(
+            item.title.as_deref(),
+            &item.text,
+            &item.recipients,
+            item.folder.as_deref(),
+        );
+        let stored = self
+            .tx
+            .query_row(
+                "SELECT id, content_hash, restriction_mask, deleted_at IS NOT NULL, container_id, ts_ms,
+                        removed_at IS NOT NULL, category || '/' || category_name
+                 FROM items WHERE source_id = ?1 AND src_item_id = ?2",
+                params![source_id, item.src_item_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, bool>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (class, name) = category_columns(item.category.as_deref());
+        // The index of a cold source keeps neither the text nor what the plugin adds.
+        let (text, extra) = match self.cold {
+            Some(_) => ("", None),
+            None => (item.text.as_str(), item.extra.as_deref()),
+        };
+        let Some((id, old_hash, old_mask, deleted, old_container, old_ts, removed, old_category)) =
+            stored
+        else {
+            let id = self.next_id("items", None)?;
+            self.tx.execute(
+                "INSERT INTO items (source_id, container_id, src_item_id, sender_id, sender_name, ts_ms, seq, title,
+                                    text, reply_to, extra, content_hash, ingested_at, restriction_mask, folder,
+                                    category, category_name, id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    source_id,
+                    container,
+                    item.src_item_id,
+                    item.sender_id,
+                    item.sender_name,
+                    item.ts_ms,
+                    item.seq,
+                    item.title,
+                    text,
+                    item.reply_to,
+                    extra,
+                    hash.as_slice(),
+                    now_ms,
+                    item.restriction_mask,
+                    item.folder,
+                    class,
+                    name,
+                    id
+                ],
+            )?;
+            self.write_recipients(id, &item.recipients)?;
+            self.amend(id, item, now_ms)?;
+            let attachments: Vec<_> = item
+                .attachments
+                .iter()
+                .map(|attachment| (attachment.clone(), None))
+                .collect();
+            self.write_attachments(id, &attachments)?;
+            self.touch_container(container, item.ts_ms)?;
+            return Ok(Upsert::Inserted);
+        };
+
+        if removed {
+            // The plugin may have kept the originals of this mail again; they go, as the item did.
+            for attachment in &item.attachments {
+                if let (Some(msgarc_protocol::Stored::Owned), Some(hash)) =
+                    (attachment.stored, &attachment.hash)
+                {
+                    self.queue_discard(source_id, hash)?;
+                }
+            }
+            return Ok(Upsert::Removed);
+        }
+        let mask = if reset_restrictions {
+            item.restriction_mask
+        } else {
+            old_mask | item.restriction_mask
+        };
+        if deleted || old_hash != hash {
+            self.tx.execute(
+                "UPDATE items SET container_id = ?2, sender_id = ?3, sender_name = ?4, ts_ms = ?5, seq = ?6, title = ?7,
+                                  text = ?8, reply_to = ?9, extra = ?10, content_hash = ?11,
+                                  restriction_mask = ?12, folder = ?13, category = ?14, category_name = ?15,
+                                  deleted_at = NULL, fts_version = NULL
+                 WHERE id = ?1",
+                params![
+                    id,
+                    container,
+                    item.sender_id,
+                    item.sender_name,
+                    item.ts_ms,
+                    item.seq,
+                    item.title,
+                    text,
+                    item.reply_to,
+                    extra,
+                    hash.as_slice(),
+                    mask,
+                    item.folder,
+                    class,
+                    name
+                ],
+            )?;
+            self.write_recipients(id, &item.recipients)?;
+            self.settle_attachments(source_id, id, &item.attachments)?;
+            self.amend(id, item, now_ms)?;
+            // Chunks around the old position are stale as well as those around the new one.
+            self.touch_container(old_container, old_ts)?;
+            self.touch_container(container, item.ts_ms)?;
+            Ok(Upsert::Updated)
+        } else {
+            // No chunk holds an attachment, so a new list leaves the chunks alone.
+            let reattached = self.settle_attachments(source_id, id, &item.attachments)?;
+            let restricted = mask != old_mask;
+            let recategorized = old_category != item.category;
+            let amended = self.amend(id, item, now_ms)?;
+            if restricted || recategorized {
+                self.tx.execute(
+                    "UPDATE items SET restriction_mask = ?2, category = ?3, category_name = ?4 WHERE id = ?1",
+                    params![id, mask, class, name],
+                )?;
+                // Chunks end where restrictions or the category change.
+                self.touch_container(old_container, old_ts)?;
+            }
+            if recategorized {
+                Ok(Upsert::Recategorized)
+            } else if restricted {
+                Ok(Upsert::Restricted)
+            } else if reattached {
+                Ok(Upsert::Reattached)
+            } else if amended {
+                Ok(Upsert::Amended)
+            } else {
+                Ok(Upsert::Unchanged)
+            }
+        }
+    }
+
+    /// Stores the edit time and the reactions of `item` where it states them. A reaction stated
+    /// again keeps its `observed_ms`, a new one takes `now_ms`, and one no longer stated goes; of
+    /// one key and one person, the last counts. Returns whether anything changed.
+    fn amend(&self, id: i64, item: &NewItem, now_ms: i64) -> Result<bool> {
+        let mut changed = self
+            .tx
+            .prepare_cached("UPDATE items SET edited_ms = ?2 WHERE id = ?1 AND ?2 IS NOT NULL AND edited_ms IS NOT ?2")?
+            .execute(params![id, item.edited_ms])?;
+        let Some(reactions) = &item.reactions else {
+            return Ok(changed > 0);
+        };
+        let mut upsert = self.tx.prepare_cached(
+            "INSERT INTO item_reactions (item_id, key, who, sender_id, sender_name, ts_ms, observed_ms, pos)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (item_id, key, who) DO UPDATE SET
+                 sender_id = excluded.sender_id, sender_name = excluded.sender_name, ts_ms = excluded.ts_ms,
+                 pos = excluded.pos
+             WHERE sender_id IS NOT excluded.sender_id OR sender_name IS NOT excluded.sender_name
+                   OR ts_ms IS NOT excluded.ts_ms OR pos IS NOT excluded.pos",
+        )?;
+        let mut stated = Vec::with_capacity(reactions.len());
+        for (pos, reaction) in reactions.iter().enumerate() {
+            // The CHECK of the table refuses a reaction with neither.
+            let who = match (&reaction.sender_id, &reaction.sender_name) {
+                (Some(id), _) => format!("i{id}"),
+                (None, name) => format!("n{}", name.as_deref().unwrap_or_default()),
+            };
+            changed += upsert.execute(params![
+                id,
+                reaction.key,
+                who,
+                reaction.sender_id,
+                reaction.sender_name,
+                reaction.ts_ms,
+                now_ms,
+                pos as i64
+            ])?;
+            stated.push((reaction.key.as_str(), who));
+        }
+        changed += self
+            .tx
+            .prepare_cached(
+                // json_each has a column `key` of its own.
+                "DELETE FROM item_reactions WHERE item_id = ?1 AND NOT EXISTS
+                     (SELECT 1 FROM json_each(?2) s
+                      WHERE s.value ->> 0 = item_reactions.key AND s.value ->> 1 = item_reactions.who)",
+            )?
+            .execute(params![
+                id,
+                serde_json::to_string(&stated).expect("strings serialize")
+            ])?;
+        Ok(changed > 0)
+    }
+
+    /// Replaces the recipients of an item.
+    fn write_recipients(&self, item: i64, recipients: &[msgarc_protocol::Recipient]) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM item_recipients WHERE item_id = ?1", [item])?;
+        let mut insert = self.tx.prepare_cached(
+            "INSERT INTO item_recipients (item_id, pos, role, name, address) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (pos, recipient) in recipients.iter().enumerate() {
+            insert.execute(params![
+                item,
+                pos as i64,
+                recipient.role.as_str(),
+                recipient.name,
+                recipient.address
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Marks an item as deleted at the origin. Returns false when there is no such live item. In the
+    /// index of a cold source the item also loses its FTS row and its refs here - no index stage
+    /// runs there.
+    pub fn delete_item(&self, source_id: i64, src_item_id: &str, now_ms: i64) -> Result<bool> {
+        let live = self
+            .tx
+            .query_row(
+                "SELECT id, container_id, ts_ms FROM items
+                 WHERE source_id = ?1 AND src_item_id = ?2 AND deleted_at IS NULL",
+                params![source_id, src_item_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, container, ts_ms)) = live else {
+            return Ok(false);
+        };
+        self.tx.execute(
+            "UPDATE items SET deleted_at = ?2, fts_version = NULL WHERE id = ?1",
+            params![id, now_ms],
+        )?;
+        if self.cold.is_some() {
+            self.tx
+                .execute("DELETE FROM items_fts WHERE rowid = ?1", [id])?;
+            self.tx
+                .execute("DELETE FROM item_refs WHERE item_id = ?1", [id])?;
+        }
+        self.touch_container(container, ts_ms)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests;

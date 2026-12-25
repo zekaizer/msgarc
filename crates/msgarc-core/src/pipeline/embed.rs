@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use jiff::tz::TimeZone;
 use rusqlite::params;
 
-use super::chunk::{self, chunk_lines, chunk_text};
+use super::chunk;
 use super::{Job, Progress};
 use crate::clock::Clock;
 use crate::config::Config;
@@ -28,6 +28,8 @@ pub const SAME_MODEL: f32 = 0.99;
 pub const HEADER_ALLOWANCE: usize = 200;
 /// The longest input the stage measures.
 pub const PROBE_UPPER: usize = 16_384;
+/// The `meta` key of the `embed.dim` setting that `embed.model_id` was made with.
+pub const DIM_SETTING: &str = "embed.dim_setting";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmbedOptions {
@@ -117,8 +119,29 @@ fn run(
     // The canaries' answer also gives the dimension that `model_id` needs.
     let now: Vec<Vec<f32>> = embedder.embed_docs(&CANARIES).map_err(endpoint)?;
     let model_id = embedder.model_id().map_err(endpoint)?;
+    // With `dim = 0` the endpoint decides the dimension: another one under the same name and
+    // prefixes is another model (R30). Archives from before the setting was kept count as `dim = 0`.
+    if !options.reembed
+        && settings.dim == 0
+        && let Some(stored) = store.meta("embed.model_id")?
+        && stored != model_id
+        && let Some(was) = embedder.dim_in(&stored)
+        && store
+            .meta(DIM_SETTING)?
+            .is_none_or(|setting| setting == "0")
+    {
+        let reason = format!(
+            "the model behind {stored} changed: the endpoint answers with {} dimensions instead of {was}; run `msgarc run embed --reembed`",
+            embedder.dim().map_err(endpoint)?
+        );
+        let tx = store.begin()?;
+        tx.set_meta(&meta_key("changed", &stored), &reason)?;
+        tx.commit()?;
+        return Err(Error::Embed(reason));
+    }
     let tx = store.begin()?;
     tx.set_meta("embed.model_id", &model_id)?;
+    tx.set_meta(DIM_SETTING, &settings.dim.to_string())?;
     if options.reembed {
         tx.conn()
             .execute("DELETE FROM vecs WHERE model_id = ?1", [&model_id])?;
@@ -216,16 +239,15 @@ fn run(
         let (batch, rest) = remaining.split_at(take);
         let mut texts = Vec::with_capacity(batch.len());
         let mut chunks = Vec::with_capacity(batch.len());
+        let mut built = chunk::Texts::default();
         for (chunk_id, hash) in batch {
-            let Some((source, container, lines)) = chunk_lines(store, *chunk_id)? else {
-                continue;
-            };
-            match chunk_text(&source, &container, &lines, &config.chunk, tz, hash) {
+            match built.text(store, *chunk_id, &config.chunk, tz, hash)? {
                 Some(text) => {
                     texts.push(text);
                     chunks.push(*hash);
                 }
-                // Its items no longer give this chunk: chunk its container again on the next run.
+                // Its items no longer give this chunk: chunk its container again on the next run. A
+                // chunk that is gone marks nothing.
                 None => {
                     store.conn().execute(
                         "UPDATE containers SET dirty_from_ms = min(coalesce(dirty_from_ms, k.ts_start), k.ts_start)
@@ -365,6 +387,8 @@ mod tests {
         requests: Mutex<Vec<Vec<String>>>,
         /// Another model under the same name: every vector is different.
         swapped: AtomicBool,
+        /// The dimension of every vector; 0 keeps the 32 of `hashed`.
+        width: AtomicUsize,
         /// Inputs longer than this are cut (or refused with `refuse_long`).
         limit: AtomicUsize,
         refuse_long: AtomicBool,
@@ -431,7 +455,12 @@ mod tests {
                     } else {
                         seen
                     };
-                    Ok(hashed(&seed))
+                    let mut vector = hashed(&seed);
+                    match b.width.load(Ordering::SeqCst) {
+                        0 => {}
+                        width => vector.resize(width, 1.0),
+                    }
+                    Ok(vector)
                 })
                 .collect()
         }
@@ -753,6 +782,103 @@ mod tests {
             world.run(EmbedOptions::default()).is_ok(),
             "the new canaries hold"
         );
+    }
+
+    #[test]
+    fn r30_another_dimension_under_the_same_name_stops_the_stage_until_reembed() {
+        let world = World::new();
+        five(&world);
+        world.run(EmbedOptions::default()).unwrap();
+        let model = world.store.meta("embed.model_id").unwrap().unwrap();
+        let before = world.vectors();
+        // An archive embedded before the stage kept the `dim` setting of its model.
+        let from_before = || {
+            world
+                .store
+                .conn()
+                .execute("DELETE FROM meta WHERE key = ?1", [DIM_SETTING])
+                .unwrap();
+        };
+        from_before();
+        let requests = world.requests();
+        assert_eq!(world.run(EmbedOptions::default()).unwrap().embedded, 0);
+        assert_eq!(
+            world.requests() - requests,
+            1,
+            "the same model goes on with its vectors: only the canaries"
+        );
+
+        from_before();
+        // `dim = 0`: the endpoint decides the dimension.
+        world.behaviour.swapped.store(true, Ordering::SeqCst);
+        world.behaviour.width.store(48, Ordering::SeqCst);
+        world.add(&[("h6", "여섯", 0)]);
+        let requests = world.requests();
+        let error = world.run(EmbedOptions::default()).unwrap_err().to_string();
+        assert!(
+            error.contains("changed") && error.contains("--reembed"),
+            "{error}"
+        );
+        assert_eq!(
+            world.requests() - requests,
+            1,
+            "only the canaries: nothing is measured or embedded for the new dimension"
+        );
+        assert_eq!(world.vectors(), before);
+        assert_eq!(
+            world.store.meta("embed.model_id").unwrap(),
+            Some(model.clone()),
+            "status and search keep to the stored model"
+        );
+        assert!(
+            world
+                .store
+                .meta(&meta_key("changed", &model))
+                .unwrap()
+                .is_some(),
+            "status shows the reason"
+        );
+        assert!(
+            world.run(EmbedOptions::default()).is_err(),
+            "the next run stops too"
+        );
+
+        let report = world.run(EmbedOptions { reembed: true }).unwrap();
+        assert_eq!(report.embedded, 6, "every chunk again");
+        let now = world.store.meta("embed.model_id").unwrap().unwrap();
+        assert!(now.starts_with("test-model/48/"), "{now}");
+        assert!(
+            world
+                .store
+                .meta(&meta_key("changed", &now))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            world.run(EmbedOptions::default()).is_ok(),
+            "the new canaries hold"
+        );
+    }
+
+    #[test]
+    fn another_dim_setting_is_another_space_and_no_changed_model() {
+        let mut world = World::new();
+        five(&world);
+        world.config.embed.as_mut().unwrap().dim = 16;
+        world.run(EmbedOptions::default()).unwrap();
+        let cut = world.store.meta("embed.model_id").unwrap().unwrap();
+        world.config.embed.as_mut().unwrap().dim = 0;
+        assert_eq!(
+            world.run(EmbedOptions::default()).unwrap().embedded,
+            5,
+            "the vectors of the whole dimension"
+        );
+        let whole = world.store.meta("embed.model_id").unwrap().unwrap();
+        assert!(
+            cut.starts_with("test-model/16/") && whole.starts_with("test-model/32/"),
+            "{cut} {whole}"
+        );
+        assert_eq!(world.store.meta(&meta_key("changed", &cut)).unwrap(), None);
     }
 
     #[test]

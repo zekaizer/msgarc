@@ -5,17 +5,22 @@
 //! format has one private module: `leveldb` (MANIFEST, tables, write-ahead logs), `idb` (IndexedDB
 //! keys and metadata, Blink's value envelope, blob files), `v8` (the V8 ValueSerializer as a serde
 //! `Deserializer`) and `html` (message bodies). `teams` holds the Teams schema, the merge of an
-//! account's copies and the mapping to records. This file owns the read as a whole: it calls the
-//! formats, hands what they decode to `teams`, and scopes what they could not read. `idb` reads a
-//! `leveldb::Snapshot`; no other module calls another.
+//! account's copies and the mapping to records. This file owns the read as a whole: it calls
+//! `leveldb`, `idb` and `v8`, hands what they decode to `teams`, and scopes what they could not
+//! read. The other calls between modules: `idb` reads a `leveldb::Snapshot`, `teams` reads message
+//! bodies with `html`, and `leveldb`, `idb` and `v8` read numbers with `varint` of this file, as
+//! `leveldb` and `idb` read Snappy streams with its `snappy`. No other module calls another.
 
+#[cfg(test)]
+#[path = "../tests/common/fixture.rs"]
+mod fixture;
 mod html;
 mod idb;
 mod leveldb;
 mod teams;
 mod v8;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -87,16 +92,28 @@ impl Cache {
     /// than IndexedDB's, an I/O error other than a missing file. Damage does not fail it: it is in
     /// the result, scoped to the object stores whose records it may hide.
     pub fn read(leveldb: &Path) -> Result<Cache, String> {
-        Cache::read_pinning(leveldb, &mut || {})
+        Cache::read_pinning(leveldb, Decoding::All, &mut || {})
     }
 
-    /// As `read`, with `pinning` run in every read of the folder where `leveldb::read` runs it.
-    fn read_pinning(leveldb: &Path, pinning: &mut dyn FnMut()) -> Result<Cache, String> {
+    /// As `read`, for `fetch` with the same `account`: the records of the account it answers for
+    /// are decoded, and those of every other account are not. The other accounts are known by
+    /// their keys and databases alone, so `stats` counts no message of them.
+    pub fn read_for(leveldb: &Path, account: Option<&str>) -> Result<Cache, String> {
+        Cache::read_pinning(leveldb, Decoding::For(account), &mut || {})
+    }
+
+    /// As `read`, decoding the records of the accounts `decoding` names, with `pinning` run in every
+    /// read of the folder where `leveldb::pin` runs it.
+    fn read_pinning(
+        leveldb: &Path,
+        decoding: Decoding<'_>,
+        pinning: &mut dyn FnMut(),
+    ) -> Result<Cache, String> {
         let blobs = leveldb.with_extension("blob");
         let mut reads = 1;
         loop {
-            let snapshot = leveldb::read(leveldb, idb::kept, pinning)?;
-            let cache = Cache::decode(&snapshot, &blobs, reads)?;
+            let snapshot = Cache::snapshot(leveldb, &blobs, decoding, pinning)?;
+            let cache = Cache::decode(&snapshot, &blobs, reads, decoding)?;
             let whole = cache
                 .damage
                 .iter()
@@ -106,6 +123,26 @@ impl Cache {
             }
             reads += 1;
         }
+    }
+
+    /// One read of the folder for `decode` with `decoding`: of one pinned version, a read of the
+    /// metadata alone, which names the stores of the families, and then a read that also keeps the
+    /// records and blob entry lists of the stores whose records `decoding` decodes. The values of
+    /// no other store are held.
+    fn snapshot(
+        leveldb: &Path,
+        blobs: &Path,
+        decoding: Decoding<'_>,
+        pinning: &mut dyn FnMut(),
+    ) -> Result<leveldb::Snapshot, String> {
+        let pinned = leveldb::pin(leveldb, pinning)?;
+        let metadata = pinned.read(&|key| idb::kept(key, &BTreeSet::new()))?;
+        let stores: BTreeSet<StoreId> = families(&idb::Idb::open(&metadata, blobs)?, decoding)
+            .into_iter()
+            .filter(|family| family.decoded)
+            .flat_map(|family| family.stores.into_iter().map(|store| store.id))
+            .collect();
+        pinned.read(&|key| idb::kept(key, &stores))
     }
 
     /// The answer to `fetch` for one account, without `done`: a `log` record for each kind of
@@ -118,6 +155,8 @@ impl Cache {
     /// damage touches a store or metadata the account's messages, titles or sender names are read
     /// from: a record of the account could then be missing, older than the one the archive has, or
     /// without the deletion it has.
+    ///
+    /// On a cache that `read_for` read, `account` is the one the read was given.
     ///
     /// `cursor` is the cursor the host returned, `{"v": 1, "newer": {...}}` (`teams::Guard`), or
     /// none. The answer ends with the cursor for the next run, which holds at most `GUARD_BYTES` of
@@ -166,6 +205,10 @@ impl Cache {
             ),
             ("texts cut at the longest an item may hold", fetched.cut),
             (
+                "items whose reactions were cut at the most an item may hold",
+                fetched.cut_reactions,
+            ),
+            (
                 "messages left out for a conversation id or message id that is empty or longer than 1,000 characters",
                 fetched.unnamed,
             ),
@@ -209,8 +252,25 @@ impl Cache {
         Stats(self)
     }
 
-    /// Decodes one snapshot into accounts and scoped damage.
-    fn decode(snapshot: &leveldb::Snapshot, blobs: &Path, reads: usize) -> Result<Cache, String> {
+    /// What the read went through, as (name, count): the files and the bytes read, the reads, and
+    /// the unfinished log records. The first lines of `stats`; no account is mapped for them.
+    pub fn read_counts(&self) -> [(&'static str, u64); 4] {
+        [
+            ("files", self.files.tables + self.files.logs),
+            ("bytes", self.files.bytes),
+            ("reads", self.reads as u64),
+            ("unfinished log records", self.files.unfinished),
+        ]
+    }
+
+    /// Decodes one snapshot into accounts and scoped damage, the records of the accounts that
+    /// `decoding` names only.
+    fn decode(
+        snapshot: &leveldb::Snapshot,
+        blobs: &Path,
+        reads: usize,
+        decoding: Decoding<'_>,
+    ) -> Result<Cache, String> {
         let idb = idb::Idb::open(snapshot, blobs)?;
         let mut damage: Vec<Damage> = snapshot
             .damage()
@@ -227,30 +287,25 @@ impl Cache {
             })
             .collect();
         let mut accounts = BTreeMap::<String, Sourced>::new();
-        for database in idb.databases() {
-            let Some(db) = TeamsDb::parse(&database.name) else {
-                continue;
-            };
-            let family = FAMILIES
-                .iter()
-                .find(|((manager, _), _)| *manager == db.manager);
-            let Some(((_, family), offer)) = family else {
-                continue;
-            };
-            let sourced = accounts.entry(db.account.to_ascii_lowercase()).or_default();
-            sourced.account.database(&db);
+        for family in families(&idb, decoding) {
+            let sourced = accounts
+                .entry(family.db.account.to_ascii_lowercase())
+                .or_default();
+            sourced.account.database(&family.db);
             sourced
                 .stores
-                .extend([StoreId::GLOBAL, StoreId::metadata(database.id)]);
-            for store in &database.stores {
-                if !in_family(&store.name, family) {
-                    continue;
-                }
-                sourced.stores.push(store.id);
+                .extend([StoreId::GLOBAL, StoreId::metadata(family.database.id)]);
+            sourced
+                .stores
+                .extend(family.stores.iter().map(|store| store.id));
+            if !family.decoded {
+                continue;
+            }
+            for store in &family.stores {
                 for stored in idb.records(store.id) {
                     let (kind, reason) = match stored.payload {
                         Ok(payload) => {
-                            match offer(&mut sourced.account, stored.sequence, &payload) {
+                            match (family.offer)(&mut sourced.account, stored.sequence, &payload) {
                                 Ok(()) => continue,
                                 Err(error @ v8::Error::Format(_)) => {
                                     (Kind::Value, error.to_string())
@@ -319,6 +374,71 @@ impl Cache {
     }
 }
 
+/// The accounts whose records a read decodes.
+#[derive(Clone, Copy)]
+enum Decoding<'a> {
+    /// Every account, as `stats` counts them.
+    All,
+    /// The account that `fetch` answers for with this key: the one it names, or the only one.
+    For(Option<&'a str>),
+}
+
+impl Decoding<'_> {
+    /// Whether the records of the account `key`, in lower case, are decoded in a cache of
+    /// `accounts` accounts.
+    fn decodes(self, key: &str, accounts: usize) -> bool {
+        match self {
+            Decoding::All => true,
+            Decoding::For(Some(named)) => named.eq_ignore_ascii_case(key),
+            Decoding::For(None) => accounts == 1,
+        }
+    }
+}
+
+/// A database that a family is read from.
+struct Family<'i> {
+    database: &'i idb::Database,
+    db: TeamsDb<'i>,
+    /// The family's store and its numbered copies.
+    stores: Vec<&'i idb::Store>,
+    offer: Offer,
+    /// Whether the read decodes the records of `stores`.
+    decoded: bool,
+}
+
+/// The databases of `idb` that a family is read from, in the order of `Idb::databases`.
+fn families<'i>(idb: &'i idb::Idb<'_>, decoding: Decoding<'_>) -> Vec<Family<'i>> {
+    let found: Vec<(&idb::Database, TeamsDb, &str, Offer)> = idb
+        .databases()
+        .iter()
+        .filter_map(|database| {
+            let db = TeamsDb::parse(&database.name)?;
+            let ((_, family), offer) = FAMILIES
+                .iter()
+                .find(|((manager, _), _)| *manager == db.manager)?;
+            Some((database, db, *family, *offer))
+        })
+        .collect();
+    let keys: BTreeSet<String> = found
+        .iter()
+        .map(|(_, db, _, _)| db.account.to_ascii_lowercase())
+        .collect();
+    found
+        .into_iter()
+        .map(|(database, db, family, offer)| Family {
+            database,
+            stores: database
+                .stores
+                .iter()
+                .filter(|store| in_family(&store.name, family))
+                .collect(),
+            decoded: decoding.decodes(&db.account.to_ascii_lowercase(), keys.len()),
+            db,
+            offer,
+        })
+        .collect()
+}
+
 /// A section the read could not see, and the stores whose records it may hide.
 struct Damage {
     kind: Kind,
@@ -377,10 +497,9 @@ struct Stats<'a>(&'a Cache);
 impl fmt::Display for Stats<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cache = self.0;
-        writeln!(f, "files: {}", cache.files.tables + cache.files.logs)?;
-        writeln!(f, "bytes: {}", cache.files.bytes)?;
-        writeln!(f, "reads: {}", cache.reads)?;
-        writeln!(f, "unfinished log records: {}", cache.files.unfinished)?;
+        for (name, count) in cache.read_counts() {
+            writeln!(f, "{name}: {count}")?;
+        }
         let all: Vec<&Damage> = cache.damage.iter().collect();
         for (name, count, first) in by_kind(&all) {
             writeln!(f, "{name}: {count}")?;
@@ -411,6 +530,25 @@ pub(crate) fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+/// How many bytes a raw Snappy stream may declare for each of its own. No element of a stream
+/// gives more than 64 bytes for the 3 it takes, so a stream that declares more is damaged.
+const SNAPPY_RATIO: usize = 22;
+
+/// The bytes a raw Snappy stream holds. One that declares more than `SNAPPY_RATIO` bytes for each
+/// of its own is refused before they are allocated: a broken length would allocate up to 4 GiB.
+pub(crate) fn snappy(stream: &[u8]) -> Result<Vec<u8>, String> {
+    let declared = snap::raw::decompress_len(stream).map_err(|error| error.to_string())?;
+    if declared > stream.len().saturating_mul(SNAPPY_RATIO) {
+        return Err(format!(
+            "a Snappy stream that declares {declared} bytes, more than its {} can hold",
+            stream.len()
+        ));
+    }
+    snap::raw::Decoder::new()
+        .decompress_vec(stream)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -418,7 +556,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::leveldb::tests::{copy, golden, holding};
+    use crate::fixture::{copy, golden};
+    use crate::leveldb::tests::holding;
     use crate::teams::ReplyChain;
 
     // `A` and `B` of `tests/golden/dataset.js`.
@@ -476,7 +615,7 @@ mod tests {
         let table = leveldb.join("000007.ldb");
         let aside = leveldb.join("aside");
         let mut pinnings = 0;
-        let cache = Cache::read_pinning(&leveldb, &mut || {
+        let cache = Cache::read_pinning(&leveldb, Decoding::All, &mut || {
             pinnings += 1;
             match pinnings {
                 1 => fs::rename(&table, &aside).unwrap(),
@@ -501,7 +640,8 @@ mod tests {
 
     #[test]
     fn a_record_that_does_not_decode_fails_its_account_and_no_other() {
-        let whole = leveldb::read(&golden(), idb::kept, &mut || {}).unwrap();
+        let blobs = golden().with_extension("blob");
+        let whole = Cache::snapshot(&golden(), &blobs, Decoding::All, &mut || {}).unwrap();
         // A value of IndexedDB version 0 in Blink's envelope of version 20, which has no trailer.
         let enveloped = |v8: &[u8]| [&[0, 0xFF, 20][..], v8].concat();
         for (value, kind) in [
@@ -524,7 +664,7 @@ mod tests {
                 })
                 .collect();
             let snapshot = holding("idb_cmp1", &entries);
-            let cache = Cache::decode(&snapshot, &golden().with_extension("blob"), 1).unwrap();
+            let cache = Cache::decode(&snapshot, &blobs, 1, Decoding::All).unwrap();
 
             let error = cache.fetch(Some(SECOND), None).unwrap_err();
             assert!(error.contains(&format!("{kind}: 1")), "{error}");
@@ -542,6 +682,100 @@ mod tests {
         }
     }
 
+    /// The count of present records of each object store, by database name and store name.
+    fn records(snapshot: &leveldb::Snapshot) -> BTreeMap<(String, String), usize> {
+        let idb = idb::Idb::open(snapshot, &golden().with_extension("blob")).unwrap();
+        idb.databases()
+            .iter()
+            .flat_map(|database| {
+                let idb = &idb;
+                database.stores.iter().map(move |store| {
+                    let count = idb.records(store.id).count();
+                    ((database.name.clone(), store.name.clone()), count)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_read_holds_the_records_of_the_stores_it_decodes_and_no_other() {
+        let everything = leveldb::tests::read(&golden(), |_| true, &mut || {}).unwrap();
+        let all = records(&everything);
+        let filler = ("filler:synthetic".to_owned(), "filler".to_owned());
+        assert_eq!(all[&filler], 3000);
+        let blobs = golden().with_extension("blob");
+        for (decoding, decoded) in [
+            (Decoding::All, &[FIRST, SECOND][..]),
+            (Decoding::For(Some(SECOND)), &[SECOND]),
+        ] {
+            let snapshot = Cache::snapshot(&golden(), &blobs, decoding, &mut || {}).unwrap();
+            let held = records(&snapshot);
+            assert_eq!(
+                held.keys().collect::<Vec<_>>(),
+                all.keys().collect::<Vec<_>>()
+            );
+            for ((database, store), count) in &all {
+                let used = decoded.iter().any(|account| database.contains(account));
+                assert_eq!(
+                    held[&(database.clone(), store.clone())],
+                    if used { *count } else { 0 },
+                    "{database} {store}, decoding {decoded:?}"
+                );
+            }
+        }
+    }
+
+    /// The lines of `stats` that follow `account N:`, up to the next account.
+    fn section(stats: &str, number: usize) -> Vec<&str> {
+        stats
+            .lines()
+            .skip_while(|line| *line != format!("account {number}:"))
+            .skip(1)
+            .take_while(|line| !line.starts_with("account "))
+            .collect()
+    }
+
+    #[test]
+    fn a_read_for_one_account_decodes_no_record_of_another() {
+        let whole = Cache::read(&golden()).unwrap();
+        let whole_stats = whole.stats().to_string();
+        let held = |lines: &[&str], what: &str| {
+            lines
+                .iter()
+                .find_map(|line| line.strip_prefix(&format!("{what}: ")))
+                .map(|count| count.to_owned())
+        };
+        for named in [SECOND.to_owned(), SECOND.to_uppercase()] {
+            let cache = Cache::read_for(&golden(), Some(&named)).unwrap();
+            let stats = cache.stats().to_string();
+            // The first account is known by its key and its databases, and holds nothing.
+            let first = section(&stats, 1);
+            assert_eq!(held(&first, "databases").as_deref(), Some("5"), "{stats}");
+            assert_eq!(held(&first, "messages").as_deref(), Some("0"), "{stats}");
+            assert!(
+                !first.iter().any(|line| line.starts_with("conversations ")),
+                "{stats}"
+            );
+            assert_eq!(section(&stats, 2), section(&whole_stats, 2));
+            assert_eq!(
+                cache.fetch(Some(&named), None).unwrap(),
+                whole.fetch(Some(SECOND), None).unwrap()
+            );
+        }
+        // Without a key, a cache of two accounts decodes neither, and the fetch names both.
+        let cache = Cache::read_for(&golden(), None).unwrap();
+        let stats = cache.stats().to_string();
+        for number in [1, 2] {
+            assert_eq!(
+                held(&section(&stats, number), "messages").as_deref(),
+                Some("0"),
+                "{stats}"
+            );
+        }
+        let error = cache.fetch(None, None).unwrap_err();
+        assert!(error.contains(FIRST) && error.contains(SECOND), "{error}");
+    }
+
     /// Times as instants: the same time has more than one text.
     fn instants(mut records: Value) -> Value {
         for record in records.as_array_mut().unwrap() {
@@ -555,13 +789,16 @@ mod tests {
 
     #[test]
     fn a_reply_chain_decodes_from_v8_in_the_forms_teams_writes_a_field() {
-        let vector = v8::tests::vector("reply chain in other forms");
-        let chain: ReplyChain = v8::from_slice(&vector.payload()).unwrap();
-        let mut account = Account::default();
-        account.offer_chain(1, chain);
-        let records =
-            serde_json::to_value(account.fetch(&teams::Guard::default()).records).unwrap();
-        assert_eq!(instants(records), instants(vector.expect));
+        for name in ["reply chain in other forms", "reply chain of sparse arrays"] {
+            let vector = v8::tests::vector(name);
+            let chain: ReplyChain =
+                v8::from_slice(&vector.payload()).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut account = Account::default();
+            account.offer_chain(1, chain);
+            let records =
+                serde_json::to_value(account.fetch(&teams::Guard::default()).records).unwrap();
+            assert_eq!(instants(records), instants(vector.expect), "{name}");
+        }
     }
 }
 
@@ -571,8 +808,184 @@ mod mutations {
     use std::panic;
     use std::path::Path;
 
-    use super::Cache;
-    use crate::leveldb::tests::copy;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::fixture::{copy, golden};
+
+    /// The message of the panic of `run`, when it panics.
+    pub(crate) fn panic_of(run: impl FnOnce()) -> Option<String> {
+        let cause = panic::catch_unwind(panic::AssertUnwindSafe(run)).err()?;
+        Some(
+            cause
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The offsets of `len` bytes that a test breaks: all of them, or of more than `2 * n`, the
+    /// first `n` and the last `n`, where a structure has its headers and its end.
+    pub(crate) fn ends(len: usize, n: usize) -> Vec<usize> {
+        if len <= 2 * n {
+            (0..len).collect()
+        } else {
+            (0..n).chain(len - n..len).collect()
+        }
+    }
+
+    /// Each way of breaking `bytes` at each of `offsets`, with what was done: the byte inverted, a
+    /// byte put before it, the byte removed. The byte put in changes with the offset, so that 256
+    /// offsets in a row put in every value.
+    pub(crate) fn mutants(
+        bytes: &[u8],
+        offsets: impl IntoIterator<Item = usize>,
+    ) -> impl Iterator<Item = (String, Vec<u8>)> {
+        offsets.into_iter().flat_map(move |at| {
+            let mut inverted = bytes.to_vec();
+            inverted[at] ^= 0xff;
+            let put = (at as u8).wrapping_mul(151).wrapping_add(7);
+            let mut inserted = bytes.to_vec();
+            inserted.insert(at, put);
+            let mut removed = bytes.to_vec();
+            removed.remove(at);
+            [
+                (format!("inverted at {at}"), inverted),
+                (format!("{put:#04x} put at {at}"), inserted),
+                (format!("removed at {at}"), removed),
+            ]
+        })
+    }
+
+    /// The V8 payload of every record of a store of a family in the committed cache, with whether
+    /// it is a reply chain and how a record of its store is offered.
+    fn payloads() -> Vec<(bool, Offer, Vec<u8>)> {
+        let blobs = golden().with_extension("blob");
+        let snapshot = Cache::snapshot(&golden(), &blobs, Decoding::All, &mut || {}).unwrap();
+        let idb = idb::Idb::open(&snapshot, &blobs).unwrap();
+        let mut payloads = Vec::new();
+        for family in families(&idb, Decoding::All) {
+            let chain = family.db.manager == CHAINS.0;
+            for store in &family.stores {
+                for stored in idb.records(store.id) {
+                    payloads.push((chain, family.offer, stored.payload.unwrap().into_owned()));
+                }
+            }
+        }
+        payloads
+    }
+
+    /// How many values `value` holds, itself included.
+    fn values(value: &Value) -> u64 {
+        1 + match value {
+            Value::Array(items) => items.iter().map(values).sum(),
+            Value::Object(fields) => fields.values().map(values).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn no_payload_broken_behind_its_envelope_makes_the_decoding_or_the_mapping_panic() {
+        let payloads = payloads();
+        assert_eq!(payloads.len(), 33);
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for (record, (_, offer, payload)) in payloads.iter().enumerate() {
+            // Every byte of a payload up to 2 KB, and the structure around a long text.
+            let offsets = if payload.len() <= 2048 {
+                ends(payload.len(), 1024)
+            } else {
+                ends(payload.len(), 64)
+            };
+            for (what, broken) in mutants(payload, offsets) {
+                tried += 1;
+                let panicked = panic_of(|| {
+                    // The values a payload gives are bounded by its length, back references
+                    // included.
+                    if let Ok(value) = v8::from_slice::<Value>(&broken) {
+                        let most = broken.len() as u64 + v8::EXTRA_VALUES;
+                        assert!(values(&value) <= most, "{} values", values(&value));
+                    }
+                    let mut account = Account::default();
+                    if offer(&mut account, 1, &broken).is_ok() {
+                        for record in account.fetch(&teams::Guard::default()).records {
+                            let line = serde_json::to_string(&record).unwrap();
+                            assert!(line.len() < msgarc_protocol::MAX_LINE_BYTES);
+                        }
+                        let _ = account.stats().to_string();
+                    }
+                });
+                if let Some(message) = panicked {
+                    panics.push(format!("record {record}, {what}: {message}"));
+                }
+            }
+        }
+        assert!(tried > 45_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
+
+    #[test]
+    fn no_body_broken_at_a_character_makes_its_text_panic_or_grow_past_twice_its_length() {
+        // The bodies of the committed cache up to 4 KB, and markup that it does not hold.
+        let mut bodies: Vec<String> = payloads()
+            .into_iter()
+            .filter(|(chain, _, _)| *chain)
+            .flat_map(|(_, _, payload)| {
+                let chain: Value = v8::from_slice(&payload).unwrap();
+                let messages = chain["messageMap"].as_object().unwrap().clone();
+                messages
+                    .into_values()
+                    .filter_map(|message| Some(message["content"].as_str()?.to_owned()))
+            })
+            .filter(|body| body.len() <= 4096)
+            .collect();
+        bodies.push(
+            "<pre>a\n  b</pre><codeblock><code>x  y</code></codeblock><table><tr><td>1</td>\
+             <td>2</td></tr></table><!-- c --><script>s</script><style>t</style><ul><li>i</li>\
+             </ul><h2>h</h2><emoji alt=\"e\"></emoji><img src=\"s\">&#x1F642;&#128578;&nbsp;&q;"
+                .to_owned(),
+        );
+        assert_eq!(bodies.len(), 20);
+        const MARKUP: [char; 12] = ['<', '>', '/', '&', ';', '#', '"', '\'', '=', '!', '-', 'x'];
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for body in &bodies {
+            let chars: Vec<(usize, char)> = body.char_indices().collect();
+            for (at, c) in chars {
+                let (before, after) = body.split_at(at);
+                let mut broken = vec![format!("{before}{}", &after[c.len_utf8()..])];
+                broken.extend(
+                    MARKUP
+                        .iter()
+                        .map(|markup| format!("{before}{markup}{after}")),
+                );
+                for broken in broken {
+                    tried += 1;
+                    let panicked = panic_of(|| {
+                        let (text, quoted) = html::text(&broken);
+                        assert!(text.len() <= 2 * broken.len(), "{} bytes", text.len());
+                        assert!(quoted.is_none_or(|quoted| quoted.len() <= broken.len()));
+                    });
+                    if let Some(message) = panicked {
+                        panics.push(format!("{broken:?}: {message}"));
+                    }
+                }
+            }
+        }
+        assert!(tried > 10_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
 
     /// Offsets of `file` worth breaking: every byte of a short file; of a table, its footer and
     /// the end of the index before it; of a log and a blob, the start, where the headers are. A run
@@ -589,21 +1002,15 @@ mod mutations {
 
     /// Reads, fetches both accounts and counts a cache; a panic anywhere is the failure.
     fn read_all(leveldb: &Path) -> Result<(), String> {
-        panic::catch_unwind(|| {
+        let panicked = panic_of(|| {
             if let Ok(cache) = Cache::read(leveldb) {
                 let _ = cache.stats().to_string();
                 for account in [None, Some(super::tests::FIRST), Some(super::tests::SECOND)] {
                     let _ = cache.fetch(account, None);
                 }
             }
-        })
-        .map_err(|cause| {
-            cause
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default()
-        })
+        });
+        panicked.map_or(Ok(()), Err)
     }
 
     #[test]

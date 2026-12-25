@@ -1,6 +1,8 @@
 //! What Jira answers, as domain types. The JSON is parsed here and nowhere else; later stages
 //! trust these types.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -11,7 +13,7 @@ const MAX_SHOWN_CHARS: usize = 300;
 /// way: an answer may hold megabytes where a key or a time belongs, or control characters that
 /// would start a line of their own in the log or drive a terminal. Each C0 and C1 control, DEL
 /// and the line and paragraph separators is shown as a space.
-pub(crate) fn shown(text: &str) -> String {
+pub(crate) fn cut_server_text(text: &str) -> String {
     text.chars()
         .take(MAX_SHOWN_CHARS)
         .map(|c| match c {
@@ -39,7 +41,13 @@ pub(crate) struct Stamp {
 impl Stamp {
     /// Accepts `Z`, `+hh:mm` and Jira's `+hhmm`; writes `+hh:mm`.
     pub(crate) fn parse(raw: &str) -> Result<Stamp, String> {
-        let not_a_time = |e: String| format!("{:?} is not a time: {}", shown(raw), shown(&e));
+        let not_a_time = |e: String| {
+            format!(
+                "{:?} is not a time: {}",
+                cut_server_text(raw),
+                cut_server_text(&e)
+            )
+        };
         let at: jiff::Timestamp = raw
             .parse()
             .map_err(|e: jiff::Error| not_a_time(e.to_string()))?;
@@ -115,11 +123,12 @@ pub(crate) struct Comments {
 impl Comments {
     /// Adds the comments of `page` that are not here yet.
     pub(crate) fn absorb(&mut self, page: CommentPage) {
-        for comment in page.comments {
-            if !self.list.iter().any(|known| known.id == comment.id) {
-                self.list.push(comment);
-            }
-        }
+        let mut known: HashSet<u64> = self.list.iter().map(|comment| comment.id).collect();
+        self.list.extend(
+            page.comments
+                .into_iter()
+                .filter(|comment| known.insert(comment.id)),
+        );
         self.list
             .sort_by_key(|comment| (comment.created.ms, comment.id));
         self.total = page.total;
@@ -256,14 +265,14 @@ pub(crate) fn http_date(text: &str) -> Result<jiff::Timestamp, String> {
     fixdate()
         .or_else(|_| obsolete("%A, %d-%b-%y %H:%M:%S GMT"))
         .or_else(|_| obsolete("%a %b %e %H:%M:%S %Y"))
-        .map_err(|_| format!("{:?} is not an HTTP date", shown(text)))
+        .map_err(|_| format!("{:?} is not an HTTP date", cut_server_text(text)))
 }
 
 fn json<'a, T: Deserialize<'a>>(body: &'a str, what: &str) -> Result<T, String> {
     serde_json::from_str(body).map_err(|e| {
         format!(
             "the answer to {what} is not what Jira sends: {}",
-            shown(&e.to_string())
+            cut_server_text(&e.to_string())
         )
     })
 }
@@ -285,7 +294,7 @@ fn named(raw: &str, at: usize) -> String {
     let key = wire
         .as_ref()
         .and_then(|wire| text(wire.key))
-        .map(|key| shown(&key));
+        .map(|key| cut_server_text(&key));
     let id = wire
         .as_ref()
         .and_then(|wire| text(wire.id))
@@ -346,7 +355,7 @@ fn issue(raw: &str) -> Result<Issue, Unread> {
     let changelog: wire::Changelog = member(wire.changelog, "changelog")?.ok_or_else(|| {
         Unread::Search(format!(
             "the answer lacks the changelog of issue {} (id {id})",
-            shown(&key)
+            cut_server_text(&key)
         ))
     })?;
     let returned = changelog.histories.len() as u32;
@@ -402,7 +411,7 @@ fn issue(raw: &str) -> Result<Issue, Unread> {
 fn comments(wire: Vec<wire::Comment>, owner: &str) -> Result<Vec<Comment>, String> {
     wire.into_iter()
         .map(|c| {
-            let at = |field: &str| format!("{owner}: comment {}: {field}", shown(&c.id));
+            let at = |field: &str| format!("{owner}: comment {}: {field}", cut_server_text(&c.id));
             let created = c
                 .created
                 .as_deref()
@@ -423,7 +432,7 @@ fn comments(wire: Vec<wire::Comment>, owner: &str) -> Result<Vec<Comment>, Strin
 
 fn number(text: &str, what: &str) -> Result<u64, String> {
     text.parse()
-        .map_err(|_| format!("{what} is not a number: {:?}", shown(text)))
+        .map_err(|_| format!("{what} is not a number: {:?}", cut_server_text(text)))
 }
 
 /// A user Jira names by neither key nor name is no one.
@@ -556,6 +565,8 @@ mod wire {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeSet;
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -604,12 +615,16 @@ pub(crate) mod tests {
             '\0', '\u{1}', '\u{7}', '\u{8}', '\t', '\n', '\u{b}', '\u{c}', '\r', '\u{1b}',
             '\u{1f}', '\u{7f}', '\u{80}', '\u{85}', '\u{9b}', '\u{9f}', '\u{2028}', '\u{2029}',
         ] {
-            assert_eq!(shown(&format!("a{control}b")), "a b", "{control:?}");
+            assert_eq!(
+                cut_server_text(&format!("a{control}b")),
+                "a b",
+                "{control:?}"
+            );
         }
         let kept = "a b\u{a0}é 한글 😀 [31m";
-        assert_eq!(shown(kept), kept);
+        assert_eq!(cut_server_text(kept), kept);
         assert_eq!(
-            shown("\u{1b}]0;title\u{7}\u{1b}[31mFAKE\u{1b}[0m\nnext line"),
+            cut_server_text("\u{1b}]0;title\u{7}\u{1b}[31mFAKE\u{1b}[0m\nnext line"),
             " ]0;title  [31mFAKE [0m next line"
         );
     }
@@ -995,6 +1010,47 @@ pub(crate) mod tests {
         assert_eq!(ids(&issue), [20003, 20001, 20002]);
         issue.comments.absorb(page);
         assert_eq!(ids(&issue), [20003, 20001, 20002]);
+    }
+
+    #[test]
+    fn comments_of_overlapping_pages_are_kept_once_each_as_first_read_and_in_order() {
+        // Two comments to each time, so that the id orders those of one time. Pages of 1,000
+        // that overlap by 500, each in reverse and with one comment twice.
+        const COUNT: u64 = 5_000;
+        let comment = |id: u64, body: &str| Comment {
+            id,
+            author: None,
+            body: body.to_string(),
+            created: Stamp {
+                ms: Ms(1_796_000_000_000 + (id * 7_919 % (COUNT / 2)) as i64 * 1000),
+                text: String::new(),
+            },
+            visibility: None,
+        };
+        let mut comments = Comments::default();
+        let mut read = BTreeSet::new();
+        for start in (0..COUNT).step_by(500) {
+            let mut page: Vec<Comment> = (start..(start + 1000).min(COUNT))
+                .map(|id| comment(id, if read.insert(id) { "first" } else { "again" }))
+                .collect();
+            page.reverse();
+            page.push(comment(start, "again"));
+            comments.absorb(CommentPage {
+                total: COUNT as u32,
+                comments: page,
+            });
+        }
+        assert_eq!(comments.total, COUNT as u32);
+        let ids: Vec<u64> = comments.list.iter().map(|c| c.id).collect();
+        assert_eq!(BTreeSet::from_iter(ids.clone()), (0..COUNT).collect());
+        assert_eq!(ids.len(), COUNT as usize);
+        assert!(comments.list.iter().all(|c| c.body == "first"));
+        assert!(
+            comments
+                .list
+                .windows(2)
+                .all(|w| (w[0].created.ms, w[0].id) < (w[1].created.ms, w[1].id))
+        );
     }
 
     #[test]

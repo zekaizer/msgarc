@@ -1051,6 +1051,36 @@ fn a_plugin_that_closes_its_output_but_does_not_exit_is_ended_after_the_idle_tim
     );
 }
 
+#[test]
+fn the_idle_timeout_ends_the_processes_that_the_plugin_started() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("descendant.pid");
+    let release = world.dir.path().join("release");
+    let body = python_wrapper(&pid_file, &release);
+    let Some(source) = python_source(&world, "wrapper", &body, "idle_timeout_minutes = 0.1") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    // The plugin waits for ever after its cursor; the idle timeout is what ends it.
+    let run = world.msgarc(&["run"]).failed();
+    assert!(run.stdout.contains("no output for"), "{}", run.stdout);
+    let descendant: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while process_alive(descendant) {
+        if Instant::now() >= deadline {
+            std::fs::write(&release, "").unwrap();
+            panic!("the process that the plugin started was left running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(world.items(), 2);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_plugin_ended_by_a_signal_fails_the_run() {
@@ -1457,6 +1487,29 @@ fn jsonl_restrictions_reach_the_archive() {
         world.count("SELECT restriction_mask FROM items WHERE src_item_id = '2'"),
         0
     );
+}
+
+#[test]
+fn jsonl_restrictions_that_are_not_a_list_of_names_fail_the_run_before_anything_is_stored() {
+    for wrong in ["restrictions = 'corp'", "restrictions = ['corp', 1]"] {
+        let world = World::new();
+        world.configure("", wrong);
+        world.write("a.jsonl", &[item("1", "하나")]);
+        assert_run_fails(&world, "exited with code 1", 0);
+        let said = std::fs::read_to_string(world.data().join("logs/plugin-chat-main.log")).unwrap();
+        assert!(
+            said.contains("restrictions must be a list of names"),
+            "{wrong}: {said}"
+        );
+
+        world.configure("", "restrictions = ['corp']");
+        world.msgarc(&["run"]).ok();
+        assert_eq!(world.items(), 1, "the list form is read");
+        assert_eq!(
+            world.count("SELECT restriction_mask FROM sources"),
+            world.count("SELECT 1 << id FROM restrictions WHERE name = 'corp'")
+        );
+    }
 }
 
 #[test]

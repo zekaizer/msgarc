@@ -14,7 +14,7 @@ The crate and module layout, with each module's responsibility, is in [Module la
 ## Platform
 
 - Release archives are built for `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-musl`. Development and CI build for the host: `x86_64-unknown-linux-gnu` on Linux.
-- Platform-specific code lives only in the `platform` module of `msgarc-core`. No `cfg(windows)` or `cfg(unix)` branches elsewhere.
+- Platform-specific code lives only in the `platform` module of `msgarc-core`. No `cfg(windows)` or `cfg(unix)` branches elsewhere. A unit test in another module of `msgarc-core` takes what differs between the platforms, such as a control address or an executable file, from `platform::testing`.
 - Never call `std::fs::canonicalize` on a user-supplied path: it adds the `\\?\` prefix on Windows. Preserve paths as the user wrote them ([Paths](../design/overview.md#paths-r25)).
 
 ## Dependencies

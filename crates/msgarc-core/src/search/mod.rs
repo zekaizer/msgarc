@@ -1,5 +1,8 @@
 //! Keyword search over the FTS index (R4).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -71,10 +74,13 @@ pub(crate) struct Key {
 }
 
 /// The words of a query as the index searches them (`text::translate_query`), and the checks the
-/// index cannot make.
+/// index cannot make. One value serves one request: it keeps the outcome of each check, so that the
+/// scans of a request read the text of an item once.
 pub(crate) struct Words {
     terms: Vec<Term>,
     mode: Mode,
+    /// The outcome of `hold` by item id.
+    held: RefCell<HashMap<i64, bool>>,
 }
 
 impl Words {
@@ -82,7 +88,14 @@ impl Words {
         Words {
             terms: translate_query(query),
             mode,
+            held: RefCell::default(),
         }
+    }
+
+    /// Whether `other` gives the same terms under the same mode, so that a lookup of either finds
+    /// the same items.
+    pub(crate) fn same_as(&self, other: &Words) -> bool {
+        self.mode == other.mode && self.terms == other.terms
     }
 
     /// Whether a word of the query gives a term that the index searches.
@@ -118,6 +131,16 @@ impl Words {
         if !self.checks_rows() {
             return Ok(true);
         }
+        if let Some(held) = self.held.borrow().get(&id) {
+            return Ok(*held);
+        }
+        let held = self.check(store, id)?;
+        self.held.borrow_mut().insert(id, held);
+        Ok(held)
+    }
+
+    /// `hold` for words with checks, reading the item.
+    fn check(&self, store: &Store, id: i64) -> Result<bool> {
         let conn = store.conn();
         let (title, text): (Option<String>, String) = conn
             .prepare_cached("SELECT title, text FROM items WHERE id = ?1")?
@@ -487,10 +510,6 @@ pub struct ItemMatch<'a> {
 }
 
 impl ItemMatch<'_> {
-    pub fn is_set(&self) -> bool {
-        self.recipient.is_some() || self.folder.is_some()
-    }
-
     /// Whether the item `id`, with its folder, meets every condition.
     pub fn holds(
         &self,
@@ -592,12 +611,25 @@ mod tests {
 
     /// Every item of every source, as the CLI sees them.
     fn found(store: &Store, query: &str, limit: usize) -> Result<Vec<KeywordHit>> {
+        keyword_search(
+            store,
+            &Words::new(query, Mode::All),
+            &every_item(store),
+            limit,
+        )
+    }
+
+    /// The filter of every item of every source but `noise`.
+    fn every_item(store: &Store) -> ItemFilter {
         let sources: Vec<i64> = store
             .conn()
-            .prepare("SELECT id FROM sources")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let filter = ItemFilter {
+            .prepare("SELECT id FROM sources")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        ItemFilter {
             deny: 0,
             sources: serde_json::to_string(&sources).unwrap(),
             containers: None,
@@ -608,8 +640,7 @@ mod tests {
             folder: None,
             categories: DEFAULT_CATEGORIES.to_string(),
             addresses: false,
-        };
-        keyword_search(store, &Words::new(query, Mode::All), &filter, limit)
+        }
     }
 
     fn text_of(store: &Store, id: i64) -> (Option<String>, String) {
@@ -763,6 +794,40 @@ mod tests {
             ids(&store, "보"),
             [3],
             "a single syllable matches as a prefix of a bigram"
+        );
+    }
+
+    #[test]
+    fn the_words_of_a_request_check_the_text_of_an_item_once() {
+        let store = indexed(&["1월 회의", "제1 안건", "1번 출구"]);
+        let filter = every_item(&store);
+        let words = Words::new("제1", Mode::All);
+        let hits: Vec<i64> = keyword_search(&store, &words, &filter, 10)
+            .unwrap()
+            .iter()
+            .map(|hit| hit.id)
+            .collect();
+        assert_eq!(hits, [2]);
+        // A text that changes after the search checked it shows which lookups read it again.
+        store
+            .conn()
+            .execute("UPDATE items SET text = '제1 출구' WHERE id = 3", [])
+            .unwrap();
+        assert_eq!(
+            count(&store, Some(&words), &filter, MAX_EXAMINED).unwrap(),
+            Matches::Total(1),
+            "the count of the same words reads no text the search checked"
+        );
+        assert_eq!(
+            count(
+                &store,
+                Some(&Words::new("제1", Mode::All)),
+                &filter,
+                MAX_EXAMINED
+            )
+            .unwrap(),
+            Matches::Total(2),
+            "other words read the texts"
         );
     }
 
@@ -1150,7 +1215,7 @@ mod tests {
     fn more_items_than_one_batch_are_all_indexed_and_the_run_is_recorded() {
         let texts: Vec<String> = (0..2_500).map(|i| format!("항목 번호{i}")).collect();
         let store = indexed(&texts.iter().map(String::as_str).collect::<Vec<_>>());
-        assert!(store.pending_fts(1).unwrap().is_empty());
+        assert!(store.pending_fts(1, usize::MAX).unwrap().is_empty());
         assert_eq!(found(&store, "항목", 5_000).unwrap().len(), 2_500);
         assert_eq!(ids(&store, "번호2499"), [2_500]);
         let (stage, status, items): (String, String, i64) = store
@@ -1227,6 +1292,43 @@ mod tests {
             .query_row("SELECT count(*) FROM items_fts_docsize", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 2_500, "one FTS row per item");
+    }
+
+    #[test]
+    fn a_batch_of_the_index_stage_ends_where_its_texts_pass_the_bound() {
+        use crate::pipeline::index::BATCH_BYTES;
+        use std::sync::Mutex;
+
+        let third = "word ".repeat(BATCH_BYTES / 3 / 5 + 1);
+        let whole = "word ".repeat(BATCH_BYTES / 5 + 1);
+        let store = Store::open_in_memory().unwrap();
+        let source = store
+            .create_source("chat-main", "chat", "fake", 0)
+            .unwrap()
+            .id;
+        let tx = store.begin().unwrap();
+        for (i, text) in [&third, &third, &third, &whole, &third].iter().enumerate() {
+            tx.upsert_item(source, &new_item(i + 1, None, text), 0, false)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let done = Mutex::new(Vec::new());
+        let note = |progress| {
+            if let crate::pipeline::Progress::Index { done: handled, .. } = progress {
+                done.lock().unwrap().push(handled);
+            }
+        };
+        let job = crate::pipeline::Job {
+            trigger: "cli",
+            cancel: &std::sync::atomic::AtomicBool::new(false),
+            progress: &note,
+        };
+        assert_eq!(index(&store, &FixedClock, &job).unwrap(), 5);
+        assert_eq!(
+            *done.lock().unwrap(),
+            [2, 3, 4, 5],
+            "two thirds fit, a third more does not, and a text over the bound has a batch of its own"
+        );
     }
 
     fn hangul_word() -> impl Strategy<Value = String> {

@@ -5,7 +5,12 @@ use super::contract::MAX_TEXT_CHARS;
 
 /// `text` cut at `MAX_TEXT_CHARS` characters, and whether it was.
 pub(super) fn cut(text: &str) -> (String, bool) {
-    match text.char_indices().nth(MAX_TEXT_CHARS) {
+    cut_at(text, MAX_TEXT_CHARS)
+}
+
+/// `text` cut at `max` characters, and whether it was.
+pub(super) fn cut_at(text: &str, max: usize) -> (String, bool) {
+    match text.char_indices().nth(max) {
         Some((end, _)) => (text[..end].to_string(), true),
         None => (text.to_string(), false),
     }

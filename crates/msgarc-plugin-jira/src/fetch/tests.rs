@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use serde_json::json;
 
+use super::plan::{Seen, Sweep};
 use super::*;
 use crate::jira::{Comment, Comments, Stamp};
 
@@ -936,6 +937,9 @@ struct Model {
     /// How far the clock moves at each request.
     step: Box<dyn FnMut() -> i64>,
     cap: u32,
+    /// The most issues a search answer holds before it is too large: a search for more fails as
+    /// `Fewer`.
+    fits: usize,
     /// How many comments a search answer embeds of an issue, at most.
     embed: usize,
     /// Which ones.
@@ -980,6 +984,7 @@ impl Model {
             now: U,
             step: Box::new(|| 0),
             cap: 1000,
+            fits: usize::MAX,
             embed: 1000,
             embedded: Embedded::Oldest,
             comment_page: 1000,
@@ -1112,6 +1117,12 @@ impl Source for Model {
             .take(take)
             .map(|(_, _, at)| *at)
             .collect();
+        if chosen.len() > self.fits {
+            self.searches.push(call);
+            return Err(Failure::Fewer(
+                "GET /rest/api/2/search: the answer is larger than 128 MiB".to_string(),
+            ));
+        }
         if let Some(mut hook) = self.during.take() {
             hook(&call, &mut self.entries, self.now);
             self.during = Some(hook);
@@ -1367,6 +1378,41 @@ fn every_issue_is_written_with_a_cursor_after_every_page() {
     let cursor = host.cursor.unwrap();
     assert_eq!(cursor["v"], 1);
     assert_eq!(cursor["scope"], config(5).scope());
+}
+
+#[test]
+fn a_search_whose_answer_is_too_large_is_asked_for_half_as_many_issues_down_to_one() {
+    let mut model = Model::of(&spread(12));
+    model.fits = 3;
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(10), None);
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    let asked: Vec<u32> = model.searches.iter().map(|s| s.max_results).collect();
+    assert_eq!(asked[..2], [10, 5]);
+    assert!(asked[2..].iter().all(|asked| *asked == 2), "{asked:?}");
+    assert_eq!(
+        warnings(&run),
+        [
+            "GET /rest/api/2/search: the answer is larger than 128 MiB; asking for 5 issues a page for the rest of the run",
+            "GET /rest/api/2/search: the answer is larger than 128 MiB; asking for 2 issues a page for the rest of the run",
+        ]
+    );
+
+    // A search of one issue that is still too large fails the run.
+    let mut model = Model::of(&spread(12));
+    model.fits = 0;
+    let run = Host::default().fetch(&mut model, &config(4), None);
+    assert_eq!(
+        run.result,
+        Err("GET /rest/api/2/search: the answer is larger than 128 MiB".to_string())
+    );
+    let asked: Vec<u32> = model.searches.iter().map(|s| s.max_results).collect();
+    assert_eq!(asked, [4, 2, 1]);
 }
 
 #[test]
@@ -1977,6 +2023,70 @@ fn a_search_answer_with_every_comment_asks_for_none() {
     assert_eq!(run.result, Ok(()));
     assert_eq!(model.comment_calls, []);
     assert_eq!(run.ids(), ["i:1", "c:1", "c:2", "c:3"]);
+}
+
+#[test]
+fn the_comments_of_an_issue_that_comes_again_in_a_run_are_paged_once() {
+    // Pages of 2 over four issues a second apart: the last issue of a page starts the next one,
+    // so issues 2 and 3 come twice.
+    let make = || {
+        let mut model = Model::of(&spread(4));
+        for entry in &mut model.entries[1..3] {
+            let base = entry.id * 100;
+            entry.comments = (base + 1..=base + 5)
+                .map(|id| comment(id, T - 10_000 + id as i64))
+                .collect();
+        }
+        model.embed = 1;
+        model.comment_page = 2;
+        model
+    };
+    let mut model = make();
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    let starts = |id: u64| -> Vec<u32> {
+        let calls = model.comment_calls.iter().filter(|(issue, _)| *issue == id);
+        calls.map(|(_, start_at)| *start_at).collect()
+    };
+    assert_eq!((starts(2), starts(3)), (vec![0, 2, 4], vec![0, 2, 4]));
+    let commented = |run: &Fetched, id: u64| {
+        run.ids()
+            .iter()
+            .filter(|item| item.starts_with(&format!("c:{id}")))
+            .count()
+    };
+    // The second time an issue comes, its items hold the comments of its search answer.
+    assert_eq!((commented(&run, 2), commented(&run, 3)), (6, 6));
+
+    // An issue that comes again with another count of comments is paged again.
+    let mut model = make();
+    model.before = Some(Box::new(|call, entries, _| {
+        if call.from == Some(T + 2000) {
+            entries[1].comments.push(comment(206, T - 9_000));
+        }
+    }));
+    let mut host = Host::default();
+    let run = host.fetch(&mut model, &config(2), None);
+    assert_eq!(run.result, Ok(()));
+    assert!(
+        host.missing(&model).is_empty(),
+        "{:?}",
+        host.missing(&model)
+    );
+    assert_eq!(
+        model
+            .comment_calls
+            .iter()
+            .filter(|(id, _)| *id == 2)
+            .count(),
+        6
+    );
 }
 
 #[test]

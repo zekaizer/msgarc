@@ -4,12 +4,13 @@
 //! Blink's envelope (`idb_value_wrapping.cc`) down to its V8 payload.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::leveldb::{Keys, Snapshot};
-use crate::varint;
+use crate::{snappy, varint};
 
 /// The comparator name IndexedDB gives its LevelDB. Another name: the folder is not an IndexedDB.
 const COMPARATOR: &str = "idb_cmp1";
@@ -63,19 +64,22 @@ impl Prefix {
     }
 }
 
-/// Whether `leveldb::read` keeps a key: metadata (index 0), object store records (1) and blob entry
-/// lists (3). Exists entries (2) and index entries (30 and up) repeat what records hold.
-pub(crate) fn kept(key: &[u8]) -> bool {
-    matches!(
-        Prefix::parse(key),
+/// Whether a read of the cache keeps a key: metadata (index 0) of every database, and the records
+/// (1) and blob entry lists (3) of `stores`. Exists entries (2) and index entries (30 and up)
+/// repeat what records hold.
+pub(crate) fn kept(key: &[u8], stores: &BTreeSet<StoreId>) -> bool {
+    match Prefix::parse(key) {
+        Some((Prefix { index: 0, .. }, _)) => true,
         Some((
             Prefix {
-                index: 0 | RECORDS | BLOB_ENTRIES,
-                ..
+                db,
+                store,
+                index: RECORDS | BLOB_ENTRIES,
             },
-            _
-        ))
-    )
+            _,
+        )) => stores.contains(&StoreId { db, store }),
+        _ => false,
+    }
 }
 
 /// An object store; with `store` 0 the metadata of database `db`; with both 0 the global metadata.
@@ -326,12 +330,10 @@ impl<'s> Idb<'s> {
                     }
                     Cow::Owned(blob)
                 }
-                Some(2) => {
-                    let whole = snap::raw::Decoder::new().decompress_vec(&bytes[start..]);
-                    Cow::Owned(
-                        whole.map_err(|error| Unreadable::Envelope(format!("Snappy: {error}")))?,
-                    )
-                }
+                Some(2) => Cow::Owned(
+                    snappy(&bytes[start..])
+                        .map_err(|error| Unreadable::Envelope(format!("Snappy: {error}")))?,
+                ),
                 _ => {
                     return Err(envelope(
                         "a value that needs a processing this reader does not know",
@@ -445,9 +447,10 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
-    use crate::leveldb::tests::{copy, flip, golden, holding};
+    use crate::fixture::{copy, golden, noise};
+    use crate::leveldb::tests::{flip, holding};
     use crate::leveldb::{self, Section};
-    use crate::v8;
+    use crate::{mutations, v8};
 
     // The names `tests/golden/dataset.js` gives its databases.
     const ACCOUNT_A: &str =
@@ -472,6 +475,11 @@ mod tests {
 
     fn blobs(leveldb: &Path) -> PathBuf {
         leveldb.with_extension("blob")
+    }
+
+    /// The folder `leveldb` read with every key kept.
+    fn read_all(leveldb: &Path) -> Snapshot {
+        leveldb::tests::read(leveldb, |_| true, &mut || {}).unwrap()
     }
 
     fn store(idb: &Idb, database: &str, store: &str) -> StoreId {
@@ -540,29 +548,9 @@ mod tests {
         chain.message_map.remove(id).unwrap()
     }
 
-    /// `noise` of the dataset: text that Snappy cannot shrink.
-    fn noise(length: usize, seed: u32) -> String {
-        let mut state = seed;
-        let mut out = String::new();
-        while out.len() < length {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            let mut digits = Vec::new();
-            let mut number = state;
-            while number > 0 {
-                digits.push(char::from_digit(number % 36, 36).unwrap());
-                number /= 36;
-            }
-            out.extend(digits.iter().rev());
-        }
-        out.truncate(length);
-        out
-    }
-
     #[test]
     fn the_databases_and_their_stores_are_those_the_generator_opened() {
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
         let found: BTreeMap<&str, Vec<&str>> = idb
             .databases()
@@ -611,7 +599,7 @@ mod tests {
 
     #[test]
     fn a_store_holds_the_records_that_were_put_and_neither_replaced_nor_deleted() {
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
         // Per store the dataset's puts, less those of a key put before, less its deletions.
         let expected = [
@@ -668,7 +656,7 @@ mod tests {
 
     #[test]
     fn a_record_of_each_pass_decodes_and_a_replaced_one_shows_its_last_value() {
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
         // The log begins with the sequence of its first batch, after the 7 bytes of a record header.
         let log = fs::read(golden().join("000006.log")).unwrap();
@@ -724,7 +712,7 @@ mod tests {
 
     #[test]
     fn two_byte_text_and_a_time_that_is_a_number_decode() {
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
         // `korean` and `numericTime` of the dataset.
         let korean = message(&idb, "1790000100001");
@@ -742,7 +730,7 @@ mod tests {
     fn a_value_in_each_envelope_decodes_to_the_text_that_was_put() {
         // The first characters of the dataset's `noise(70000, 0x2545f491)`, from Node.
         assert_eq!(noise(27, 0x2545_f491), "1qgw7ju12qgip7rzofjgwox21vc");
-        let snapshot = leveldb::read(&golden(), kept, &mut || {}).unwrap();
+        let snapshot = read_all(&golden());
         let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
 
         // `medium`: 9,507 characters, as they are in the record.
@@ -783,7 +771,7 @@ mod tests {
         // The one blob file of the cache: the value of `huge`.
         let blob = blobs(&leveldb).join("5").join("00").join("2");
         fs::remove_file(&blob).unwrap();
-        let snapshot = leveldb::read(&leveldb, kept, &mut || {}).unwrap();
+        let snapshot = read_all(&leveldb);
         let idb = Idb::open(&snapshot, &blobs(&leveldb)).unwrap();
         let unreadable: Vec<Unreadable> = idb
             .records(store(&idb, &chains_of_a(), "replychains"))
@@ -802,7 +790,7 @@ mod tests {
         let blob = blobs(&leveldb).join("5").join("00").join("2");
         let whole = fs::read(&blob).unwrap();
         fs::write(&blob, &whole[..whole.len() - 1]).unwrap();
-        let snapshot = leveldb::read(&leveldb, kept, &mut || {}).unwrap();
+        let snapshot = read_all(&leveldb);
         let idb = Idb::open(&snapshot, &blobs(&leveldb)).unwrap();
         let unreadable: Vec<Unreadable> = idb
             .records(store(&idb, &chains_of_a(), "replychains"))
@@ -820,7 +808,7 @@ mod tests {
         let table = leveldb.join("000005.ldb");
         // The middle of the table of pass 2 lies in the filler records.
         flip(&table, fs::read(&table).unwrap().len() / 2);
-        let snapshot = leveldb::read(&leveldb, kept, &mut || {}).unwrap();
+        let snapshot = read_all(&leveldb);
         let idb = Idb::open(&snapshot, &blobs(&leveldb)).unwrap();
         let filler = store(&idb, FILLER, "filler");
         let chains = store(&idb, &chains_of_a(), "replychains");
@@ -834,7 +822,7 @@ mod tests {
 
         // The whole table, from the global metadata to the exists entries of the filler store.
         fs::write(&table, b"cut short").unwrap();
-        let snapshot = leveldb::read(&leveldb, kept, &mut || {}).unwrap();
+        let snapshot = read_all(&leveldb);
         let [damage] = snapshot.damage() else {
             panic!("{:?}", snapshot.damage());
         };
@@ -874,7 +862,8 @@ mod tests {
     }
 
     #[test]
-    fn records_and_metadata_and_blob_entry_lists_are_kept() {
+    fn metadata_and_the_records_and_blob_entry_lists_of_the_stores_read_are_kept() {
+        let read = BTreeSet::from([StoreId { db: 5, store: 1 }]);
         // The index id is the last of the prefix: 0 metadata, 1 records, 2 exists entries, 3 blob
         // entry lists, 30 and up indexes.
         for (index, is_kept) in [
@@ -885,10 +874,24 @@ mod tests {
             (30, false),
             (31, false),
         ] {
-            assert_eq!(kept(&[0, 5, 1, index, 1, 2, 3]), is_kept, "index {index}");
+            assert_eq!(
+                kept(&[0, 5, 1, index, 1, 2, 3], &read),
+                is_kept,
+                "index {index}"
+            );
+            // Store 2 of the database, which is not read.
+            assert_eq!(
+                kept(&[0, 5, 2, index, 1, 2, 3], &read),
+                index == 0,
+                "index {index}"
+            );
         }
-        assert!(!kept(&[]));
-        assert!(!kept(&[0, 5]));
+        // The metadata of the database and the global metadata.
+        assert!(kept(&[0, 5, 0, 0, 50], &BTreeSet::new()));
+        assert!(kept(&[0, 0, 0, 0, 201], &BTreeSet::new()));
+        assert!(!kept(&[0, 5, 1, 1, 1, 2, 3], &BTreeSet::new()));
+        assert!(!kept(&[], &read));
+        assert!(!kept(&[0, 5], &read));
     }
 
     /// A string with its length as the metadata keys hold it.
@@ -1049,6 +1052,67 @@ mod tests {
             record(b"\x01\xff\x11\x01\x05\x00"),
             Err(Unreadable::Blob(_))
         ));
+        // Snappy that gives 21 bytes for each of its own reads; one that declares 1 MiB for its 7
+        // is refused by its declared length.
+        let envelope = [&b"\xff\x10\xff\x0f\"\x80\x80\x04"[..], &[b'a'; 1 << 16]].concat();
+        let packed = snap::raw::Encoder::new().compress_vec(&envelope).unwrap();
+        assert!(packed.len() * 21 < envelope.len(), "{}", packed.len());
+        let unpacked = record(&[&b"\x01\xff\x11\x02"[..], &packed].concat()).unwrap();
+        assert_eq!(unpacked, envelope[2..]);
+        let declared = record(b"\x01\xff\x11\x02\x80\x80\x40\x00a\x00b");
+        assert!(
+            matches!(&declared, Err(Unreadable::Envelope(reason)) if reason.contains("more than")),
+            "{declared:?}"
+        );
+    }
+
+    #[test]
+    fn no_value_broken_in_its_envelope_makes_the_unwrapping_panic_or_give_more() {
+        let snapshot = read_all(&golden());
+        let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        let teams = idb
+            .databases()
+            .iter()
+            .filter(|db| db.name.starts_with("Teams:"));
+        for store in teams.flat_map(|database| &database.stores) {
+            let prefix = store.id.prefix(RECORDS).encode();
+            for entry in snapshot.live(&prefix) {
+                let key = &entry.key[prefix.len()..];
+                let whole = idb.payload(store.id, key, entry.value).unwrap().len();
+                // The length a Snappy stream declares is left as it is: the decoder allocates it
+                // before it reads the stream.
+                let (_, version) = varint(entry.value).unwrap();
+                let declared = match entry.value[version..] {
+                    [0xFF, 0x11, 0x02, ref stream @ ..] => {
+                        version + 2..version + 3 + varint(stream).unwrap().1
+                    }
+                    _ => 0..0,
+                };
+                let offsets = mutations::ends(entry.value.len(), 32)
+                    .into_iter()
+                    .filter(|at| !declared.contains(at));
+                for (what, broken) in mutations::mutants(entry.value, offsets) {
+                    tried += 1;
+                    let panicked = mutations::panic_of(|| {
+                        if let Ok(payload) = idb.payload(store.id, key, &broken) {
+                            assert!(payload.len() <= whole.max(broken.len()));
+                        }
+                    });
+                    if let Some(message) = panicked {
+                        panics.push(format!("{} {what}: {message}", store.name));
+                    }
+                }
+            }
+        }
+        assert!(tried > 5_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
     }
 
     #[test]
@@ -1070,6 +1134,46 @@ mod tests {
         assert!(blob_number(&list, 4).is_err());
         assert!(blob_number(&list[..list.len() - 1], 3).is_err());
         assert!(blob_number(&[7], 0).is_err());
+    }
+
+    #[test]
+    fn no_blob_entry_list_broken_at_a_byte_makes_its_reading_panic_or_run_past_it() {
+        let snapshot = read_all(&golden());
+        let idb = Idb::open(&snapshot, &blobs(&golden())).unwrap();
+        let mut lists: Vec<Vec<u8>> = idb
+            .databases()
+            .iter()
+            .flat_map(|database| &database.stores)
+            .flat_map(|store| {
+                let lists = snapshot.live(&store.id.prefix(BLOB_ENTRIES).encode());
+                lists.map(|entry| entry.value.to_vec()).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(lists.len(), 1, "the list of `huge`");
+        // A list of each kind of entry, as the test above writes it.
+        lists.push(
+            [
+                &[0, 2, 0, 0xEF, 0xA8, 0x04][..],
+                &[1, 0xAC, 0x02, 1, 0, b'a', 5, 1, 0, b'f', 0x80, 0x01],
+                &[2, 3, 9, 9, 9],
+                &[0, 4, 0, 1],
+            ]
+            .concat(),
+        );
+        let mut panics = Vec::new();
+        for list in &lists {
+            for (what, broken) in mutations::mutants(list, 0..list.len()) {
+                // An index past every entry ends at the end of the list.
+                for index in [0, 1, 3, u64::MAX] {
+                    if let Some(message) = mutations::panic_of(|| {
+                        let _ = blob_number(&broken, index);
+                    }) {
+                        panics.push(format!("{what}, entry {index}: {message}"));
+                    }
+                }
+            }
+        }
+        assert!(panics.is_empty(), "{}", panics.join("\n"));
     }
 
     #[test]

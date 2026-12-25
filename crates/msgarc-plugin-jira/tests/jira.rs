@@ -225,12 +225,31 @@ fn a_missing_token_variable_fails_before_any_request() {
     );
     assert!(!run.success);
     assert!(
-        run.stderr.contains(&format!(
-            "the token variable {TOKEN_ENV} is set neither in the request's secrets nor in the environment: start the daemon with it set, and list it in the source's secrets"
-        )),
+        run.stderr.contains(
+            "the variable that token_env names is set neither in the request's secrets nor in the environment: start the daemon with it set, and list it in the source's secrets"
+        ),
         "{}",
         run.stderr
     );
+    assert!(jira.requests().is_empty());
+}
+
+#[test]
+fn a_token_written_in_token_env_reaches_neither_stderr_nor_a_log_record() {
+    let jira = FakeJira::start();
+    let config = jira.config(json!({"token_env": TOKEN}));
+    let run = plugin(
+        "fetch",
+        &config,
+        &Value::Null,
+        &[(TOKEN_ENV, TOKEN)],
+        &[],
+        &[],
+    );
+    assert!(!run.success);
+    assert!(run.stderr.contains("token_env"), "{}", run.stderr);
+    assert!(!run.stderr.contains(&TOKEN[..6]), "{}", run.stderr);
+    assert!(!run.stdout.contains(&TOKEN[..6]), "{}", run.stdout);
     assert!(jira.requests().is_empty());
 }
 

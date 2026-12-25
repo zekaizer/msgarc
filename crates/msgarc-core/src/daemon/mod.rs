@@ -3,6 +3,7 @@
 //! Threads: the job runner owns the write connection and runs one job at a time. A tokio runtime on
 //! the calling thread serves the control channel and runs the scheduler.
 
+mod http;
 mod jobs;
 mod log;
 mod queries;
@@ -27,7 +28,9 @@ use log::Log;
 use queries::Queries;
 
 /// Runs the daemon at the address of `MSGARC_CONTROL` or the default one, until a `stop` request or,
-/// on Unix, SIGTERM or SIGINT. Returns when the job in progress has stopped at its last commit.
+/// on Unix, SIGTERM or SIGINT. Returns when the job in progress has stopped at its last commit and
+/// the open connections have ended, or three seconds after the stop; a job still running then keeps
+/// the archive locked until it stops.
 pub fn run(config: Config, clock: Arc<dyn Clock + Send + Sync>) -> Result<()> {
     crate::platform::restrict_new_files();
     run_at(config, clock, control::address(), true)
@@ -71,12 +74,13 @@ fn serve_until_stopped(
                 }
                 ListenError::Other(message) => Error::Config(message),
             })?;
-    let _archive = pipeline::lock_archive(&config)?;
+    let archive = pipeline::lock_archive(&config)?;
     for warning in check_permissions(&config)? {
         log.line(&format!("warning: {warning}"));
     }
-    let store = pipeline::open_store(&config)?;
-    let interrupted = store.fail_interrupted_jobs(clock.now_ms())?;
+    let store = open_archive(&config, &log)?;
+    // Runs that a killed process left in `running`.
+    let interrupted = store.fail_running_jobs(clock.now_ms(), "interrupted")?;
 
     let schedule = schedule::register(&store, &config, clock.as_ref(), &log)?;
 
@@ -144,12 +148,20 @@ fn serve_until_stopped(
         semantic.clone(),
     ));
     let config = Arc::new(config);
+    let (stopped, runner_stopped) = tokio::sync::oneshot::channel::<()>();
     let runner = {
         let (shared, config, clock, log) =
             (shared.clone(), config.clone(), clock.clone(), log.clone());
         std::thread::Builder::new()
             .name("job runner".to_string())
-            .spawn(move || run_jobs(&shared, &store, &config, clock.as_ref(), &log, &pace))
+            .spawn(move || {
+                run_jobs(&shared, &store, &config, clock.as_ref(), &log, &pace);
+                // The writer holds the archive lock until its connection is closed, also when the
+                // daemon stopped waiting for it.
+                drop(store);
+                drop(archive);
+                drop(stopped);
+            })
             .map_err(|e| Error::Io("starting the job runner".to_string(), e))?
     };
 
@@ -159,11 +171,12 @@ fn serve_until_stopped(
         Arc::new(Log::open_file(&config, "audit.log")?),
         clock.clone(),
         semantic.clone(),
+        shared.cancel.clone(),
     ));
     let stop = Arc::new(Notify::new());
     let http_stop = Arc::new(Notify::new());
     let mut connections = tokio::task::JoinSet::new();
-    runtime.block_on(async {
+    let (deadline, ended) = runtime.block_on(async {
         let http_server = http_listener.map(|(listener, _)| {
             let http = config
                 .mcp
@@ -171,20 +184,17 @@ fn serve_until_stopped(
                 .as_ref()
                 .expect("bound because it is configured");
             let backend: Arc<dyn crate::mcp::Backend> = queries.clone();
-            let router = crate::mcp::http_router(backend, http, &config.mcp.scopes);
+            let router = crate::mcp::http_router(backend.clone(), http, &config.mcp.scopes);
             let http_stop = http_stop.clone();
-            let log = log.clone();
-            tokio::spawn(async move {
-                let served = axum::serve(
-                    listener,
-                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move { http_stop.notified().await })
-                .await;
-                if let Err(error) = served {
-                    log.line(&format!("mcp http server failed: {error}"));
-                }
-            })
+            tokio::spawn(http::serve(
+                listener,
+                router,
+                backend,
+                log.clone(),
+                http::HEADER_READ_TIMEOUT,
+                http::MAX_CONNECTIONS,
+                async move { http_stop.notified().await },
+            ))
         });
         let scheduler = tokio::spawn(schedule::schedule_loop(
             shared.clone(),
@@ -208,7 +218,7 @@ fn serve_until_stopped(
                         // Forget the connections that are done, so that the set does not grow.
                         while connections.try_join_next().is_some() {}
                     }
-                    Err(error) => log.line(&format!("accepting a control connection: {error}")),
+                    Err(error) => accept_failed(&error, "a control connection", &log).await,
                 }
             }
         };
@@ -222,30 +232,108 @@ fn serve_until_stopped(
         shared.stop();
         // The runtime keeps running meanwhile, so that waiting clients get the end of their job.
         http_stop.notify_one();
-        let _ = tokio::task::spawn_blocking(move || runner.join()).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), async {
-            while connections.join_next().await.is_some() {}
-            if let Some(http_server) = http_server {
-                let _ = http_server.await;
-            }
-        })
+        let deadline = tokio::time::Instant::now() + STOP_WAIT;
+        let ended = wind_down(
+            tokio::time::sleep_until(deadline),
+            async {
+                let _ = runner_stopped.await;
+            },
+            &mut connections,
+            http_server,
+        )
         .await;
+        (deadline.into_std(), ended)
     });
     listener.close();
+    drop(connections);
+    // Queries and reads of originals run off the runtime thread; dropping the runtime would wait
+    // for them without end.
+    runtime.shutdown_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+    if ended {
+        let _ = runner.join();
+    } else {
+        log.line(&format!(
+            "the job runner, a connection or a query was still running {} seconds after the stop",
+            STOP_WAIT.as_secs()
+        ));
+    }
     log.line("daemon stopped");
     Ok(())
 }
 
-/// Refuses to start when another user can change the configuration, the data folder or the archive,
-/// and returns a warning for each of them another user can read.
+/// How long a stopping daemon waits for the runner, the open connections and the queries.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// Waits for the runner to stop, then for the open connections and the HTTP server to end, until
+/// `deadline` completes. Returns whether everything ended before it.
+async fn wind_down(
+    deadline: impl Future<Output = ()>,
+    runner: impl Future<Output = ()>,
+    connections: &mut tokio::task::JoinSet<()>,
+    http_server: Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = async {
+            runner.await;
+            while connections.join_next().await.is_some() {}
+            if let Some(http_server) = http_server {
+                let _ = http_server.await;
+            }
+        } => true,
+        () = deadline => false,
+    }
+}
+
+/// Opens the archive and brings it and the index file of every cold source to the schema of this
+/// build, as their writers do. An index file that fails is logged and left as it is.
+fn open_archive(config: &Config, log: &Log) -> Result<crate::store::Store> {
+    let store = pipeline::open_store(config)?;
+    for number in store.cold_numbers()? {
+        let path = crate::cold::file(&config.data_dir, number);
+        let migrated = match path.try_exists() {
+            // The next ingest of the source builds a missing file.
+            Ok(false) => continue,
+            Ok(true) => crate::store::Store::open_cold(&path, number).map(drop),
+            Err(error) => Err(Error::Io(format!("checking {}", path.display()), error)),
+        };
+        if let Err(error) = migrated {
+            log.line(&format!(
+                "warning: the index file {} is not migrated: {error}",
+                path.display()
+            ));
+        }
+    }
+    Ok(store)
+}
+
+/// Refuses to start when another user can change the configuration, the data folder, the folder of
+/// the archive, the archive or the files SQLite and the lock keep beside it, and returns a warning for
+/// each of them another user can read.
 fn check_permissions(config: &Config) -> Result<Vec<String>> {
     use crate::platform::{Exposure, exposure};
 
+    let beside = |suffix: &str| {
+        let mut path = config.db.clone().into_os_string();
+        path.push(suffix);
+        Some(std::path::PathBuf::from(path))
+    };
     let mut warnings = Vec::new();
     let checked = [
         ("the configuration", config.file.clone()),
         ("the data folder", Some(config.data_dir.clone())),
+        (
+            "the folder of the archive",
+            config
+                .db
+                .parent()
+                .filter(|folder| *folder != config.data_dir)
+                .map(std::path::Path::to_path_buf),
+        ),
         ("the archive", Some(config.db.clone())),
+        ("the archive log", beside("-wal")),
+        ("the archive shared memory", beside("-shm")),
+        ("the archive lock", beside(".lock")),
     ];
     for (what, path) in checked {
         let Some(path) = path else { continue };
@@ -261,13 +349,32 @@ fn check_permissions(config: &Config) -> Result<Vec<String>> {
                     path.display()
                 )));
             }
-            // The archive of a first start does not exist yet.
+            // The archive of a first start does not exist yet, and SQLite removes its log and
+            // shared memory when it closes.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(Error::Io(format!("checking {}", path.display()), error)),
         }
     }
     Ok(warnings)
 }
+
+/// Logs an accept error and pauses before the next accept, unless the error is one of a single
+/// connection - out of descriptors (EMFILE), a listener fails again at once and would fill the log.
+async fn accept_failed(error: &std::io::Error, what: &str, log: &Log) {
+    use std::io::ErrorKind;
+
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+    ) {
+        return;
+    }
+    log.line(&format!("accepting {what}: {error}"));
+    tokio::time::sleep(ACCEPT_PAUSE).await;
+}
+
+/// As `axum::serve` and hyper 0.14 wait.
+const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 
 fn timestamp(ms: i64) -> jiff::Timestamp {
     jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH)
@@ -278,4 +385,110 @@ async fn signalled(enabled: bool) {
         return std::future::pending().await;
     }
     crate::platform::stop_signal().await
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::*;
+    use crate::cold;
+    use crate::store::{MIGRATIONS, Store};
+
+    /// Polls `future` once.
+    fn now_or_never<F: Future>(future: F) -> Option<F::Output> {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn a_stop_waits_for_the_runner_and_the_connections_until_its_deadline_only() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut connections = tokio::task::JoinSet::new();
+            connections.spawn(std::future::pending::<()>());
+            let passed = wind_down(
+                std::future::ready(()),
+                std::future::pending(),
+                &mut connections,
+                None,
+            );
+            assert_eq!(
+                now_or_never(passed),
+                Some(false),
+                "a runner that goes on does not hold the stop past the deadline"
+            );
+
+            let mut none = tokio::task::JoinSet::new();
+            let ended = wind_down(
+                std::future::pending(),
+                std::future::ready(()),
+                &mut none,
+                None,
+            );
+            assert_eq!(now_or_never(ended), Some(true));
+        });
+    }
+
+    #[test]
+    fn the_index_files_of_cold_sources_are_migrated_at_the_start_and_one_that_fails_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            file: None,
+            data_dir: dir.path().join("data"),
+            db: dir.path().join("data").join("archive.db"),
+            sources: vec![],
+            schedules: vec![],
+            mcp: Default::default(),
+            audit: Default::default(),
+            embed: None,
+            chunk: Default::default(),
+        };
+        let archive = pipeline::open_store(&config).unwrap();
+        for name in ["older", "newer", "deleted"] {
+            let source = archive.create_source(name, "email", "fake", 1).unwrap();
+            archive.make_cold(source.id).unwrap();
+        }
+        drop(archive);
+        std::fs::create_dir_all(config.data_dir.join("cold")).unwrap();
+        let older = cold::file(&config.data_dir, 1);
+        {
+            let conn = Connection::open(&older).unwrap();
+            let previous = MIGRATIONS.len() as i64 - 1;
+            for schema in &MIGRATIONS[..MIGRATIONS.len() - 1] {
+                conn.execute_batch(schema).unwrap();
+            }
+            conn.pragma_update(None, "user_version", previous).unwrap();
+            conn.execute("INSERT INTO meta (key, value) VALUES ('cold_no', '1')", [])
+                .unwrap();
+        }
+        let newer = cold::file(&config.data_dir, 2);
+        Connection::open(&newer)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        let refused = Store::open_read(&older).err().unwrap().to_string();
+        assert!(
+            refused.contains(&older.display().to_string()),
+            "names the file: {refused}"
+        );
+
+        let log = Log::open(&config).unwrap();
+        open_archive(&config, &log).unwrap();
+        let index = Store::open_read(&older).map(|index| index.is_cold());
+        assert_eq!(index.map_err(|error| error.to_string()), Ok(true));
+        assert!(
+            !cold::file(&config.data_dir, 3).exists(),
+            "the next ingest builds a missing file"
+        );
+        let logged =
+            std::fs::read_to_string(config.data_dir.join("logs").join("daemon.log")).unwrap();
+        assert!(logged.contains(&newer.display().to_string()), "{logged}");
+    }
 }

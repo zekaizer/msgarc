@@ -27,6 +27,8 @@ pub enum EmbedError {
     Invalid(String),
     /// A search's request was not sent: `requests_per_minute` has no slot for it within its timeout.
     Paced,
+    /// A search's request was not sent: an earlier request of the search took its whole timeout.
+    OutOfTime,
 }
 
 impl std::fmt::Display for EmbedError {
@@ -61,6 +63,10 @@ impl std::fmt::Display for EmbedError {
                 f,
                 "requests_per_minute allows no request to the embedding endpoint within the query timeout"
             ),
+            EmbedError::OutOfTime => write!(
+                f,
+                "the query timeout ran out before the request to the embedding endpoint was sent"
+            ),
         }
     }
 }
@@ -91,13 +97,22 @@ pub struct Embedder {
     seen_dim: OnceLock<usize>,
 }
 
+/// The `query_timeout` of one search, from [`Embedder::deadline`]: the waits for slots and the
+/// requests of its model check and of its query together.
+pub struct Deadline {
+    /// On the clock of the pace.
+    start_ms: u64,
+    budget: Duration,
+}
+
 /// What the timeout of a request covers, which decides how long it may wait for its slot of
 /// `requests_per_minute`.
-enum Timeout {
+enum Timeout<'a> {
     /// The request alone, after a wait as long as the slot takes: the embed stage and measurements.
     AfterWait(Duration),
-    /// The wait and the request together: a search. A slot past it fails the request at once.
-    WithWait(Duration),
+    /// What the search has left, for the wait and the request together. A slot past it fails the
+    /// request at once.
+    Until(&'a Deadline),
 }
 
 impl Embedder {
@@ -131,6 +146,14 @@ impl Embedder {
         })
     }
 
+    /// The `query_timeout` of a search that starts now.
+    pub fn deadline(&self) -> Deadline {
+        Deadline {
+            start_ms: self.pace.now_ms(),
+            budget: self.query_timeout,
+        }
+    }
+
     /// One request, after its slot of `requests_per_minute`.
     fn post(&self, inputs: &[String], timeout: Timeout) -> Result<Vec<Vec<f32>>, EmbedError> {
         let timeout = match timeout {
@@ -139,10 +162,16 @@ impl Embedder {
                 std::thread::sleep(wait.expect("a request without a deadline gets a slot"));
                 timeout
             }
-            Timeout::WithWait(timeout) => {
-                let wait = self.pace.take(Some(timeout)).ok_or(EmbedError::Paced)?;
+            Timeout::Until(deadline) => {
+                let spent =
+                    Duration::from_millis(self.pace.now_ms().saturating_sub(deadline.start_ms));
+                let left = deadline.budget.saturating_sub(spent);
+                if left.is_zero() {
+                    return Err(EmbedError::OutOfTime);
+                }
+                let wait = self.pace.take(Some(left)).ok_or(EmbedError::Paced)?;
                 std::thread::sleep(wait);
-                timeout - wait
+                left - wait
             }
         };
         self.endpoint.post(inputs, timeout)
@@ -151,6 +180,13 @@ impl Embedder {
     #[cfg(test)]
     pub(crate) fn with_retry_base(mut self, base: Duration) -> Embedder {
         self.retry_base = base;
+        self
+    }
+
+    /// Without a limit on the request rate, on `clock`.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Clock + Send + Sync>) -> Embedder {
+        self.pace = Arc::new(Pace { pacer: None, clock });
         self
     }
 
@@ -181,20 +217,26 @@ impl Embedder {
         }
     }
 
-    /// The vector of a search query: `query_prefix` before it, one attempt within the query timeout.
-    pub fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+    /// The vector of a search query: `query_prefix` before it, one attempt within what the search
+    /// has left of its timeout.
+    pub fn embed_query(&self, text: &str, deadline: &Deadline) -> Result<Vec<f32>, EmbedError> {
         let input = vec![format!("{}{text}", self.query_prefix)];
-        let vectors = self.post(&input, Timeout::WithWait(self.query_timeout))?;
+        let vectors = self.post(&input, Timeout::Until(deadline))?;
         Ok(self.finish(vectors, 1)?.remove(0))
     }
 
-    /// Vectors of documents in one attempt within the query timeout: for checks a search waits for.
-    pub fn embed_docs_once(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+    /// Vectors of documents in one attempt within what the search has left of its timeout: for checks
+    /// a search waits for.
+    pub fn embed_docs_once(
+        &self,
+        texts: &[&str],
+        deadline: &Deadline,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
         let inputs: Vec<String> = texts
             .iter()
             .map(|text| format!("{}{text}", self.doc_prefix))
             .collect();
-        let vectors = self.post(&inputs, Timeout::WithWait(self.query_timeout))?;
+        let vectors = self.post(&inputs, Timeout::Until(deadline))?;
         self.finish(vectors, inputs.len())
     }
 
@@ -220,12 +262,31 @@ impl Embedder {
     /// Names the vector space: model, dimension and the prefixes. Vectors of different ids are never
     /// compared.
     pub fn model_id(&self) -> Result<String, EmbedError> {
+        Ok(format!(
+            "{}/{}/{}",
+            self.model,
+            self.dim()?,
+            self.prefixes()
+        ))
+    }
+
+    /// The dimension that `model_id` names, when it is an id of this model with these prefixes.
+    pub fn dim_in(&self, model_id: &str) -> Option<usize> {
+        let (rest, prefixes) = model_id.rsplit_once('/')?;
+        let (model, dim) = rest.rsplit_once('/')?;
+        if model != self.model || prefixes != self.prefixes() {
+            return None;
+        }
+        dim.parse().ok()
+    }
+
+    /// The part of `model_id` that names the two prefixes.
+    fn prefixes(&self) -> String {
         let mut hasher = blake3::Hasher::new();
         hasher.update(self.query_prefix.as_bytes());
         hasher.update(&[0]);
         hasher.update(self.doc_prefix.as_bytes());
-        let hash = hasher.finalize().to_hex();
-        Ok(format!("{}/{}/{}", self.model, self.dim()?, &hash[..4]))
+        hasher.finalize().to_hex()[..4].to_string()
     }
 
     /// Checks the answer, cuts it to `dim` and normalizes it.
@@ -471,13 +532,17 @@ impl Pace {
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.clock.now_ms()).unwrap_or(0)
+    }
+
     /// The wait for the next free slot, which is then taken. With `within`, only a slot that starts
     /// within it is taken; None leaves every slot free.
     fn take(&self, within: Option<Duration>) -> Option<Duration> {
         let Some(pacer) = &self.pacer else {
             return Some(Duration::ZERO);
         };
-        let now = u64::try_from(self.clock.now_ms()).unwrap_or(0);
+        let now = self.now_ms();
         let deadline = within.map_or(u64::MAX, |within| {
             now.saturating_add(u64::try_from(within.as_millis()).unwrap_or(u64::MAX))
         });
@@ -749,7 +814,7 @@ pub(crate) mod tests {
             [vec![0.6, 0.8], vec![0.0, 1.0]],
             "cut to dim, then normalized"
         );
-        let query = embedder.embed_query("c").unwrap();
+        let query = embedder.embed_query("c", &embedder.deadline()).unwrap();
         assert!((query[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
         assert_eq!(
             *seen.lock().unwrap(),
@@ -772,6 +837,15 @@ pub(crate) mod tests {
             id,
             "a prefix makes another space"
         );
+        assert_eq!(plain.dim_in(&id), Some(8));
+        assert_eq!(plain.dim_in(&id.replace("/8/", "/16/")), Some(16));
+        assert_eq!(other.dim_in(&id), None, "other prefixes");
+        let mut named = config("http://127.0.0.1:1/v1");
+        named.model = "org/test-model".to_string();
+        let (named, _) = scripted(vec![Ok(vec![vec![1.0; 8]])], &named);
+        let named_id = named.model_id().unwrap();
+        assert_eq!(named.dim_in(&named_id), Some(8), "a name with a slash");
+        assert_eq!(plain.dim_in(&named_id), None);
     }
 
     #[test]
@@ -814,7 +888,10 @@ pub(crate) mod tests {
         );
         assert_eq!(seen.lock().unwrap().len(), 2);
         let (embedder, _) = scripted(vec![down()], &c);
-        assert!(embedder.embed_query("a").is_err(), "a query is tried once");
+        assert!(
+            embedder.embed_query("a", &embedder.deadline()).is_err(),
+            "a query is tried once"
+        );
     }
 
     #[test]
@@ -1007,17 +1084,17 @@ pub(crate) mod tests {
 
         stage.embed_docs(&["doc 1"]).unwrap();
         assert_eq!(
-            search.embed_query("query 1"),
+            search.embed_query("query 1", &search.deadline()),
             Err(EmbedError::Paced),
             "its slot, 30 s away, is past its 3 s"
         );
         assert_eq!(
-            search.embed_docs_once(&["check"]),
+            search.embed_docs_once(&["check"], &search.deadline()),
             Err(EmbedError::Paced),
             "the model check a search waits for"
         );
         clock.set(at_second(30));
-        search.embed_query("query 2").unwrap();
+        search.embed_query("query 2", &search.deadline()).unwrap();
         clock.set(at_second(60));
         stage.embed_docs(&["doc 2"]).unwrap();
 
@@ -1113,10 +1190,10 @@ pub(crate) mod tests {
         let (embedder, sent) = every_millisecond(ms(4), vec![]);
         embedder.embed_docs(&["doc"]).unwrap();
         for query in ["a", "b", "c"] {
-            embedder.embed_query(query).unwrap();
+            embedder.embed_query(query, &embedder.deadline()).unwrap();
         }
         assert_eq!(
-            embedder.embed_query("d"),
+            embedder.embed_query("d", &embedder.deadline()),
             Err(EmbedError::Paced),
             "its turn, 4 ms away, would leave its request no time"
         );
@@ -1144,7 +1221,7 @@ pub(crate) mod tests {
         let embedder = Embedder::new(Box::new(endpoint), &c);
         embedder.embed_docs(&["doc"]).unwrap();
         for query in ["a", "b", "c", "d", "e"] {
-            embedder.embed_query(query).unwrap();
+            embedder.embed_query(query, &embedder.deadline()).unwrap();
         }
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 6);
@@ -1157,8 +1234,8 @@ pub(crate) mod tests {
     #[test]
     fn nfr5_a_query_timeout_too_long_for_milliseconds_still_sends() {
         let (embedder, sent) = every_millisecond(Duration::MAX, vec![]);
-        embedder.embed_query("a").unwrap();
-        embedder.embed_query("b").unwrap();
+        embedder.embed_query("a", &embedder.deadline()).unwrap();
+        embedder.embed_query("b", &embedder.deadline()).unwrap();
         assert_eq!(
             *sent.lock().unwrap(),
             [
@@ -1187,7 +1264,7 @@ pub(crate) mod tests {
             Err(EmbedError::RateLimited(Duration::ZERO)),
             "the first try and three retries, whatever failed"
         );
-        embedder.embed_query("q").unwrap();
+        embedder.embed_query("q", &embedder.deadline()).unwrap();
         let sent = sent.lock().unwrap();
         assert_eq!(
             sent.iter()

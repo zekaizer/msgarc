@@ -1,5 +1,7 @@
 //! The ingest stage: one run of one source's plugin into `items` (`docs/design/plugins.md`).
 
+use msgarc_protocol::MAX_REF_CHARS;
+
 use super::{Job, Progress};
 use crate::clock::Clock;
 use crate::config::is_restriction_name;
@@ -45,12 +47,14 @@ pub fn ingest_source(
                 "source {name:?} is cold: its items are in an index file of their own; set cold = true again or use another name"
             )));
         }
+        let describe = described(plugin, job)?;
         run(
             store,
             clock,
             name,
             known,
             plugin,
+            &describe,
             options,
             (id, job),
             report,
@@ -96,8 +100,17 @@ fn invalid(reason: String) -> Error {
     Error::Plugin(PluginError::Invalid(reason))
 }
 
-/// Runs the plugin into `store`, the archive or the index file of a cold source. The run `id` is one
-/// of the archive: only there a source that the run creates is set as its source.
+/// The answer of the plugin to `describe`, checked, unless the job was cancelled.
+pub(crate) fn described(plugin: &dyn Plugin, job: &Job<'_>) -> Result<Describe> {
+    job.check()?;
+    let describe = plugin.describe()?;
+    check_describe(&describe)?;
+    Ok(describe)
+}
+
+/// Runs the plugin, whose answer [`described`] gave as `describe`, into `store`, the archive or the
+/// index file of a cold source. The run `id` is one of the archive: only there a source that the run
+/// creates is set as its source.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     store: &Store,
@@ -105,13 +118,11 @@ pub(crate) fn run(
     name: &str,
     known: Option<SourceRow>,
     plugin: &dyn Plugin,
+    describe: &Describe,
     options: IngestOptions,
     (id, job): (i64, &Job<'_>),
     report: &mut IngestReport,
 ) -> Result<()> {
-    job.check()?;
-    let describe = plugin.describe()?;
-    check_describe(&describe)?;
     let new = known.is_none();
     let mut source = match known {
         Some(source) if source.plugin == describe.name && source.kind == describe.kind => source,
@@ -305,9 +316,6 @@ fn check_category(id: &str, category: Option<&str>) -> Result<()> {
 /// one item.
 const ANNOTATE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The longest `ref` of an item and of an attachment (`PROTOCOL.md`).
-const MAX_REF_CHARS: usize = 2_000;
-
 fn check_describe(describe: &Describe) -> Result<()> {
     if describe.name.is_empty() || describe.kind.is_empty() {
         return Err(Error::Plugin(PluginError::Describe(
@@ -421,6 +429,18 @@ fn new_item(tx: &Tx<'_>, item: Item) -> Result<NewItem> {
         return Err(invalid(format!(
             "item {:?}: the ref has 1 to {MAX_REF_CHARS} characters",
             item.id
+        )));
+    }
+    // SQLite integers are signed.
+    if item
+        .attachments
+        .iter()
+        .any(|attachment| attachment.size.is_some_and(|size| size > i64::MAX as u64))
+    {
+        return Err(invalid(format!(
+            "item {:?}: the size of an attachment is at most {}",
+            item.id,
+            i64::MAX
         )));
     }
     let mut attachments = item.attachments;
@@ -1162,6 +1182,28 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn an_attachment_size_beyond_what_the_archive_holds_fails_the_ingest() {
+        let with = |size: u64| {
+            let mut mail = item("m1", "본문");
+            mail["attachments"] = json!([{"name": "a", "size": size}]);
+            mail
+        };
+        let store = Store::open_in_memory().unwrap();
+        let report = ingest(&store, &Fake::new(vec![with(i64::MAX as u64 + 1)]));
+        let error = report.error.unwrap_or_default();
+        assert!(
+            error.contains("\"m1\"") && error.contains("size"),
+            "{error}"
+        );
+        assert_eq!(count(&store, "SELECT count(*) FROM items"), 0);
+
+        let store = Store::open_in_memory().unwrap();
+        let report = ingest(&store, &Fake::new(vec![with(i64::MAX as u64)]));
+        assert_eq!(report.error, None);
+        assert_eq!(count(&store, "SELECT size FROM item_attachments"), i64::MAX);
     }
 
     #[test]

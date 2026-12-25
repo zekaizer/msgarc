@@ -369,6 +369,12 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
     is_link.then(|| std::fs::canonicalize(path).ok()).flatten()
 }
 
+pub fn file_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 pub async fn stop_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     match (
@@ -389,6 +395,38 @@ pub fn restrict_new_files() {
     // SAFETY: umask cannot fail.
     unsafe {
         libc::umask(0o077);
+    }
+}
+
+#[cfg(test)]
+pub mod testing {
+    use std::path::{Path, PathBuf};
+
+    macro_rules! root {
+        () => {
+            ""
+        };
+    }
+    pub(crate) use root;
+
+    pub fn control_address(dir: &Path, _n: usize) -> String {
+        let path = dir.join("c.sock");
+        path.to_str()
+            .expect("temporary paths are Unicode")
+            .to_string()
+    }
+
+    pub fn executable(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    pub fn not_executable(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), "").unwrap();
     }
 }
 

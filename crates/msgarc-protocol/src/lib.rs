@@ -21,6 +21,9 @@ pub const SPECIFICATION: &str = include_str!("../PROTOCOL.md");
 /// A line, without its line ending, may not be longer than this.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
+/// The longest `ref` of an item and of an attachment, in characters.
+pub const MAX_REF_CHARS: usize = 2_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -315,6 +318,15 @@ pub fn category_parts(category: &str) -> Option<(&str, &str)> {
     (CATEGORY_CLASSES.contains(&class) && named).then_some((class, name))
 }
 
+/// Restriction and scope names use lowercase ASCII letters, digits, `-` and `_`, at most 32 of them.
+pub fn is_restriction_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 /// One line of the answer to `annotate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -399,6 +411,10 @@ impl Stored {
 pub fn is_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
+
+/// The bytes of one `data` line: 64 KiB of base64. The host holds a few lines at a time, so the
+/// line is what bounds its memory. A multiple of three, so that only the last line is padded.
+pub const DATA_BYTES: usize = 48 * 1024;
 
 /// One line of the answer to `attachment`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,6 +964,21 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Record::Item(Box::new(item))).unwrap(),
             some
+        );
+    }
+
+    #[test]
+    fn restriction_names() {
+        for good in ["corp", "hr_2", "a-b", "0"] {
+            assert!(is_restriction_name(good), "{good}");
+        }
+        for bad in ["", "Corp", "a b", "한글", "a.b", "*"] {
+            assert!(!is_restriction_name(bad), "{bad}");
+        }
+        assert!(is_restriction_name(&"a".repeat(32)));
+        assert!(
+            !is_restriction_name(&"a".repeat(33)),
+            "at most 32 characters"
         );
     }
 }

@@ -6,40 +6,35 @@
 //! The folder is only read, and `LOCK` is never opened. Every file of the version is opened before
 //! any is read. A file the writer deletes after that stays readable through its handle, since std
 //! opens files with delete sharing on Windows, so the read sees one version while Teams compacts. A
-//! file the version names that is gone before it was opened means the writer moved on: it is damage
-//! of the section `Missing`, and the caller reads again. Files the version does not name are never read:
-//! a table a compaction is still writing has no footer yet, and one it made obsolete can hold
-//! entries whose deletion the compaction dropped.
+//! pinned version can be read more than once, each read keeping its own keys, and every read sees
+//! the same files. A file the version names that is gone before it was opened means the writer
+//! moved on: it is damage of the section `Missing`, and the caller reads again. Files the version
+//! does not name are never read: a table a compaction is still writing has no footer yet, and one
+//! it made obsolete can hold entries whose deletion the compaction dropped.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::varint;
+use crate::{snappy, varint};
 
-/// Reads the folder `dir`, keeping the entries of the keys for which `keep` holds; the values of
-/// other keys are not copied. `pinning` runs once the MANIFEST is read and before any table or log
-/// is opened: the span in which the writer can move on. A test removes a file of the version there.
+/// Opens the version of the folder `dir`: the tables its MANIFEST names and the logs from its log
+/// number on. `pinning` runs once the MANIFEST is read and before any table or log is opened: the
+/// span in which the writer can move on. A test removes a file of the version there.
 ///
 /// Fails when `CURRENT` or the MANIFEST it names does not read or parse, other than an unfinished
 /// last edit, and on an I/O error other than a missing file. A file of the version that is missing
-/// is damage (`Section::Missing`).
-pub(crate) fn read(
-    dir: &Path,
-    keep: fn(&[u8]) -> bool,
-    pinning: &mut dyn FnMut(),
-) -> Result<Snapshot, String> {
-    let failed =
-        |name: &str, error: std::io::Error| format!("{}: {error}", dir.join(name).display());
+/// is damage (`Section::Missing`) of every read.
+pub(crate) fn pin(dir: &Path, pinning: &mut dyn FnMut()) -> Result<Pinned, String> {
     let mut manifest = None;
     // The MANIFEST can go between the two reads when the writer replaces it: CURRENT then names
     // the next one.
     for _ in 0..2 {
-        let current =
-            fs::read_to_string(dir.join("CURRENT")).map_err(|error| failed("CURRENT", error))?;
+        let current = fs::read_to_string(dir.join("CURRENT"))
+            .map_err(|error| failed(dir, "CURRENT", error))?;
         let name = current
             .strip_suffix('\n')
             .filter(|name| name.starts_with("MANIFEST-") && !name.contains(['/', '\\']))
@@ -50,7 +45,7 @@ pub(crate) fn read(
                 break;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(failed(name, error)),
+            Err(error) => return Err(failed(dir, name, error)),
         }
     }
     let manifest = manifest
@@ -59,8 +54,8 @@ pub(crate) fn read(
     pinning();
 
     let mut logs = BTreeSet::new();
-    for entry in fs::read_dir(dir).map_err(|error| failed("", error))? {
-        let name = entry.map_err(|error| failed("", error))?.file_name();
+    for entry in fs::read_dir(dir).map_err(|error| failed(dir, "", error))? {
+        let name = entry.map_err(|error| failed(dir, "", error))?.file_name();
         let number = name
             .to_str()
             .and_then(|name| name.strip_suffix(".log")?.parse::<u64>().ok());
@@ -73,48 +68,69 @@ pub(crate) fn read(
     if version.log_number != 0 {
         logs.insert(version.log_number);
     }
+    open_version(dir, version, logs)
+}
 
-    let mut snapshot = Snapshot {
-        comparator: version.comparator.clone(),
-        newest: BTreeMap::new(),
-        damage: Vec::new(),
-        files: Files::default(),
-    };
-    let pinned = pin(dir, version, logs)?;
-    snapshot.damage = pinned.missing;
-    let whole = |name: &str, mut file: File| {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| failed(name, error))?;
-        Ok::<Vec<u8>, String>(bytes)
-    };
-    for (name, table, file) in pinned.tables {
-        let bytes = whole(&name, file)?;
-        snapshot.files.tables += 1;
-        snapshot.files.bytes += bytes.len() as u64;
-        read_table(
-            &name,
-            &table,
-            &bytes,
-            keep,
-            &mut snapshot.newest,
-            &mut snapshot.damage,
-        );
+/// The error of an I/O operation on the file `name` of `dir`.
+fn failed(dir: &Path, name: &str, error: std::io::Error) -> String {
+    format!("{}: {error}", dir.join(name).display())
+}
+
+/// The files of a version that were there, open, and those that were gone.
+pub(crate) struct Pinned {
+    dir: PathBuf,
+    comparator: String,
+    /// File name, MANIFEST description, handle.
+    tables: Vec<(String, Table, File)>,
+    logs: Vec<(String, File)>,
+    missing: Vec<Damage>,
+}
+
+impl Pinned {
+    /// Reads every pinned file from its start, keeping the entries of the keys for which `keep`
+    /// holds; the values of other keys are not copied. Fails on an I/O error.
+    pub(crate) fn read(&self, keep: &dyn Fn(&[u8]) -> bool) -> Result<Snapshot, String> {
+        let mut snapshot = Snapshot {
+            comparator: self.comparator.clone(),
+            newest: BTreeMap::new(),
+            damage: self.missing.clone(),
+            files: Files::default(),
+        };
+        let whole = |name: &str, mut file: &File| {
+            let mut bytes = Vec::new();
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_to_end(&mut bytes))
+                .map_err(|error| failed(&self.dir, name, error))?;
+            Ok::<Vec<u8>, String>(bytes)
+        };
+        for (name, table, file) in &self.tables {
+            let bytes = whole(name, file)?;
+            snapshot.files.tables += 1;
+            snapshot.files.bytes += bytes.len() as u64;
+            read_table(
+                name,
+                table,
+                &bytes,
+                keep,
+                &mut snapshot.newest,
+                &mut snapshot.damage,
+            );
+        }
+        for (name, file) in &self.logs {
+            let bytes = whole(name, file)?;
+            snapshot.files.logs += 1;
+            snapshot.files.bytes += bytes.len() as u64;
+            read_log(
+                name,
+                &bytes,
+                keep,
+                &mut snapshot.newest,
+                &mut snapshot.damage,
+                &mut snapshot.files,
+            );
+        }
+        Ok(snapshot)
     }
-    for (name, file) in pinned.logs {
-        let bytes = whole(&name, file)?;
-        snapshot.files.logs += 1;
-        snapshot.files.bytes += bytes.len() as u64;
-        read_log(
-            &name,
-            &bytes,
-            keep,
-            &mut snapshot.newest,
-            &mut snapshot.damage,
-            &mut snapshot.files,
-        );
-    }
-    Ok(snapshot)
 }
 
 /// The newest entry of every kept key of one version, and what the read could not see.
@@ -183,7 +199,7 @@ pub(crate) struct Entry<'a> {
 pub(crate) type Keys = (Box<[u8]>, Box<[u8]>);
 
 /// A section of a file that the read could not see.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Damage {
     pub(crate) section: Section,
     /// The file, and the offset when the section is a part of it, such as `000012.ldb at 40960`.
@@ -195,7 +211,7 @@ pub(crate) struct Damage {
     pub(crate) reason: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Section {
     /// A footer or index that does not read, or a size that is not the MANIFEST's.
     Table,
@@ -302,18 +318,12 @@ fn version(manifest: &[u8]) -> Result<Version, String> {
     Ok(version)
 }
 
-/// The files of a version that were there, open, and those that were gone.
-struct Pinned {
-    /// File name, MANIFEST description, handle.
-    tables: Vec<(String, Table, File)>,
-    logs: Vec<(String, File)>,
-    missing: Vec<Damage>,
-}
-
 /// Opens every table of `version`, as `NNNNNN.ldb` or else the older `NNNNNN.sst`, and the logs
 /// `logs`, all before any is read. A file not found goes to `missing`; any other error fails.
-fn pin(dir: &Path, version: Version, logs: BTreeSet<u64>) -> Result<Pinned, String> {
+fn open_version(dir: &Path, version: Version, logs: BTreeSet<u64>) -> Result<Pinned, String> {
     let mut pinned = Pinned {
+        dir: dir.to_owned(),
+        comparator: version.comparator,
         tables: Vec::new(),
         logs: Vec::new(),
         missing: Vec::new(),
@@ -392,7 +402,7 @@ fn read_table(
     name: &str,
     table: &Table,
     bytes: &[u8],
-    keep: fn(&[u8]) -> bool,
+    keep: &dyn Fn(&[u8]) -> bool,
     newest: &mut BTreeMap<Box<[u8]>, Newest>,
     damage: &mut Vec<Damage>,
 ) {
@@ -499,8 +509,7 @@ fn block<'a>(table: &'a [u8], handle: &Handle) -> Result<Cow<'a, [u8]>, String> 
     let (contents, compression) = checked.split_at(checked.len() - 1);
     match compression[0] {
         0 => Ok(Cow::Borrowed(contents)),
-        1 => snap::raw::Decoder::new()
-            .decompress_vec(contents)
+        1 => snappy(contents)
             .map(Cow::Owned)
             .map_err(|error| format!("a Snappy block that does not decompress: {error}")),
         other => Err(format!("a block with the unknown compression type {other}")),
@@ -575,7 +584,7 @@ impl<'a> Iterator for BlockEntries<'a> {
 fn read_log(
     name: &str,
     bytes: &[u8],
-    keep: fn(&[u8]) -> bool,
+    keep: &dyn Fn(&[u8]) -> bool,
     newest: &mut BTreeMap<Box<[u8]>, Newest>,
     damage: &mut Vec<Damage>,
     files: &mut Files,
@@ -608,18 +617,26 @@ fn read_log(
     }
 }
 
+/// The highest sequence of LevelDB: an internal key holds it in 56 bits.
+const MAX_SEQUENCE: u64 = (1 << 56) - 1;
+
 /// Offers the entries of one write batch: sequence (8 LE), count (4 LE), then per entry a tag
 /// (1 put, 0 delete), the key and, for a put, the value, each a varint32 length and the bytes. Entry
-/// `i` has sequence `sequence + i`. A batch that does not parse, or holds another number of entries
-/// than its count, fails: its record is log damage.
+/// `i` has sequence `sequence + i`. A batch that does not parse, holds another number of entries
+/// than its count, or gives an entry a sequence past `MAX_SEQUENCE`, fails: its record is log
+/// damage.
 fn batch(
     record: &[u8],
-    keep: fn(&[u8]) -> bool,
+    keep: &dyn Fn(&[u8]) -> bool,
     newest: &mut BTreeMap<Box<[u8]>, Newest>,
 ) -> Result<(), String> {
     let mut entries = Fields(record);
     let sequence = u64::from_le_bytes(entries.take(8)?.try_into().unwrap());
     let count = u32::from_le_bytes(entries.take(4)?.try_into().unwrap());
+    let last = sequence.checked_add(u64::from(count).saturating_sub(1));
+    if last.is_none_or(|last| last > MAX_SEQUENCE) {
+        return Err("a batch with sequences past the highest of LevelDB".to_owned());
+    }
     for i in 0..u64::from(count) {
         let tag = entries.take(1)?[0];
         let key = entries.bytes()?;
@@ -790,39 +807,13 @@ fn masked_crc(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::PathBuf;
-
     use super::*;
+    use crate::fixture::{copy, golden};
+    use crate::{mutations, v8};
 
     const TABLE_OF_PASS_2: &str = "000005.ldb";
     const TABLE_OF_PASS_3: &str = "000007.ldb";
     const LOG: &str = "000006.log";
-
-    /// The LevelDB folder of the committed cache, which Edge wrote from `tests/golden/dataset.js`.
-    pub(crate) fn golden() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cache/file__0.indexeddb.leveldb")
-    }
-
-    /// A copy of the committed cache for a test to break: the LevelDB folder, with the blob folder
-    /// beside it. The first value keeps the copy on disk.
-    pub(crate) fn copy() -> (tempfile::TempDir, PathBuf) {
-        fn copy_folder(from: &Path, to: &Path) {
-            fs::create_dir_all(to).unwrap();
-            for entry in fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                let to = to.join(entry.file_name());
-                if entry.file_type().unwrap().is_dir() {
-                    copy_folder(&entry.path(), &to);
-                } else {
-                    fs::copy(entry.path(), to).unwrap();
-                }
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        copy_folder(golden().parent().unwrap(), dir.path());
-        let leveldb = dir.path().join("file__0.indexeddb.leveldb");
-        (dir, leveldb)
-    }
 
     /// A snapshot of a folder with `comparator` that holds `entries`, keys with their values.
     pub(crate) fn holding(comparator: &str, entries: &[(&[u8], &[u8])]) -> Snapshot {
@@ -852,6 +843,15 @@ pub(crate) mod tests {
 
     fn everything(_: &[u8]) -> bool {
         true
+    }
+
+    /// Pins the version of `dir` and reads it once.
+    pub(crate) fn read(
+        dir: &Path,
+        keep: impl Fn(&[u8]) -> bool,
+        pinning: &mut dyn FnMut(),
+    ) -> Result<Snapshot, String> {
+        pin(dir, pinning)?.read(&keep)
     }
 
     /// The physical records of a log as (start, end, type), from their headers alone.
@@ -985,6 +985,67 @@ pub(crate) mod tests {
         assert_eq!(
             (&damage.section, &*damage.place),
             (&Section::Table, "000007.ldb")
+        );
+    }
+
+    /// The index block of a table and its data blocks, uncompressed.
+    fn blocks(table: &[u8]) -> Vec<Vec<u8>> {
+        let mut handles = Fields(&table[table.len() - 48..]);
+        Handle::parse(&mut handles).unwrap();
+        let index = block(table, &Handle::parse(&mut handles).unwrap()).unwrap();
+        let mut blocks = vec![index.to_vec()];
+        for entry in BlockEntries::new(&index).unwrap() {
+            let (_, handle) = entry.unwrap();
+            let handle = Handle::parse(&mut Fields(handle)).unwrap();
+            blocks.push(block(table, &handle).unwrap().into_owned());
+        }
+        blocks
+    }
+
+    #[test]
+    fn no_block_broken_behind_its_checksum_makes_its_entries_panic_or_run_past_it() {
+        let mut broken_blocks = 0;
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for name in [TABLE_OF_PASS_2, TABLE_OF_PASS_3] {
+            let table = fs::read(golden().join(name)).unwrap();
+            // The index and the blocks that hold more than the records of the filler store, whose
+            // blocks are all alike.
+            let blocks = blocks(&table).into_iter().enumerate().filter(|(i, block)| {
+                *i == 0
+                    || BlockEntries::new(block)
+                        .unwrap()
+                        .any(|entry| !entry.unwrap().0.starts_with(&[0, 8, 1, 1]))
+            });
+            for (i, block) in blocks {
+                broken_blocks += 1;
+                for (what, broken) in mutations::mutants(&block, mutations::ends(block.len(), 64)) {
+                    tried += 1;
+                    let panicked = mutations::panic_of(|| {
+                        let Ok(entries) = BlockEntries::new(&broken) else {
+                            return;
+                        };
+                        let mut count = 0;
+                        for entry in entries {
+                            let Ok((key, value)) = entry else { break };
+                            count += 1;
+                            assert!(key.len() + value.len() <= broken.len());
+                        }
+                        // Three lengths at least, one byte each, for every entry.
+                        assert!(count <= broken.len() / 3, "{count} entries");
+                    });
+                    if let Some(message) = panicked {
+                        panics.push(format!("{name} block {i}, {what}: {message}"));
+                    }
+                }
+            }
+        }
+        assert!(broken_blocks > 10, "{broken_blocks} blocks");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
         );
     }
 
@@ -1133,6 +1194,209 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn no_batch_broken_behind_its_checksum_makes_the_read_panic_or_hold_more_than_its_bytes() {
+        let log = fs::read(golden().join(LOG)).unwrap();
+        let records = LogReader {
+            bytes: &log,
+            pos: 0,
+            skipping: false,
+        };
+        let records: Vec<Vec<u8>> = records
+            .map(|record| match record {
+                Logical::Record(record) => record.into_owned(),
+                _ => panic!("the committed log is whole"),
+            })
+            .collect();
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for (i, record) in records.iter().enumerate() {
+            for (what, broken) in mutations::mutants(record, mutations::ends(record.len(), 64)) {
+                tried += 1;
+                let panicked = mutations::panic_of(|| {
+                    let mut newest = BTreeMap::new();
+                    let _ = batch(&broken, &everything, &mut newest);
+                    // The sequence and the count, then a tag and a key length at least per entry.
+                    assert!(newest.len() <= broken.len().saturating_sub(12) / 2);
+                });
+                if let Some(message) = panicked {
+                    panics.push(format!("record {i}, {what}: {message}"));
+                }
+            }
+        }
+        assert!(tried > 50_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
+
+    #[test]
+    fn no_header_rewritten_with_its_checksum_makes_the_read_of_a_log_panic() {
+        let log = fs::read(golden().join(LOG)).unwrap();
+        let mut tried = 0;
+        let mut panics = Vec::new();
+        for (start, end, kind) in physical(&log) {
+            // The block of the record and the one after it, where its fragments go on.
+            let from = start - start % BLOCK;
+            let window = &log[from..log.len().min(from + 2 * BLOCK)];
+            let at = start - from;
+            let length = end - start - HEADER;
+            for new_kind in [0, 1, 2, 3, 4, 5, 0xff] {
+                for new_length in [length, 0, length.saturating_sub(1), length + 1, 0xffff] {
+                    if (new_kind, new_length) == (kind, length) {
+                        continue;
+                    }
+                    let mut broken = window.to_vec();
+                    broken[at + 4..at + 6].copy_from_slice(&(new_length as u16).to_le_bytes());
+                    broken[at + 6] = new_kind;
+                    if let Some(typed) = broken.get(at + 6..at + HEADER + new_length) {
+                        let crc = masked_crc(typed).to_le_bytes();
+                        broken[at..at + 4].copy_from_slice(&crc);
+                    }
+                    tried += 1;
+                    let panicked = mutations::panic_of(|| {
+                        let (mut newest, mut damage) = (BTreeMap::new(), Vec::new());
+                        let mut files = Files::default();
+                        read_log(
+                            "w",
+                            &broken,
+                            &everything,
+                            &mut newest,
+                            &mut damage,
+                            &mut files,
+                        );
+                        assert!(newest.len() <= broken.len() / 2);
+                        assert!(damage.len() <= broken.len() / HEADER);
+                        assert!(files.unfinished <= 1);
+                    });
+                    if let Some(message) = panicked {
+                        panics.push(format!(
+                            "{start}: type {new_kind}, length {new_length}: {message}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(tried > 6_000, "{tried} mutations");
+        assert!(
+            panics.is_empty(),
+            "{} of {tried} panicked:\n{}",
+            panics.len(),
+            panics.join("\n")
+        );
+    }
+
+    /// `records` as LevelDB's log writer writes them into a new file: each as one FULL record when
+    /// it fits the rest of its block, else as a FIRST that fills the block, a MIDDLE for each block
+    /// it fills after that, and a LAST. The last six bytes of a block or fewer are zeros; with seven
+    /// left, a fragment of no data takes them.
+    fn written_log(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut log = Vec::new();
+        for record in records {
+            let mut rest = &record[..];
+            let mut begin = true;
+            loop {
+                let left = BLOCK - log.len() % BLOCK;
+                if left < HEADER {
+                    log.resize(log.len() + left, 0);
+                }
+                let left = BLOCK - log.len() % BLOCK;
+                let (data, after) = rest.split_at(rest.len().min(left - HEADER));
+                let kind = match (begin, after.is_empty()) {
+                    (true, true) => 1,
+                    (true, false) => 2,
+                    (false, false) => 3,
+                    (false, true) => 4,
+                };
+                log.extend(fragment(kind, data));
+                (rest, begin) = (after, false);
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+        log
+    }
+
+    /// A write batch of `sequence` that puts each of `entries`.
+    fn puts(sequence: u64, entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut batch = [
+            &sequence.to_le_bytes()[..],
+            &u32::try_from(entries.len()).unwrap().to_le_bytes(),
+        ]
+        .concat();
+        for (key, value) in entries {
+            batch.push(1);
+            for bytes in [key, value] {
+                batch.extend(v8::tests::varint_of(bytes.len() as u64));
+                batch.extend_from_slice(bytes);
+            }
+        }
+        batch
+    }
+
+    /// A write batch of `sequence` of `length` bytes that puts one value under `key`.
+    fn batch_of(sequence: u64, key: &[u8], length: usize) -> Vec<u8> {
+        let value = (1..=3)
+            .map(|digits| length - 12 - 1 - 1 - key.len() - digits)
+            .find(|value| {
+                v8::tests::varint_of(*value as u64).len() + value + key.len() + 14 == length
+            })
+            .unwrap();
+        let batch = puts(sequence, &[(key, &vec![b'v'; value])]);
+        assert_eq!(batch.len(), length);
+        batch
+    }
+
+    #[test]
+    fn a_record_in_fragments_over_four_blocks_is_read_whole_wherever_it_begins() {
+        // Four values of 25,000 bytes: a batch of 100,040 bytes, more than three blocks hold.
+        let keys: Vec<[u8; 2]> = (0..4).map(|i| [b'k', i]).collect();
+        let values: Vec<Vec<u8>> = (0..4).map(|i| vec![b'a' + i; 25_000]).collect();
+        let entries: Vec<(&[u8], &[u8])> = keys
+            .iter()
+            .map(|key| &key[..])
+            .zip(values.iter().map(|value| &value[..]))
+            .collect();
+        let large = puts(10, &entries);
+        assert_eq!(large.len(), 100_040);
+        let after = puts(14, &[(b"after", b"1")]);
+        // The bytes that the batch before it leaves in its block: none, too few for a header, a
+        // header and no data, which a FIRST of no data takes, and a header and 1 to 3 bytes.
+        for left in [0, 1, 6, 7, 8, 9, 10] {
+            let before = batch_of(1, b"before", BLOCK - left - HEADER);
+            let log = written_log(&[before, large.clone(), after.clone()]);
+            let fragments = physical(&log);
+            let kinds: Vec<u8> = fragments.iter().map(|(_, _, kind)| *kind).collect();
+            // Where the FIRST begins and ends, and the blocks the MIDDLEs fill.
+            let (first, middles) = if left >= HEADER {
+                ((BLOCK - left, BLOCK), 3)
+            } else {
+                ((BLOCK, 2 * BLOCK), 2)
+            };
+            let expected = [&[1, 2][..], &vec![3; middles], &[4, 1]].concat();
+            assert_eq!(kinds, expected, "{left} bytes left");
+            assert_eq!((fragments[1].0, fragments[1].1), first, "{left} bytes left");
+
+            let (mut newest, mut damage) = (BTreeMap::new(), Vec::new());
+            let mut files = Files::default();
+            read_log(LOG, &log, &everything, &mut newest, &mut damage, &mut files);
+            assert!(damage.is_empty(), "{left} bytes left: {damage:?}");
+            assert_eq!(files.unfinished, 0, "{left} bytes left");
+            assert_eq!(newest.len(), 6, "{left} bytes left");
+            for (i, (key, value)) in entries.iter().enumerate() {
+                let held = &newest[*key];
+                assert_eq!(held.sequence, 10 + i as u64);
+                assert_eq!(held.value.as_deref(), Some(*value));
+            }
+            assert_eq!(newest[&b"after"[..]].sequence, 14);
+            assert_eq!(newest[&b"before"[..]].sequence, 1);
+        }
+    }
+
+    #[test]
     fn a_length_no_block_can_hold_is_damage_and_not_an_unfinished_write() {
         let log = fs::read(golden().join(LOG)).unwrap();
         let records = physical(&log);
@@ -1211,6 +1475,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn files_of_the_version_that_go_once_they_are_open_are_read_whole() {
+        let whole = read(&golden(), everything, &mut || {}).unwrap();
+        let (_dir, leveldb) = copy();
+        let pinned = pin(&leveldb, &mut || {}).unwrap();
+        // A compaction deletes the tables it merged and a flush the log it wrote out.
+        for name in [TABLE_OF_PASS_2, TABLE_OF_PASS_3, LOG] {
+            fs::remove_file(leveldb.join(name)).unwrap();
+        }
+        let snapshot = pinned.read(&everything).unwrap();
+        assert!(snapshot.damage().is_empty(), "{:?}", snapshot.damage());
+        let (files, all) = (snapshot.files(), whole.files());
+        assert_eq!(
+            (files.tables, files.logs, files.bytes, files.unfinished),
+            (all.tables, all.logs, all.bytes, all.unfinished)
+        );
+        let entries = |snapshot: &Snapshot| -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+            snapshot
+                .live(&[])
+                .map(|entry| (entry.key.to_vec(), entry.sequence, entry.value.to_vec()))
+                .collect()
+        };
+        assert_eq!(entries(&snapshot), entries(&whole));
+    }
+
+    #[test]
     fn a_table_the_manifest_does_not_name_is_not_read() {
         let (_dir, leveldb) = copy();
         fs::write(
@@ -1225,9 +1514,10 @@ pub(crate) mod tests {
         assert_eq!((files.tables, files.logs, files.unfinished), (2, 1, 0));
     }
 
-    /// `data` as one whole record of a file in log format, which fits the rest of its block.
-    fn log_record(data: &[u8]) -> Vec<u8> {
-        let typed = [&[1u8][..], data].concat();
+    /// `data` as one physical record of the type `kind` of a file in log format, which fits the
+    /// rest of its block.
+    fn fragment(kind: u8, data: &[u8]) -> Vec<u8> {
+        let typed = [&[kind][..], data].concat();
         [
             &masked_crc(&typed).to_le_bytes()[..],
             &u16::try_from(data.len()).unwrap().to_le_bytes(),
@@ -1241,7 +1531,7 @@ pub(crate) mod tests {
         let current = fs::read_to_string(dir.join("CURRENT")).unwrap();
         let manifest = dir.join(current.trim_end());
         let mut bytes = fs::read(&manifest).unwrap();
-        bytes.extend(log_record(edit));
+        bytes.extend(fragment(1, edit));
         fs::write(manifest, bytes).unwrap();
     }
 
@@ -1264,7 +1554,7 @@ pub(crate) mod tests {
         // A batch of one put of filler 0, with a sequence after every write of the dataset.
         let key = filler(0.0);
         let batch = [
-            &u64::MAX.to_le_bytes()[..],
+            &MAX_SEQUENCE.to_le_bytes()[..],
             &1u32.to_le_bytes(),
             &[1, u8::try_from(key.len()).unwrap()],
             &key,
@@ -1272,7 +1562,7 @@ pub(crate) mod tests {
             b"late",
         ]
         .concat();
-        fs::write(leveldb.join("000004.log"), log_record(&batch)).unwrap();
+        fs::write(leveldb.join("000004.log"), fragment(1, &batch)).unwrap();
         let value = |leveldb: &Path| {
             let snapshot = read(leveldb, everything, &mut || {}).unwrap();
             assert!(snapshot.damage().is_empty(), "{:?}", snapshot.damage());
@@ -1286,6 +1576,39 @@ pub(crate) mod tests {
         // Tag 9: the previous log number, a log that a flush had not finished with.
         append_edit(&leveldb, &[9, 4]);
         assert_eq!(value(&leveldb), b"late");
+    }
+
+    #[test]
+    fn a_batch_whose_sequences_pass_the_highest_of_leveldb_does_not_read() {
+        let key = filler(0.0);
+        let put = [
+            &[1, u8::try_from(key.len()).unwrap()][..],
+            &key,
+            &[4],
+            b"late",
+        ]
+        .concat();
+        let batch_of = |sequence: u64, count: u32| {
+            [
+                &sequence.to_le_bytes()[..],
+                &count.to_le_bytes(),
+                &put.repeat(count as usize),
+            ]
+            .concat()
+        };
+        let highest = MAX_SEQUENCE;
+        let mut newest = BTreeMap::new();
+        assert_eq!(
+            batch(&batch_of(highest - 1, 2), &everything, &mut newest),
+            Ok(())
+        );
+        assert_eq!(newest[&key[..]].sequence, highest);
+        for (sequence, count) in [(highest, 2), (highest + 1, 1), (u64::MAX, 2)] {
+            assert!(
+                batch(&batch_of(sequence, count), &everything, &mut newest).is_err(),
+                "{sequence} and {count}"
+            );
+        }
     }
 
     #[test]

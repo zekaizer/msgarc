@@ -1,7 +1,7 @@
 //! The query operations the daemon answers for the CLI and MCP: scopes, the pool of read connections
 //! and the audit lines of queries.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use crate::clock::Clock;
 use crate::cold::{self, Texts};
 use crate::config::Config;
 use crate::control::{ErrorBody, Via};
+use crate::platform::FileId;
 use crate::plugin::{PluginTexts, ProcessPlugin};
 use crate::query::{Allow, Archive, ColdFiles, QueryError, Tool};
 use crate::search::semantic::SemanticService;
@@ -23,11 +24,14 @@ use super::log::Log;
 struct Readers {
     db: std::path::PathBuf,
     /// By file: the archive and the index files of the cold sources.
-    idle: Mutex<std::collections::HashMap<std::path::PathBuf, Vec<Store>>>,
+    idle: Mutex<std::collections::HashMap<std::path::PathBuf, Vec<Pooled>>>,
     permits: Arc<tokio::sync::Semaphore>,
 }
 
 const READERS: usize = 4;
+
+/// An idle connection with the identity of the file it opened.
+type Pooled = (Store, Option<FileId>);
 
 impl Readers {
     fn new(db: std::path::PathBuf) -> Readers {
@@ -40,15 +44,23 @@ impl Readers {
 
     /// Runs `work` on a read connection to `file`, which goes back to the idle ones.
     fn on<T>(&self, file: &std::path::Path, work: impl FnOnce(&Store) -> T) -> Result<T> {
+        // A connection reads the file it opened also after that file is deleted, or another took its
+        // path, as an index file that is built again.
+        let current = crate::platform::file_id(file).ok();
         let pooled = self
             .idle
             .lock()
             .expect("the reader lock is not poisoned")
             .get_mut(file)
-            .and_then(Vec::pop);
-        let store = match pooled {
-            Some(store) => store,
-            None => Store::open_read(file)?,
+            .and_then(|kept| {
+                kept.retain(|(_, opened)| current.is_some() && *opened == current);
+                kept.pop()
+            });
+        let (store, opened) = match pooled {
+            Some(pooled) => pooled,
+            // The identity is taken before the open: a file that takes the path in between costs
+            // another open later, not a stale answer.
+            None => (Store::open_read(file)?, current),
         };
         let out = work(&store);
         self.idle
@@ -56,7 +68,7 @@ impl Readers {
             .expect("the reader lock is not poisoned")
             .entry(file.to_path_buf())
             .or_default()
-            .push(store);
+            .push((store, opened));
         Ok(out)
     }
 
@@ -88,6 +100,8 @@ struct Files<'a> {
     config: &'a Config,
     /// The texts the plugins were asked for.
     asked: Arc<AtomicUsize>,
+    /// The daemon's stop, which ends the plugins.
+    stop: &'a Arc<AtomicBool>,
 }
 
 /// How long the plugin of a cold source may take for the texts of one query.
@@ -103,7 +117,8 @@ impl ColdFiles for Files<'_> {
         let source = self.config.sources.iter().find(|s| s.name == name);
         let plugin = source
             .map(|source| ProcessPlugin::for_source(self.config, source))
-            .transpose()?;
+            .transpose()?
+            .map(|plugin| plugin.cancelled_by_shared(self.stop.clone()));
         Ok(Box::new(Counted {
             // Without its block in the configuration a source has no plugin to ask.
             texts: plugin.map(|plugin| plugin.texts(TEXTS_LIMIT)),
@@ -169,6 +184,8 @@ pub(super) struct Queries {
     clock: Arc<dyn Clock + Send + Sync>,
     refusals: Mutex<Throttle>,
     semantic: Option<Arc<SemanticService>>,
+    /// The daemon's stop: the plugins that queries start end with it, as those of jobs do.
+    stop: Arc<AtomicBool>,
 }
 
 impl Queries {
@@ -178,6 +195,7 @@ impl Queries {
         audit: Arc<Log>,
         clock: Arc<dyn Clock + Send + Sync>,
         semantic: Option<Arc<SemanticService>>,
+        stop: Arc<AtomicBool>,
     ) -> Queries {
         Queries {
             readers: Arc::new(Readers::new(config.db.clone())),
@@ -187,6 +205,7 @@ impl Queries {
             clock,
             refusals: Mutex::new(Throttle::default()),
             semantic,
+            stop,
         }
     }
 
@@ -259,6 +278,7 @@ impl Queries {
         let sources = self.config.clone();
         let semantic = self.semantic.clone();
         let readers = self.readers.clone();
+        let stop = self.stop.clone();
         let asked = Arc::new(AtomicUsize::new(0));
         let read = asked.clone();
         let outcome = self
@@ -268,13 +288,16 @@ impl Queries {
                     readers: &readers,
                     config: &sources,
                     asked,
+                    stop: &stop,
                 };
+                // Before the call opens its read transaction.
+                let searching = semantic.as_deref().map(SemanticService::searching);
                 let archive = Archive {
                     store,
                     sources: &sources.sources,
                     tz: jiff::tz::TimeZone::system(),
-                    semantic: semantic
-                        .as_deref()
+                    semantic: searching
+                        .as_ref()
                         .map(|s| s as &dyn crate::query::SemanticSource),
                     addresses,
                     cold: Some(&files),
@@ -282,6 +305,7 @@ impl Queries {
                 archive.call(&allow, tool, args)
             })
             .await;
+        self.log_fallback();
         let error = |code: &str, message: String| ErrorBody {
             code: code.to_string(),
             message,
@@ -316,6 +340,19 @@ impl Queries {
 }
 
 impl Queries {
+    /// Logs why semantic search answered with keyword results only, once for a reason that repeats.
+    fn log_fallback(&self) {
+        if let Some(why) = self
+            .semantic
+            .as_deref()
+            .and_then(SemanticService::unlogged_fallback)
+        {
+            self.log.line(&format!(
+                "semantic search answered with keyword results: {why}"
+            ));
+        }
+    }
+
     /// The three rankings on every question of `list`, in its scope, and the index's agreement with an
     /// exact scan on the questions' query vectors.
     pub(super) async fn evaluate(
@@ -334,12 +371,14 @@ impl Queries {
             .readers
             .with(
                 move |store| -> std::result::Result<serde_json::Value, String> {
+                    // Before the questions open their read transactions.
+                    let searching = semantic.as_deref().map(SemanticService::searching);
                     let archive = Archive {
                         store,
                         sources: &config.sources,
                         tz: jiff::tz::TimeZone::system(),
-                        semantic: semantic
-                            .as_deref()
+                        semantic: searching
+                            .as_ref()
                             .map(|s| s as &dyn crate::query::SemanticSource),
                         // An evaluation scores rankings and returns no line.
                         addresses: false,
@@ -355,10 +394,10 @@ impl Queries {
                             })),
                             None => skipped.push(query.id.clone()),
                         }
-                        if let Some(service) = &semantic
+                        if let Some(searching) = &searching
                             && let Some(text) = query.search.query.as_deref()
                             && let Ok((vector, index)) =
-                                crate::query::SemanticSource::prepare(service.as_ref(), store, text)
+                                crate::query::SemanticSource::prepare(searching, store, text)
                         {
                             agreements.push(
                                 crate::search::vector::agreement(store, &index, &vector)
@@ -376,6 +415,7 @@ impl Queries {
                 },
             )
             .await;
+        self.log_fallback();
         let failed = |message: String| ErrorBody {
             code: "failed".to_string(),
             message,
@@ -430,6 +470,7 @@ impl Queries {
             ))
         };
         let tz = jiff::tz::TimeZone::system();
+        let stop = self.stop.clone();
         let outcome: attachment::Result<(serde_json::Value, usize)> = async {
             match command {
                 AttachmentCommand::Find {
@@ -439,7 +480,7 @@ impl Queries {
                 } => {
                     let rows = self
                         .selected(selector, move |store, selector| {
-                            attachment::find(store, &tz, selector, &filter, limit as usize)
+                            attachment::find(store, &tz, selector, &filter, false, limit as usize)
                         })
                         .await?;
                     Ok((serde_json::json!({"attachments": rows}), rows.len()))
@@ -461,7 +502,7 @@ impl Queries {
                         })
                         .await?;
                     let (path, size) = tokio::task::spawn_blocking(move || {
-                        let plugin = attachment::plugin_of(&config, &original.source)?;
+                        let plugin = attachment::plugin_of(&config, &original.source, &stop)?;
                         attachment::export(&plugin, &original, &dir)
                     })
                     .await
@@ -475,7 +516,9 @@ impl Queries {
                         })
                         .await?;
                     let report = tokio::task::spawn_blocking(move || {
-                        attachment::check(&list, &|source| attachment::plugin_of(&config, source))
+                        attachment::check(&list, &|source| {
+                            attachment::plugin_of(&config, source, &stop)
+                        })
                     })
                     .await
                     .map_err(blocking)?;
@@ -590,6 +633,31 @@ impl crate::mcp::Backend for Queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pooled_connection_is_not_served_once_its_file_is_deleted_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.db");
+        let build = |value: &str| {
+            let writer = Store::open_cold(&path, 1).unwrap();
+            let tx = writer.begin().unwrap();
+            tx.set_meta("built", value).unwrap();
+            tx.commit().unwrap();
+        };
+        let built = |store: &Store| store.meta("built").unwrap();
+        build("first");
+        let readers = Readers::new(dir.path().join("archive.db"));
+        assert_eq!(readers.on(&path, built).unwrap().as_deref(), Some("first"));
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.clone().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+        assert!(readers.on(&path, built).is_err(), "the file is gone");
+        build("second");
+        assert_eq!(readers.on(&path, built).unwrap().as_deref(), Some("second"));
+    }
 
     #[test]
     fn refusals_are_logged_up_to_a_limit_per_minute_and_the_rest_are_counted() {

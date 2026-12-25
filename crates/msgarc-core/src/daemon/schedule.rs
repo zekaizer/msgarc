@@ -29,7 +29,7 @@ pub(super) fn register(
 ) -> Result<HashMap<String, ScheduleState>> {
     // A new entry is done up to its latest scheduled time: it runs from the next one on.
     let now = timestamp(clock.now_ms());
-    let tz = jiff::tz::TimeZone::system();
+    let tz = clock.time_zone();
     let mut schedule = HashMap::new();
     for entry in config.schedules.iter() {
         if !config.runs(entry) {
@@ -64,7 +64,6 @@ pub(super) async fn schedule_loop(
     clock: Arc<dyn Clock + Send + Sync>,
     log: Arc<Log>,
 ) {
-    let tz = jiff::tz::TimeZone::system();
     let mut first = true;
     loop {
         if let (Some(semantic), Some(settings)) = (&shared.semantic, &config.embed)
@@ -73,29 +72,20 @@ pub(super) async fn schedule_loop(
             log.line("vector index released after index_idle_minutes without a semantic search");
         }
         let now = timestamp(clock.now_ms());
+        // At every look: the time zone of the system can change while the daemon runs.
+        let tz = clock.time_zone();
         let mut wake = now
             .checked_add(jiff::SignedDuration::try_from(MAX_SLEEP).expect("fits"))
             .unwrap_or(now);
         for entry in config.schedules.iter().filter(|entry| config.runs(entry)) {
-            let state = shared
-                .schedule
-                .lock()
-                .expect("the schedule lock is not poisoned")
-                .get(&entry.name)
-                .copied();
-            let busy = shared
-                .in_flight
-                .lock()
-                .expect("the in-flight lock is not poisoned")
-                .contains(&entry.name);
-            if !busy
-                && let Decision::Run { due } = scheduler::decide(
-                    state,
-                    scheduler::latest_due(&entry.when, &tz, now),
-                    now,
-                    entry.retry_after,
-                )
-            {
+            let latest = scheduler::latest_due(&entry.when, &tz, now);
+            let (state, due) = shared.claim(&entry.name, |state| {
+                match scheduler::decide(state, latest, now, entry.retry_after) {
+                    Decision::Run { due } => Some(due),
+                    Decision::Register { .. } | Decision::Wait => None,
+                }
+            });
+            if let Some(due) = due {
                 // Right after startup a due run was missed while the daemon was down (R16).
                 let trigger = if first { "catchup" } else { "schedule" };
                 let options = RunOptions {
@@ -110,11 +100,6 @@ pub(super) async fn schedule_loop(
                     entries: vec![(entry.name.clone(), due.as_millisecond())],
                     waiters: vec![],
                 };
-                shared
-                    .in_flight
-                    .lock()
-                    .expect("the in-flight lock is not poisoned")
-                    .insert(entry.name.clone());
                 if shared.submit(pending).is_err() {
                     return;
                 }
@@ -153,7 +138,6 @@ pub(super) async fn schedule_loop(
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use jiff::Timestamp;
@@ -168,8 +152,6 @@ mod tests {
     use crate::daemon::run_at;
     use crate::pipeline::Stage;
     use crate::platform::control;
-
-    static DAEMONS: AtomicUsize = AtomicUsize::new(0);
 
     /// The daemon tests run one at a time. A daemon that stops and starts again in this process takes
     /// its lock files again, and a process that another test forks in that moment holds copies of the
@@ -240,12 +222,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let dir = tempfile::tempdir().unwrap();
-            let n = DAEMONS.fetch_add(1, Ordering::SeqCst);
-            let address = if cfg!(windows) {
-                control::address_from(&format!("msgarc-core-test-{}-{n}", std::process::id()))
-            } else {
-                control::address_from(dir.path().join("c.sock").to_str().unwrap())
-            };
+            let address = crate::platform::testing::control_address(dir.path());
             let config = Config {
                 file: None,
                 data_dir: dir.path().join("data"),
@@ -340,6 +317,18 @@ mod tests {
             }
         }
 
+        /// Waits until the entry `name` is done up to `due`. The runner saves that after the runs of
+        /// the job have their status, so it is the end of the job.
+        fn wait_done(&self, name: &str, due: Timestamp) {
+            self.wait_for(
+                &format!(
+                    "SELECT count(*) FROM schedule_state WHERE entry = '{name}' AND done_due_at = {}",
+                    due.as_millisecond()
+                ),
+                1,
+            );
+        }
+
         fn done_due_at(&self, name: &str) -> Option<i64> {
             self.db()
                 .query_row(
@@ -379,26 +368,18 @@ mod tests {
         assert_eq!(daemon.count(INDEX_RUNS), 0);
 
         daemon.clock.set(local(date, 12, 0, 1));
-        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'", 1);
+        daemon.wait_done("nightly", local(date, 12, 0, 0));
         assert_eq!(
-            daemon.done_due_at("nightly"),
-            Some(local(date, 12, 0, 0).as_millisecond())
+            daemon.count("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'"),
+            1
         );
 
         // The next run comes with the next day's time; nothing ran for today's time a second time.
         daemon.clock.set(local(date, 18, 0, 0));
         daemon.clock.set(local(day(date, 1), 12, 0, 1));
-        // A row appears when a job starts; its status is set when it ends.
-        daemon.wait_for(
-            "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
-            2,
-        );
+        daemon.wait_done("nightly", local(day(date, 1), 12, 0, 0));
         daemon.stop();
         assert_eq!(daemon.count(INDEX_RUNS), 2);
-        assert_eq!(
-            daemon.done_due_at("nightly"),
-            Some(local(day(date, 1), 12, 0, 0).as_millisecond())
-        );
     }
 
     #[test]
@@ -415,13 +396,55 @@ mod tests {
         // Down for three scheduled times.
         daemon.clock.set(local(day(date, 3), 12, 0, 1));
         daemon.start();
-        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'catchup' AND status = 'ok'", 1);
+        daemon.wait_done("nightly", local(day(date, 3), 12, 0, 0));
         daemon.stop();
-        assert_eq!(daemon.count(INDEX_RUNS), 1, "caught up once");
         assert_eq!(
-            daemon.done_due_at("nightly"),
-            Some(local(day(date, 3), 12, 0, 0).as_millisecond())
+            daemon.count("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'catchup' AND status = 'ok'"),
+            1
         );
+        assert_eq!(daemon.count(INDEX_RUNS), 1, "caught up once");
+    }
+
+    #[test]
+    fn at_times_follow_a_change_of_the_time_zone_while_the_daemon_runs() {
+        let mut daemon = Fixture::new(
+            vec![
+                entry("noon", vec![Stage::Index]),
+                every("poll", 15, None, vec![Stage::Index]),
+            ],
+            vec![],
+            utc("2026-11-28T01:00:00Z"),
+        );
+        daemon.clock.set_zone(TimeZone::UTC);
+        daemon.start();
+        assert_eq!(
+            daemon.done_due_at("noon"),
+            Some(utc("2026-11-27T12:00:00Z").as_millisecond())
+        );
+
+        // In Seoul noon is 03:00 UTC, and yesterday's is older than the one done.
+        daemon
+            .clock
+            .set_zone(TimeZone::fixed(jiff::tz::Offset::constant(9)));
+        let mut next = vec![];
+        send_at(daemon.address.clone(), &Request::Status, &mut |answer| {
+            if let Answer::Ok {
+                data: Data::Status(status),
+                ..
+            } = answer
+            {
+                next = status.next;
+            }
+        })
+        .unwrap();
+        let noon = utc("2026-11-28T03:00:00Z").as_millisecond();
+        assert_eq!(next[0].at, crate::control::local_time(noon));
+
+        // The scheduler looks at "noon" before "poll", which comes due at the same time.
+        daemon.clock.set(utc("2026-11-28T03:00:01Z"));
+        daemon.wait_done("poll", utc("2026-11-28T03:00:00Z"));
+        assert_eq!(daemon.done_due_at("noon"), Some(noon), "noon in Seoul ran");
+        daemon.stop();
     }
 
     #[test]
@@ -469,24 +492,17 @@ mod tests {
         assert_eq!(daemon.count(INDEX_RUNS), 0);
 
         daemon.clock.set(utc("2026-11-28T01:15:01Z"));
-        daemon.wait_for("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'", 1);
+        daemon.wait_done("poll", utc("2026-11-28T01:15:00Z"));
         assert_eq!(
-            daemon.done_due_at("poll"),
-            Some(utc("2026-11-28T01:15:00Z").as_millisecond())
+            daemon.count("SELECT count(*) FROM job_runs WHERE stage = 'index' AND trigger = 'schedule' AND status = 'ok'"),
+            1
         );
 
         // Asleep over three multiples: one run, for the latest of them.
         daemon.clock.set(utc("2026-11-28T02:05:00Z"));
-        daemon.wait_for(
-            "SELECT count(*) FROM job_runs WHERE stage = 'index' AND status = 'ok'",
-            2,
-        );
+        daemon.wait_done("poll", utc("2026-11-28T02:00:00Z"));
         daemon.stop();
         assert_eq!(daemon.count(INDEX_RUNS), 2);
-        assert_eq!(
-            daemon.done_due_at("poll"),
-            Some(utc("2026-11-28T02:00:00Z").as_millisecond())
-        );
     }
 
     #[test]

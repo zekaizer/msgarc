@@ -186,6 +186,45 @@ fn r30_a_daemon_that_starts_on_a_changed_model_reports_it_before_its_first_seman
 }
 
 #[test]
+fn a_search_that_falls_back_to_keywords_says_why_in_status_and_once_in_the_daemon_log() {
+    let fake = FakeEmbedder::start();
+    let world = World::new();
+    configured(&world, "", &fake.section(""));
+    world.write("a.jsonl", &hourly(&TEXTS));
+    world.msgarc(&["run"]).ok();
+    assert_eq!(
+        mcp_search(&world, json!({"query": "병원 진료"}))["semantic"],
+        "ok"
+    );
+
+    fake.refuse(true);
+    for query in ["회의 자료", "저녁 약속"] {
+        assert_eq!(
+            mcp_search(&world, json!({"query": query}))["semantic"],
+            "unavailable"
+        );
+    }
+    let refused = "the embedding endpoint refused the request (401)";
+    let status = world.msgarc(&["status"]).ok().stdout;
+    assert!(
+        status.contains(&format!(
+            "warning: semantic search is unavailable: {refused}"
+        )),
+        "{status}"
+    );
+    let log = world.daemon_log();
+    assert_eq!(log.matches(refused).count(), 1, "{log}");
+
+    fake.refuse(false);
+    assert_eq!(
+        mcp_search(&world, json!({"query": "주간 회의"}))["semantic"],
+        "ok"
+    );
+    let status = world.msgarc(&["status"]).ok().stdout;
+    assert!(!status.contains("unavailable"), "{status}");
+}
+
+#[test]
 fn r29_a_restricted_source_never_reaches_the_endpoint_and_is_still_found_by_keyword() {
     let fake = FakeEmbedder::start();
     let world = World::new();

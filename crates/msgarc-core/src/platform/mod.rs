@@ -81,9 +81,14 @@ pub mod control {
     pub struct Connection(imp::Connection);
 
     impl Connection {
-        /// The request line, without its line ending.
-        pub async fn read_request(&mut self) -> io::Result<String> {
-            self.0.read_request().await
+        /// The request line as the client sent it, without its line ending. A line longer than
+        /// [`MAX_REQUEST_BYTES`] is cut there.
+        pub async fn read_request(&mut self) -> io::Result<Vec<u8>> {
+            let mut line = self.0.read_request().await?;
+            while let Some(b'\r' | b'\n') = line.last() {
+                line.pop();
+            }
+            Ok(line)
         }
 
         /// Whether the client runs as the user of the daemon. Known after `read_request`.
@@ -117,7 +122,8 @@ pub mod control {
     }
 
     impl Client {
-        pub fn send(&mut self, line: &str) -> io::Result<()> {
+        /// Sends `line` and a line ending.
+        pub fn send(&mut self, line: &[u8]) -> io::Result<()> {
             self.0.send(line)
         }
 
@@ -225,6 +231,16 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
     imp::link_target(path)
 }
 
+/// Tells a file apart from another that later took its path: the device and inode on Unix, the volume
+/// serial number and file index on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId(u64, u64);
+
+/// The identity of the file at `path` now.
+pub fn file_id(path: &Path) -> std::io::Result<FileId> {
+    imp::file_id(path).map(|(volume, file)| FileId(volume, file))
+}
+
 /// Makes the files and folders this process creates from now on private to the user (umask 077 on
 /// Unix). Plugins inherit it.
 pub fn restrict_new_files() {
@@ -311,6 +327,38 @@ fn expand(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// What the tests of other modules need that differs between the platforms, so that those tests
+/// branch on none.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::imp::testing as imp;
+
+    /// The start of an absolute path, as a literal for `concat!`: a drive on Windows, nothing on Unix.
+    pub(crate) use imp::root;
+
+    /// A control address that no other test of this process uses: a socket in `dir` on Unix, a pipe
+    /// named after the process on Windows.
+    pub(crate) fn control_address(dir: &Path) -> super::control::Address {
+        static TAKEN: AtomicUsize = AtomicUsize::new(0);
+        let n = TAKEN.fetch_add(1, Ordering::Relaxed);
+        super::control::address_from(&imp::control_address(dir, n))
+    }
+
+    /// Writes a file in `dir` that a lookup of `name` in a `PATH` holding `dir` finds, and returns
+    /// its path.
+    pub(crate) fn executable(dir: &Path, name: &str) -> PathBuf {
+        imp::executable(dir, name)
+    }
+
+    /// Writes a file `name` in `dir` that a lookup of `name` in a `PATH` holding `dir` passes over.
+    pub(crate) fn not_executable(dir: &Path, name: &str) {
+        imp::not_executable(dir, name)
+    }
 }
 
 #[cfg(test)]

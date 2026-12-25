@@ -7,7 +7,7 @@ use crate::attachment::{self, AttachmentError, Selector};
 use crate::clock::Clock;
 use crate::pipeline::Job;
 use crate::pipeline::ingest::{self, IngestOptions, IngestReport};
-use crate::plugin::Plugin;
+use crate::plugin::{Describe, Plugin};
 use crate::store::Store;
 use crate::{Error, Result};
 
@@ -65,7 +65,8 @@ pub fn ingest(
     job: &Job<'_>,
 ) -> Result<IngestReport> {
     ingest::recorded(archive, clock, name, job, |run, report| {
-        let index = open(archive, data_dir, clock, name, plugin, options, run)?;
+        let describe = ingest::described(plugin, job)?;
+        let index = open(archive, data_dir, clock, name, &describe, options, run)?;
         let known = index.source(name)?;
         ingest::run(
             &index,
@@ -73,6 +74,7 @@ pub fn ingest(
             name,
             known,
             plugin,
+            &describe,
             options,
             (run, job),
             report,
@@ -80,18 +82,17 @@ pub fn ingest(
     })
 }
 
-/// Opens the index file of the cold source `name` for the run `run`, which makes the source cold the
-/// first time.
+/// Opens the index file of the cold source `name` for the run `run`, whose plugin answered
+/// `describe`, which makes the source cold the first time.
 fn open(
     archive: &Store,
     data_dir: &Path,
     clock: &dyn Clock,
     name: &str,
-    plugin: &dyn Plugin,
+    describe: &Describe,
     options: IngestOptions,
     run: i64,
 ) -> Result<Store> {
-    let describe = plugin.describe()?;
     if !describe.capabilities.read {
         return Err(Error::Config(format!(
             "source {name:?} is cold, and its plugin does not answer read"
@@ -120,12 +121,30 @@ fn open(
     let folder = path.parent().expect("the file is in a folder");
     std::fs::create_dir_all(folder)
         .map_err(|e| Error::Io(format!("creating {}", folder.display()), e))?;
+    let exists = path
+        .try_exists()
+        .map_err(|e| Error::Io(format!("checking {}", path.display()), e))?;
+    if !exists {
+        // SQLite opens these by the name of the file: a new file must not share them with a
+        // connection that still reads the deleted one.
+        for suffix in ["-wal", "-shm"] {
+            let mut leftover = path.clone().into_os_string();
+            leftover.push(suffix);
+            let leftover = PathBuf::from(leftover);
+            match std::fs::remove_file(&leftover) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::Io(format!("removing {}", leftover.display()), e));
+                }
+                _ => {}
+            }
+        }
+    }
     Store::open_cold(&path, number)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use serde_json::{Value, json};
 
@@ -141,11 +160,13 @@ mod tests {
         }
     }
 
-    /// Replays records and answers `describe`; notes the cursor of each fetch.
+    /// Replays records and answers `describe`; notes the cursor of each fetch and counts the
+    /// `describe` calls.
     struct Fake {
         describe: Value,
         records: Vec<Value>,
         cursors: RefCell<Vec<Option<Value>>>,
+        describes: Cell<usize>,
     }
 
     impl Fake {
@@ -154,12 +175,14 @@ mod tests {
                 describe: json!({"protocol": 2, "name": "fake", "kind": "email", "capabilities": {"read": true}}),
                 records,
                 cursors: RefCell::default(),
+                describes: Cell::default(),
             }
         }
     }
 
     impl Plugin for Fake {
         fn describe(&self) -> Result<Describe> {
+            self.describes.set(self.describes.get() + 1);
             Ok(serde_json::from_value(self.describe.clone()).unwrap())
         }
 
@@ -315,6 +338,38 @@ mod tests {
     }
 
     #[test]
+    fn d2_a_deleted_item_leaves_the_index_and_its_places_and_comes_back_with_its_record() {
+        let fixture = Fixture::new();
+        let text = "내일까지 견적서 부탁드립니다";
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", text)]));
+        fixture.run(
+            "cold-a",
+            &Fake::new(vec![json!({"type": "delete", "id": "m1"})]),
+        );
+        let found = |index: &Store| {
+            one::<i64>(
+                index,
+                "SELECT count(*) FROM items_fts WHERE items_fts MATCH '\"견적 적서\"'",
+            )
+        };
+        let index = fixture.index(1);
+        assert_eq!(
+            one::<i64>(
+                &index,
+                "SELECT count(*) FROM items WHERE deleted_at IS NOT NULL"
+            ),
+            1,
+            "the tombstone stays"
+        );
+        assert_eq!(found(&index), 0);
+        assert!(refs(&index).is_empty());
+
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "b:2", text)]));
+        let index = fixture.index(1);
+        assert_eq!((found(&index), refs(&index)), (1, vec!["b:2".to_string()]));
+    }
+
+    #[test]
     fn an_index_file_that_is_gone_is_built_again_from_the_start() {
         let fixture = Fixture::new();
         let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);
@@ -330,6 +385,67 @@ mod tests {
         assert_eq!(
             fixture.archive.source("cold-a").unwrap().unwrap().cold_no,
             Some(1)
+        );
+    }
+
+    #[test]
+    fn an_index_file_of_another_number_is_refused_and_keeps_its_items() {
+        let fixture = Fixture::new();
+        fixture.run("cold-a", &Fake::new(vec![item("m1", "a:1", "본문")]));
+        fixture.run("cold-b", &Fake::new(vec![item("n1", "b:1", "회의")]));
+        let (first, second) = (file(fixture.dir.path(), 1), file(fixture.dir.path(), 2));
+        std::fs::remove_file(&first).unwrap();
+        std::fs::rename(&second, &first).unwrap();
+
+        let error = fixture
+            .run("cold-a", &Fake::new(vec![item("m2", "a:2", "점심")]))
+            .error
+            .unwrap_or_default();
+        assert!(
+            error.contains(&first.display().to_string()) && error.contains('2'),
+            "{error}"
+        );
+        let index = fixture.index(1);
+        assert_eq!(
+            one::<String>(&index, "SELECT value FROM meta WHERE key = 'cold_no'"),
+            "2"
+        );
+        assert_eq!(refs(&index), ["b:1"]);
+    }
+
+    #[test]
+    fn an_index_file_built_again_shares_no_wal_or_shm_with_a_reader_of_the_deleted_one() {
+        let fixture = Fixture::new();
+        let plugin = Fake::new(vec![item("m1", "a:1", "본문"), cursor(5)]);
+        fixture.run("cold-a", &plugin);
+        // As a pooled read connection of the daemon, or a query in progress: the writer of the next run
+        // cannot checkpoint its WAL when it closes.
+        let reader = fixture.index(1);
+        fixture.run(
+            "cold-a",
+            &Fake::new(vec![item("m2", "a:2", "회의"), cursor(6)]),
+        );
+        let path = file(fixture.dir.path(), 1);
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "the WAL holds frames"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(fixture.run("cold-a", &plugin).error, None);
+        let index = fixture.index(1);
+        assert_eq!(one::<String>(&index, "PRAGMA integrity_check"), "ok");
+        assert_eq!(refs(&index), ["a:1"]);
+        assert_eq!(*plugin.cursors.borrow(), [None, None]);
+        assert_eq!(
+            (
+                one::<String>(&reader, "PRAGMA integrity_check"),
+                refs(&reader)
+            ),
+            ("ok".to_string(), vec!["a:1".to_string(), "a:2".to_string()]),
+            "the reader reads the deleted file as it was"
         );
     }
 
@@ -432,5 +548,31 @@ mod tests {
                 .unwrap();
             assert!(error.contains("ref"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_run_asks_the_plugin_for_describe_once() {
+        let fixture = Fixture::new();
+        let plugin = Fake::new(vec![item("m1", "a:1", "본문")]);
+        fixture.run("cold-a", &plugin);
+        fixture.run("cold-a", &plugin);
+        assert_eq!(plugin.describes.get(), 2);
+    }
+
+    #[test]
+    fn a_describe_that_fails_its_check_leaves_no_source_and_no_restriction() {
+        let fixture = Fixture::new();
+        let mut named = Fake::new(vec![item("m1", "a:1", "본문")]);
+        named.describe["restrictions"] = json!(["Secret Stuff"]);
+        let mut kindless = Fake::new(vec![item("m1", "a:1", "본문")]);
+        kindless.describe["kind"] = json!("");
+        for (plugin, reason) in [(kindless, "kind"), (named, "restriction name")] {
+            let error = fixture.run("cold-a", &plugin).error.unwrap();
+            assert!(error.contains(reason), "{error}");
+        }
+        let archive = &fixture.archive;
+        assert_eq!(archive.source("cold-a").unwrap(), None);
+        assert_eq!(one::<i64>(archive, "SELECT count(*) FROM restrictions"), 0);
+        assert!(!fixture.dir.path().join("cold").exists());
     }
 }

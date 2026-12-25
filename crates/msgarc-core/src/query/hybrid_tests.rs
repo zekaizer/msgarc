@@ -55,6 +55,8 @@ impl Endpoint for Topics {
 struct Source {
     embedder: Embedder,
     down: bool,
+    /// What each search reported of its semantic half.
+    reports: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 impl SemanticSource for Source {
@@ -73,10 +75,17 @@ impl SemanticSource for Source {
         let index = VectorIndex::load(store, &model).map_err(|e| e.to_string())?;
         Ok((
             self.embedder
-                .embed_query(query)
+                .embed_query(query, &self.embedder.deadline())
                 .map_err(|e| e.to_string())?,
             Arc::new(index),
         ))
+    }
+
+    fn report(&self, failure: Option<&str>) {
+        self.reports
+            .lock()
+            .unwrap()
+            .push(failure.map(str::to_string));
     }
 }
 
@@ -173,6 +182,7 @@ fn world(items: &[(&str, &str, bool, bool)]) -> World {
         source: Source {
             embedder: Embedder::new(Box::new(Topics), &settings),
             down: false,
+            reports: Default::default(),
         },
     }
 }
@@ -310,6 +320,124 @@ fn r7_a_sender_that_two_names_hold_selects_the_chunks_of_both_and_no_other() {
     assert_eq!(
         found(json!({"query": "진료", "sender": "영희"})),
         ["b", "d"]
+    );
+}
+
+/// The `source_item_id` of the anchor of each hit of `args`, every hit found by meaning alone.
+fn meaning_anchors(w: &World, args: serde_json::Value) -> Vec<String> {
+    let result = w.search(&Allow::All, args);
+    assert_eq!(result.semantic, Semantic::Ok);
+    result
+        .hits
+        .iter()
+        .map(|hit| {
+            assert_eq!(hit.matched, [Matched::Semantic]);
+            let anchor = hit
+                .lines
+                .iter()
+                .find(|line| line.item_id == hit.anchor_item_id);
+            anchor.unwrap().source_item_id.clone()
+        })
+        .collect()
+}
+
+#[test]
+fn r7_a_chunk_whose_item_of_the_sender_is_outside_the_period_is_no_semantic_hit() {
+    let items = [
+        ("a".to_string(), "병원 예약했어".to_string(), false, true),
+        plain("b", "응"),
+    ];
+    let w = world(&of(&items));
+    w.store
+        .conn()
+        .execute_batch(
+            "UPDATE items SET sender_name = '김민수', folder = 'Sent' WHERE src_item_id = 'a';
+             UPDATE items SET sender_name = '이영희' WHERE src_item_id = 'b';",
+        )
+        .unwrap();
+    // The period starts at `b`, a minute after `a`.
+    let from = "2026-11-27T00:01:00+09:00";
+    assert_eq!(
+        meaning_anchors(&w, json!({"query": "진료", "sender": "김민수"})),
+        ["a"]
+    );
+    assert_eq!(
+        meaning_anchors(&w, json!({"query": "진료", "folder": "Sent"})),
+        ["a"]
+    );
+    assert!(
+        meaning_anchors(
+            &w,
+            json!({"query": "진료", "sender": "김민수", "from": from})
+        )
+        .is_empty(),
+        "no item is by the sender and in the period"
+    );
+    assert!(
+        meaning_anchors(&w, json!({"query": "진료", "folder": "Sent", "from": from})).is_empty(),
+        "no item is in the folder and in the period"
+    );
+}
+
+#[test]
+fn r7_a_period_between_the_items_of_a_chunk_selects_none_of_it_by_meaning() {
+    let items = [
+        ("a".to_string(), "병원 예약했어".to_string(), false, true),
+        plain("b", "응"),
+    ];
+    let w = world(&of(&items));
+    assert_eq!(meaning_anchors(&w, json!({"query": "진료"})), ["a"]);
+    // The chunk spans the period, and its items are a minute apart on either side of it.
+    assert!(
+        meaning_anchors(
+            &w,
+            json!({
+                "query": "진료",
+                "from": "2026-11-27T00:00:30+09:00",
+                "to": "2026-11-27T00:01:00+09:00"
+            })
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn r7_the_anchor_of_a_hit_found_by_meaning_alone_is_its_first_item_that_meets_the_filters() {
+    let items = [
+        ("a".to_string(), "정형외과 예약함".to_string(), false, true),
+        ("b".to_string(), "몇 시야".to_string(), false, true),
+        plain("c", "4시"),
+    ];
+    let w = world(&of(&items));
+    w.store
+        .conn()
+        .execute_batch(
+            "UPDATE items SET sender_name = '김민수' WHERE src_item_id IN ('a', 'c');
+             UPDATE items SET sender_name = '이영희' WHERE src_item_id = 'b';",
+        )
+        .unwrap();
+    // `b` is a minute after `a`, and `c` a minute after `b`.
+    let from = "2026-11-27T00:01:00+09:00";
+    assert_eq!(meaning_anchors(&w, json!({"query": "진료"})), ["a"]);
+    assert_eq!(
+        meaning_anchors(&w, json!({"query": "진료", "sender": "이영희"})),
+        ["b"]
+    );
+    assert_eq!(
+        meaning_anchors(&w, json!({"query": "진료", "from": from})),
+        ["b"]
+    );
+    let both = json!({"query": "진료", "sender": "김민수", "from": from});
+    assert_eq!(meaning_anchors(&w, both.clone()), ["c"]);
+    let lines: Vec<String> = w.search(&Allow::All, both).hits[0]
+        .lines
+        .iter()
+        .map(|line| line.source_item_id.clone())
+        .collect();
+    assert_eq!(
+        lines,
+        ["a", "b", "c"],
+        "the lines are the items of the chunk"
     );
 }
 
@@ -513,6 +641,175 @@ fn a_hit_of_both_rankings_comes_first() {
 }
 
 #[test]
+fn the_matches_of_one_chunk_take_one_keyword_rank() {
+    // Eight matches in one session, which is one chunk, and four chunks of the topic that hold no word
+    // of the query, so that the semantic ranking is these five chunks.
+    let mut items: Vec<_> = (0..8)
+        .map(|i| (format!("a{i}"), "회의".to_string(), false, i < 7))
+        .collect();
+    items.extend([
+        plain("s1", "미팅 일정 잡자"),
+        plain("s2", "안건 정리했어"),
+        plain("s3", "미팅 장소 공유"),
+        plain("s4", "안건 하나 추가"),
+    ]);
+    let w = world(&of(&items));
+    // A longer match, below the eight by BM25, in a room of its own and after the embed stage ran, so
+    // that it is a unit of the keyword ranking alone and its window shows no other item.
+    let source = w.store.source("chat-main").unwrap().unwrap().id;
+    let tx = w.store.begin().unwrap();
+    let late = NewItem {
+        container_aliases: Vec::new(),
+        reference: None,
+        src_item_id: "b".into(),
+        container_id: "work".into(),
+        container_name: Some("팀방".into()),
+        sender_id: None,
+        sender_name: "홍길동".into(),
+        ts_ms: DAY + 20 * HOUR,
+        seq: None,
+        title: None,
+        text: "회의 끝나고 다 같이 저녁 먹으러 가자".into(),
+        reply_to: None,
+        attachments: vec![],
+        extra: None,
+        recipients: vec![],
+        folder: None,
+        restriction_mask: 0,
+        category: None,
+        edited_ms: None,
+        reactions: None,
+    };
+    tx.upsert_item(source, &late, 0, false).unwrap();
+    tx.commit().unwrap();
+    index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Ok);
+    let anchors: Vec<String> = result
+        .hits
+        .iter()
+        .map(|hit| w.text(hit.anchor_item_id))
+        .collect();
+    let second = anchors
+        .iter()
+        .position(|text| text == &late.text)
+        .unwrap_or_else(|| panic!("{anchors:?}"));
+    assert_eq!(result.hits[second].matched, [Matched::Keyword]);
+    // Keyword rank 1 scores as semantic rank 1 does and wins the tie, so only the chunk of semantic
+    // rank 0 can come first among those found by meaning alone.
+    let by_meaning_first = result.hits[..second]
+        .iter()
+        .filter(|hit| hit.matched == [Matched::Semantic])
+        .count();
+    assert!(by_meaning_first <= 1, "{anchors:?}");
+}
+
+#[test]
+fn chunks_of_the_same_text_are_one_unit_with_one_rank_in_each_ranking() {
+    fn item(container: &str, name: &str, id: &str, ts_ms: i64, text: &str) -> NewItem {
+        NewItem {
+            container_aliases: Vec::new(),
+            reference: None,
+            src_item_id: id.into(),
+            container_id: container.into(),
+            container_name: Some(name.into()),
+            sender_id: None,
+            sender_name: "홍길동".into(),
+            ts_ms,
+            seq: None,
+            title: None,
+            text: text.into(),
+            reply_to: None,
+            attachments: vec![],
+            extra: None,
+            recipients: vec![],
+            folder: None,
+            restriction_mask: 0,
+            category: None,
+            edited_ms: None,
+            reactions: None,
+        }
+    }
+    // By meaning to `회의`: the same text in three rooms of one name first, then `미팅 끝나고 저녁`,
+    // then the two keyword matches, which hold two more topics.
+    let same = "미팅 일정 잡자";
+    let w = world(&of(&[
+        plain("k1", "회의 저녁 숙소"),
+        plain("k2", "회의 점심 비행기"),
+        plain("q", "미팅 끝나고 저녁"),
+        plain("d", same),
+    ]));
+    let source = w.store.source("chat-main").unwrap().unwrap().id;
+    let tx = w.store.begin().unwrap();
+    for room in ["room2", "room3"] {
+        tx.upsert_item(
+            source,
+            &item(room, "가족방", room, DAY + 3 * HOUR, same),
+            0,
+            false,
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+    embed(
+        &w.store,
+        &w.config,
+        &w.source.embedder,
+        &Fixed,
+        &KST,
+        EmbedOptions::default(),
+        &crate::pipeline::Job::cli(),
+    )
+    .unwrap();
+    let copies: i64 = w
+        .store
+        .conn()
+        .query_row(
+            "SELECT max(n) FROM (SELECT count(*) AS n FROM chunks GROUP BY text_hash)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(copies, 3);
+    // A keyword match below the two by BM25 and in no chunk: keyword rank 2 alone.
+    let late = "회의 자료는 내일 오전까지 메일로 보내 주세요";
+    let tx = w.store.begin().unwrap();
+    tx.upsert_item(
+        source,
+        &item("work", "팀방", "r", DAY + 20 * HOUR, late),
+        0,
+        false,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    index(&w.store, &Fixed, &crate::pipeline::Job::cli()).unwrap();
+
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Ok);
+    let anchors: Vec<String> = result
+        .hits
+        .iter()
+        .map(|hit| w.text(hit.anchor_item_id))
+        .collect();
+    assert_eq!(
+        anchors.iter().filter(|text| *text == same).count(),
+        1,
+        "{anchors:?}"
+    );
+    let at = |text: &str| {
+        anchors
+            .iter()
+            .position(|anchor| anchor == text)
+            .unwrap_or_else(|| panic!("{text}: {anchors:?}"))
+    };
+    // Semantic rank 1 (1/62) is above keyword rank 2 (1/63); with the copies at ranks 1 and 2 it
+    // would be rank 3 (1/64).
+    assert!(at("미팅 끝나고 저녁") < at(late), "{anchors:?}");
+}
+
+#[test]
 fn a_chunk_is_one_hit_with_its_items_as_lines() {
     let items = [
         (
@@ -646,6 +943,21 @@ fn an_endpoint_that_does_not_answer_leaves_the_keyword_hits() {
 }
 
 #[test]
+fn the_semantic_half_reports_why_a_search_answers_with_keyword_results() {
+    let items = [plain("a", "주간회의 자료"), plain("b", "정형외과 예약")];
+    let mut w = world(&of(&items));
+    w.search(&Allow::All, json!({"query": "회의"}));
+    w.source.down = true;
+    w.search(&Allow::All, json!({"query": "회의"}));
+    w.search(&Allow::All, json!({"query": "회의", "semantic": false}));
+    assert_eq!(
+        *w.source.reports.lock().unwrap(),
+        [None, Some("the endpoint did not answer".to_string())],
+        "a search without its semantic half reports nothing"
+    );
+}
+
+#[test]
 fn a_fused_hit_that_an_earlier_hit_shows_is_folded_into_it() {
     // Twelve matches in a row that arrived after the embed stage ran, so that no chunk holds them.
     let w = world(&of(&[plain("a", "점심 메뉴"), plain("b", "여행 숙소")]));
@@ -711,4 +1023,132 @@ fn a_fused_hit_that_an_earlier_hit_shows_is_folded_into_it() {
         [Matched::Keyword, Matched::Semantic],
         "the chunk of 여행 숙소 is folded into the window that shows it"
     );
+}
+
+/// The `source_item_id` of each line of `hit`.
+fn line_ids(hit: &SearchHit) -> Vec<&str> {
+    hit.lines
+        .iter()
+        .map(|line| line.source_item_id.as_str())
+        .collect()
+}
+
+#[test]
+fn the_anchor_of_a_chunk_is_its_best_keyword_match_and_not_its_first_item() {
+    // One chunk of two matches; the shorter text, the second, ranks first by BM25.
+    let items = [
+        (
+            "a".to_string(),
+            "회의 끝나고 다 같이 저녁 먹으러 가자".to_string(),
+            false,
+            true,
+        ),
+        plain("b", "회의"),
+        plain("c", "점심 뭐 먹지"),
+    ];
+    let w = world(&of(&items));
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Ok);
+    let first = &result.hits[0];
+    assert_eq!(line_ids(first), ["a", "b"], "the lines are the chunk");
+    assert_eq!(w.text(first.anchor_item_id), "회의");
+}
+
+#[test]
+fn without_the_semantic_half_a_keyword_match_is_a_hit_of_its_window_and_not_of_its_chunk() {
+    let items = [
+        (
+            "a".to_string(),
+            "회의 끝나고 다 같이 저녁 먹으러 가자".to_string(),
+            false,
+            true,
+        ),
+        plain("b", "회의"),
+        plain("c", "점심 뭐 먹지"),
+    ];
+    let mut w = world(&of(&items));
+    w.source.down = true;
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Unavailable);
+    assert_eq!(
+        result.hits.len(),
+        1,
+        "the match a is a line of the hit of b"
+    );
+    let hit = &result.hits[0];
+    assert_eq!(w.text(hit.anchor_item_id), "회의");
+    assert_eq!(hit.matched, [Matched::Keyword]);
+    assert_eq!(
+        line_ids(hit),
+        ["a", "b", "c"],
+        "the window of b reaches past the chunk of a and b"
+    );
+}
+
+#[test]
+fn a_keyword_match_whose_chunk_holds_a_hidden_item_is_a_hit_of_its_window() {
+    let items = [
+        ("a".to_string(), "내일 몇 시야".to_string(), false, true),
+        plain("b", "회의 안건 정리했어"),
+        plain("c", "점심 뭐 먹지"),
+    ];
+    let w = world(&of(&items));
+    // Restricted after the chunk of a and b was made, so that the chunk holds a hidden item.
+    let tx = w.store.begin().unwrap();
+    let corp = tx.restriction_mask(&["corp".to_string()]).unwrap();
+    tx.commit().unwrap();
+    w.store
+        .conn()
+        .execute(
+            "UPDATE items SET restriction_mask = ?1 WHERE src_item_id = 'a'",
+            [corp],
+        )
+        .unwrap();
+
+    let everything = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(line_ids(&everything.hits[0]), ["a", "b"]);
+
+    let restricted = w.search(&Allow::Restrictions(vec![]), json!({"query": "회의"}));
+    assert_eq!(restricted.semantic, Semantic::Ok);
+    let hit = &restricted.hits[0];
+    assert_eq!(w.text(hit.anchor_item_id), "회의 안건 정리했어");
+    assert!(hit.matched.contains(&Matched::Keyword), "{hit:?}");
+    assert_eq!(
+        line_ids(hit),
+        ["b", "c"],
+        "the item and the visible items after it, not the chunk"
+    );
+}
+
+#[test]
+fn copies_of_one_text_that_the_keyword_ranking_finds_are_one_hit_of_both_rankings() {
+    // The same text in one room on one day: two chunks of one text_hash.
+    let w = world(&of(&[
+        plain("d1", "회의 일정 잡자"),
+        plain("x", "점심 뭐 먹지"),
+        plain("d2", "회의 일정 잡자"),
+        plain("y", "여행 숙소"),
+    ]));
+    let copies: i64 = w
+        .store
+        .conn()
+        .query_row(
+            "SELECT max(n) FROM (SELECT count(*) AS n FROM chunks GROUP BY text_hash)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(copies, 2);
+
+    let result = w.search(&Allow::All, json!({"query": "회의"}));
+    assert_eq!(result.semantic, Semantic::Ok);
+    let same: Vec<&SearchHit> = result
+        .hits
+        .iter()
+        .filter(|hit| w.text(hit.anchor_item_id) == "회의 일정 잡자")
+        .collect();
+    assert_eq!(same.len(), 1, "{:?}", result.hits);
+    assert_eq!(same[0].matched, [Matched::Keyword, Matched::Semantic]);
+    assert_eq!(same[0].lines.len(), 1, "the lines are one copy");
+    assert_eq!(result.matches, Some(Matches::Total(2)));
 }

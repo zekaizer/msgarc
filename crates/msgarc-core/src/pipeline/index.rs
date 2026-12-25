@@ -9,6 +9,9 @@ use crate::{Error, Result};
 /// Items handled per transaction. A killed run loses at most one batch of work.
 pub const BATCH: usize = 1000;
 
+/// The titles, texts and attachment names of one batch, in bytes. A batch holds at least one item.
+pub const BATCH_BYTES: usize = 4 * 1024 * 1024;
+
 /// Indexes every item that is new, edited or deleted since its FTS row was written, and records the
 /// run in `job_runs`. Returns how many items were handled.
 pub fn index(store: &Store, clock: &dyn Clock, job: &Job<'_>) -> Result<i64> {
@@ -37,7 +40,7 @@ fn run(store: &Store, job: &Job<'_>, handled: &mut i64) -> Result<()> {
     let total = store.pending_fts_count()?;
     loop {
         job.check()?;
-        let batch = store.pending_fts(BATCH)?;
+        let batch = store.pending_fts(BATCH, BATCH_BYTES)?;
         if batch.is_empty() {
             return Ok(());
         }

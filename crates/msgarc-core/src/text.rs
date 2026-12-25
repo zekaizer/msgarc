@@ -1,4 +1,5 @@
-//! Normalization, tokenization and query translation for the FTS index (`docs/design/indexing.md`).
+//! Normalization, tokenization and query translation for the FTS index (`docs/design/indexing.md`),
+//! and the characters that change how the text around them is shown.
 //!
 //! Pure functions. The index stores the tokens produced here. The FTS5 table uses the `ascii` tokenizer,
 //! which splits only at ASCII separators, so the tokens reach the index unchanged.
@@ -20,6 +21,22 @@ pub struct Term {
     /// than the term in two cases: FTS5 has no suffix match, and the bigrams of two adjacent words can
     /// form the phrase of a longer word (`나가 가주` matches `"나가 가주"`, the phrase of `나가주`).
     pub must_contain: Vec<String>,
+}
+
+/// Whether `c` changes how a terminal or a file manager shows the text around it: a control
+/// character (C0, DEL, C1), a line or paragraph separator (U+2028, U+2029) or a bidirectional
+/// control (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069).
+pub fn is_display_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 pub fn normalize(text: &str) -> String {

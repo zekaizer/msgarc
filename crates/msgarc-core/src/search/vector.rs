@@ -38,7 +38,7 @@ pub struct ChunkFilter<'a> {
     /// The categories the request wants, as `search::category_sql` takes them; a chunk with an item
     /// of another one is left out.
     pub categories: &'a str,
-    /// A chunk needs an item by one of these senders, where given, that meets `item`.
+    /// A chunk needs one item that meets `from`, `to`, `senders` where given, and `item`, all at once.
     pub senders: Option<&'a [String]>,
     pub item: crate::search::ItemMatch<'a>,
 }
@@ -132,6 +132,11 @@ impl VectorIndex {
         self.entries.is_empty()
     }
 
+    /// The dimension of its vectors; 0 when it holds none.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
     fn int8_score(&self, query: &[f32], vector: u32) -> f32 {
         let start = vector as usize * self.dim;
         let values = &self.values[start..start + self.dim];
@@ -143,16 +148,17 @@ impl VectorIndex {
         dot * self.scales[vector as usize]
     }
 
-    /// Up to `want` chunks for `query`, best first, with their f32 cosine. The filters apply before
+    /// Up to `want` chunks for `query`, best first, each as its id, its f32 cosine and its first item
+    /// in container order that meets the item conditions of `filter`. The filters apply before
     /// scoring; candidates are then checked in `store` 200 at a time, and a chunk with a hidden or
-    /// deleted item, or without an item of the sender, is left out.
+    /// deleted item, or without an item that meets the item conditions, is left out.
     pub fn search(
         &self,
         store: &Store,
         query: &[f32],
         filter: &ChunkFilter,
         want: usize,
-    ) -> Result<Vec<(i64, f32)>> {
+    ) -> Result<Vec<(i64, f32, i64)>> {
         if query.len() != self.dim || want == 0 {
             return Ok(Vec::new());
         }
@@ -172,7 +178,8 @@ impl VectorIndex {
             crate::search::category_sql(3)
         ))?;
         let mut members = conn.prepare_cached(
-            "SELECT i.id, i.sender_name, i.folder FROM chunk_items ci JOIN items i ON i.id = ci.item_id WHERE ci.chunk_id = ?1",
+            "SELECT i.id, i.sender_name, i.folder, i.ts_ms FROM chunk_items ci JOIN items i ON i.id = ci.item_id
+             WHERE ci.chunk_id = ?1 ORDER BY i.ts_ms, i.seq, i.id",
         )?;
         // The index may be older than the archive: the embed stage re-chunks while searches run, and a
         // chunk id can come back for another chunk. Each candidate is judged as the chunk is now.
@@ -191,26 +198,26 @@ impl VectorIndex {
                 if items == 0 || blocked.unwrap_or(0) > 0 {
                     continue;
                 }
-                if filter.senders.is_some() || filter.item.is_set() {
-                    let items: Vec<(i64, Option<String>, Option<String>)> = members
-                        .query_map([entry.chunk_id], |row| {
-                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                        })?
-                        .collect::<rusqlite::Result<_>>()?;
-                    let mut any = false;
-                    for (id, sender, folder) in &items {
-                        let by = filter
-                            .senders
-                            .is_none_or(|names| sender.as_ref().is_some_and(|s| names.contains(s)));
-                        if by && filter.item.holds(conn, *id, folder.as_deref())? {
-                            any = true;
-                            break;
-                        }
-                    }
-                    if !any {
-                        continue;
+                let items: Vec<(i64, Option<String>, Option<String>, i64)> = members
+                    .query_map([entry.chunk_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut meets = None;
+                for (id, sender, folder, ts) in &items {
+                    let within = filter.from.is_none_or(|from| *ts >= from)
+                        && filter.to.is_none_or(|to| *ts < to);
+                    let by = filter
+                        .senders
+                        .is_none_or(|names| sender.as_ref().is_some_and(|s| names.contains(s)));
+                    if within && by && filter.item.holds(conn, *id, folder.as_deref())? {
+                        meets = Some(*id);
+                        break;
                     }
                 }
+                let Some(item) = meets else {
+                    continue;
+                };
                 let now: Option<(i64, i64, i64, i64, Vec<u8>)> = current
                     .query_row(params![entry.chunk_id, self.model_id], |row| {
                         Ok((
@@ -237,7 +244,7 @@ impl VectorIndex {
                 }
                 let vector = vector_of(&blob);
                 let score: f32 = vector.iter().zip(query).map(|(v, q)| v * q).sum();
-                passed.push((entry.chunk_id, score));
+                passed.push((entry.chunk_id, score, item));
             }
             if passed.len() >= want {
                 break;
@@ -288,7 +295,7 @@ pub fn agreement(store: &Store, index: &VectorIndex, query: &[f32]) -> Result<f6
     let mut hash_of = conn.prepare_cached("SELECT text_hash FROM chunks WHERE id = ?1")?;
     let mut found = std::collections::HashSet::new();
     // Chunks of the same text are one; ask for more to get ten texts.
-    for (chunk, _) in index.search(store, query, &filter, TOP * 4)? {
+    for (chunk, _, _) in index.search(store, query, &filter, TOP * 4)? {
         let hash: Vec<u8> = hash_of.query_row([chunk], |row| row.get(0))?;
         if found.len() < TOP {
             found.insert(hash);
@@ -320,7 +327,7 @@ pub(crate) mod tests {
 
     /// `n` chunks of one item each in one container, with a random vector per chunk; every tenth
     /// item unrestricted and the others restricted with bit 0 when `hide` is set.
-    fn archive(n: usize, dim: usize, hide: bool) -> (Store, Vec<Vec<f32>>) {
+    pub(crate) fn archive(n: usize, dim: usize, hide: bool) -> (Store, Vec<Vec<f32>>) {
         let store = Store::open_in_memory().unwrap();
         let source = store.create_source("s", "chat", "fake", 0).unwrap().id;
         let tx = store.begin().unwrap();
@@ -408,7 +415,7 @@ pub(crate) mod tests {
                 .collect();
             exact.sort_by(|a, b| b.1.total_cmp(&a.1));
             let found = index.search(&store, &query, &everything(&[1]), 10).unwrap();
-            let ids: Vec<i64> = found.iter().map(|(id, _)| *id).collect();
+            let ids: Vec<i64> = found.iter().map(|(id, _, _)| *id).collect();
             let expected: Vec<i64> = exact[..10].iter().map(|(id, _)| *id).collect();
             assert_eq!(ids, expected, "query {q}");
             assert!((found[0].1 - exact[0].1).abs() < 1e-5, "scores are f32");
@@ -439,7 +446,7 @@ pub(crate) mod tests {
             .search(&store, &query, &here, 50)
             .unwrap()
             .iter()
-            .map(|(id, _)| *id)
+            .map(|(id, _, _)| *id)
             .collect();
         assert!(
             !found.contains(&best),
@@ -454,7 +461,7 @@ pub(crate) mod tests {
                 .search(&store, &query, &early, 50)
                 .unwrap()
                 .iter()
-                .any(|(id, _)| *id == best)
+                .any(|(id, _, _)| *id == best)
         );
         // --reembed deleted the vectors.
         store.conn().execute("DELETE FROM vecs", []).unwrap();
@@ -489,7 +496,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(found.len(), 100);
         assert!(
-            found.iter().all(|(id, _)| (id - 1) % 10 == 0),
+            found.iter().all(|(id, _, _)| (id - 1) % 10 == 0),
             "only the unrestricted ones"
         );
     }
@@ -515,7 +522,7 @@ pub(crate) mod tests {
             .search(&store, &query, &span, 100)
             .unwrap()
             .iter()
-            .map(|(id, _)| *id)
+            .map(|(id, _, _)| *id)
             .collect();
         assert_eq!(ids.len(), 10);
         assert!(ids.iter().all(|id| (51..=60).contains(id)), "{ids:?}");
@@ -529,7 +536,7 @@ pub(crate) mod tests {
                 .search(&store, &query, &only, 100)
                 .unwrap()
                 .iter()
-                .all(|(id, _)| (id - 1) % 2 == 1)
+                .all(|(id, _, _)| (id - 1) % 2 == 1)
         );
         let tx = store.begin().unwrap();
         tx.delete_item(1, "0", 0).unwrap();
@@ -538,7 +545,7 @@ pub(crate) mod tests {
             .search(&store, &query, &everything(&[1]), 200)
             .unwrap()
             .iter()
-            .map(|(id, _)| *id)
+            .map(|(id, _, _)| *id)
             .collect();
         assert!(
             !found.contains(&1),

@@ -149,8 +149,8 @@ pub fn item(
     };
     let headers = parsed.root_part().raw_headers().to_vec();
     // From the message as mail-parser reads it alone, so that the ids made before stay the same.
+    let date = parsed.date().map(|d| d.to_rfc3339());
     let fallback = [
-        parsed.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
         addresses(parsed.from()).join(","),
         parsed.subject().unwrap_or_default().to_string(),
         parsed.body_text(0).unwrap_or_default().into_owned(),
@@ -178,6 +178,14 @@ pub fn item(
     let Some(ts) = ts else {
         return Ok(None);
     };
+    // Without `Date`, the time of the item tells apart mails that are otherwise the same.
+    let [from_addresses, subject, body_text] = fallback;
+    let fallback = [
+        date.unwrap_or_else(|| ts.clone()),
+        from_addresses,
+        subject,
+        body_text,
+    ];
     let mut attachments = Vec::new();
     for part in message.attachments().take(MAX_ATTACHMENTS) {
         let hash = match originals {
@@ -301,7 +309,7 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
     let lead = subject.as_deref().and_then(first_prefix);
     // The mail a forward carries is usually not in the archive as an item of its own.
     let forward = lead == Some(Prefix::Forward);
-    // Outside a reply a blockquote is text: a newsletter quotes with one.
+    // Outside a reply a quote is text: a newsletter or an announcement quotes with one.
     let reply = !forward && (answers || lead == Some(Prefix::Reply));
     let body: Vec<String> = parts
         .body
@@ -312,14 +320,14 @@ pub fn assemble(parts: Parts) -> (Item<Value>, bool) {
         })
         .collect();
     let body = body.join("\n");
-    let mut text = if forward {
+    let mut text = if reply {
+        strip_quotes(&body)
+    } else {
         body.lines()
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
             .to_string()
-    } else {
-        strip_quotes(&body)
     };
     let mut cut = text.chars().count() > MAX_TEXT_CHARS;
     if cut {
@@ -585,15 +593,26 @@ fn iso_2022_kr_words(raw: &[u8], message: &Message) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The longest encoded word read in ISO-2022-KR, delimiters included: a header line of RFC 5322.
+/// mail-parser reads words of other charsets longer than the 75 characters of RFC 2047.
+const MAX_WORD_BYTES: usize = 998;
+
 /// The text and the length of the RFC 2047 encoded word that `header` starts with, when its
-/// charset is ISO-2022-KR.
+/// charset is ISO-2022-KR. The word ends within its line and within `MAX_WORD_BYTES`, so that the
+/// work is linear in the header block.
 fn iso_2022_kr_word(header: &[u8]) -> Option<(String, usize)> {
+    let header = &header[..header.len().min(MAX_WORD_BYTES)];
+    let line = header.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
+    let header = &header[..line.unwrap_or(header.len())];
     let mut fields = header.strip_prefix(b"=?")?.splitn(3, |byte| *byte == b'?');
     let (charset, encoding, rest) = (fields.next()?, fields.next()?, fields.next()?);
-    let encoded = &rest[..rest.windows(2).position(|pair| pair == b"?=")?];
     // RFC 2231 may add a language: `ISO-2022-KR*ko`.
     let label = std::str::from_utf8(charset).ok()?.split('*').next()?;
-    if !is_iso_2022_kr(label) || encoded.iter().any(u8::is_ascii_whitespace) {
+    if !is_iso_2022_kr(label) {
+        return None;
+    }
+    let encoded = &rest[..rest.windows(2).position(|pair| pair == b"?=")?];
+    if encoded.iter().any(u8::is_ascii_whitespace) {
         return None;
     }
     // mail-parser reads a word of any other charset with or without the padding of base64.
@@ -900,6 +919,36 @@ mod tests {
         assert_eq!(found.reply_to, None);
     }
 
+    #[test]
+    fn a_mail_without_message_id_or_date_is_told_apart_by_its_time() {
+        let undated = b"From: scanner@example.com\r\nSubject: Scan\r\n\r\nScanned.\r\n";
+        let id = |raw: &[u8], internal: &str| {
+            item(raw, "INBOX", Some(internal), None)
+                .unwrap()
+                .unwrap()
+                .0
+                .id
+        };
+        let monday = id(undated, "2026-11-23T09:00:00+09:00");
+        assert!(monday.starts_with("sha:"), "{monday}");
+        assert_ne!(
+            monday,
+            id(undated, "2026-11-24T09:00:00+09:00"),
+            "two scans on two days"
+        );
+        assert_eq!(
+            monday,
+            id(undated, "2026-11-23T09:00:00+09:00"),
+            "one scan read twice"
+        );
+        let dated = b"From: scanner@example.com\r\nSubject: Scan\r\nDate: Mon, 23 Nov 2026 09:00:00 +0900\r\n\r\nScanned.\r\n";
+        assert_eq!(
+            id(dated, "2026-11-24T09:00:00+09:00"),
+            "sha:2e3611c8ec5ca95bc5d24e5daa579ef3",
+            "a mail with Date keeps the id it was stored with"
+        );
+    }
+
     /// A `Thread-Index` of Outlook: a header of 22 bytes that ends with the GUID of the
     /// conversation, and five bytes more for every reply.
     fn thread_index_header(guid: u8, replies: usize) -> String {
@@ -1143,7 +1192,11 @@ mod tests {
             ("[EXTERNAL] 주간 보고", "FYI"),
             ("[EXTERNAL FW: 주간 보고", "FYI"),
         ] {
-            let found = mail(&format!("Subject: {subject}"), body);
+            // Every one answers a mail, so that only a forward keeps its quotes.
+            let found = mail(
+                &format!("Subject: {subject}\r\nIn-Reply-To: <t1@example.com>"),
+                body,
+            );
             assert_eq!(found.text, text, "{subject}");
         }
     }
@@ -1307,10 +1360,31 @@ mod tests {
                 "{headers}"
             );
         }
+    }
+
+    #[test]
+    fn plain_quoted_mail_is_removed_only_from_a_reply() {
+        let bodies = [
+            "정책 원문은 다음과 같습니다:\r\n> 모든 직원은 보안 교육을 받는다.\r\n준수 부탁드립니다.\r\n",
+            "참고하세요.\r\n\r\n-----Original Message-----\r\nFrom: Kim\r\n원문\r\n",
+            "참고하세요.\r\n\r\nFrom: Kim <kim@example.com>\r\nSent: Tuesday, December 1, 2026 10:00 AM\r\nTo: Lee <lee@example.com>\r\n\r\n원문\r\n",
+        ];
+        for body in bodies {
+            let whole = body.replace("\r\n", "\n").trim().to_string();
+            for headers in ["Subject: 주간 소식", "Subject: [EXTERNAL] 주간 소식"] {
+                assert_eq!(mail(headers, body).text, whole, "{headers}: {body}");
+            }
+            for headers in [
+                "Subject: 주간 소식\r\nIn-Reply-To: <t1@example.com>",
+                "Subject: 주간 소식\r\nReferences: <t1@example.com>",
+                "Subject: RE: 주간 소식",
+            ] {
+                assert_ne!(mail(headers, body).text, whole, "{headers}: {body}");
+            }
+        }
         assert_eq!(
-            mail("Subject: 주간 소식", "소식입니다.\r\n> 인용\r\n").text,
-            "소식입니다.",
-            "a > line goes in any mail but a forward, as before"
+            mail("Subject: RE: 주간 소식", bodies[0]).text,
+            "준수 부탁드립니다."
         );
     }
 
@@ -1589,6 +1663,42 @@ mod tests {
             mail("Subject: x\r\nContent-Type: text/plain", &text).text,
             text,
             "the body as it is"
+        );
+    }
+
+    #[test]
+    fn an_iso_2022_kr_word_is_read_within_one_line_and_its_longest_length() {
+        // `=?ISO-2022-KR?Q?` and `?=` are 18 bytes.
+        let word = |len: usize| format!("=?ISO-2022-KR?Q?{}?=", "a".repeat(len - 18));
+        assert_eq!(
+            iso_2022_kr_word(format!("{} =?x", word(MAX_WORD_BYTES)).as_bytes()),
+            Some(("a".repeat(MAX_WORD_BYTES - 18), MAX_WORD_BYTES)),
+            "the longest word"
+        );
+        assert_eq!(
+            iso_2022_kr_word(word(MAX_WORD_BYTES + 1).as_bytes()),
+            None,
+            "its end past the longest word is not looked for"
+        );
+        assert_eq!(
+            iso_2022_kr_word(b"=?ISO-2022-KR\r\n ?Q?a?="),
+            None,
+            "a word does not span lines"
+        );
+        use base64::Engine;
+        let encoded = |shifted: &str| {
+            let bytes = format!("\x1b$)C\x0e{shifted}\x0f");
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let folded = format!(
+            "Subject: =?ISO-2022-KR?B?{}?=\r\n =?ISO-2022-KR?B?{}?=",
+            encoded("0("),
+            encoded(";g")
+        );
+        assert_eq!(
+            mail(&folded, "본문").title.unwrap(),
+            "감사",
+            "a folded header"
         );
     }
 

@@ -347,6 +347,172 @@ fn r15_stop_ends_the_job_at_its_last_commit_and_a_rerun_completes_it() {
     );
 }
 
+/// Waits for the pid that a plugin script renamed into place at `pid_file`.
+fn plugin_pid(pid_file: &std::path::Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pid_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the plugin did not write its pid"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Sends `msgarc stop` and fails unless it returns within a minute. On failure the daemon is killed and
+/// `release` is created, which ends the processes of the plugin script.
+fn stop_within_a_minute(world: &World, release: &std::path::Path) {
+    let mut stop = world.spawn(&["stop"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if let Some(status) = stop.try_wait().unwrap() {
+            assert!(status.success(), "stop failed with {status}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = stop.kill();
+    let _ = stop.wait();
+    world.kill_daemon();
+    std::fs::write(release, "").unwrap();
+    panic!("stop waited for the plugin");
+}
+
+#[test]
+fn r15_stop_ends_a_plugin_that_closed_its_output_and_does_not_exit() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("plugin.pid");
+    let release = world.dir.path().join("release");
+    let body = format!(
+        "{DESCRIBE}{}{}print(json.dumps({{\"type\": \"cursor\", \"value\": 2}}))\n{}print(json.dumps({{\"type\": \"done\"}}), flush=True)\nos.close(1)\nopen({pid:?} + \".tmp\", \"w\").write(str(os.getpid()))\nos.replace({pid:?} + \".tmp\", {pid:?})\nwhile not os.path.exists({release:?}):\n    time.sleep(0.01)\n",
+        python_item("1"),
+        python_item("2"),
+        python_item("3"),
+        pid = pid_file.to_str().unwrap(),
+        release = release.to_str().unwrap(),
+    );
+    // The idle timeout is an hour, far beyond the minute that stop is given.
+    let Some(source) = python_source(&world, "lingers", &body, "idle_timeout_minutes = 60") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    world.run_queued(&[]).ok();
+    let plugin = plugin_pid(&pid_file);
+
+    stop_within_a_minute(&world, &release);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process_alive(plugin) {
+        assert!(Instant::now() < deadline, "the plugin was left running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(world.last_ingest().0, "cancelled");
+    assert_eq!(
+        world.items(),
+        2,
+        "the items after the last cursor wait for a successful exit and are discarded"
+    );
+}
+
+/// The job runner goes on after a job that panicked, so the plugin of that job must not outlive it
+/// beside the plugin of the next run.
+#[test]
+fn a_panic_of_the_host_while_a_plugin_runs_ends_the_plugin() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("plugin.pid");
+    let release = world.dir.path().join("release");
+    // The pid is in place before the item is written, so it is there when the host takes the item.
+    let body = format!(
+        "{DESCRIBE}open({pid:?} + \".tmp\", \"w\").write(str(os.getpid()))\nos.replace({pid:?} + \".tmp\", {pid:?})\n{}while not os.path.exists({release:?}):\n    time.sleep(0.01)\n",
+        python_item("1"),
+        pid = pid_file.to_str().unwrap(),
+        release = release.to_str().unwrap(),
+    );
+    let Some(source) = python_source(&world, "outlives", &body, "idle_timeout_minutes = 60") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    let config =
+        msgarc_core::config::Config::load(&world.dir.path().join("config/msgarc/config.toml"))
+            .unwrap();
+    let plugin =
+        msgarc_core::plugin::ProcessPlugin::for_source(&config, &config.sources[0]).unwrap();
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        msgarc_core::plugin::Plugin::fetch(&plugin, None, &mut |_| panic!("the host broke"))
+    }));
+    assert!(panicked.is_err());
+    let pid = plugin_pid(&pid_file);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while process_alive(pid) {
+        if Instant::now() >= deadline {
+            std::fs::write(&release, "").unwrap();
+            panic!("the plugin was left running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn r15_stop_does_not_wait_for_a_descendant_that_left_the_process_group_of_the_plugin() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("plugin.pid");
+    let release = world.dir.path().join("release");
+    // The descendant keeps the output pipe open until the test creates `release`. A session of its
+    // own takes it out of the process group on Unix; on Windows the Job Object still ends it.
+    let body = format!(
+        "{DESCRIBE}{}{}print(json.dumps({{\"type\": \"cursor\", \"value\": 2}}), flush=True)\nimport subprocess\nrelease = {release:?}\nsubprocess.Popen([sys.executable, \"-c\", \"import os, time\\nwhile not os.path.exists(%r):\\n    time.sleep(0.01)\\n\" % release], stdin=subprocess.DEVNULL, start_new_session=True)\nopen({pid:?} + \".tmp\", \"w\").write(str(os.getpid()))\nos.replace({pid:?} + \".tmp\", {pid:?})\nwhile not os.path.exists(release):\n    time.sleep(0.01)\n",
+        python_item("1"),
+        python_item("2"),
+        pid = pid_file.to_str().unwrap(),
+        release = release.to_str().unwrap(),
+    );
+    let Some(source) = python_source(&world, "escapes", &body, "idle_timeout_minutes = 60") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    world.run_queued(&[]).ok();
+    plugin_pid(&pid_file);
+
+    stop_within_a_minute(&world, &release);
+    std::fs::write(&release, "").unwrap();
+    assert_eq!(world.last_ingest().0, "cancelled");
+    assert_eq!(world.items(), 2, "what was committed stays");
+}
+
+#[test]
+fn r15_stop_ends_the_processes_that_the_plugin_started() {
+    let world = World::new();
+    let pid_file = world.dir.path().join("descendant.pid");
+    let release = world.dir.path().join("release");
+    let body = python_wrapper(&pid_file, &release);
+    let Some(source) = python_source(&world, "wrapper", &body, "idle_timeout_minutes = 60") else {
+        eprintln!("skipped: no Python interpreter in PATH");
+        return;
+    };
+    world.configure_raw(&source);
+    world.run_queued(&[]).ok();
+    let descendant = plugin_pid(&pid_file);
+
+    stop_within_a_minute(&world, &release);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while process_alive(descendant) {
+        if Instant::now() >= deadline {
+            std::fs::write(&release, "").unwrap();
+            panic!("the process that the plugin started was left running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(world.last_ingest().0, "cancelled");
+}
+
 #[test]
 fn a_client_that_sends_nothing_is_disconnected_and_others_are_served() {
     use msgarc_core::platform::control;
@@ -385,13 +551,13 @@ fn a_control_path_that_is_too_long_is_reported_as_such() {
     }
 }
 
-/// Sends one raw line to the daemon of `world` and returns the first answer line.
-fn raw_request(world: &World, line: &str) -> String {
+/// Sends one raw line to the daemon of `world` and returns the first answer line, if any.
+fn raw_request(world: &World, line: &[u8]) -> Option<String> {
     use msgarc_core::platform::control;
     let mut client =
         control::connect(&control::address_from(&world.control())).expect("the daemon answers");
     client.send(line).unwrap();
-    client.read_line().unwrap().expect("an answer")
+    client.read_line().unwrap()
 }
 
 #[test]
@@ -399,15 +565,23 @@ fn a_request_the_daemon_cannot_read_gets_an_error_answer() {
     let world = World::new();
     world.ensure_daemon();
     for line in [
-        "",
-        "not json",
-        r#"{"op": "delete_everything"}"#,
-        r#"{"op": "run", "stages": ["vectors"]}"#,
-        "[1, 2]",
+        &b""[..],
+        b"not json",
+        br#"{"op": "delete_everything"}"#,
+        br#"{"op": "run", "stages": ["vectors"]}"#,
+        b"[1, 2]",
+        b"\xff\xfe",
+        b"{\"op\": \"status\", \"pad\": \"\xed\xa0\x80\"}",
     ] {
-        let answer: serde_json::Value = serde_json::from_str(&raw_request(&world, line)).unwrap();
-        assert_eq!(answer["ok"], false, "{line:?}: {answer}");
-        assert_eq!(answer["error"]["code"], "bad_request", "{line:?}: {answer}");
+        let shown = String::from_utf8_lossy(line);
+        let answer = raw_request(&world, line);
+        let answer: serde_json::Value =
+            serde_json::from_str(answer.as_deref().unwrap_or("null")).unwrap();
+        assert_eq!(answer["ok"], false, "{shown:?}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "bad_request",
+            "{shown:?}: {answer}"
+        );
     }
     world.msgarc(&["status"]).ok();
 }

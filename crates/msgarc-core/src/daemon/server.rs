@@ -54,14 +54,13 @@ pub(super) async fn serve(
         connection.finish().await;
         return;
     }
-    let request: Request = match serde_json::from_str(&line) {
+    let request: Request = match std::str::from_utf8(&line)
+        .map_err(|_| "the request is not UTF-8".to_string())
+        .and_then(|line| serde_json::from_str(line).map_err(|error| error.to_string()))
+    {
         Ok(request) => request,
-        Err(error) => {
-            let _ = answer(
-                &mut connection,
-                Answer::error("bad_request", error.to_string()),
-            )
-            .await;
+        Err(message) => {
+            let _ = answer(&mut connection, Answer::error("bad_request", message)).await;
             connection.finish().await;
             return;
         }
@@ -317,10 +316,11 @@ async fn status(
     // A connection of its own, so that status answers while a job holds the write connection.
     let reading = {
         let config = config.clone();
-        let known = shared
-            .semantic
-            .as_ref()
-            .and_then(|semantic| semantic.known_problem());
+        let known = shared.semantic.as_ref().and_then(|semantic| {
+            semantic
+                .known_problem()
+                .or_else(|| semantic.last_fallback())
+        });
         move || -> Result<_> {
             let store = Store::open(&config.db)?;
             let last = store.last_runs()?;
@@ -339,18 +339,18 @@ async fn status(
         )
     })??;
     let now = timestamp(clock.now_ms());
-    let tz = jiff::tz::TimeZone::system();
-    let schedule = shared
-        .schedule
+    let tz = clock.time_zone();
+    let entries = shared
+        .entries
         .lock()
-        .expect("the schedule lock is not poisoned");
+        .expect("the entries lock is not poisoned");
     let next = config
         .schedules
         .iter()
         .filter(|entry| config.runs(entry))
         .filter_map(|entry| {
             let at = scheduler::next_wake(
-                schedule.get(&entry.name).copied(),
+                entries.state.get(&entry.name).copied(),
                 &entry.when,
                 &tz,
                 now,

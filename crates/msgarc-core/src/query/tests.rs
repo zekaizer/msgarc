@@ -5,7 +5,11 @@ use crate::clock::Clock;
 use crate::pipeline::index::index;
 use crate::store::NewItem;
 use budget::MAX_RESPONSE_CHARS;
-use contract::{MAX_QUERY_CHARS, MAX_QUERY_WORDS};
+use contract::{
+    ContainerSummary, MAX_ADDRESS_CHARS, MAX_ATTACHMENT_NAME_CHARS, MAX_ATTACHMENTS,
+    MAX_NAME_CHARS, MAX_QUERY_CHARS, MAX_QUERY_WORDS, MAX_RECIPIENTS, MAX_TEXT_CHARS,
+    SourceSummary,
+};
 use excerpt::LEAD_CHARS;
 use std::collections::BTreeSet;
 
@@ -1487,6 +1491,45 @@ fn missing_ids_are_errors_not_empty_answers() {
         },
     );
     assert!(matches!(range, Err(QueryError::NotFound(m)) if m.contains("999999")));
+}
+
+#[test]
+fn the_id_of_a_container_that_went_in_a_merge_names_no_container_afterwards() {
+    let mut f = Fixture::new();
+    let source = f.source(
+        "chat-main",
+        "chat",
+        vec![
+            item("a1", FAMILY, "27T09:00", "홍길동", "회의 자료"),
+            item("b1", WORK, "27T09:05", "박부장", "회의 준비"),
+        ],
+        &[],
+    );
+    let gone = f.container("work");
+    let earlier = f.container("family").max(gone);
+    let mut both = item("a2", FAMILY, "27T09:10", "홍길동", "회의 결과");
+    both.container_aliases = vec!["work".to_string()];
+    let tx = f.store.begin().unwrap();
+    tx.upsert_item(source, &both, 0, false).unwrap();
+    tx.commit().unwrap();
+    let tx = f.store.begin().unwrap();
+    tx.upsert_item(
+        source,
+        &item("c1", THREAD, "27T09:15", "김철수", "회의 취소"),
+        0,
+        false,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    assert!(f.container("thread-1") > earlier);
+    let missing = format!("there is no container with id {gone}");
+    for (tool, args) in [
+        (Tool::Range, json!({"container_id": gone})),
+        (Tool::Search, json!({"query": "회의", "container_id": gone})),
+    ] {
+        assert_eq!(not_found(&f, &none(), tool, args), missing, "{tool:?}");
+    }
 }
 
 /// The text of the `NotFound` tool error that `tool` answers `args` with.
@@ -3453,6 +3496,98 @@ fn long_titles_senders_and_container_names_are_cut_too() {
             .chars()
             .count(),
         MAX_TEXT_CHARS
+    );
+}
+
+#[test]
+fn long_recipients_attachments_folders_and_ids_are_cut_too() {
+    let mut f = Fixture::new();
+    let long = "가".repeat(5_000);
+    let id = format!("m{long}");
+    let mut mail = attached(
+        &id,
+        "27T09:00",
+        "회의 자료",
+        json!(
+            (0..1_000)
+                .map(|i| json!({"name": format!("첨부{i}{}.pdf", "나".repeat(300))}))
+                .collect::<Vec<_>>()
+        ),
+    );
+    mail.folder = Some(long.clone());
+    mail.recipients = (0..MAX_RECIPIENTS)
+        .map(|i| {
+            to(
+                Some(&format!("{i}{long}")),
+                &format!("{i}{long}@corp.example"),
+            )
+        })
+        .collect();
+    f.source("mail", "email", vec![mail], &[]);
+    let a = f.archive();
+    let range = a
+        .range(
+            &Allow::All,
+            &RangeArgs {
+                container_id: f.container(&id),
+                from: None,
+                to: None,
+                limit: None,
+                cursor: None,
+            },
+        )
+        .unwrap();
+    let size = serde_json::to_string(&range).unwrap().chars().count();
+    assert!(size <= MAX_RESPONSE_CHARS, "{size}");
+    let line = &range.items[0];
+    assert!(line.truncated);
+    assert_eq!(line.source_item_id.chars().count(), MAX_TEXT_CHARS);
+    assert_eq!(
+        line.folder.as_ref().unwrap().chars().count(),
+        MAX_TEXT_CHARS
+    );
+    assert_eq!(line.attachments.len(), MAX_ATTACHMENTS);
+    assert!(
+        line.attachments
+            .iter()
+            .all(|name| name.chars().count() == MAX_ATTACHMENT_NAME_CHARS)
+    );
+    assert!(line.recipients.iter().all(|recipient| {
+        recipient.name.as_ref().unwrap().chars().count() == MAX_NAME_CHARS
+            && recipient.address.as_ref().unwrap().chars().count() == MAX_ADDRESS_CHARS
+    }));
+    let found = a.search(&Allow::All, &search_args("회의")).unwrap();
+    assert_eq!(found.hits.len(), 1, "the hit fits once its fields are cut");
+}
+
+#[test]
+fn long_sender_names_of_a_word_are_cut_and_leave_room_for_the_hits() {
+    let mut f = Fixture::new();
+    let items = (0..5)
+        .map(|i| {
+            item(
+                &format!("i{i}"),
+                FAMILY,
+                &format!("27T09:0{i}"),
+                &format!("회의실{i}{}", "가".repeat(30_000)),
+                "회의 자료",
+            )
+        })
+        .collect();
+    f.source("chat", "chat", items, &[]);
+    let found = f
+        .archive()
+        .search(&Allow::All, &search_args("회의"))
+        .unwrap();
+    let size = serde_json::to_string(&found).unwrap().chars().count();
+    assert!(size <= MAX_RESPONSE_CHARS, "{size}");
+    assert!(!found.hits.is_empty(), "the names leave room for the hits");
+    let names = &found.words_in_sender_names[0].names;
+    assert_eq!(names.len(), 5);
+    assert!(
+        names
+            .iter()
+            .all(|name| name.chars().count() == MAX_NAME_CHARS)
     );
 }
 

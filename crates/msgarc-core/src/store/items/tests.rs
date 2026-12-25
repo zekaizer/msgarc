@@ -1,0 +1,990 @@
+use rusqlite::{Connection, params};
+
+use super::*;
+use crate::store::tests::{item, mail, one, owned, store_with_source};
+use crate::store::{MIGRATIONS, Store, Tx};
+
+#[test]
+fn an_item_is_stored_once_with_its_fields() {
+    let (store, source) = store_with_source();
+    let mut new = item("m1", 1_000, "주간회의 자료 공유합니다");
+    new.seq = Some(3);
+    new.reply_to = Some("m0".to_string());
+    new.attachments = vec![msgarc_protocol::Attachment {
+        name: "a.pdf".to_string(),
+        ..Default::default()
+    }];
+    new.extra = Some(r#"{"k":1}"#.to_string());
+
+    let tx = store.begin().unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &new, 50, false).unwrap(),
+        Upsert::Inserted
+    );
+    assert_eq!(
+        tx.upsert_item(source, &new, 60, false).unwrap(),
+        Upsert::Unchanged
+    );
+    tx.commit().unwrap();
+
+    assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 1);
+    let row = store
+        .conn
+        .query_row(
+            "SELECT s.kind, c.src_container_id, c.name, i.sender_id, i.sender_name, i.ts_ms, i.seq, i.text,
+                    i.reply_to, (SELECT group_concat(name) FROM item_attachments WHERE item_id = i.id), i.extra,
+                    i.ingested_at, i.fts_version, c.last_ts_ms, c.dirty_from_ms,
+                    i.content_hash
+             FROM items i JOIN containers c ON c.id = i.container_id JOIN sources s ON s.id = i.source_id",
+            [],
+            |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?),
+                    (r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, String>(7)?),
+                    (r.get::<_, String>(8)?, r.get::<_, String>(9)?, r.get::<_, String>(10)?, r.get::<_, i64>(11)?),
+                    (r.get::<_, Option<i64>>(12)?, r.get::<_, i64>(13)?, r.get::<_, i64>(14)?, r.get::<_, Vec<u8>>(15)?),
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        row.0,
+        ("chat".into(), "room-1".into(), "가족방".into(), "u1".into())
+    );
+    assert_eq!(
+        row.1,
+        ("홍길동".into(), 1_000, 3, "주간회의 자료 공유합니다".into())
+    );
+    assert_eq!(
+        row.2,
+        ("m0".into(), "a.pdf".into(), r#"{"k":1}"#.into(), 50)
+    );
+    assert_eq!(
+        row.3,
+        (
+            None,
+            1_000,
+            1_000,
+            content_hash(None, "주간회의 자료 공유합니다", &[], None).to_vec()
+        )
+    );
+    assert_eq!(
+        one::<String>(&store, "SELECT text FROM v_items"),
+        "주간회의 자료 공유합니다"
+    );
+}
+
+#[test]
+fn the_same_id_in_two_sources_is_two_items() {
+    let (store, first) = store_with_source();
+    let second = store
+        .create_source("chat-other", "chat", "jsonl", 1)
+        .unwrap()
+        .id;
+    let tx = store.begin().unwrap();
+    assert_eq!(
+        tx.upsert_item(first, &item("m1", 1, "a"), 1, false)
+            .unwrap(),
+        Upsert::Inserted
+    );
+    assert_eq!(
+        tx.upsert_item(second, &item("m1", 1, "a"), 1, false)
+            .unwrap(),
+        Upsert::Inserted
+    );
+    tx.commit().unwrap();
+    assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 2);
+    assert_eq!(one::<i64>(&store, "SELECT count(*) FROM containers"), 2);
+}
+
+#[test]
+fn an_edit_overwrites_and_requests_reindexing() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &item("m1", 5_000, "old"), 1, false)
+        .unwrap();
+    tx.upsert_item(source, &item("m2", 9_000, "later"), 1, false)
+        .unwrap();
+    tx.write_fts(1, Some(("", "old")), 1).unwrap();
+    tx.tx
+        .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+        .unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &item("m1", 5_000, "new"), 2, false)
+            .unwrap(),
+        Upsert::Updated
+    );
+    tx.commit().unwrap();
+
+    assert_eq!(
+        one::<String>(&store, "SELECT text FROM items WHERE src_item_id = 'm1'"),
+        "new"
+    );
+    assert_eq!(
+        one::<Option<i64>>(
+            &store,
+            "SELECT fts_version FROM items WHERE src_item_id = 'm1'"
+        ),
+        None
+    );
+    assert_eq!(
+        one::<i64>(&store, "SELECT dirty_from_ms FROM containers"),
+        5_000
+    );
+    assert_eq!(
+        one::<i64>(&store, "SELECT last_ts_ms FROM containers"),
+        9_000,
+        "last_ts_ms is only raised"
+    );
+    assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 2);
+}
+
+fn reaction(key: &str, id: Option<&str>, name: Option<&str>, ts_ms: Option<i64>) -> NewReaction {
+    NewReaction {
+        key: key.to_string(),
+        sender_id: id.map(str::to_string),
+        sender_name: name.map(str::to_string),
+        ts_ms,
+    }
+}
+
+/// `(key, who, sender_name, ts_ms, observed_ms)`.
+type ReactionRow = (String, String, Option<String>, Option<i64>, i64);
+
+/// Every reaction, in key order.
+fn reactions_of(store: &Store) -> Vec<ReactionRow> {
+    let mut statement = store
+        .conn
+        .prepare("SELECT key, who, sender_name, ts_ms, observed_ms FROM item_reactions ORDER BY key, who")
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+/// Marks every item indexed and every container chunked, so that a test sees what an upsert asks for.
+fn settled(tx: &Tx<'_>) {
+    tx.tx
+        .execute_batch(
+            "UPDATE items SET fts_version = 1; UPDATE containers SET dirty_from_ms = NULL;",
+        )
+        .unwrap();
+}
+
+fn asks_nothing_again(tx: &Tx<'_>) {
+    let (indexed, chunked): (Option<i64>, Option<i64>) = tx
+        .tx
+        .query_row(
+            "SELECT (SELECT min(fts_version) FROM items), (SELECT min(dirty_from_ms) FROM containers)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((indexed, chunked), (Some(1), None));
+}
+
+#[test]
+fn r52_reactions_are_kept_when_not_stated_and_replaced_when_stated() {
+    let (store, source) = store_with_source();
+    let mut message = item("m1", 5_000, "내일 10시 괜찮을까요?");
+    message.reactions = Some(vec![
+        reaction("ok", Some("u7"), Some("김서연"), None),
+        reaction("like", None, Some("이도윤"), Some(5_500)),
+    ]);
+    let tx = store.begin().unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &message, 10, false).unwrap(),
+        Upsert::Inserted
+    );
+    settled(&tx);
+    let first = vec![
+        (
+            "like".to_string(),
+            "n이도윤".to_string(),
+            Some("이도윤".to_string()),
+            Some(5_500),
+            10,
+        ),
+        (
+            "ok".to_string(),
+            "iu7".to_string(),
+            Some("김서연".to_string()),
+            None,
+            10,
+        ),
+    ];
+    tx.commit().unwrap();
+    assert_eq!(reactions_of(&store), first);
+
+    let tx = store.begin().unwrap();
+    message.reactions = None;
+    assert_eq!(
+        tx.upsert_item(source, &message, 20, false).unwrap(),
+        Upsert::Unchanged
+    );
+    tx.commit().unwrap();
+    assert_eq!(
+        reactions_of(&store),
+        first,
+        "not known: the stored ones stay"
+    );
+
+    let tx = store.begin().unwrap();
+    // The same person renamed keeps the reaction, and its observation, by id.
+    message.reactions = Some(vec![
+        reaction("ok", Some("u7"), Some("김서연 (영업)"), None),
+        reaction("heart", Some("u8"), Some("박지후"), None),
+    ]);
+    assert_eq!(
+        tx.upsert_item(source, &message, 30, false).unwrap(),
+        Upsert::Amended
+    );
+    asks_nothing_again(&tx);
+    tx.commit().unwrap();
+    assert_eq!(
+        reactions_of(&store),
+        [
+            (
+                "heart".to_string(),
+                "iu8".to_string(),
+                Some("박지후".to_string()),
+                None,
+                30
+            ),
+            (
+                "ok".to_string(),
+                "iu7".to_string(),
+                Some("김서연 (영업)".to_string()),
+                None,
+                10
+            ),
+        ]
+    );
+
+    let tx = store.begin().unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &message, 40, false).unwrap(),
+        Upsert::Unchanged
+    );
+    message.reactions = Some(vec![]);
+    assert_eq!(
+        tx.upsert_item(source, &message, 50, false).unwrap(),
+        Upsert::Amended
+    );
+    tx.commit().unwrap();
+    assert_eq!(reactions_of(&store), []);
+}
+
+#[test]
+fn r52_reactions_keep_the_order_the_record_states_them() {
+    let (store, source) = store_with_source();
+    let order = |store: &Store| -> Vec<(String, i64)> {
+        store
+            .conn
+            .prepare("SELECT who, pos FROM item_reactions ORDER BY pos")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let mut message = item("m1", 5_000, "회의 끝");
+    message.reactions = Some(vec![
+        reaction("ok", Some("u7"), None, None),
+        reaction("ok", Some("u3"), None, None),
+    ]);
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &message, 10, false).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        order(&store),
+        [("iu7".to_string(), 0), ("iu3".to_string(), 1)]
+    );
+
+    message.reactions.as_mut().unwrap().reverse();
+    let tx = store.begin().unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &message, 20, false).unwrap(),
+        Upsert::Amended
+    );
+    tx.commit().unwrap();
+    assert_eq!(
+        order(&store),
+        [("iu3".to_string(), 0), ("iu7".to_string(), 1)]
+    );
+}
+
+#[test]
+fn r52_the_same_person_with_the_same_key_twice_counts_once() {
+    let (store, source) = store_with_source();
+    let mut message = item("m1", 5_000, "회의 끝");
+    message.reactions = Some(vec![
+        reaction("ok", Some("u7"), Some("김서연"), None),
+        reaction("ok", Some("u7"), Some("김서연"), Some(5_100)),
+        reaction("ok", None, Some("u7"), None),
+    ]);
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &message, 10, false).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        reactions_of(&store),
+        [
+            (
+                "ok".to_string(),
+                "iu7".to_string(),
+                Some("김서연".to_string()),
+                Some(5_100),
+                10
+            ),
+            (
+                "ok".to_string(),
+                "nu7".to_string(),
+                Some("u7".to_string()),
+                None,
+                10
+            ),
+        ],
+        "an id and a name that read alike are two people"
+    );
+}
+
+#[test]
+fn r52_an_edit_time_is_replaced_when_stated_and_kept_otherwise() {
+    let (store, source) = store_with_source();
+    let edited = |store: &Store| one::<Option<i64>>(store, "SELECT edited_ms FROM items");
+    let mut message = item("m1", 5_000, "first");
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &message, 10, false).unwrap();
+    settled(&tx);
+    message.edited_ms = Some(6_000);
+    assert_eq!(
+        tx.upsert_item(source, &message, 20, false).unwrap(),
+        Upsert::Amended
+    );
+    asks_nothing_again(&tx);
+    tx.commit().unwrap();
+    assert_eq!(edited(&store), Some(6_000));
+
+    let tx = store.begin().unwrap();
+    message.edited_ms = None;
+    assert_eq!(
+        tx.upsert_item(source, &message, 30, false).unwrap(),
+        Upsert::Unchanged
+    );
+    tx.commit().unwrap();
+    assert_eq!(edited(&store), Some(6_000));
+
+    let tx = store.begin().unwrap();
+    message.text = "second".to_string();
+    message.edited_ms = Some(7_000);
+    assert_eq!(
+        tx.upsert_item(source, &message, 40, false).unwrap(),
+        Upsert::Updated
+    );
+    tx.commit().unwrap();
+    assert_eq!(edited(&store), Some(7_000));
+}
+
+#[test]
+fn r52_a_changed_text_alone_is_no_edit_time() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &item("m1", 5_000, "first"), 10, false)
+        .unwrap();
+    tx.upsert_item(source, &item("m1", 5_000, "rendered otherwise"), 20, false)
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT edited_ms FROM items"),
+        None
+    );
+}
+
+#[test]
+fn r52_a_removed_item_loses_its_reactions_and_edit_time() {
+    let (store, source) = store_with_source();
+    let mut message = item("m1", 5_000, "회의 끝");
+    message.edited_ms = Some(6_000);
+    message.reactions = Some(vec![reaction("ok", Some("u7"), Some("김서연"), None)]);
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &message, 10, false).unwrap();
+    let id = tx.tx.last_insert_rowid();
+    tx.remove_items(&[id], 20, "test").unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &message, 30, false).unwrap(),
+        Upsert::Removed
+    );
+    tx.commit().unwrap();
+    assert_eq!(reactions_of(&store), []);
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT edited_ms FROM items"),
+        None
+    );
+}
+
+#[test]
+fn a_title_change_is_an_edit() {
+    let (store, source) = store_with_source();
+    let mut mail = item("m1", 1, "body");
+    mail.title = Some("first".to_string());
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &mail, 1, false).unwrap();
+    mail.title = Some("second".to_string());
+    assert_eq!(
+        tx.upsert_item(source, &mail, 2, false).unwrap(),
+        Upsert::Updated
+    );
+    tx.commit().unwrap();
+    assert_eq!(one::<String>(&store, "SELECT title FROM items"), "second");
+}
+
+#[test]
+fn delete_leaves_a_tombstone_and_the_item_can_come_back() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &item("m1", 7_000, "text"), 1, false)
+        .unwrap();
+    tx.write_fts(1, Some(("", "text")), 1).unwrap();
+    tx.tx
+        .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+        .unwrap();
+
+    assert!(!tx.delete_item(source, "unknown", 10).unwrap());
+    assert!(tx.delete_item(source, "m1", 10).unwrap());
+    assert!(
+        !tx.delete_item(source, "m1", 11).unwrap(),
+        "already deleted"
+    );
+    tx.commit().unwrap();
+    assert_eq!(one::<i64>(&store, "SELECT deleted_at FROM items"), 10);
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT fts_version FROM items"),
+        None
+    );
+    assert_eq!(
+        one::<i64>(&store, "SELECT dirty_from_ms FROM containers"),
+        7_000
+    );
+    assert_eq!(one::<i64>(&store, "SELECT count(*) FROM v_items"), 0);
+
+    let tx = store.begin().unwrap();
+    tx.write_fts(1, None, 1).unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &item("m1", 7_000, "text"), 20, false)
+            .unwrap(),
+        Upsert::Updated
+    );
+    tx.commit().unwrap();
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT deleted_at FROM items"),
+        None
+    );
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT fts_version FROM items"),
+        None
+    );
+    assert_eq!(one::<i64>(&store, "SELECT count(*) FROM items"), 1);
+}
+
+fn kim() -> msgarc_protocol::Recipient {
+    msgarc_protocol::Recipient {
+        role: msgarc_protocol::Role::To,
+        name: Some("Kim".into()),
+        address: Some("kim@example.com".into()),
+    }
+}
+
+fn recipients_of(
+    store: &Store,
+    src_item_id: &str,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    store
+        .conn()
+        .prepare(
+            "SELECT r.role, r.name, r.address FROM item_recipients r JOIN items i ON i.id = r.item_id
+             WHERE i.src_item_id = ?1 ORDER BY r.pos",
+        )
+        .unwrap()
+        .query_map([src_item_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn an_archive_of_schema_1_gains_recipients_and_folders_and_keeps_its_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO sources (id, name, kind, plugin, created_at) VALUES (1, 'work-mail', 'email', 'p', 0);
+             INSERT INTO containers (id, source_id, src_container_id) VALUES (1, 1, 't1');
+             INSERT INTO items (source_id, container_id, src_item_id, ts_ms, text, content_hash, ingested_at)
+             VALUES (1, 1, 'm1', 0, '본문', x'00', 0);",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
+    assert_eq!(
+        one::<Option<String>>(&store, "SELECT folder FROM items WHERE src_item_id = 'm1'"),
+        None
+    );
+    assert_eq!(
+        one::<i64>(&store, "SELECT count(*) FROM item_recipients"),
+        0
+    );
+}
+
+#[test]
+fn a_mail_keeps_its_recipients_and_folder() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    let mut mail = item("m1", 5_000, "본문");
+    mail.recipients = vec![
+        kim(),
+        msgarc_protocol::Recipient {
+            role: msgarc_protocol::Role::Cc,
+            name: None,
+            address: Some("lee@example.com".into()),
+        },
+    ];
+    mail.folder = Some("Sent".into());
+    tx.upsert_item(source, &mail, 1, false).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        recipients_of(&store, "m1"),
+        [
+            (
+                "to".into(),
+                Some("Kim".into()),
+                Some("kim@example.com".into())
+            ),
+            ("cc".into(), None, Some("lee@example.com".into()))
+        ]
+    );
+    assert_eq!(
+        one::<Option<String>>(&store, "SELECT folder FROM items"),
+        Some("Sent".into())
+    );
+}
+
+#[test]
+fn recipients_and_a_folder_that_arrive_later_replace_the_stored_ones() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    let mut mail = item("m1", 5_000, "본문");
+    tx.upsert_item(source, &mail, 1, false).unwrap();
+    mail.recipients = vec![kim()];
+    mail.folder = Some("INBOX".into());
+    assert_eq!(
+        tx.upsert_item(source, &mail, 2, false).unwrap(),
+        Upsert::Updated,
+        "an ingest with --full fills mail stored before recipients were fields"
+    );
+    assert_eq!(
+        tx.upsert_item(source, &mail, 3, false).unwrap(),
+        Upsert::Unchanged
+    );
+    mail.recipients.clear();
+    assert_eq!(
+        tx.upsert_item(source, &mail, 4, false).unwrap(),
+        Upsert::Updated
+    );
+    tx.commit().unwrap();
+    assert!(recipients_of(&store, "m1").is_empty());
+    assert_eq!(
+        one::<Option<String>>(&store, "SELECT folder FROM items"),
+        Some("INBOX".into())
+    );
+}
+
+#[test]
+fn an_item_without_recipients_or_folder_keeps_the_hash_it_had() {
+    assert_eq!(
+        content_hash(None, "주간회의", &[], None),
+        *blake3::hash("\0주간회의".as_bytes()).as_bytes(),
+        "a stored chat item is not rewritten by the next ingest"
+    );
+    assert_ne!(
+        content_hash(None, "주간회의", &[kim()], None),
+        content_hash(None, "주간회의", &[], None)
+    );
+    assert_ne!(
+        content_hash(None, "주간회의", &[], Some("Sent")),
+        content_hash(None, "주간회의", &[], None)
+    );
+}
+
+fn category_of(store: &Store, id: &str) -> (Option<String>, Option<String>) {
+    store
+        .conn
+        .query_row(
+            "SELECT category, category_name FROM items WHERE src_item_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn pair(class: &str, name: &str) -> (Option<String>, Option<String>) {
+    (Some(class.to_string()), Some(name.to_string()))
+}
+
+#[test]
+fn an_item_keeps_its_category_and_the_one_it_arrives_with_next_replaces_it() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    let mut review = item("m1", 5_000, "patch set 2 uploaded");
+    review.category = Some("auto/gerrit".to_string());
+    assert_eq!(
+        tx.upsert_item(source, &review, 1, false).unwrap(),
+        Upsert::Inserted
+    );
+    tx.tx
+        .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+        .unwrap();
+    tx.tx
+        .execute("UPDATE items SET fts_version = 1", [])
+        .unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &review, 2, false).unwrap(),
+        Upsert::Unchanged
+    );
+    tx.commit().unwrap();
+    assert_eq!(category_of(&store, "m1"), pair("auto", "gerrit"));
+    assert_eq!(
+        one::<Option<String>>(&store, "SELECT category FROM v_items"),
+        Some("auto/gerrit".to_string())
+    );
+
+    // The same content with another category, then with none.
+    let tx = store.begin().unwrap();
+    review.category = Some("noise/ci".to_string());
+    assert_eq!(
+        tx.upsert_item(source, &review, 3, false).unwrap(),
+        Upsert::Recategorized
+    );
+    tx.commit().unwrap();
+    assert_eq!(category_of(&store, "m1"), pair("noise", "ci"));
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+        Some(5_000),
+        "a chunk has one category, and noise is in none"
+    );
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT fts_version FROM items"),
+        Some(1),
+        "the index holds no category"
+    );
+    let tx = store.begin().unwrap();
+    review.category = None;
+    assert_eq!(
+        tx.upsert_item(source, &review, 4, false).unwrap(),
+        Upsert::Recategorized
+    );
+    // Changed content brings its category along.
+    review.text = "patch set 3 uploaded".to_string();
+    review.category = Some("auto/gerrit".to_string());
+    assert_eq!(
+        tx.upsert_item(source, &review, 5, false).unwrap(),
+        Upsert::Updated
+    );
+    tx.commit().unwrap();
+    assert_eq!(category_of(&store, "m1"), pair("auto", "gerrit"));
+}
+
+#[test]
+fn a_removed_or_deleted_item_has_no_category_and_takes_none() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    for id in ["removed", "deleted"] {
+        let mut ad = item(id, 5_000, "광고");
+        ad.category = Some("noise/bulk".to_string());
+        tx.upsert_item(source, &ad, 1, false).unwrap();
+    }
+    let removed: i64 = tx
+        .tx
+        .query_row(
+            "SELECT id FROM items WHERE src_item_id = 'removed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    tx.remove_items(&[removed], 2, "test").unwrap();
+    tx.delete_item(source, "deleted", 2).unwrap();
+    assert!(
+        !tx.set_category(source, "removed", Some("auto/bot"))
+            .unwrap()
+    );
+    assert!(
+        !tx.set_category(source, "deleted", Some("auto/bot"))
+            .unwrap()
+    );
+    tx.commit().unwrap();
+    assert_eq!(
+        category_of(&store, "removed"),
+        (None, None),
+        "what is left of a removed item says nothing about it"
+    );
+    assert_eq!(
+        category_of(&store, "deleted"),
+        pair("noise", "bulk"),
+        "an item deleted at the source may come back as it was"
+    );
+}
+
+#[test]
+fn set_category_changes_what_differs_and_marks_the_container() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &item("m1", 5_000, "one"), 1, false)
+        .unwrap();
+    tx.upsert_item(source, &item("m2", 9_000, "two"), 1, false)
+        .unwrap();
+    tx.tx
+        .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+        .unwrap();
+    assert!(!tx.set_category(source, "m1", None).unwrap(), "it had none");
+    assert!(!tx.set_category(source, "gone", Some("noise/spam")).unwrap());
+    assert!(tx.set_category(source, "m2", Some("noise/spam")).unwrap());
+    assert!(!tx.set_category(source, "m2", Some("noise/spam")).unwrap());
+    assert!(tx.set_category(source, "m2", Some("noise/bulk")).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(category_of(&store, "m1"), (None, None));
+    assert_eq!(category_of(&store, "m2"), pair("noise", "bulk"));
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+        Some(9_000)
+    );
+    // An item of another source with the same id is not touched.
+    let other = store.create_source("other", "chat", "jsonl", 1).unwrap();
+    let tx = store.begin().unwrap();
+    tx.upsert_item(other.id, &item("m1", 1, "theirs"), 1, false)
+        .unwrap();
+    assert!(tx.set_category(source, "m1", Some("auto/bot")).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(
+        one::<i64>(&store, "SELECT count(*) FROM items WHERE category = 'auto'"),
+        1
+    );
+}
+
+#[test]
+fn stored_items_come_back_as_the_records_their_plugin_wrote() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    let mut full = mail("m1", 1_764_240_000_123, vec![owned("a.pdf", b"pdf")]);
+    full.seq = Some(7);
+    full.title = Some("주간 보고".to_string());
+    full.reply_to = Some("m0".to_string());
+    full.extra = Some(r#"{"headers":"X-Test: 1"}"#.to_string());
+    full.recipients = vec![kim()];
+    full.folder = Some("INBOX".to_string());
+    full.restriction_mask = tx
+        .restriction_mask(&["corp".to_string(), "hr".to_string()])
+        .unwrap();
+    full.category = Some("auto/ticket".to_string());
+    tx.upsert_item(source, &full, 1, false).unwrap();
+    tx.upsert_item(source, &item("m2", 2_000, "second"), 1, false)
+        .unwrap();
+    tx.upsert_item(
+        source,
+        &item("m3", 3_000, "deleted at the source"),
+        1,
+        false,
+    )
+    .unwrap();
+    tx.delete_item(source, "m3", 5).unwrap();
+    tx.upsert_item(source, &item("m4", 4_000, "removed by the user"), 1, false)
+        .unwrap();
+    tx.upsert_item(source, &item("m5", 5_000, "fifth"), 1, false)
+        .unwrap();
+    let removed: i64 = tx
+        .tx
+        .query_row("SELECT id FROM items WHERE src_item_id = 'm4'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    tx.remove_items(&[removed], 6, "test").unwrap();
+    tx.commit().unwrap();
+    let other = store.create_source("other", "chat", "jsonl", 1).unwrap();
+    let tx = store.begin().unwrap();
+    tx.upsert_item(other.id, &item("x1", 1, "of another source"), 1, false)
+        .unwrap();
+    tx.commit().unwrap();
+
+    let tx = store.begin().unwrap();
+    let all = tx.stored_items(source, 0, usize::MAX).unwrap();
+    let ids: Vec<&str> = all.iter().map(|(_, item)| item.id.as_str()).collect();
+    assert_eq!(ids, ["m1", "m2", "m5"]);
+    let (_, first) = &all[0];
+    assert_eq!(
+        serde_json::to_value(first).unwrap(),
+        serde_json::json!({
+            "id": "m1",
+            "container": {"id": "room-1", "name": "가족방"},
+            "sender": {"id": "u1", "name": "홍길동"},
+            "ts": "2025-11-27T10:40:00.123Z",
+            "seq": 7,
+            "text": "광고 본문입니다",
+            "title": "주간 보고",
+            "reply_to": "m0",
+            "attachments": [serde_json::to_value(owned("a.pdf", b"pdf")).unwrap()],
+            "recipients": [serde_json::to_value(kim()).unwrap()],
+            "folder": "INBOX",
+            "extra": {"headers": "X-Test: 1"},
+            "restrictions": ["corp", "hr"],
+            "category": "auto/ticket",
+        })
+    );
+
+    // Pages: from the row after the last one, and at least one item however small the limit.
+    let page = tx.stored_items(source, 0, 1).unwrap();
+    assert_eq!(page.len(), 1);
+    let rest = tx.stored_items(source, page[0].0, usize::MAX).unwrap();
+    let ids: Vec<&str> = rest.iter().map(|(_, item)| item.id.as_str()).collect();
+    assert_eq!(ids, ["m2", "m5"]);
+    let one_line = serde_json::to_string(&rest[0].1).unwrap().len();
+    let two = tx.stored_items(source, page[0].0, one_line + 1).unwrap();
+    assert_eq!(two.len(), 1, "the second item would pass the limit");
+    assert!(
+        tx.stored_items(source, rest[1].0, usize::MAX)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_page_of_stored_items_reads_the_source_in_row_order_through_an_index_without_sorting() {
+    let (store, _) = store_with_source();
+    let mut explained = store
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {STORED_ITEMS}"))
+        .unwrap();
+    let plan: Vec<String> = explained
+        .query_map(params![1, 0], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan[0].contains("USING INDEX items_source_id (source_id=? AND id>?)"),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn an_archive_of_schema_4_gains_categories_and_keeps_its_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        for schema in &MIGRATIONS[..4] {
+            conn.execute_batch(schema).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 4;
+             INSERT INTO sources (id, name, kind, plugin, created_at) VALUES (1, 's', 'chat', 'jsonl', 1);
+             INSERT INTO containers (id, source_id, src_container_id, name) VALUES (1, 1, 'r', 'room');
+             INSERT INTO items (source_id, container_id, src_item_id, sender_name, ts_ms, text, content_hash, ingested_at)
+             VALUES (1, 1, 'm1', 'kim', 1000, 'kept', x'00', 1);",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(one::<i64>(&store, "PRAGMA user_version"), 11);
+    assert_eq!(category_of(&store, "m1"), (None, None));
+    assert_eq!(one::<String>(&store, "SELECT text FROM v_items"), "kept");
+    assert_eq!(
+        one::<Option<String>>(&store, "SELECT category FROM v_items"),
+        None
+    );
+    assert_eq!(store.source("s").unwrap().unwrap().annotator, None);
+}
+
+#[test]
+fn a_restricted_item_marks_its_container_for_chunking() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    let mut restricted = item("m1", 5_000, "text");
+    tx.upsert_item(source, &restricted, 1, false).unwrap();
+    tx.tx
+        .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+        .unwrap();
+    restricted.restriction_mask = tx.restriction_mask(&["corp".to_string()]).unwrap();
+    assert_eq!(
+        tx.upsert_item(source, &restricted, 2, false).unwrap(),
+        Upsert::Restricted
+    );
+    tx.commit().unwrap();
+    assert_eq!(
+        one::<Option<i64>>(&store, "SELECT dirty_from_ms FROM containers"),
+        Some(5_000),
+        "chunks end where restrictions change"
+    );
+}
+
+#[test]
+fn an_item_that_moves_marks_both_containers() {
+    let (store, source) = store_with_source();
+    let tx = store.begin().unwrap();
+    tx.upsert_item(source, &item("m1", 4_000, "text"), 1, false)
+        .unwrap();
+    tx.tx
+        .execute("UPDATE containers SET dirty_from_ms = NULL", [])
+        .unwrap();
+    let mut moved = item("m1", 6_000, "text edited");
+    moved.container_id = "room-2".to_string();
+    moved.container_name = None;
+    assert_eq!(
+        tx.upsert_item(source, &moved, 2, false).unwrap(),
+        Upsert::Updated
+    );
+    tx.commit().unwrap();
+    let dirty: Vec<(String, Option<String>, i64, i64)> = store
+        .conn
+        .prepare(
+            "SELECT src_container_id, name, dirty_from_ms, last_ts_ms FROM containers ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        dirty,
+        [
+            (
+                "room-1".to_string(),
+                Some("가족방".to_string()),
+                4_000,
+                4_000
+            ),
+            ("room-2".to_string(), None, 6_000, 6_000),
+        ]
+    );
+    assert_eq!(
+        one::<String>(
+            &store,
+            "SELECT c.src_container_id FROM items i JOIN containers c ON c.id = i.container_id"
+        ),
+        "room-2"
+    );
+}

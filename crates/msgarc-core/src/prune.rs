@@ -116,7 +116,7 @@ pub fn prune<P: Plugin>(
                 ..filter.clone()
             };
             let keys: Vec<(i64, i64)> =
-                attachment::find(store, tz, &request.selector, &kept, usize::MAX)?
+                attachment::find(store, tz, &request.selector, &kept, true, usize::MAX)?
                     .into_iter()
                     .map(|row| (row.item_id, row.pos))
                     .collect();
@@ -198,7 +198,7 @@ pub fn drain<P: Plugin>(
                     let tx = store.begin()?;
                     tx.forget_discards(id, batch)?;
                     tx.commit()?;
-                    drained.freed += bytes;
+                    drained.freed = drained.freed.saturating_add(bytes);
                 }
                 Err(error) => {
                     drained.pending += hashes.len() - sent * DISCARD_BATCH;
@@ -254,7 +254,7 @@ pub fn usage(
     by: By,
     limit: usize,
 ) -> attachment::Result<Usage> {
-    let rows = attachment::find(store, tz, selector, &Filter::default(), usize::MAX)?;
+    let rows = attachment::find(store, tz, selector, &Filter::default(), true, usize::MAX)?;
     let mut groups: std::collections::HashMap<String, (UsageRow, std::collections::HashSet<i64>)> =
         std::collections::HashMap::new();
     let mut total = UsageRow {
@@ -289,7 +289,7 @@ pub fn usage(
             counted.items += i64::from(first);
             counted.attachments += 1;
             counted.kept += i64::from(owned);
-            counted.bytes += bytes;
+            counted.bytes = counted.bytes.saturating_add(bytes);
         }
     }
     let mut rows: Vec<UsageRow> = groups.into_values().map(|(row, _)| row).collect();
@@ -307,7 +307,7 @@ mod tests {
 
     use super::*;
     use crate::plugin::{Describe, Missing, Record, Value};
-    use crate::store::NewItem;
+    use crate::store::{NewItem, Upsert};
 
     struct FixedClock(i64);
 
@@ -585,6 +585,93 @@ mod tests {
     }
 
     #[test]
+    fn an_item_deleted_at_its_source_is_removed_with_its_originals_for_good() {
+        let (store, mail, news) = archive();
+        let tz = jiff::tz::TimeZone::UTC;
+        let tx = store.begin().unwrap();
+        assert!(tx.delete_item(1, "m3", 40).unwrap());
+        tx.commit().unwrap();
+        let kim = Selector {
+            sender: Some("kim".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            usage(&store, &tz, &kim, By::Sender, 10).unwrap().rows,
+            [UsageRow {
+                key: "Kim Minsu".to_string(),
+                items: 1,
+                attachments: 2,
+                kept: 1,
+                bytes: PLAN.len() as u64,
+            }],
+            "its attachments still take the space"
+        );
+        let mut originals = request(Target::Attachments(Filter::default()), kim.clone());
+        originals.dry_run = true;
+        assert_eq!(
+            run(&store, &mail, &news, &originals).unwrap(),
+            Report {
+                dry_run: true,
+                attachments: 2,
+                originals: 1,
+                bytes: PLAN.len() as i64,
+                referenced: 1,
+                ..Report::default()
+            }
+        );
+        let report = run(&store, &mail, &news, &request(Target::Items, kim.clone())).unwrap();
+        assert_eq!(
+            report,
+            Report {
+                items: 1,
+                attachments: 2,
+                originals: 1,
+                bytes: PLAN.len() as i64,
+                referenced: 1,
+                freed: Some(PLAN.len() as u64),
+                ..Report::default()
+            }
+        );
+        assert!(!mail.held.borrow().contains_key(&hash(PLAN)));
+
+        // The source sends the item again, and its plugin kept the plan once more.
+        mail.held.borrow_mut().insert(hash(PLAN), PLAN.len() as u64);
+        let month = 31 * 24 * 3600 * 1000;
+        let again = super::tests::mail(
+            "m3",
+            month + 3_000,
+            "Kim Minsu",
+            "INBOX",
+            vec![owned("plan.pdf", "application/pdf", PLAN)],
+        );
+        let tx = store.begin().unwrap();
+        assert_eq!(
+            tx.upsert_item(1, &again, 60, false).unwrap(),
+            Upsert::Removed
+        );
+        tx.commit().unwrap();
+        let (text, sender, removed_at): (String, Option<String>, Option<i64>) = store
+            .conn()
+            .query_row(
+                "SELECT text, sender_name, removed_at FROM items WHERE id = 3",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((text.as_str(), sender, removed_at), ("", None, Some(50)));
+        let three = Selector {
+            item: vec![3],
+            ..Default::default()
+        };
+        assert!(attachment::items(&store, &tz, &three).unwrap().is_empty());
+        let drained = drain(&store, Some("mail"), &|source| {
+            Ok(if source == "mail" { &mail } else { &news })
+        })
+        .unwrap();
+        assert_eq!(drained.freed, PLAN.len() as u64);
+    }
+
+    #[test]
     fn removed_originals_leave_the_items_and_keep_what_is_shared_or_not_owned() {
         let (store, mail, news) = archive();
         let images = Filter {
@@ -760,6 +847,68 @@ mod tests {
         assert_eq!(drained.freed, COUPON.len() as u64);
         assert_eq!(mail.asked.borrow().as_slice(), [vec![hash(COUPON)]]);
         assert!(mail.held.borrow().contains_key(&hash(BANNER)));
+    }
+
+    #[test]
+    fn byte_counts_stop_at_the_largest_number_rather_than_wrap() {
+        let store = Store::open_in_memory().unwrap();
+        let mail_source = store.create_source("mail", "email", "imap", 0).unwrap().id;
+        let news_source = store.create_source("news", "email", "imap", 0).unwrap().id;
+        let huge = |name: &str, bytes: &[u8]| Attachment {
+            size: Some(i64::MAX as u64),
+            ..owned(name, "application/pdf", bytes)
+        };
+        let tx = store.begin().unwrap();
+        for (source, item) in [
+            (
+                mail_source,
+                mail(
+                    "m1",
+                    1_000,
+                    "Shop News",
+                    "Promotions",
+                    vec![huge("banner.pdf", BANNER), huge("coupon.pdf", COUPON)],
+                ),
+            ),
+            (
+                news_source,
+                mail(
+                    "n1",
+                    2_000,
+                    "Shop News",
+                    "INBOX",
+                    vec![huge("plan.pdf", PLAN)],
+                ),
+            ),
+        ] {
+            tx.upsert_item(source, &item, 0, false).unwrap();
+        }
+        tx.commit().unwrap();
+        let copies = |list: &[(&[u8], u64)]| Copies {
+            held: RefCell::new(
+                list.iter()
+                    .map(|(bytes, freed)| (hash(bytes), *freed))
+                    .collect(),
+            ),
+            ..Copies::default()
+        };
+        let mail = copies(&[(BANNER, u64::MAX), (COUPON, 0)]);
+        let news = copies(&[(PLAN, u64::MAX)]);
+
+        let all = Selector::default();
+        let total = usage(&store, &jiff::tz::TimeZone::UTC, &all, By::Source, 10)
+            .unwrap()
+            .total;
+        assert_eq!(total.bytes, u64::MAX);
+        let everything = Selector {
+            sender: Some("shop".to_string()),
+            ..Default::default()
+        };
+        let report = run(&store, &mail, &news, &request(Target::Items, everything)).unwrap();
+        assert_eq!(
+            (report.originals, report.bytes, report.freed),
+            (3, i64::MAX, Some(u64::MAX))
+        );
     }
 
     #[test]
